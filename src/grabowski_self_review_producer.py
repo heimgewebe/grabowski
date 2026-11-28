@@ -113,11 +113,26 @@ def _active_bureau_review_checkout(real: Path, canonical: Path, root: Path) -> b
     if real.parent != root / ".bureau-worktrees":
         return False
     from grabowski_bureau_pickup import RUN_ID_RE, grabowski_bureau_pickup_status
+    from grabowski_resources import inspect_resource
 
-    run_id = real.name
-    if RUN_ID_RE.fullmatch(run_id) is None:
+    if RUN_ID_RE.fullmatch(real.name) is None:
         return False
+    run_id = real.name
+    workspace_key = "path:" + str(real)
     try:
+        # The directory name can belong to a prior run after a coordinated
+        # own-PR transfer. The exact live workspace lease selects its successor.
+        workspace_lease = inspect_resource(workspace_key, read_only=True)
+        if workspace_lease is not None:
+            owner = workspace_lease.get("owner_id")
+            if (
+                workspace_lease.get("resource_key") != workspace_key
+                or not isinstance(owner, str)
+                or not owner.startswith("bureau-run:")
+                or RUN_ID_RE.fullmatch(owner.removeprefix("bureau-run:")) is None
+            ):
+                return False
+            run_id = owner.removeprefix("bureau-run:")
         status = grabowski_bureau_pickup_status(run_id)
     except (OSError, ValueError, RuntimeError) as exc:
         raise provenance.ReviewExecutionRejected(
@@ -166,6 +181,25 @@ def _active_bureau_review_checkout(real: Path, canonical: Path, root: Path) -> b
         )
     ):
         return False
+    if workspace_lease is not None:
+        # The lookup is only a selector. Its lease must belong to the same
+        # verified current claim, including the exact transferred path.
+        keys = stored.get("resource_keys")
+        released_keys = release.get("resource_keys")
+        if (
+            not isinstance(keys, list)
+            or workspace_key not in keys
+            or not isinstance(released_keys, list)
+            or workspace_key not in released_keys
+        ):
+            return False
+        try:
+            if inspect_resource(workspace_key, read_only=True) != workspace_lease:
+                return False
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise provenance.ReviewExecutionRejected(
+                "review Bureau checkout coordination unavailable"
+            ) from exc
     branch = _read_command(real, ["rev-parse", "--abbrev-ref", "HEAD"]).decode().strip()
     return branch != "HEAD" and branch == run["workspace_branch"]
 

@@ -348,6 +348,7 @@ class SelfReviewAefWorktreeTests(unittest.TestCase):
 
     def test_active_bureau_review_requires_exact_journal_workspace_and_live_owner(self) -> None:
         import grabowski_bureau_pickup as pickup
+        import grabowski_resources as resources
 
         run_id = "BUR-RUN-20261128T200220Z-c251c39643"
         owner = "bureau-run:" + run_id
@@ -370,6 +371,7 @@ class SelfReviewAefWorktreeTests(unittest.TestCase):
             },
         }
         with mock.patch.object(producer, "_registered_lane_checkout", return_value=False), \
+             mock.patch.object(resources, "inspect_resource", return_value=None) as inspect, \
              mock.patch.object(pickup, "grabowski_bureau_pickup_status", return_value=status) as observe:
             self.assertEqual((target, "heimgewebe/grabowski"), producer._managed_repository_identity(target))
             observe.assert_called_once_with(run_id)
@@ -398,6 +400,43 @@ class SelfReviewAefWorktreeTests(unittest.TestCase):
                     observe.return_value = changed
                     with self.assertRaisesRegex(self.review.ReviewExecutionRejected, "not a managed checkout"):
                         producer._managed_repository_identity(target)
+            # A resumed run retains the prior run's directory and branch.
+            successor = "BUR-RUN-20261128T221128Z-ae633de002"
+            successor_owner = "bureau-run:" + successor
+            key = "path:" + str(target)
+            transferred = copy.deepcopy(status)
+            transferred["run_id"] = successor
+            transferred["execution_binding"]["run_id"] = successor
+            transferred["coordination"]["run"]["run_id"] = successor
+            transferred["coordination"]["stored_lease_binding"].update(
+                owner_id=successor_owner, resource_keys=[key],
+            )
+            transferred["coordination"]["release"].update(
+                owner_id=successor_owner, resource_keys=[key],
+            )
+            live = {"resource_key": key, "owner_id": successor_owner}
+            inspect.return_value = live
+            observe.return_value = transferred
+            self.assertEqual((target, "heimgewebe/grabowski"), producer._managed_repository_identity(target))
+            observe.assert_called_with(successor)
+            inspect.assert_called_with(key, read_only=True)
+            for bad_lease in (
+                {"resource_key": key, "owner_id": "foreign"},
+                {"resource_key": "path:/foreign", "owner_id": successor_owner},
+            ):
+                inspect.return_value = bad_lease
+                with self.assertRaisesRegex(self.review.ReviewExecutionRejected, "not a managed checkout"):
+                    producer._managed_repository_identity(target)
+            inspect.return_value = live
+            transferred["coordination"]["stored_lease_binding"]["resource_keys"] = []
+            with self.assertRaisesRegex(self.review.ReviewExecutionRejected, "not a managed checkout"):
+                producer._managed_repository_identity(target)
+            transferred["coordination"]["stored_lease_binding"]["resource_keys"] = [key]
+            inspect.side_effect = [live, None]
+            with self.assertRaisesRegex(self.review.ReviewExecutionRejected, "not a managed checkout"):
+                producer._managed_repository_identity(target)
+            inspect.side_effect = None
+            inspect.return_value = None
             observe.return_value = status
             observe.side_effect = RuntimeError("unavailable")
             with self.assertRaisesRegex(self.review.ReviewExecutionRejected, "coordination unavailable"):
