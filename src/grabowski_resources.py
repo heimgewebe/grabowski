@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime
 import hashlib
 import json
@@ -8168,17 +8168,22 @@ def release_resources(
 
 
 def inspect_resource(
-    resource_key: str, *, read_only: bool = False
+    resource_key: str, *, read_only: bool = False, private_snapshot: bool = False
 ) -> dict[str, Any] | None:
     key = normalize_resource_key(resource_key)
     now = _now()
     if not isinstance(read_only, bool):
         raise ValueError("read_only must be boolean")
-    # Public READ_ONLY uses a strict snapshot; the default may open/migrate
+    if not isinstance(private_snapshot, bool) or (private_snapshot and not read_only):
+        raise ValueError("private_snapshot requires read_only=True")
+    # Public READ_ONLY uses the existing coherent snapshot; the default may open/migrate
     # SQLite and must pass mutation admission before touching the store.
     if not read_only:
         operator._require_operator_mutation("resource_lease")
-    source = _resource_readonly_snapshot() if read_only else closing(_database())
+    if private_snapshot:
+        source = _resource_readonly_snapshot(private_snapshot=True)
+    else:
+        source = _resource_readonly_snapshot() if read_only else closing(_database())
     with source as connection:
         row = connection.execute(
             "SELECT * FROM leases WHERE resource_key=?", (key,)
@@ -8217,18 +8222,40 @@ def inspect_resources(resource_keys: Iterable[str]) -> dict[str, dict[str, Any]]
 
 
 @contextmanager
-def _resource_readonly_snapshot() -> Iterator[sqlite3.Connection]:
-    """Observe a stable, transaction-pinned WAL or quiescent store without writes."""
+def _resource_readonly_snapshot(*, private_snapshot: bool = False) -> Iterator[sqlite3.Connection]:
+    """Observe current leases; strict consumers never open native live WAL."""
     if RESOURCE_DB.is_symlink() or not RESOURCE_DB.is_file() or RESOURCE_DB.stat().st_size == 0:
         raise RuntimeError("Resource store cannot be observed without explicit initialization")
-    with sqlite_store.inventory_coherent_readonly_sqlite(
-        RESOURCE_DB,
-        temporary_prefix="unused-resource-readonly.",
-        error_type=ResourceSchemaInventoryChanged,
-        wal_mutation_admission=lambda: operator._require_operator_mutation(
-            "resource_lease"
-        ),
-    ) as connection:
+    with ExitStack() as stack:
+        if private_snapshot:
+            wal = Path(str(RESOURCE_DB) + "-wal")
+            copy_wal = wal.is_file() and not wal.is_symlink() and wal.stat().st_size > 0
+            options = {
+                "temporary_prefix": "resource-review-readonly.",
+                "error_type": ResourceSchemaInventoryChanged,
+                "allow_wal_copy": copy_wal,
+                "allow_checkpointed_empty_wal": True,
+                "max_copy_bytes": 64 * 1024 * 1024,
+            }
+            # The live resource DB can be large. Prefer an isolated CoW
+            # clone; non-CoW filesystems get only the bounded copy fallback.
+            try:
+                connection = stack.enter_context(sqlite_store.inventory_readonly_sqlite(
+                    RESOURCE_DB, reflink_only=True, **options,
+                ))
+            except sqlite_store.ReflinkUnavailable:
+                connection = stack.enter_context(sqlite_store.inventory_readonly_sqlite(
+                    RESOURCE_DB, **options,
+                ))
+        else:
+            connection = stack.enter_context(sqlite_store.inventory_coherent_readonly_sqlite(
+                RESOURCE_DB,
+                temporary_prefix="unused-resource-readonly.",
+                error_type=ResourceSchemaInventoryChanged,
+                wal_mutation_admission=lambda: operator._require_operator_mutation(
+                    "resource_lease"
+                ),
+            ))
         if _resource_schema_version(connection) != RESOURCE_CURRENT_SCHEMA_VERSION:
             raise RuntimeError("Resource store requires an explicit schema migration")
         _validate_resource_schema_current(connection)

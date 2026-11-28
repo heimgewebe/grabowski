@@ -419,7 +419,7 @@ class SelfReviewAefWorktreeTests(unittest.TestCase):
             observe.return_value = transferred
             self.assertEqual((target, "heimgewebe/grabowski"), producer._managed_repository_identity(target))
             observe.assert_called_with(successor)
-            inspect.assert_called_with(key, read_only=True)
+            inspect.assert_called_with(key, read_only=True, private_snapshot=True)
             for bad_lease in (
                 {"resource_key": key, "owner_id": "foreign"},
                 {"resource_key": "path:/foreign", "owner_id": successor_owner},
@@ -453,6 +453,42 @@ class SelfReviewAefWorktreeTests(unittest.TestCase):
             }
             with self.assertRaisesRegex(self.review.ReviewExecutionRejected, "not clean"):
                 producer._current_source(target, binding)
+
+    def test_review_lease_lookup_uses_private_snapshot_without_mutation(self) -> None:
+        import grabowski_resources as resources
+
+        database = self.root / "private-review-resources.sqlite3"
+        key = "path:" + str(self.root / ".bureau-worktrees" / "fixture")
+        owner = "bureau-run:BUR-RUN-20261128T221128Z-ae633de002"
+        with mock.patch.object(resources, "RESOURCE_DB", database):
+            resources.acquire_resources(owner, [key], purpose="review snapshot fixture")
+            keeper = sqlite3.connect(database)
+            try:
+                self.assertEqual("wal", keeper.execute("PRAGMA journal_mode=WAL").fetchone()[0])
+                keeper.execute("PRAGMA wal_autocheckpoint=0")
+                keeper.execute("UPDATE leases SET purpose='committed in WAL' WHERE resource_key=?", (key,))
+                keeper.commit()
+                wal = Path(str(database) + "-wal")
+                shm = Path(str(database) + "-shm")
+                self.assertGreater(wal.stat().st_size, 0)
+                before = [p.read_bytes() for p in (database, wal, shm)]
+                original_connect = sqlite3.connect
+
+                def reject_source_open(source, *args, **kwargs):
+                    if str(source) == str(database) or str(source).startswith(database.as_uri()):
+                        raise AssertionError("review snapshot must not open the live WAL database")
+                    return original_connect(source, *args, **kwargs)
+
+                with mock.patch.object(resources.operator, "_require_operator_mutation", side_effect=AssertionError("mutation forbidden")), \
+                     mock.patch.object(sqlite3, "connect", side_effect=reject_source_open):
+                    lease = resources.inspect_resource(key, read_only=True, private_snapshot=True)
+                    self.assertIsNotNone(lease)
+                    self.assertEqual(owner, lease["owner_id"])
+                    self.assertEqual("committed in WAL", lease["purpose"])
+                    self.assertIsNone(resources.inspect_resource("component:absent", read_only=True, private_snapshot=True))
+                self.assertEqual(before, [p.read_bytes() for p in (database, wal, shm)])
+            finally:
+                keeper.close()
 
     def test_exact_kleinanzeiger_repository_can_use_signed_first_party_review(self) -> None:
         canonical = self._clone(self.root / "kleinanzeiger", "kleinanzeiger")

@@ -122,7 +122,7 @@ def _active_bureau_review_checkout(real: Path, canonical: Path, root: Path) -> b
     try:
         # The directory name can belong to a prior run after a coordinated
         # own-PR transfer. The exact live workspace lease selects its successor.
-        workspace_lease = inspect_resource(workspace_key, read_only=True)
+        workspace_lease = inspect_resource(workspace_key, read_only=True, private_snapshot=True)
         if workspace_lease is not None:
             owner = workspace_lease.get("owner_id")
             if (
@@ -194,7 +194,7 @@ def _active_bureau_review_checkout(real: Path, canonical: Path, root: Path) -> b
         ):
             return False
         try:
-            if inspect_resource(workspace_key, read_only=True) != workspace_lease:
+            if inspect_resource(workspace_key, read_only=True, private_snapshot=True) != workspace_lease:
                 return False
         except (OSError, ValueError, RuntimeError) as exc:
             raise provenance.ReviewExecutionRejected(
