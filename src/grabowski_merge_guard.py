@@ -3000,6 +3000,51 @@ def _prepare_pr_head_conflict_tree(
     return inventory, tree
 
 
+_PR_HEAD_CONFLICT_REVIEW_PATCH_MAX_BYTES = 1024 * 1024
+
+
+def _pr_head_conflict_review_patch(
+    run: Any, root: Path, head_sha: str, resolved_tree: str,
+) -> dict[str, Any]:
+    """Export a complete, replayable exact-tree diff before temp cleanup.
+
+    Use a private server-created output file outside the disposable checkout:
+    the normal text runner strips newlines, so its stdout is not a byte-exact
+    transport for a Git patch. No caller path or repository-controlled output
+    destination is used. Oversize or non-UTF-8 patches fail closed.
+    """
+    with tempfile.TemporaryDirectory(prefix="grabowski-conflict-review-") as directory:
+        patch_path = Path(directory) / "resolved.patch"
+        info = run(
+            "export-conflict-review-patch", root,
+            ["diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv",
+             "--no-renames", "--no-color", "--src-prefix=a/", "--dst-prefix=b/",
+             f"--output={patch_path}", head_sha, resolved_tree, "--"],
+        )
+        if info["returncode"] != 0:
+            raise RuntimeError("PR-head conflict review patch export failed")
+        try:
+            with patch_path.open("rb") as stream:
+                raw = stream.read(_PR_HEAD_CONFLICT_REVIEW_PATCH_MAX_BYTES + 1)
+        except OSError as exc:
+            raise RuntimeError("PR-head conflict review patch unavailable") from exc
+    if len(raw) > _PR_HEAD_CONFLICT_REVIEW_PATCH_MAX_BYTES:
+        raise RuntimeError("PR-head conflict review patch exceeds export bound")
+    try:
+        patch_text = raw.decode("utf-8", errors="strict")
+    except UnicodeError as exc:
+        raise RuntimeError("PR-head conflict review patch is not UTF-8") from exc
+    return {
+        "from_head": head_sha,
+        "resolved_tree": resolved_tree,
+        "format": "git-diff-binary-full-index-v1",
+        "encoding": "utf-8",
+        "byte_count": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "patch": patch_text,
+    }
+
+
 def _exact_base_content_git_head_cas_update_pr_head(
     repo_path: Path,
     *,
@@ -3272,6 +3317,10 @@ def _exact_base_content_git_head_cas_update_pr_head(
                 "selection": "prepared_exact_head_blobs",
             }
             if conflict_plan["mode"] == "preview":
+                if resolved_tree is not None:
+                    evidence["conflict_resolution"]["review_patch"] = _pr_head_conflict_review_patch(
+                        run, temp_root, head_sha, resolved_tree,
+                    )
                 for stage, ref, expected in (
                     ("remote-base-preview", base_ref, base_sha),
                     ("remote-head-preview", head_ref, head_sha),

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import hashlib
 import subprocess
 import tempfile
 import unittest
@@ -109,6 +110,23 @@ class ExactConflictRepairTests(unittest.TestCase):
         _, preview = self.cas({"mode": "preview", "paths": paths})
         tree = preview["conflict_resolution"]["resolved_tree"]
         self.assertRegex(tree, r"^[0-9a-f]{40}$")
+        review = preview["conflict_resolution"]["review_patch"]
+        raw = review["patch"].encode("utf-8")
+        self.assertEqual(self.head, review["from_head"])
+        self.assertEqual(tree, review["resolved_tree"])
+        self.assertEqual(len(raw), review["byte_count"])
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), review["sha256"])
+        # The producer's temporary repository is gone. Reconstruct the
+        # exact reviewed tree using only the exported patch and old head.
+        review_checkout = self.root / "review"
+        self.checked(self.root, ["clone", "--no-checkout", str(self.remote), str(review_checkout)])
+        self.checked(review_checkout, ["checkout", "--detach", self.head])
+        patch_file = self.root / "preview.patch"
+        patch_file.write_bytes(raw)
+        self.checked(review_checkout, ["apply", "--cached", "--binary", str(patch_file)])
+        self.assertEqual(tree, self.checked(review_checkout, ["write-tree"]))
+        self.assertEqual("keep incoming", self.checked(review_checkout, ["show", f"{tree}:incoming-only"]))
+        self.assertEqual("incoming\nhead", self.checked(review_checkout, ["show", f"{tree}:data.yml"]))
         self.assert_no_remote_effect()
         result, evidence = self.cas({"mode": "apply", "paths": paths, "expected_tree": tree})
         self.assertEqual(0, result["returncode"])
@@ -125,6 +143,13 @@ class ExactConflictRepairTests(unittest.TestCase):
         self.assertIn(f"--force-with-lease=refs/heads/research/pr:{self.head}", self.push_calls[0])
         self.assertIn(f"{new_head}:refs/heads/research/pr", self.push_calls[0])
         self.assertNotIn("refs/heads/main", " ".join(self.push_calls[0]))
+
+    def test_review_patch_over_bound_fails_closed(self) -> None:
+        paths = self.inventory()
+        with patch.object(merge_guard, "_PR_HEAD_CONFLICT_REVIEW_PATCH_MAX_BYTES", 1):
+            with self.assertRaisesRegex(RuntimeError, "exceeds export bound"):
+                self.cas({"mode": "preview", "paths": paths})
+        self.assert_no_remote_effect()
 
     def test_wrong_blob_and_incomplete_tree_never_publish(self) -> None:
         paths = self.inventory()
