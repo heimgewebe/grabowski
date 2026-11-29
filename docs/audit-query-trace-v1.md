@@ -175,7 +175,7 @@ Cross-store evidence remains the scope of the separately planned follow-up. Exte
 
 ## Optional cross-store evidence projection
 
-`grabowski_audit_trace` can opt into bounded external evidence with `include_external_evidence=true` and `external_limit` between 1 and 50. The default remains unchanged and does not read external stores.
+`grabowski_audit_trace` can opt into bounded external evidence with `include_external_evidence=true` and `external_limit` between 1 and 50. The default remains unchanged and does not read external stores. An explicit `task_id` anchor also resolves the authoritative Task store and its bound receipt even when no Audit seed appears in the bounded scan. `external_evidence.task_anchor_binding` reports the explicit lookup basis and whether an Audit seed was actually matched. This neither synthesizes Audit records nor changes scan or correlation completeness; no other anchor type gains a direct lookup.
 
 The projection is explicitly `derived_correlation_only`. It does not merge authority. Each verified item retains its source authority, relation type, stable identity and evidence digest:
 
