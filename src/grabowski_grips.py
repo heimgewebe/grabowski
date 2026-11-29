@@ -1432,6 +1432,7 @@ GRIP_CONDITIONAL_PRECONDITIONS = {
         "confirmation must equal apply-protected-post-merge-sync",
         "the operation acquires an exclusive broad repository guard plus exact checkout and Git-common-dir resources before any fetch/ref/worktree mutation",
         "any ambiguous post-effect state returns outcome_unknown with retry_authorized=false",
+        "optional lifecycle=heim-pc-operator-entry only for exact canonical Heim-PC origin/main; separately leased user projection after verified Git synchronization; not eligible for Git-only replay",
     ),
     "transport-roundtrip": (
         "action=begin requires target_tool_name and target_arguments together; "
@@ -7220,8 +7221,14 @@ def _run_post_merge_sync_apply(
     receipt: Receipt,
     runner: CommandRunner,
 ) -> dict[str, Any]:
-    del spec
     import grabowski_post_merge_sync_apply as sync_apply
+
+    lifecycle = parameters.get("lifecycle")
+    if "lifecycle" in parameters and (
+        lifecycle != sync_apply.OPERATOR_ENTRY_LIFECYCLE
+        or set(parameters) - (set(spec.required_parameters) | {"remote", "lifecycle"})
+    ):
+        raise GripPreflightError("unsupported or ambiguous source-sync lifecycle")
 
     expected_physical_identity_sha256 = _string_parameter(
         parameters, "expected_physical_identity_sha256"
@@ -7283,6 +7290,14 @@ def _run_post_merge_sync_apply(
     remote_target = _validate_remote_materialization_target(
         repo, remote, receipt, runner
     )
+
+    if lifecycle is not None:
+        try:
+            sync_apply.validate_operator_entry_lifecycle(
+                repo=repo, target_branch=target_branch, remote=remote, remote_target=remote_target,
+            )
+        except sync_apply.PostMergeSyncApplyError as exc:
+            raise GripPreflightError(str(exc)) from exc
 
     def remote_head_reader(stage: str, effect_started: bool) -> str:
         return _remote_materialization_head(
@@ -7472,6 +7487,44 @@ def _run_post_merge_sync_apply(
         "pass" if fail_closed else "fail",
         f"state={state}; retry_authorized={output.get('retry_authorized')}",
     )
+    if lifecycle is not None:
+        git_status = output.get("receipt_status")
+        output["git_sync_receipt_status"] = git_status
+        output["git_sync_state"] = state
+        output["git_sync_effect_started"] = output.get("effect_started") is True
+        output["git_sync_post_state_verified"] = final_verified
+        if git_status == "passed" and final_verified:
+            projection = sync_apply.converge_operator_entry(
+                repo=repo, expected_remote_head=expected_remote_head,
+                expected_physical_identity_sha256=expected_physical_identity_sha256,
+                remote_target=remote_target, runner=runner, remote_head_reader=remote_head_reader,
+            )
+            output["operator_entry_lifecycle"] = projection
+            output["receipt_status"] = projection["status"]
+            output["effect_started"] = (
+                output["git_sync_effect_started"] or projection.get("effect_started") is True
+            )
+            output["post_state_verified"] = (
+                projection["status"] == "passed" and projection.get("post_state_verified") is True
+            )
+            if projection["status"] != "passed":
+                output["state"] = (
+                    "outcome_unknown" if projection["state"] == "outcome_unknown"
+                    else "operator_entry_lifecycle_blocked"
+                )
+                output["retry_authorized"] = False
+                output["readback_required"] = (
+                    projection.get("readback_required") is True
+                    or projection.get("lease_cleanup_required") is True
+                )
+                output["next_action"] = (
+                    "read back the installed projections and exact lease state; "
+                    "use a fresh explicit lifecycle intent only after reconciliation"
+                )
+            _check(receipt, "operator-entry-lifecycle", "pass" if projection["status"] == "passed" else "fail", projection["state"])
+        else:
+            output["operator_entry_lifecycle"] = {"status": "blocked", "state": "git_sync_not_verified", "effect_started": False}
+            _check(receipt, "operator-entry-lifecycle", "skip", "Git synchronization not verified")
     return output
 
 

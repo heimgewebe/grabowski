@@ -2649,5 +2649,174 @@ class PostMergeSyncApplyTests(unittest.TestCase):
             self.assertEqual(target, git_stdout(repo, "rev-parse", "HEAD"))
 
 
+class OperatorEntryLifecycleTests(unittest.TestCase):
+    def fixture(self, home: Path):
+        repo = home / "repos/heim-pc"
+        repo.mkdir(parents=True)
+        for args in (
+            ["init", "-q", "-b", "main"],
+            ["config", "user.name", "Operator test"],
+            ["config", "user.email", "operator@example.invalid"],
+            ["remote", "add", "origin", "https://github.com/heimgewebe/heim-pc.git"],
+        ):
+            self.assertEqual(0, git(repo, args)["returncode"])
+        (repo / "scripts").mkdir()
+        for filename in ("install_operator_entry.py", "check_operator_entry.py"):
+            (repo / "scripts" / filename).write_text("# exact test script\n")
+        self.assertEqual(0, git(repo, ["add", "scripts"])["returncode"])
+        self.assertEqual(0, git(repo, ["commit", "-qm", "source"])["returncode"])
+        head = git_stdout(repo, "rev-parse", "HEAD")
+        for args in (
+            ["update-ref", "refs/remotes/origin/main", head],
+            ["branch", "--set-upstream-to=origin/main", "main"],
+        ):
+            self.assertEqual(0, git(repo, args)["returncode"])
+        digest = physical_checkout.capture_physical_checkout_identity(repo)["physical_identity_sha256"]
+        return repo, head, digest
+
+    def test_projection_is_separately_leased_and_bound_to_exact_source(self):
+        for case in ("applied", "unchanged", "stale", "partial", "lease-conflict"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory).resolve()
+                repo, head, digest = self.fixture(home)
+                leases = LeaseHarness()
+                receipt = {
+                    "kind": "heim_pc_operator_entry_install_receipt",
+                    "valid": True, "apply": True, "home": str(home),
+                    "receiptPath": str(home / sync_apply._OPERATOR_ENTRY_STATE /
+                                       "operator-entry-install-receipt.v1.json"),
+                    "convergence": {"status": "unchanged" if case == "unchanged" else "applied",
+                                    "sourceCommit": head},
+                    "files": [{"target": str(home / relative)}
+                              for relative in sync_apply._OPERATOR_ENTRY_TARGETS],
+                    "sourceContractSha256": "a" * 64,
+                }
+                check = {
+                    "kind": "heim_pc_operator_entry_check_receipt", "valid": True,
+                    "requireInstalled": True, "contractSha256": "a" * 64, "errors": [],
+                }
+                observations = []
+                def command(source, script, args):
+                    self.assertEqual(repo, source)
+                    self.assertTrue(all(
+                        "path:" + str(home / relative) in leases.live
+                        for relative in sync_apply._OPERATOR_ENTRY_TARGETS
+                    ))
+                    observations.append((script.name, args))
+                    if case == "partial":
+                        raise subprocess.CalledProcessError(2, args)
+                    return receipt if script.name.startswith("install") else check
+
+                if case == "lease-conflict":
+                    leases.acquire_effect = lambda: (_ for _ in ()).throw(RuntimeError("foreign lease"))
+                with (
+                    patch.object(Path, "home", return_value=home),
+                    patch("grabowski_operator._require_operator_mutation"),
+                    patch.object(sync_apply.resources, "acquire_resources", side_effect=leases.acquire),
+                    patch.object(sync_apply.resources, "inspect_resources", side_effect=leases.inspect),
+                    patch.object(sync_apply.resources, "release_resources", side_effect=leases.release),
+                    patch.object(sync_apply, "_operator_entry_command", side_effect=command),
+                ):
+                    result = sync_apply.converge_operator_entry(
+                        repo=repo, expected_remote_head=head,
+                        expected_physical_identity_sha256=digest,
+                        remote_target="https://github.com/heimgewebe/heim-pc.git",
+                        runner=git, remote_head_reader=lambda *_: "0" * 40 if case == "stale" else head,
+                    )
+                self.assertEqual({}, leases.live)
+                self.assertFalse(result["retry_authorized"])
+                if case in {"applied", "unchanged"}:
+                    self.assertEqual("passed", result["status"], result)
+                    self.assertEqual(case, result["state"])
+                    self.assertEqual(
+                        [("install_operator_entry.py", ["--home", str(home), "--apply", "--converge"]),
+                         ("check_operator_entry.py", ["--home", str(home), "--require-installed"])],
+                        observations,
+                    )
+                    self.assertTrue(result["post_state_verified"])
+                elif case == "partial":
+                    self.assertEqual("outcome_unknown", result["state"])
+                    self.assertTrue(result["readback_required"])
+                else:
+                    self.assertEqual("blocked", result["status"], result)
+                    self.assertFalse(result["effect_started"])
+                    self.assertEqual([], observations)
+
+    def test_lifecycle_rejects_noncanonical_checkout_or_remote(self):
+        home = Path("/home/lifecycle-test")
+        canonical = home / "repos/heim-pc"
+        with patch.object(Path, "home", return_value=home):
+            for repo, branch, remote, url in (
+                (home / "repos/foreign", "main", "origin", "https://github.com/heimgewebe/heim-pc.git"),
+                (canonical, "other", "origin", "https://github.com/heimgewebe/heim-pc.git"),
+                (canonical, "main", "foreign", "https://github.com/heimgewebe/heim-pc.git"),
+                (canonical, "main", "origin", "https://github.com/foreign/heim-pc.git"),
+            ):
+                with self.subTest(repo=repo, branch=branch, remote=remote, url=url):
+                    with self.assertRaises(sync_apply.PostMergeSyncApplyError):
+                        sync_apply.validate_operator_entry_lifecycle(
+                            repo=repo, target_branch=branch, remote=remote, remote_target=url,
+                        )
+
+    def test_grip_preserves_git_only_path_and_reports_projection_failure_separately(self):
+        import grabowski_grips as grips
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            repo, head, digest = self.fixture(home)
+            params = {
+                "repo": str(repo), "target_branch": "main",
+                "expected_local_head": head, "expected_remote_head": head,
+                "expected_physical_identity_sha256": digest,
+                "confirmation": sync_apply.CONFIRMATION,
+            }
+            spec = grips.GRIP_SPECS["post-merge-sync-apply"]
+            for case in ("git-only", "lifecycle", "failed-git", "invalid"):
+                with self.subTest(case=case):
+                    output = {
+                        "receipt_status": "blocked" if case == "failed-git" else "passed",
+                        "state": "dirty_checkout" if case == "failed-git" else "already_synced",
+                        "post_state_verified": case != "failed-git",
+                        "retry_authorized": False,
+                    }
+                    requested = dict(params)
+                    if case != "git-only":
+                        requested["lifecycle"] = (
+                            "foreign" if case == "invalid" else sync_apply.OPERATOR_ENTRY_LIFECYCLE
+                        )
+                    with (
+                        patch.object(Path, "home", return_value=home),
+                        patch.object(grips, "_physical_checkout_identity",
+                                     return_value={"physical_identity_sha256": digest}),
+                        patch.object(grips, "_validate_remote_materialization_target",
+                                     return_value="https://github.com/heimgewebe/heim-pc.git"),
+                        patch.object(sync_apply, "apply", return_value=output) as sync,
+                        patch.object(sync_apply, "converge_operator_entry", return_value={
+                            "status": "failed", "state": "outcome_unknown",
+                            "effect_started": True, "readback_required": True,
+                        }) as projection,
+                    ):
+                        if case == "invalid":
+                            with self.assertRaises(grips.GripPreflightError):
+                                grips._run_post_merge_sync_apply(spec, requested, {"checks": []}, git)
+                            sync.assert_not_called()
+                        else:
+                            result = grips._run_post_merge_sync_apply(spec, requested, {"checks": []}, git)
+                            if case == "lifecycle":
+                                projection.assert_called_once()
+                                self.assertEqual("passed", result["git_sync_receipt_status"])
+                                self.assertEqual("already_synced", result["git_sync_state"])
+                                self.assertEqual("outcome_unknown", result["state"])
+                                self.assertEqual("failed", result["receipt_status"])
+                                self.assertTrue(result["readback_required"])
+                                self.assertTrue(result["effect_started"])
+                                self.assertTrue(result["git_sync_post_state_verified"])
+                                self.assertFalse(result["post_state_verified"])
+                            else:
+                                projection.assert_not_called()
+                        if case != "lifecycle":
+                            projection.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 import re
 import secrets
@@ -1541,4 +1544,216 @@ def apply(
             )
         else:
             output["next_action"] = cleanup_next_action
+    return output
+
+
+OPERATOR_ENTRY_LIFECYCLE = "heim-pc-operator-entry"
+OPERATOR_ENTRY_ORIGINS = frozenset({
+    "https://github.com/heimgewebe/heim-pc",
+    "https://github.com/heimgewebe/heim-pc.git",
+    "git@github.com:heimgewebe/heim-pc.git",
+    "ssh://git@github.com/heimgewebe/heim-pc.git",
+})
+_OPERATOR_ENTRY_TARGETS = (
+    ".config/heimgewebe/operator-entry.v1.json",
+    "AGENTS.md", "repos/AGENTS.md", "README.md",
+    ".local/lib/heim-pc/managed-build/scripts/managed_build.py",
+    ".local/lib/heim-pc/managed-build/scripts/storage_inventory.py",
+    ".local/lib/heim-pc/managed-build/config/managed-build.v1.json",
+)
+_OPERATOR_ENTRY_STATE = ".local/state/heim-pc"
+
+
+def validate_operator_entry_lifecycle(
+    *, repo: Path, target_branch: str, remote: str, remote_target: str
+) -> None:
+    if (
+        repo != Path.home().resolve() / "repos/heim-pc"
+        or target_branch != "main"
+        or remote != "origin"
+        or remote_target not in OPERATOR_ENTRY_ORIGINS
+    ):
+        raise PostMergeSyncApplyError(
+            "operator-entry lifecycle requires canonical heim-pc origin/main"
+        )
+
+
+def _operator_entry_command(repo: Path, script: Path, arguments: list[str]) -> dict[str, Any]:
+    env = {
+        key: value for key, value in os.environ.items()
+        if not key.startswith(("GIT_", "PYTHON"))
+    }
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", str(script), *arguments],
+        cwd=repo, env=env, capture_output=True, text=True, timeout=120, check=True,
+    )
+    if len(result.stdout.encode("utf-8")) > 128 * 1024:
+        raise PostMergeSyncApplyError("operator-entry receipt exceeds bounded output")
+    value = json.loads(result.stdout)
+    if not isinstance(value, dict):
+        raise PostMergeSyncApplyError("operator-entry receipt is not an object")
+    return value
+
+
+def converge_operator_entry(
+    *, repo: Path, expected_remote_head: str, expected_physical_identity_sha256: str,
+    remote_target: str, runner: CommandRunner, remote_head_reader: RemoteHeadReader,
+) -> dict[str, Any]:
+    """Run only the canonical receipt-bound user installer after successful Git sync.
+
+    Git synchronization and projection are separate effects. A fresh explicit
+    lifecycle intent can resume from an already-synced checkout, but the
+    Git-only signed replay exception never enters this function.
+    """
+    from grabowski_operator import _require_operator_mutation
+
+    home = Path.home().resolve()
+    owner = "operator:operator-entry-" + secrets.token_hex(12)
+    targets = [home / relative for relative in _OPERATOR_ENTRY_TARGETS]
+    state_root = home / _OPERATOR_ENTRY_STATE
+    receipt_path = state_root / "operator-entry-install-receipt.v1.json"
+    write_paths = [
+        *targets, receipt_path, state_root / "operator-entry-install.lock",
+        state_root / "operator-entry-backups",
+    ]
+    snapshots = None
+    keys = []
+    output: dict[str, Any] = {
+        "status": "blocked", "state": "not_started", "effect_started": False,
+        "source_head": expected_remote_head, "retry_authorized": False,
+    }
+    try:
+        validate_operator_entry_lifecycle(
+            repo=repo, target_branch="main", remote="origin", remote_target=remote_target,
+        )
+        physical = physical_checkout.capture_physical_checkout_identity(repo)
+        if physical.get("physical_identity_sha256") != expected_physical_identity_sha256:
+            raise PostMergeSyncApplyError("operator-entry checkout identity changed")
+        initial = _snapshot(repo, runner, target_branch="main", remote="origin",
+                            sha_length=len(expected_remote_head))
+        if not _final_exact(initial, repo=repo, target_branch="main", remote="origin",
+                            expected_remote_head=expected_remote_head):
+            raise PostMergeSyncApplyError("operator-entry source is not exact clean main")
+        # These are fixed server-owned paths, not a caller or receipt-supplied scope.
+        for path in write_paths:
+            if path.resolve() != path:
+                raise PostMergeSyncApplyError("operator-entry target is not canonical")
+        _require_operator_mutation("terminal_execute", path=str(repo), repo=str(repo))
+        for path in write_paths:
+            _require_operator_mutation("terminal_execute", path=str(path))
+        keys = resources.normalize_resource_keys([
+            f"repo:{repo}", f"path:{repo}",
+            f"path:{initial['identity']['git_common_dir']}",
+            *_physical_checkout_resource_keys(physical),
+            *(f"path:{path}" for path in write_paths),
+        ])
+        scope = {
+            "schema_version": 1, "repository": str(repo),
+            "task_id": owner.removeprefix("operator:"),
+            "base_head": expected_remote_head, "head": expected_remote_head,
+            "branch": "main", "worktree": str(repo), "effects": ["worktree-admin"],
+            "paths": [str(repo)], "components": [], "runtime_resources": [],
+            "processes": [], "deployments": [], "migrations": [],
+            "generated_artifacts": [], "shared_gates": ["repository-worktree-admin"],
+        }
+        output.update(lease_owner_id=owner, resource_keys=keys)
+        acquisition = resources.acquire_resources(
+            owner, keys, purpose="canonical operator-entry user projection convergence",
+            ttl_seconds=LEASE_TTL_SECONDS, metadata={"scope_manifest": scope},
+            _work_admission_mode="convergence",
+        )
+        snapshots = acquisition.get("leases")
+        if (
+            not isinstance(snapshots, list) or len(snapshots) != len(keys)
+            or any(not isinstance(lease, dict) or lease.get("owner_id") != owner
+                   for lease in snapshots)
+            or {lease.get("resource_key") for lease in snapshots} != set(keys)
+        ):
+            output.update(lease_cleanup_required=True)
+            snapshots = None
+            raise PostMergeSyncApplyError("operator-entry lease acquisition unverified")
+
+        def verify_source() -> None:
+            live = resources.inspect_resources(keys)
+            if set(live) != set(keys) or any(
+                not isinstance(value, dict) or value.get("owner_id") != owner
+                for value in live.values()
+            ):
+                raise PostMergeSyncApplyError("operator-entry lease binding changed")
+            if remote_head_reader("operator-entry", output["effect_started"]) != expected_remote_head:
+                raise PostMergeSyncApplyError("operator-entry remote main changed")
+            if (
+                physical_checkout.capture_physical_checkout_identity(repo).get(
+                    "physical_identity_sha256"
+                ) != expected_physical_identity_sha256
+                or not _final_exact(
+                    _snapshot(repo, runner, target_branch="main", remote="origin",
+                              sha_length=len(expected_remote_head)),
+                    repo=repo, target_branch="main", remote="origin",
+                    expected_remote_head=expected_remote_head,
+                )
+            ):
+                raise PostMergeSyncApplyError("operator-entry source changed under lease")
+            for path in write_paths:
+                if path.resolve() != path:
+                    raise PostMergeSyncApplyError("operator-entry target changed under lease")
+
+        installer = repo / "scripts/install_operator_entry.py"
+        checker = repo / "scripts/check_operator_entry.py"
+        verify_source()
+        for script in (installer, checker):
+            if script.resolve() != script or not script.is_file():
+                raise PostMergeSyncApplyError("operator-entry script is not canonical")
+            relative = script.relative_to(repo).as_posix()
+            observed = _stdout(_run(repo, runner, ["hash-object", "--no-filters", "--", str(script)]))
+            expected = _stdout(_run(repo, runner, ["rev-parse", f"{expected_remote_head}:{relative}"]))
+            if not observed or observed != expected:
+                raise PostMergeSyncApplyError("operator-entry script differs from exact source")
+
+        output["effect_started"] = True
+        receipt = _operator_entry_command(repo, installer, ["--home", str(home), "--apply", "--converge"])
+        convergence = receipt.get("convergence")
+        files = receipt.get("files")
+        if (
+            receipt.get("kind") != "heim_pc_operator_entry_install_receipt"
+            or receipt.get("valid") is not True or receipt.get("apply") is not True
+            or receipt.get("home") != str(home) or receipt.get("receiptPath") != str(receipt_path)
+            or not isinstance(convergence, dict)
+            or convergence.get("sourceCommit") != expected_remote_head
+            or convergence.get("status") not in {"applied", "unchanged"}
+            or not isinstance(files, list) or len(files) != len(targets)
+            or any(not isinstance(entry, dict) for entry in files)
+            or {entry.get("target") for entry in files} != {str(path) for path in targets}
+        ):
+            raise PostMergeSyncApplyError("operator-entry installer receipt not exact")
+        verify_source()
+        check = _operator_entry_command(repo, checker, ["--home", str(home), "--require-installed"])
+        if (
+            check.get("kind") != "heim_pc_operator_entry_check_receipt"
+            or check.get("valid") is not True or check.get("requireInstalled") is not True
+            or check.get("contractSha256") != receipt.get("sourceContractSha256")
+            or check.get("errors") != []
+        ):
+            raise PostMergeSyncApplyError("operator-entry installed readback failed")
+        verify_source()
+        output.update(status="passed", state=convergence["status"],
+                      installer_receipt=receipt, checker_receipt=check, post_state_verified=True)
+    except Exception as exc:
+        # A nonzero child exit can follow a partial per-file installation.
+        # Never treat it as a clean rollback or authorize automatic replay.
+        output.update(
+            status="failed" if output["effect_started"] else "blocked",
+            state="outcome_unknown" if output["effect_started"] else "preflight_blocked",
+            error_class=type(exc).__name__, readback_required=output["effect_started"],
+        )
+    finally:
+        if snapshots is not None:
+            try:
+                released = resources.release_resources(owner, keys, expected_leases=snapshots)
+                if len(released.get("released", [])) != len(keys):
+                    raise PostMergeSyncApplyError("operator-entry lease release incomplete")
+                output["lease_release"] = {"status": "released", "count": len(keys)}
+            except Exception as exc:
+                output.update(status="blocked", lease_cleanup_required=True,
+                              lease_release={"status": "failed", "error_class": type(exc).__name__})
     return output
