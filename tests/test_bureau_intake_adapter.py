@@ -2892,6 +2892,39 @@ class BureauTaskFinderTests(unittest.TestCase):
         self.assertEqual(invoke.call_args.kwargs, {"allow_list": True})
         self.assertIn("repo.grabowski", invoke.call_args.args[0])
 
+    def test_repository_identity_forms_share_the_same_registry_lookup(self):
+        with mock.patch.object(
+            intake, "_invoke_bureau", return_value={"items": self._rows()}
+        ) as invoke:
+            results = [
+                intake.grabowski_bureau_task_find(selector, task_id="T010")
+                for selector in ("grabowski", "heimgewebe/grabowski", "repo.grabowski",
+                                 "heimgewebe/Grabowski")
+            ]
+        self.assertTrue(all(result == results[0] for result in results))
+        self.assertEqual(results[0]["resource"], "repo.grabowski")
+        self.assertEqual(results[0]["repo"], "grabowski")
+        self.assertEqual(invoke.call_count, 4)
+        for call in invoke.call_args_list:
+            self.assertEqual(call.args[0][3:5], ["--resource", "repo.grabowski"])
+
+    def test_foreign_or_invalid_repo_selector_is_not_reinterpreted(self):
+        with mock.patch.object(intake, "_invoke_bureau") as invoke:
+            for selector in ("foreign/grabowski", "heimgewebe/", "repo.",
+                             "heimgewebe/grabowski/extra", "/tmp/grabowski"):
+                with self.subTest(selector=selector), self.assertRaises(ValueError):
+                    intake.grabowski_bureau_task_find(selector)
+            invoke.assert_not_called()
+
+    def test_unknown_registry_resource_preserves_upstream_failure(self):
+        failure = {"status": "failed", "code": "state-error",
+                   "detail": "unknown resource filter: repo.nonexistent"}
+        with mock.patch.object(intake, "_invoke_bureau", return_value=failure) as invoke:
+            for selector in ("nonexistent", "heimgewebe/nonexistent", "repo.nonexistent"):
+                self.assertEqual(intake.grabowski_bureau_task_find(selector), failure)
+            for call in invoke.call_args_list:
+                self.assertEqual(call.args[0][3:5], ["--resource", "repo.nonexistent"])
+
     def test_ready_first_and_bounded_results_are_not_claims(self):
         with mock.patch.object(
             intake, "_invoke_bureau", return_value={"items": self._rows()}
