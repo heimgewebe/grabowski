@@ -799,7 +799,7 @@ class AuditQueryTests(unittest.TestCase):
         plain = module.trace_audit("task_id", "task-1")
         self.assertNotIn("external_evidence", plain)
 
-        module._cross_store_evidence = lambda items, limit: {
+        module._cross_store_evidence = lambda items, limit, explicit_task_id=None: {
             "schema_version": 1,
             "kind": "grabowski_cross_store_evidence_projection",
             "authority": "derived_correlation_only",
@@ -823,6 +823,57 @@ class AuditQueryTests(unittest.TestCase):
             "causality_between_correlated_records",
             enriched["does_not_establish"],
         )
+
+    def test_explicit_task_anchor_resolves_external_evidence_outside_scan_window(self) -> None:
+        module = self._load_module(self._components())
+        module.MAX_SCAN_RECORDS = 1
+        calls = []
+        def task_evidence(task_id):
+            calls.append(task_id)
+            return [{"source": "task", "status": "verified",
+                     "authority": "authoritative_task_store",
+                     "identity": {"task_id": task_id}}], []
+        module._task_external_evidence = task_evidence
+        module._deployment_external_evidence = lambda items: ([], [])
+        result = module.trace_audit(
+            "task_id", "task-1", order="asc", include_external_evidence=True,
+        )
+        self.assertEqual(result["seed_count"], 0)
+        self.assertEqual(result["items"], [])
+        self.assertTrue(result["correlation_incomplete"])
+        self.assertFalse(result["matched_total_known"])
+        self.assertEqual(calls, ["task-1"])
+        external = result["external_evidence"]
+        self.assertEqual(external["task_anchor_binding"], {
+            "task_id": "task-1", "basis": "explicit_task_anchor",
+            "audit_seed_matched": False,
+        })
+        self.assertEqual(external["evidence"][0]["identity"]["task_id"], "task-1")
+
+    def test_explicit_task_anchor_deduplicates_audit_seed_lookup(self) -> None:
+        module = self._load_module(self._components())
+        calls = []
+        def task_evidence(task_id):
+            calls.append(task_id)
+            return [], []
+        module._task_external_evidence = task_evidence
+        module._lease_external_evidence = lambda key: ([], [])
+        module._deployment_external_evidence = lambda items: ([], [])
+        result = module.trace_audit("task_id", "task-1", include_external_evidence=True)
+        self.assertGreater(result["seed_count"], 0)
+        self.assertEqual(calls, ["task-1"])
+        self.assertTrue(result["external_evidence"]["task_anchor_binding"]["audit_seed_matched"])
+
+    def test_missing_explicit_task_anchor_keeps_structured_gap_and_no_audit_seed(self) -> None:
+        module = self._load_module(self._components())
+        module._task_external_evidence = lambda task_id: ([], [
+            module._external_gap("task", "task_not_found", task_id=task_id)
+        ])
+        result = module.trace_audit("task_id", "missing", include_external_evidence=True)
+        self.assertEqual(result["seed_count"], 0)
+        self.assertEqual(result["external_evidence"]["evidence"], [])
+        self.assertIn("task_not_found", {gap["reason"] for gap in result["external_evidence"]["gaps"]})
+        self.assertFalse(result["external_evidence"]["task_anchor_binding"]["audit_seed_matched"])
 
     def test_cross_store_projection_keeps_source_authorities_and_structured_gaps(self) -> None:
         module = self._load_module(self._components())
