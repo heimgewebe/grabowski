@@ -938,6 +938,13 @@ TOOL_PROFILES: dict[str, dict[str, Any]] = {
         "effects": ["state-create", "audit-append"],
         "reversibility": "append-only-observation",
     },
+    "grabowski_chronik_knowledge_publish": {
+        "category": "coding-memory",
+        "purpose": "Capture one minimized semantic Chronik record and verify exact committed readback when available.",
+        "risk_class": "medium",
+        "effects": ["state-create", "audit-append"],
+        "reversibility": "append-only-observation",
+    },
     "grabowski_chronik_full_search": {
         "category": "coding-memory",
         "purpose": "Search complete immutable Chronik ledger with evidence-bound snapshot pagination.",

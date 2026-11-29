@@ -1,8 +1,8 @@
 {
   "capability_source": "src/grabowski_capabilities.py",
-  "capability_source_sha256": "8ad69beda5873c8bcb79676ab7be19591ce746f4905c58bf91f66d672bd82221",
+  "capability_source_sha256": "4bc309656cb7a385fca01d491d86c252565f0f7aaee295bc83460e459fbdf2e8",
   "contract": "config/runtime-entrypoint.json",
-  "contract_sha256": "07fba47985cb36ef626c025d88fd78ac57bf2c6d92df79419d6034befb9ccd89",
+  "contract_sha256": "905c7fd9acc38068f9b837db21e0b66a0a2ae6dfe2306f8cf100ee71cd8ed76e",
   "integrity": {
     "duplicate_tools": [],
     "missing_declarations": [],
@@ -1576,6 +1576,20 @@
       "reversibility": "append-only-observation",
       "risk_class": "medium",
       "tool": "grabowski_chronik_outbox_import"
+    },
+    {
+      "category": "coding-memory",
+      "description": "Publish one minimized, evidence-bound technical insight to Chronik.\n\nUse a stable record_key and original timezone-aware observation timestamp;\nreplay identical inputs to check a pending record. The existing Chronik\nschema validates content. Never submit raw chats, prompts, logs or secrets.\nThe existing import timer owns delivery: queued is NOT ledger_verified.\nAn exact committed event readback can verify an identical replay without\nanother capture. Historical knowledge is not authority or live truth.",
+      "effects": [
+        "state-create",
+        "audit-append"
+      ],
+      "id": "grabowski_chronik_knowledge_publish",
+      "purpose": "Capture one minimized semantic Chronik record and verify exact committed readback when available.",
+      "read_only": false,
+      "reversibility": "append-only-observation",
+      "risk_class": "medium",
+      "tool": "grabowski_chronik_knowledge_publish"
     },
     {
       "category": "coding-memory",

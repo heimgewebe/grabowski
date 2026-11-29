@@ -52,3 +52,31 @@ zu prüfen; ein lokaler Modulimport reicht als Nachweis nicht aus.
 Das ältere `grabowski_operator_historical_recall` bleibt unverändert.
 Dieser Adapter ist ein genauerer, optional einsetzbarer Leseweg und
 ändert weder dessen Semantik noch vorhandene Events.
+
+
+## Semantic knowledge publication
+
+`grabowski_chronik_knowledge_publish` is a mutation-gated operator tool for
+one explicitly minimized technical record, not a general transcript or log
+ingestion path. It accepts a stable record key, original timezone-aware
+timestamp, target subject, knowledge type, epistemic status, a bounded
+statement, evidence references, and optional relations. The producer identity
+is fixed by the server; Chronik validates the canonical record and owns its
+durable capture.
+
+The adapter uses the installed Chronik runtime and fixed existing outbox.
+No additional service, database, or import worker is introduced. The
+existing import timer delivers pending records. The receipt distinguishes
+`ledger_verified`, `queued_unverified`, `queued_readback_unavailable`,
+`identity_conflict`, and `capture_outcome_unknown`; unavailable runtime or
+invalid input shape is reported separately. An unknown capture result must
+not be treated as proof of absence. An exact committed readback of an
+identical record establishes ledger presence without another capture.
+
+Preserve the original key, timestamp and payload when checking an already
+authorized pending publication. Conflicting content must not silently
+replace history. Do not retry rejected platform or operator requests by
+changing the transport. Never submit raw chats, prompts, logs or credentials.
+Receipts and audit records contain identity, digest and bounded status, not
+the statement. Ledger presence does not establish operational truth or
+mutation authority.
