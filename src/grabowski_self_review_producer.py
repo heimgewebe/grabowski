@@ -103,6 +103,107 @@ def _registered_lane_checkout(real: Path, canonical: Path, common: Path, root: P
     return branch != "HEAD" and branch == binding.get("expected_branch")
 
 
+def _active_bureau_review_checkout(real: Path, canonical: Path, root: Path) -> bool:
+    """Recognize only a journal-bound, actively leased Bureau review source.
+
+    A directory name is merely a run selector, never authority. This reads the
+    existing coordination contract; it does not claim, renew, release or change
+    a workspace. Signed historical PR objects retain their canonical-repo path.
+    """
+    if real.parent != root / ".bureau-worktrees":
+        return False
+    from grabowski_bureau_pickup import RUN_ID_RE, grabowski_bureau_pickup_status
+    from grabowski_resources import inspect_resource
+
+    if RUN_ID_RE.fullmatch(real.name) is None:
+        return False
+    run_id = real.name
+    workspace_key = "path:" + str(real)
+    try:
+        # The directory name can belong to a prior run after a coordinated
+        # own-PR transfer. The exact live workspace lease selects its successor.
+        workspace_lease = inspect_resource(workspace_key, read_only=True, private_snapshot=True)
+        if workspace_lease is not None:
+            owner = workspace_lease.get("owner_id")
+            if (
+                workspace_lease.get("resource_key") != workspace_key
+                or not isinstance(owner, str)
+                or not owner.startswith("bureau-run:")
+                or RUN_ID_RE.fullmatch(owner.removeprefix("bureau-run:")) is None
+            ):
+                return False
+            run_id = owner.removeprefix("bureau-run:")
+        status = grabowski_bureau_pickup_status(run_id)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise provenance.ReviewExecutionRejected(
+            "review Bureau checkout coordination unavailable"
+        ) from exc
+    if not isinstance(status, dict):
+        return False
+    coordination = status.get("coordination")
+    execution = status.get("execution_binding")
+    if (
+        status.get("run_id") != run_id
+        or status.get("root_binding_source") != "journal-bound"
+        or status.get("journal_available") is not True
+        or not isinstance(coordination, dict)
+        or coordination.get("status") != "coordinated"
+        or coordination.get("blocking") is not False
+        or not isinstance(execution, dict)
+        or execution.get("run_id") != run_id
+        or execution.get("actively_bound") is not True
+    ):
+        return False
+    run = coordination.get("run")
+    lease = coordination.get("lease")
+    stored = coordination.get("stored_lease_binding")
+    release = coordination.get("release")
+    owner = "bureau-run:" + run_id
+    if (
+        not isinstance(run, dict)
+        or run.get("run_id") != run_id
+        or run.get("workspace_path") != str(real)
+        or not isinstance(run.get("workspace_branch"), str)
+        or not isinstance(lease, dict)
+        or lease.get("status") != "active-bound"
+        or not isinstance(stored, dict)
+        or stored.get("owner_id") != owner
+        or stored.get("task_id") != run.get("task_id")
+        or not isinstance(release, dict)
+        or release.get("owner_id") != owner
+        or release.get("required") is not True
+        or not isinstance(run.get("reservations"), list)
+        or not any(
+            isinstance(reservation, dict)
+            and reservation.get("resource_id") == "repo." + canonical.name
+            and reservation.get("mode") == "write"
+            for reservation in run["reservations"]
+        )
+    ):
+        return False
+    if workspace_lease is not None:
+        # The lookup is only a selector. Its lease must belong to the same
+        # verified current claim, including the exact transferred path.
+        keys = stored.get("resource_keys")
+        released_keys = release.get("resource_keys")
+        if (
+            not isinstance(keys, list)
+            or workspace_key not in keys
+            or not isinstance(released_keys, list)
+            or workspace_key not in released_keys
+        ):
+            return False
+        try:
+            if inspect_resource(workspace_key, read_only=True, private_snapshot=True) != workspace_lease:
+                return False
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise provenance.ReviewExecutionRejected(
+                "review Bureau checkout coordination unavailable"
+            ) from exc
+    branch = _read_command(real, ["rev-parse", "--abbrev-ref", "HEAD"]).decode().strip()
+    return branch != "HEAD" and branch == run["workspace_branch"]
+
+
 def _managed_repository_identity(
     repo: Path, *, expected_repo: str | None = None,
 ) -> tuple[Path, str]:
@@ -147,6 +248,7 @@ def _managed_repository_identity(
     if (
         real != canonical and real.parent not in worktrees and not aef_checkout
         and not _registered_lane_checkout(real, canonical, common, root)
+        and not _active_bureau_review_checkout(real, canonical, root)
     ):
         raise provenance.ReviewExecutionRejected("review source not a managed checkout")
     remote = _read_command(
