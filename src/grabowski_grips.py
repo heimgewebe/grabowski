@@ -876,6 +876,16 @@ GRIP_SPECS: dict[str, GripSpec] = {
         acceptance_ids=("high-impact-marked", "recovery-or-irreversibility", "target-change-record"),
         runner="captain_preflight",
     ),
+    "captain-settlement-prepare": GripSpec(
+        name="captain-settlement-prepare",
+        version="1.0",
+        summary="Prepare one exact PR settlement request from sealed review and live evidence without executing it.",
+        effect=READ_ONLY,
+        required_parameters=("actions", "prepare_pr_settlement"),
+        acceptance_ids=("settlement-request-prepared",),
+        runner="captain_settlement_prepare",
+        uses_github=True,
+    ),
     "captain-run": GripSpec(
         name="captain-run",
         version="1.1",
@@ -1146,6 +1156,7 @@ GRIP_SURFACE_ALLOWLIST = frozenset(
         "saga-settle",
         "saga-external-merge-closeout",
         "captain-preflight",
+        "captain-settlement-prepare",
         "captain-run",
         "pr-check-readiness",
         "post-merge-sync",
@@ -1209,6 +1220,7 @@ GRIP_SURFACE_TARGETS = {
     "saga-settle": "one exact Saga run/Captain/live-readback settlement",
     "saga-external-merge-closeout": "one immutable externally merged PR Saga audit-only terminal closeout",
     "captain-preflight": "high-impact Captain action preflight only",
+    "captain-settlement-prepare": "one read-only GitHub-backed PR settlement request preparation",
     "captain-run": "action-specific high-impact Captain execution",
     "pr-check-readiness": "pull request readiness evidence",
     "post-merge-sync": "post-merge local checkout sync",
@@ -1461,7 +1473,7 @@ CAPTAIN_HIGH_IMPACT_ACTIONS = frozenset(
         "cleanup-apply",
     }
 )
-GRIP_SURFACE_CAPTAIN_ONLY = frozenset({"captain-preflight", "captain-run"})
+GRIP_SURFACE_CAPTAIN_ONLY = frozenset({"captain-preflight", "captain-settlement-prepare", "captain-run"})
 MECHANIC_FORBIDDEN_EFFECTS = tuple(sorted(CAPTAIN_HIGH_IMPACT_ACTIONS | {"force-push", "secret-mutation", "database-migration", "privileged-broker-mutation"}))
 GRIP_RISK_LEVELS = {
     name: (
@@ -18632,7 +18644,25 @@ def _run_captain_preflight(
     receipt: Receipt,
     runner: CommandRunner,
 ) -> dict[str, Any]:
+    if "prepare_pr_settlement" in parameters:
+        raise GripPreflightError("use captain-settlement-prepare for GitHub-backed request preparation")
     return grabowski_grip_orchestration.run_captain_preflight(sys.modules[__name__], spec, parameters, receipt, runner)
+
+
+def _run_captain_settlement_prepare(
+    spec: GripSpec,
+    parameters: dict[str, Any],
+    receipt: Receipt,
+    runner: CommandRunner,
+    github_runner: GithubRunner,
+) -> dict[str, Any]:
+    from grabowski_mcp import _normalize_captain_transport_integer_fields
+
+    return grabowski_grip_orchestration.prepare_captain_pr_settlement(
+        sys.modules[__name__], spec,
+        _normalize_captain_transport_integer_fields(parameters),
+        receipt, runner, github_runner,
+    )
 
 
 # The authenticated Captain-run path, not a caller-supplied digest or the
@@ -18928,6 +18958,7 @@ _RUNNERS = {
     "saga_settle": _run_saga_settle,
     "saga_external_merge_closeout": _run_saga_external_merge_closeout,
     "captain_preflight": _run_captain_preflight,
+    "captain_settlement_prepare": _run_captain_settlement_prepare,
     "captain_run": _run_captain_run,
     "branch_publish": _run_branch_publish,
     "remote_head_materialize": _run_remote_head_materialize,
