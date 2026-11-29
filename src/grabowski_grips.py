@@ -1072,9 +1072,9 @@ GRIP_SPECS: dict[str, GripSpec] = {
     ),
     "pr-base-converge": GripSpec(
         name="pr-base-converge",
-        version="1.2",
+        version="1.3",
         summary=(
-            "Converge one exact open same-repository PR by merging only the bound base/head commits and CAS-updating the existing PR head branch."
+            "Converge one exact open same-repository PR by merging the bound base/head commits and CAS-updating the existing PR head; optionally preview or apply an explicit same-path conflict resolution from prepared head blobs."
         ),
         effect=MUTATING,
         required_parameters=(
@@ -1348,6 +1348,8 @@ GRIP_CONDITIONAL_PRECONDITIONS = {
         "the update is constructed only from the exact expected head and exact expected base, then the existing head branch alone is CAS-published with an exact-old-head lease; a newer base can never be substituted into the merge commit",
         "the live base branch ref, not the PR baseRefOid projection, is read before no-op or publication success and again after publication; if it advances during the head update the applied head remains content-bound to the old exact base and the grip requires a fresh same-PR convergence instead of claiming currentness",
         "a non-successful or exceptional push response is reconciled by remote branch readback before return; outcome_unknown forbids an unchanged retry",
+        "optional conflict_resolution preview returns exact stage bindings and, when all paths are explicitly selected, the resolved tree without any remote mutation; apply requires every live three-stage regular-file same-path binding and the exact preview tree; selected conflict content must already be prepared in the exact PR head",
+        "conflict resolution does not establish semantic completeness; the normal fresh CI/review/Captain gates remain mandatory; unsupported conflicts fail closed",
         "this grip never closes the PR, creates a successor PR, merges or grants Captain authority",
     ),
     "agent-execution-happy-path": (
@@ -8432,6 +8434,11 @@ def _run_pr_base_converge(
 ) -> dict[str, Any]:
     del spec
     repo = _repo_path(parameters)
+    conflict_resolution = parameters.get("conflict_resolution")
+    try:
+        conflict_plan = grabowski_merge_guard._validate_pr_head_conflict_resolution(conflict_resolution)
+    except RuntimeError as exc:
+        raise GripPreflightError(str(exc)) from exc
     raw_pr_number = parameters.get("pr_number")
     if (
         isinstance(raw_pr_number, bool)
@@ -8566,15 +8573,17 @@ def _run_pr_base_converge(
             "pr-base-converge refuses missing or protected head branches"
         )
     _check(receipt, "head_branch", "pass", head_branch)
-    if before.get("mergeable") == "CONFLICTING":
+    if before.get("mergeable") == "CONFLICTING" and conflict_plan is None:
         _check(receipt, "merge_conflict", "fail", "provider reports CONFLICTING")
         raise GripPreflightError(
             "same-PR base convergence is blocked by a merge conflict"
         )
-    _check(receipt, "merge_conflict", "pass", str(before.get("mergeable")))
+    _check(receipt, "merge_conflict", "pass", str(before.get("mergeable")) if conflict_plan is None else "explicit stage-bound conflict resolution requested")
     _check(receipt, "pr_binding", "pass", f"pr={pr_number}; branch={head_branch}")
     ancestry_before = compare_status(expected_base_sha, expected_head)
     if ancestry_before in {"ahead", "identical"}:
+        if conflict_plan is not None:
+            raise GripPreflightError("conflict resolution refused: head already contains exact base")
         _check(receipt, "base_contained_before", "pass", ancestry_before)
         current = read_pr()
         if current.get("number") != pr_number or current.get("state") != "OPEN":
@@ -8664,6 +8673,7 @@ def _run_pr_base_converge(
                 pr_number=pr_number,
                 github_runner=github_runner,
                 git_runner=exact_git_runner,
+                **({"conflict_resolution": conflict_resolution} if conflict_plan is not None else {}),
             )
         )
     except RuntimeError as exc:
@@ -8674,6 +8684,23 @@ def _run_pr_base_converge(
 
     cas_status = str(cas_evidence.get("status") or "")
     cas_evidence_sha256 = sha256_json(cas_evidence)
+    if conflict_plan is not None and conflict_plan["mode"] == "preview":
+        if (int(cas_result.get("returncode", 1)) != 0
+                or cas_status != "conflict_preview"
+                or cas_evidence.get("effect_proven") is not False
+                or cas_evidence.get("explicit_effects") != []
+                or not isinstance(cas_evidence.get("conflict_resolution"), dict)):
+            raise GripActionError("invalid PR-head conflict preview evidence")
+        _check(receipt, "exact_base_head_cas", "skip", "isolated conflict preview; no remote effect")
+        return {
+            "action": "conflict_preview", "pr_number": pr_number,
+            "base": base, "base_sha": expected_base_sha,
+            "old_head": expected_head, "new_head": expected_head,
+            "head_branch": head_branch,
+            "conflict_resolution": cas_evidence["conflict_resolution"],
+            "cas_evidence_sha256": cas_evidence_sha256,
+            "remote_mutation_observed": False,
+        }
     if int(cas_result.get("returncode", 1)) != 0:
         _check(
             receipt,

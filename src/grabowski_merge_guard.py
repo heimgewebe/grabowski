@@ -2849,6 +2849,211 @@ def _pr_head_cas_github_ssh_login(value: str, repo_slug: str) -> str | None:
     return match.group("scp_user") or match.group("uri_user")
 
 
+def _pr_head_conflict_path(value: Any) -> str:
+    """Restrict the first repair cohort to ordinary UTF-8 repository paths."""
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > 1024
+        or value.startswith("/")
+        or "\\" in value
+        or "\ufffd" in value
+        or any(ord(char) < 32 or ord(char) == 127 for char in value)
+        or any(part in {"", ".", ".."} or part.casefold() == ".git"
+               for part in value.split("/"))
+    ):
+        raise RuntimeError("invalid PR-head conflict path")
+    try:
+        value.encode("utf-8", errors="strict")
+    except UnicodeError as exc:
+        raise RuntimeError("invalid UTF-8 PR-head conflict path") from exc
+    return value
+
+
+def _validate_pr_head_conflict_resolution(value: Any) -> dict[str, Any] | None:
+    """Bind the explicit resolution to exact stage blobs, not path patterns."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) - {"mode", "paths", "expected_tree"}:
+        raise RuntimeError("invalid PR-head conflict resolution envelope")
+    mode = value.get("mode")
+    if mode not in ("preview", "apply"):
+        raise RuntimeError("invalid PR-head conflict resolution mode")
+    raw_paths = value.get("paths", [])
+    if not isinstance(raw_paths, list) or len(raw_paths) > 1024:
+        raise RuntimeError("invalid PR-head conflict resolution paths")
+    entries: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for entry in raw_paths:
+        if not isinstance(entry, dict) or set(entry) != {
+            "path", "base_blob", "head_blob", "incoming_blob"
+        }:
+            raise RuntimeError("invalid PR-head conflict stage binding")
+        path = _pr_head_conflict_path(entry["path"])
+        if path in seen:
+            raise RuntimeError("duplicate PR-head conflict path")
+        seen.add(path)
+        for key in ("base_blob", "head_blob", "incoming_blob"):
+            if not isinstance(entry[key], str) or _SHA40_RE.fullmatch(entry[key]) is None:
+                raise RuntimeError("invalid PR-head conflict stage blob")
+        entries.append(dict(entry))
+    expected_tree = value.get("expected_tree")
+    if mode == "apply":
+        if not entries or not isinstance(expected_tree, str) or _SHA40_RE.fullmatch(expected_tree) is None:
+            raise RuntimeError("PR-head conflict apply requires all paths and exact preview tree")
+    elif "expected_tree" in value:
+        raise RuntimeError("PR-head conflict preview must not provide expected_tree")
+    return {"mode": mode, "paths": sorted(entries, key=lambda item: item["path"]),
+            "expected_tree": expected_tree}
+
+
+def _pr_head_conflict_inventory(stdout: str) -> list[dict[str, str]]:
+    """Read Git's exact NUL-delimited three-stage regular-file index entries."""
+    if not stdout or not stdout.endswith("\0"):
+        raise RuntimeError("PR-head conflict inventory is empty or incomplete")
+    stages: dict[str, dict[str, str]] = {}
+    for record in stdout[:-1].split("\0"):
+        header, separator, path = record.partition("\t")
+        fields = header.split(" ")
+        if (
+            not separator
+            or len(fields) != 3
+            or fields[0] != "100644"
+            or _SHA40_RE.fullmatch(fields[1]) is None
+            or fields[2] not in {"1", "2", "3"}
+        ):
+            raise RuntimeError("unsupported PR-head conflict stage or file mode")
+        path = _pr_head_conflict_path(path)
+        entry = stages.setdefault(path, {})
+        if fields[2] in entry:
+            raise RuntimeError("duplicate PR-head conflict stage")
+        entry[fields[2]] = fields[1]
+    if len(stages) > 1024:
+        raise RuntimeError("PR-head conflict inventory exceeds repair bound")
+    inventory = []
+    for path, entry in sorted(stages.items()):
+        if set(entry) != {"1", "2", "3"}:
+            raise RuntimeError("PR-head conflict requires three regular-file stages")
+        inventory.append({"path": path, "base_blob": entry["1"],
+                          "head_blob": entry["2"], "incoming_blob": entry["3"]})
+    return inventory
+
+
+def _prepare_pr_head_conflict_tree(
+    run: Any, root: Path, plan: dict[str, Any], *,
+    head_sha: str, base_sha: str, merge_returncode: int,
+) -> tuple[list[dict[str, str]], str | None]:
+    """Resolve only enumerated conflicts to the already prepared head blobs.
+
+    Clean auto-merged index entries remain untouched. No caller path is read
+    from the filesystem and no arbitrary replacement tree is accepted.
+    """
+    if merge_returncode != 1:
+        raise RuntimeError("PR-head conflict repair requires an actual failed merge")
+    for stage, ref, expected in (
+        ("verify-conflict-head", "HEAD", head_sha),
+        ("verify-conflict-merge-head", "MERGE_HEAD", base_sha),
+    ):
+        info = run(stage, root, ["rev-parse", "--verify", ref])
+        if info["returncode"] != 0 or info["stdout"].strip() != expected:
+            raise RuntimeError("PR-head conflict parent binding failed")
+    info = run("read-conflict-stages", root, ["ls-files", "--unmerged", "-z"])
+    if info["returncode"] != 0:
+        raise RuntimeError("PR-head conflict inventory read failed")
+    inventory = _pr_head_conflict_inventory(info["stdout"])
+    ancestor = run(
+        "verify-conflict-merge-base", root,
+        ["merge-base", "--all", head_sha, base_sha],
+    )
+    merge_bases = ancestor["stdout"].splitlines()
+    if (ancestor["returncode"] != 0 or len(merge_bases) != 1
+            or _SHA40_RE.fullmatch(merge_bases[0]) is None):
+        raise RuntimeError("PR-head conflict requires a unique actual merge base")
+    # Rename and directory/file conflicts can have valid-looking stage triples
+    # at a path different from the original tree entry. This cohort supports
+    # ordinary same-path content conflicts only; never silently take a moved
+    # blob as a prepared resolution.
+    for item in inventory:
+        for revision, blob in ((merge_bases[0], item["base_blob"]),
+                               (head_sha, item["head_blob"]),
+                               (base_sha, item["incoming_blob"])):
+            observed = run(
+                "verify-conflict-same-path-tree-entry", root,
+                ["--literal-pathspecs", "ls-tree", "-z", revision, "--",
+                 item["path"]],
+            )
+            expected = f"100644 blob {blob}\t{item['path']}\0"
+            if observed["returncode"] != 0 or observed["stdout"] != expected:
+                raise RuntimeError("PR-head conflict is not an ordinary same-path file conflict")
+    if not plan["paths"]:
+        return inventory, None
+    if inventory != plan["paths"]:
+        raise RuntimeError("PR-head conflict resolution does not exactly match all live stages")
+    for item in inventory:
+        resolved = run(
+            "resolve-conflict-index-entry", root,
+            ["update-index", "--add", "--cacheinfo",
+             f"100644,{item['head_blob']},{item['path']}"],
+        )
+        if resolved["returncode"] != 0:
+            raise RuntimeError("PR-head conflict index resolution failed")
+    remaining = run("verify-conflicts-cleared", root, ["ls-files", "--unmerged", "-z"])
+    if remaining["returncode"] != 0 or remaining["stdout"]:
+        raise RuntimeError("PR-head conflict index is not fully resolved")
+    written = run("write-resolved-conflict-tree", root, ["write-tree"])
+    tree = written["stdout"].strip()
+    if written["returncode"] != 0 or _SHA40_RE.fullmatch(tree) is None:
+        raise RuntimeError("PR-head conflict resolved tree unavailable")
+    if plan["mode"] == "apply" and tree != plan["expected_tree"]:
+        raise RuntimeError("PR-head conflict resolved tree differs from preview")
+    return inventory, tree
+
+
+_PR_HEAD_CONFLICT_REVIEW_PATCH_MAX_BYTES = 1024 * 1024
+
+
+def _pr_head_conflict_review_patch(
+    run: Any, root: Path, head_sha: str, resolved_tree: str,
+) -> dict[str, Any]:
+    """Export a complete, replayable exact-tree diff before temp cleanup.
+
+    Use a private server-created output file outside the disposable checkout:
+    the normal text runner strips newlines, so its stdout is not a byte-exact
+    transport for a Git patch. No caller path or repository-controlled output
+    destination is used. Oversize or non-UTF-8 patches fail closed.
+    """
+    with tempfile.TemporaryDirectory(prefix="grabowski-conflict-review-") as directory:
+        patch_path = Path(directory) / "resolved.patch"
+        info = run(
+            "export-conflict-review-patch", root,
+            ["diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv",
+             "--no-renames", "--no-color", "--src-prefix=a/", "--dst-prefix=b/",
+             f"--output={patch_path}", head_sha, resolved_tree, "--"],
+        )
+        if info["returncode"] != 0:
+            raise RuntimeError("PR-head conflict review patch export failed")
+        try:
+            with patch_path.open("rb") as stream:
+                raw = stream.read(_PR_HEAD_CONFLICT_REVIEW_PATCH_MAX_BYTES + 1)
+        except OSError as exc:
+            raise RuntimeError("PR-head conflict review patch unavailable") from exc
+    if len(raw) > _PR_HEAD_CONFLICT_REVIEW_PATCH_MAX_BYTES:
+        raise RuntimeError("PR-head conflict review patch exceeds export bound")
+    try:
+        patch_text = raw.decode("utf-8", errors="strict")
+    except UnicodeError as exc:
+        raise RuntimeError("PR-head conflict review patch is not UTF-8") from exc
+    return {
+        "from_head": head_sha,
+        "resolved_tree": resolved_tree,
+        "format": "git-diff-binary-full-index-v1",
+        "encoding": "utf-8",
+        "byte_count": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "patch": patch_text,
+    }
+
+
 def _exact_base_content_git_head_cas_update_pr_head(
     repo_path: Path,
     *,
@@ -2860,6 +3065,7 @@ def _exact_base_content_git_head_cas_update_pr_head(
     github_runner: Any,
     git_runner: Any = _merge_guard_git_command,
     on_dispatch: Any | None = None,
+    conflict_resolution: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Merge one exact base commit into one exact PR head and CAS-publish that head.
 
@@ -2872,6 +3078,7 @@ def _exact_base_content_git_head_cas_update_pr_head(
     through authoritative remote-ref readback before retry safety is classified.
     """
 
+    conflict_plan = _validate_pr_head_conflict_resolution(conflict_resolution)
     if _SHA40_RE.fullmatch(base_sha) is None or _SHA40_RE.fullmatch(head_sha) is None:
         raise RuntimeError("exact PR-head convergence requires canonical commit SHAs")
     if type(pr_number) is not int or pr_number <= 0:
@@ -3085,29 +3292,74 @@ def _exact_base_content_git_head_cas_update_pr_head(
         )
         if checkout["returncode"] != 0:
             raise RuntimeError("exact PR-head convergence checkout failed")
-        merged = run(
-            "create-merge",
-            temp_root,
-            [
-                "-c",
-                "core.hooksPath=/dev/null",
-                "-c",
-                f"user.name={commit_identity['name']}",
-                "-c",
-                f"user.email={commit_identity['email']}",
-                "merge",
-                "--no-ff",
-                "-m",
-                f"Merge exact base {base_sha[:12]} into PR #{pr_number}",
-                "refs/converge/base",
-            ],
-        )
-        if merged["returncode"] != 0:
-            raise RuntimeError("exact PR-head convergence merge construction failed")
+        merge_revision = "HEAD"
+        merge_message = f"Merge exact base {base_sha[:12]} into PR #{pr_number}"
+        identity_args = [
+            "-c", "core.hooksPath=/dev/null",
+            "-c", f"user.name={commit_identity['name']}",
+            "-c", f"user.email={commit_identity['email']}",
+        ]
+        if conflict_plan is None:
+            merged = run(
+                "create-merge", temp_root,
+                [*identity_args, "merge", "--no-ff", "-m", merge_message,
+                 "refs/converge/base"],
+            )
+            if merged["returncode"] != 0:
+                raise RuntimeError("exact PR-head convergence merge construction failed")
+        else:
+            merged = run(
+                "prepare-conflict-merge", temp_root,
+                [*identity_args, "-c", "rerere.enabled=false",
+                 "-c", "rerere.autoupdate=false", "merge", "--no-ff",
+                 "--no-commit", "refs/converge/base"],
+            )
+            inventory, resolved_tree = _prepare_pr_head_conflict_tree(
+                run, temp_root, conflict_plan,
+                head_sha=head_sha, base_sha=base_sha,
+                merge_returncode=merged["returncode"],
+            )
+            evidence["conflict_resolution"] = {
+                "mode": conflict_plan["mode"],
+                "paths": inventory,
+                "resolved_tree": resolved_tree,
+                "selection": "prepared_exact_head_blobs",
+            }
+            if conflict_plan["mode"] == "preview":
+                if resolved_tree is not None:
+                    evidence["conflict_resolution"]["review_patch"] = _pr_head_conflict_review_patch(
+                        run, temp_root, head_sha, resolved_tree,
+                    )
+                for stage, ref, expected in (
+                    ("remote-base-preview", base_ref, base_sha),
+                    ("remote-head-preview", head_ref, head_sha),
+                    ("remote-pr-head-preview", pull_ref, head_sha),
+                ):
+                    observed, _ = remote_ref(stage, temp_root, ref)
+                    if observed != expected:
+                        raise RuntimeError("PR-head conflict preview remote binding drift")
+                evidence.update(
+                    status="conflict_preview",
+                    explicit_effects=[],
+                    effect_proven=False,
+                    effect_not_applied_proven=True,
+                )
+                return {"returncode": 0, "stdout": "conflict preview only\n",
+                        "stderr": ""}, evidence
+            if resolved_tree is None:
+                raise RuntimeError("PR-head conflict apply has no resolved tree")
+            created = run(
+                "commit-resolved-conflict-tree", temp_root,
+                [*identity_args, "commit-tree", resolved_tree,
+                 "-p", head_sha, "-p", base_sha, "-m", merge_message],
+            )
+            merge_revision = created["stdout"].strip()
+            if created["returncode"] != 0 or _SHA40_RE.fullmatch(merge_revision) is None:
+                raise RuntimeError("PR-head conflict merge commit construction failed")
         parents = run(
             "verify-merge-parents",
             temp_root,
-            ["rev-list", "--parents", "-n", "1", "HEAD"],
+            ["rev-list", "--parents", "-n", "1", merge_revision],
         )
         parent_fields = (
             parents["stdout"].strip().split() if parents["returncode"] == 0 else []
@@ -3120,12 +3372,14 @@ def _exact_base_content_git_head_cas_update_pr_head(
                 "exact PR-head convergence merge commit identity invalid"
             )
         evidence["merge_sha"] = merge_sha
-        merge_tree = run("verify-merge-tree", temp_root, ["rev-parse", "HEAD^{tree}"])
+        merge_tree = run("verify-merge-tree", temp_root, ["rev-parse", f"{merge_revision}^{{tree}}"])
         merge_tree_sha = (
             merge_tree["stdout"].strip() if merge_tree["returncode"] == 0 else ""
         )
         if _SHA40_RE.fullmatch(merge_tree_sha) is None:
             raise RuntimeError("exact PR-head convergence merge tree identity invalid")
+        if conflict_plan is not None and merge_tree_sha != conflict_plan["expected_tree"]:
+            raise RuntimeError("PR-head conflict merge commit tree differs from preview")
         evidence["merge_tree_sha"] = merge_tree_sha
 
         base_before, _ = remote_ref("remote-base-pre-push", temp_root, base_ref)
@@ -3152,7 +3406,7 @@ def _exact_base_content_git_head_cas_update_pr_head(
                 "--porcelain",
                 f"--force-with-lease={head_ref}:{head_sha}",
                 "origin",
-                f"HEAD:{head_ref}",
+                f"{merge_revision}:{head_ref}",
             ],
             timeout=120,
         )
