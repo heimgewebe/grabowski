@@ -2961,12 +2961,21 @@ def _prepare_pr_head_conflict_tree(
     if info["returncode"] != 0:
         raise RuntimeError("PR-head conflict inventory read failed")
     inventory = _pr_head_conflict_inventory(info["stdout"])
+    ancestor = run(
+        "verify-conflict-merge-base", root,
+        ["merge-base", "--all", head_sha, base_sha],
+    )
+    merge_bases = ancestor["stdout"].splitlines()
+    if (ancestor["returncode"] != 0 or len(merge_bases) != 1
+            or _SHA40_RE.fullmatch(merge_bases[0]) is None):
+        raise RuntimeError("PR-head conflict requires a unique actual merge base")
     # Rename and directory/file conflicts can have valid-looking stage triples
     # at a path different from the original tree entry. This cohort supports
     # ordinary same-path content conflicts only; never silently take a moved
     # blob as a prepared resolution.
     for item in inventory:
-        for revision, blob in ((head_sha, item["head_blob"]),
+        for revision, blob in ((merge_bases[0], item["base_blob"]),
+                               (head_sha, item["head_blob"]),
                                (base_sha, item["incoming_blob"])):
             observed = run(
                 "verify-conflict-same-path-tree-entry", root,

@@ -181,6 +181,39 @@ class ExactConflictRepairTests(unittest.TestCase):
                       "expected_tree": preview["conflict_resolution"]["resolved_tree"]})
         self.assert_no_remote_effect()
 
+    def test_both_branches_rename_same_destination_refuses(self) -> None:
+        ancestor = self.checked(self.source, ["merge-base", self.head, self.base])
+        self.checked(self.source, ["checkout", "-b", "rename-base", ancestor])
+        content = "".join(f"line{i:03d}\n" for i in range(100))
+        (self.source / "data.yml").write_text(content, encoding="utf-8")
+        self.checked(self.source, ["commit", "-am", "large common ancestor"])
+        self.checked(self.source, ["branch", "rename-head"])
+        for branch, edit in (("rename-base", "incoming"), ("rename-head", "head")):
+            self.checked(self.source, ["checkout", branch])
+            self.checked(self.source, ["mv", "data.yml", "renamed.yml"])
+            (self.source / "renamed.yml").write_text(
+                content.replace("line050", edit), encoding="utf-8"
+            )
+            self.checked(self.source, ["add", "."])
+            self.checked(self.source, ["commit", "-m", branch])
+        head = self.checked(self.source, ["rev-parse", "HEAD"])
+        base = self.checked(self.source, ["rev-parse", "rename-base"])
+        merged = self.git(self.source, ["merge", "--no-ff", "--no-commit", base])
+        self.assertEqual(1, merged["returncode"])
+
+        def run(stage, root, args):
+            del stage
+            result = self.git(root, args)
+            return {**result, "stdout": result["stdout"].decode(),
+                    "stderr": result["stderr"].decode()}
+
+        with self.assertRaisesRegex(RuntimeError, "ordinary same-path"):
+            merge_guard._prepare_pr_head_conflict_tree(
+                run, self.source, {"mode": "preview", "paths": []},
+                head_sha=head, base_sha=base, merge_returncode=1,
+            )
+        self.assert_no_remote_effect()
+
     def test_unsupported_conflict_stages_and_unsafe_paths_refuse(self) -> None:
         blob = "a" * 40
         for record in (
