@@ -330,14 +330,165 @@ class SelfReviewAefWorktreeTests(unittest.TestCase):
                 connection.commit()
                 self.assertGreater(wal.stat().st_size, 0)
                 before = [p.read_bytes() for p in (database, wal, shm)]
-                with self.assertRaisesRegex(self.review.ReviewExecutionRejected, "lifecycle evidence unavailable"):
+                self.assertEqual((target, "heimgewebe/grabowski"), producer._managed_repository_identity(target))
+                self.assertEqual(before, [p.read_bytes() for p in (database, wal, shm)])
+                connection.execute("UPDATE lifecycle_bindings SET phase='externally_terminal_missing'")
+                connection.commit()
+                before = [p.read_bytes() for p in (database, wal, shm)]
+                with self.assertRaisesRegex(self.review.ReviewExecutionRejected, "not a managed checkout"):
                     producer._managed_repository_identity(target)
                 self.assertEqual(before, [p.read_bytes() for p in (database, wal, shm)])
+                connection.execute("UPDATE lifecycle_bindings SET phase='completed_retained'")
+                connection.commit()
             finally:
                 connection.close()
             self.assertEqual((target, "heimgewebe/grabowski"), producer._managed_repository_identity(target))
             self.assertFalse(wal.exists())
             self.assertFalse(shm.exists())
+
+    def test_active_bureau_review_requires_exact_journal_workspace_and_live_owner(self) -> None:
+        import grabowski_bureau_pickup as pickup
+        import grabowski_resources as resources
+
+        run_id = "BUR-RUN-20261128T200220Z-c251c39643"
+        owner = "bureau-run:" + run_id
+        branch = "bureau/review-fixture/c251c39643"
+        target = self._linked(self.canonical, self.root / ".bureau-worktrees" / run_id)
+        self._git(target, "switch", "-c", branch)
+        status = {
+            "run_id": run_id, "root_binding_source": "journal-bound", "journal_available": True,
+            "execution_binding": {"run_id": run_id, "actively_bound": True},
+            "coordination": {
+                "status": "coordinated", "blocking": False,
+                "run": {
+                    "run_id": run_id, "workspace_path": str(target), "workspace_branch": branch,
+                    "task_id": "review-fixture",
+                    "reservations": [{"resource_id": "repo.grabowski", "mode": "write"}],
+                },
+                "lease": {"status": "active-bound"},
+                "stored_lease_binding": {"owner_id": owner, "task_id": "review-fixture"},
+                "release": {"owner_id": owner, "required": True},
+            },
+        }
+        with mock.patch.object(producer, "_registered_lane_checkout", return_value=False), \
+             mock.patch.object(resources, "inspect_resource", return_value=None) as inspect, \
+             mock.patch.object(pickup, "grabowski_bureau_pickup_status", return_value=status) as observe:
+            self.assertEqual((target, "heimgewebe/grabowski"), producer._managed_repository_identity(target))
+            observe.assert_called_once_with(run_id)
+            for path, value in (
+                (("journal_available",), False),
+                (("root_binding_source",), "current-canonical-with-legacy-fallback"),
+                (("run_id",), "foreign"),
+                (("execution_binding", "actively_bound"), False),
+                (("execution_binding", "run_id"), "foreign"),
+                (("coordination", "blocking"), True),
+                (("coordination", "lease", "status"), "terminal-released-or-expired"),
+                (("coordination", "stored_lease_binding", "owner_id"), "foreign"),
+                (("coordination", "stored_lease_binding", "task_id"), "foreign"),
+                (("coordination", "release", "owner_id"), "foreign"),
+                (("coordination", "run", "workspace_path"), str(self.root / "other")),
+                (("coordination", "run", "workspace_branch"), "foreign"),
+                (("coordination", "run", "reservations"), [{"resource_id": "repo.foreign", "mode": "write"}]),
+                (("coordination", "run", "reservations"), [{"resource_id": "repo.grabowski", "mode": "read"}]),
+            ):
+                with self.subTest(path=path, value=value):
+                    changed = copy.deepcopy(status)
+                    node = changed
+                    for part in path[:-1]:
+                        node = node[part]
+                    node[path[-1]] = value
+                    observe.return_value = changed
+                    with self.assertRaisesRegex(self.review.ReviewExecutionRejected, "not a managed checkout"):
+                        producer._managed_repository_identity(target)
+            # A resumed run retains the prior run's directory and branch.
+            successor = "BUR-RUN-20261128T221128Z-ae633de002"
+            successor_owner = "bureau-run:" + successor
+            key = "path:" + str(target)
+            transferred = copy.deepcopy(status)
+            transferred["run_id"] = successor
+            transferred["execution_binding"]["run_id"] = successor
+            transferred["coordination"]["run"]["run_id"] = successor
+            transferred["coordination"]["stored_lease_binding"].update(
+                owner_id=successor_owner, resource_keys=[key],
+            )
+            transferred["coordination"]["release"].update(
+                owner_id=successor_owner, resource_keys=[key],
+            )
+            live = {"resource_key": key, "owner_id": successor_owner}
+            inspect.return_value = live
+            observe.return_value = transferred
+            self.assertEqual((target, "heimgewebe/grabowski"), producer._managed_repository_identity(target))
+            observe.assert_called_with(successor)
+            inspect.assert_called_with(key, read_only=True, private_snapshot=True)
+            for bad_lease in (
+                {"resource_key": key, "owner_id": "foreign"},
+                {"resource_key": "path:/foreign", "owner_id": successor_owner},
+            ):
+                inspect.return_value = bad_lease
+                with self.assertRaisesRegex(self.review.ReviewExecutionRejected, "not a managed checkout"):
+                    producer._managed_repository_identity(target)
+            inspect.return_value = live
+            transferred["coordination"]["stored_lease_binding"]["resource_keys"] = []
+            with self.assertRaisesRegex(self.review.ReviewExecutionRejected, "not a managed checkout"):
+                producer._managed_repository_identity(target)
+            transferred["coordination"]["stored_lease_binding"]["resource_keys"] = [key]
+            inspect.side_effect = [live, None]
+            with self.assertRaisesRegex(self.review.ReviewExecutionRejected, "not a managed checkout"):
+                producer._managed_repository_identity(target)
+            inspect.side_effect = None
+            inspect.return_value = None
+            observe.return_value = status
+            observe.side_effect = RuntimeError("unavailable")
+            with self.assertRaisesRegex(self.review.ReviewExecutionRejected, "coordination unavailable"):
+                producer._managed_repository_identity(target)
+            observe.side_effect = None
+            self._git(target, "switch", "-c", "foreign-branch")
+            with self.assertRaisesRegex(self.review.ReviewExecutionRejected, "not a managed checkout"):
+                producer._managed_repository_identity(target)
+            self._git(target, "switch", branch)
+            (target / self.fixture.source_path).write_text("dirty review source\n")
+            binding = {
+                "repo": "heimgewebe/grabowski", "head_sha": self._git(target, "rev-parse", "HEAD"),
+                "base_sha": self.fixture.base, "review_purpose": "pull_request",
+            }
+            with self.assertRaisesRegex(self.review.ReviewExecutionRejected, "not clean"):
+                producer._current_source(target, binding)
+
+    def test_review_lease_lookup_uses_private_snapshot_without_mutation(self) -> None:
+        import grabowski_resources as resources
+
+        database = self.root / "private-review-resources.sqlite3"
+        key = "path:" + str(self.root / ".bureau-worktrees" / "fixture")
+        owner = "bureau-run:BUR-RUN-20261128T221128Z-ae633de002"
+        with mock.patch.object(resources, "RESOURCE_DB", database):
+            resources.acquire_resources(owner, [key], purpose="review snapshot fixture")
+            keeper = sqlite3.connect(database)
+            try:
+                self.assertEqual("wal", keeper.execute("PRAGMA journal_mode=WAL").fetchone()[0])
+                keeper.execute("PRAGMA wal_autocheckpoint=0")
+                keeper.execute("UPDATE leases SET purpose='committed in WAL' WHERE resource_key=?", (key,))
+                keeper.commit()
+                wal = Path(str(database) + "-wal")
+                shm = Path(str(database) + "-shm")
+                self.assertGreater(wal.stat().st_size, 0)
+                before = [p.read_bytes() for p in (database, wal, shm)]
+                original_connect = sqlite3.connect
+
+                def reject_source_open(source, *args, **kwargs):
+                    if str(source) == str(database) or str(source).startswith(database.as_uri()):
+                        raise AssertionError("review snapshot must not open the live WAL database")
+                    return original_connect(source, *args, **kwargs)
+
+                with mock.patch.object(resources.operator, "_require_operator_mutation", side_effect=AssertionError("mutation forbidden")), \
+                     mock.patch.object(sqlite3, "connect", side_effect=reject_source_open):
+                    lease = resources.inspect_resource(key, read_only=True, private_snapshot=True)
+                    self.assertIsNotNone(lease)
+                    self.assertEqual(owner, lease["owner_id"])
+                    self.assertEqual("committed in WAL", lease["purpose"])
+                    self.assertIsNone(resources.inspect_resource("component:absent", read_only=True, private_snapshot=True))
+                self.assertEqual(before, [p.read_bytes() for p in (database, wal, shm)])
+            finally:
+                keeper.close()
 
     def test_exact_kleinanzeiger_repository_can_use_signed_first_party_review(self) -> None:
         canonical = self._clone(self.root / "kleinanzeiger", "kleinanzeiger")
