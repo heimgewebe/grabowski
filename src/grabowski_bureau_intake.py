@@ -1398,9 +1398,17 @@ def grabowski_bureau_task_find(
     This is a bounded read-only projection, not an atomic claim or live PR/lease
     assessment. Use grabowski_bureau_pickup_execute for claim authority.
     """
-    if not isinstance(repo, str) or not BUREAU_REPO_SLUG_RE.fullmatch(repo.strip()):
-        raise ValueError("repo must be one Bureau repository alias")
-    selected_repo = repo.strip().lower()
+    # Accept the three existing repository identity forms, but let Bureau's
+    # Registry decide whether the resulting resource actually exists.
+    selector = repo.strip() if isinstance(repo, str) else ""
+    if selector.startswith("heimgewebe/"):
+        resource = _canonical_bureau_repo_resource(selector)
+    else:
+        alias = selector.removeprefix("repo.")
+        resource = f"repo.{alias}" if BUREAU_REPO_SLUG_RE.fullmatch(alias) else None
+    if resource is None:
+        raise ValueError("repo must be a Bureau alias, repo.<alias>, or heimgewebe/<repo>")
+    selected_repo = resource.removeprefix("repo.")
     if not isinstance(task_id, str) or len(task_id) > 200 or "\x00" in task_id:
         raise ValueError("task_id must be bounded text")
     selected_id = task_id.strip()
@@ -1423,7 +1431,6 @@ def grabowski_bureau_task_find(
     if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 25:
         raise ValueError("limit must be an integer between 1 and 25")
 
-    resource = f"repo.{selected_repo}"
     arguments = ["--json", "--json-envelope", "frontier", "--resource", resource]
     for capability in (
         "repository", "shell", "bureau", "grabowski", "github", "python",
