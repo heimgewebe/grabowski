@@ -1257,7 +1257,9 @@ def _deployment_external_evidence(items: list[dict[str, Any]]) -> tuple[list[dic
     }], []
 
 
-def _cross_store_evidence(items: list[dict[str, Any]], *, limit: int) -> dict[str, Any]:
+def _cross_store_evidence(
+    items: list[dict[str, Any]], *, limit: int, explicit_task_id: str | None = None
+) -> dict[str, Any]:
     selected_limit = _bounded_positive_int(limit, label="external_limit", maximum=50)
     evidence: list[dict[str, Any]] = []
     gaps: list[dict[str, Any]] = []
@@ -1266,6 +1268,18 @@ def _cross_store_evidence(items: list[dict[str, Any]], *, limit: int) -> dict[st
         for item in items
         if isinstance((value := item["record"].get("task_id")), str) and value
     })
+    # An explicit task anchor is already an exact lookup key for the
+    # authoritative task store. It is not evidence of an Audit seed.
+    task_anchor_binding = None
+    if explicit_task_id is not None:
+        task_anchor_binding = {
+            "task_id": explicit_task_id,
+            "basis": "explicit_task_anchor",
+            "audit_seed_matched": explicit_task_id in task_ids,
+        }
+        task_ids = [explicit_task_id, *(
+            task_id for task_id in task_ids if task_id != explicit_task_id
+        )]
     resource_keys = sorted({
         resource
         for item in items
@@ -1296,6 +1310,7 @@ def _cross_store_evidence(items: list[dict[str, Any]], *, limit: int) -> dict[st
         "schema_version": 1,
         "kind": "grabowski_cross_store_evidence_projection",
         "authority": "derived_correlation_only",
+        **({"task_anchor_binding": task_anchor_binding} if task_anchor_binding is not None else {}),
         "relation_semantics": {
             "direct_identity": "exact stable identity match",
             "direct_digest_binding": "source digest explicitly bound by authoritative record",
@@ -1445,6 +1460,7 @@ def trace_audit(
         result["external_evidence"] = _cross_store_evidence(
             seeds,
             limit=selected_external_limit,
+            explicit_task_id=value if anchor_kind == "task_id" else None,
         )
     return result
 
