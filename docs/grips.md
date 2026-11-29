@@ -18,3 +18,9 @@ Receipt semantics are explicit:
 - an incomplete release is `failed`; other release refusals remain `blocked`.
 
 The grips do not establish task verification, workspace cleanup authority, permission to release foreign leases, or safety of retrying an ambiguous commit without fresh authoritative readback.
+
+## Exact protected-base object materialization
+
+`remote-head-materialize` normally rejects protected remote branches. If an isolated, clean, non-protected writer lane needs the exact commit advertised by `origin/main` or `origin/master`, explicitly select `source_role: protected-base-object-only` together with the existing `repo`, `lane_id`, `remote_branch`, `expected_local_head` and `expected_remote_head` bindings.
+
+This mode reads a protected branch as a source identity only. All existing SSH identity, exact remote-head, ancestry, live lease and lane-lock checks apply. The fetch writes only Git objects, not refs, tracking refs, tags, FETCH_HEAD, the index or any checkout. The lane remains at its original head; acquire a successor lane at the imported commit. It never grants authority to advance protected branches, publish, merge or deploy. A protected lane branch, missing opt-in or invalid role is refused. Protected checkout synchronization continues to use `post-merge-sync-apply`.
