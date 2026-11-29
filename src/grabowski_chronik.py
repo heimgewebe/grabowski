@@ -1437,3 +1437,171 @@ def coding_memory_configuration() -> dict[str, Any]:
         "python": str(runtime_python),
         "cli": str(cli),
     }
+
+
+def publish_knowledge(
+    record: dict[str, Any], *, configuration: dict[str, Any],
+    outbox_root: Path, capture_executor, read_executor,
+) -> dict[str, Any]:
+    """Capture one minimized semantic observation through Chronik's own CLI.
+
+    The caller owns authorization and audit. Chronik owns validation, durable
+    identity, capture and ledger truth. The existing timer owns import; this
+    request never imports unrelated pending records. No record text is returned.
+    """
+    import tempfile
+
+    result: dict[str, Any] = {
+        "kind": "grabowski_chronik_knowledge_publication",
+        "schema_version": 1,
+        "ledger_verified": False,
+        "queued": False,
+        "outcome_unknown": False,
+        "historical_only": True,
+    }
+
+    def finish(status: str, **fields: Any) -> dict[str, Any]:
+        return {**result, "status": status, **fields}
+
+    expected_fields = {
+        "record_key", "ts", "subject", "knowledge_type", "epistemic_status",
+        "statement", "evidence_refs", "relations",
+    }
+    if not isinstance(record, dict) or set(record) != expected_fields:
+        return finish("invalid_record_shape")
+    if not isinstance(record["record_key"], str):
+        return finish("invalid_record_shape")
+    source = {"system": "heimgewebe/grabowski", "component": "operator-knowledge"}
+    try:
+        event_id = "sha256:" + _sha256_bytes(
+            _canonical_bytes([source, record["record_key"]])
+        )
+        event = {
+            **record, "source": source, "event_id": event_id,
+            "schema_version": "chronik-knowledge-event.v1",
+            "kind": "knowledge.insight.published.v1",
+        }
+        raw = _canonical_bytes(event)
+    except (TypeError, ValueError, UnicodeError):
+        return finish("invalid_record_encoding")
+    if len(raw) > 16 * 1024:
+        return finish("record_too_large")
+    result.update(event_id=event_id, record_sha256=_sha256_bytes(raw))
+    if not configuration.get("available"):
+        return finish("chronik_runtime_unavailable")
+    repo = Path(configuration["repository"])
+    python = Path(configuration["python"])
+    data_dir = Path(configuration["data_dir"])
+    cli = repo / "tools" / "knowledge_ledger.py"
+    if (
+        not repo.is_absolute() or not repo.is_dir()
+        or not python.is_absolute() or not python.is_file()
+        or not cli.is_file() or cli.is_symlink()
+        or not data_dir.is_absolute() or not outbox_root.is_absolute()
+    ):
+        return finish("chronik_runtime_unavailable")
+
+    def payload(execution: Any, allowed_codes: set[int]) -> dict[str, Any] | None:
+        if (
+            not isinstance(execution, dict)
+            or type(execution.get("returncode")) is not int
+            or execution["returncode"] not in allowed_codes
+            or execution.get("timed_out") is True
+            or execution.get("stdout_truncated") is True
+        ):
+            return None
+        stdout = execution.get("stdout")
+        if not isinstance(stdout, str) or len(stdout.encode("utf-8")) > 1024 * 1024:
+            return None
+        try:
+            value = json.loads(stdout)
+        except (ValueError, TypeError):
+            return None
+        return value if isinstance(value, dict) else None
+
+    def lookup() -> tuple[str, str | None]:
+        try:
+            execution = read_executor(
+                [str(python), str(cli), "--data-dir", str(data_dir),
+                 "get", "--event-id", event_id], repo,
+            )
+        except (OSError, RuntimeError, ValueError):
+            return "unavailable", None
+        value = payload(execution, {0, 3})
+        if value is None:
+            return "unavailable", None
+        snapshot = value.get("ledger_snapshot")
+        if (
+            value.get("event_id") != event_id
+            or value.get("historical_only") is not True
+            or not isinstance(snapshot, dict)
+            or snapshot.get("domain") != "knowledge.ledger"
+            or snapshot.get("integrity_valid") is not True
+            or not _valid_sha256(snapshot.get("sha256"))
+        ):
+            return "unavailable", None
+        if (
+            execution["returncode"] == 3 and value.get("found") is False
+            and value.get("event") is None
+        ):
+            return "absent", snapshot["sha256"]
+        if execution["returncode"] != 0 or value.get("found") is not True:
+            return "unavailable", None
+        try:
+            matches = _canonical_bytes(value.get("event")) == raw
+        except (TypeError, ValueError, UnicodeError):
+            return "unavailable", None
+        return ("verified" if matches else "conflict"), snapshot["sha256"]
+
+    # Do not recreate an outbox entry if the canonical ledger already knows
+    # this identity. In particular, never enqueue a known conflicting payload.
+    before, digest = lookup()
+    if before == "verified":
+        return finish("ledger_verified", ledger_verified=True, ledger_sha256=digest)
+    if before == "conflict":
+        return finish("identity_conflict", ledger_sha256=digest)
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="grabowski-knowledge-") as directory:
+            path = Path(directory) / "record.json"
+            with path.open("xb") as handle:
+                handle.write(raw)
+            execution = capture_executor(
+                [str(python), "-I", str(cli), "--outbox-root", str(outbox_root),
+                 "capture", "--record", str(path)], repo,
+            )
+    except (OSError, RuntimeError, ValueError):
+        return finish("capture_outcome_unknown", outcome_unknown=True)
+    captured = payload(execution, {0})
+    expected_path = outbox_root / "knowledge" / (event_id[7:] + ".json")
+    if (
+        captured is None or captured.get("event_id") != event_id
+        or captured.get("queued") is not True
+        or captured.get("ledger_verified") is not False
+        or type(captured.get("new")) is not bool
+        or captured.get("path") != str(expected_path)
+    ):
+        stderr = execution.get("stderr") if isinstance(execution, dict) else None
+        if (isinstance(execution, dict) and execution.get("returncode") == 2
+                and execution.get("timed_out") is not True
+                and stderr == "chronik-knowledge: ValueError: existing identity has different payload\n"):
+            return finish("identity_conflict")
+        # No raw stderr or record content crosses the receipt boundary.
+        # A nonzero exit is not proof that no outbox effect occurred.
+        after, digest = lookup()
+        if after == "verified":
+            return finish("ledger_verified", ledger_verified=True, ledger_sha256=digest)
+        if after == "conflict":
+            return finish("identity_conflict", ledger_sha256=digest)
+        return finish("capture_outcome_unknown", outcome_unknown=True)
+
+    after, digest = lookup()
+    if after == "verified":
+        return finish("ledger_verified", queued=True, new=captured["new"],
+                      ledger_verified=True, ledger_sha256=digest)
+    if after == "conflict":
+        return finish("identity_conflict", queued=True, ledger_sha256=digest)
+    return finish(
+        "queued_unverified" if after == "absent" else "queued_readback_unavailable",
+        queued=True, new=captured["new"],
+    )

@@ -14940,6 +14940,68 @@ def _chronik_target_selection(
     }
 
 
+@mcp.tool(name="grabowski_chronik_knowledge_publish", annotations=MUTATING)
+def grabowski_chronik_knowledge_publish(
+    record_key: Annotated[str, Field(min_length=1, max_length=160)],
+    ts: Annotated[str, Field(min_length=1, max_length=40)],
+    subject: dict[str, str | int],
+    knowledge_type: Literal[
+        "decision", "requirement", "root_cause", "repair", "refutation",
+        "open_problem", "operation", "observation",
+    ],
+    epistemic_status: Literal[
+        "observed", "hypothesis", "confirmed", "refuted", "decided",
+        "implemented", "production_verified", "superseded",
+    ],
+    statement: Annotated[str, Field(min_length=1, max_length=900)],
+    evidence_refs: Annotated[list[str], Field(min_length=1, max_length=8)],
+    relations: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Publish one minimized, evidence-bound technical insight to Chronik.
+
+    Use a stable record_key and original timezone-aware observation timestamp;
+    replay identical inputs to check a pending record. The existing Chronik
+    schema validates content. Never submit raw chats, prompts, logs or secrets.
+    The existing import timer owns delivery: queued is NOT ledger_verified.
+    An exact committed event readback can verify an identical replay without
+    another capture. Historical knowledge is not authority or live truth.
+    """
+    operator._require_operator_mutation("durable_job")
+    configuration = chronik.coding_memory_configuration()
+
+    def capture_executor(argv: list[str], cwd: Path) -> dict[str, Any]:
+        return operator._run(
+            argv, cwd=cwd, timeout_seconds=CHRONIK_CLI_TIMEOUT_SECONDS,
+            max_output_bytes=CHRONIK_CLI_MAX_OUTPUT_BYTES,
+        )
+
+    result = chronik.publish_knowledge(
+        {
+            "record_key": record_key, "ts": ts, "subject": subject,
+            "knowledge_type": knowledge_type, "epistemic_status": epistemic_status,
+            "statement": statement, "evidence_refs": evidence_refs,
+            "relations": [] if relations is None else relations,
+        },
+        configuration=configuration,
+        outbox_root=chronik.state_root() / "grabowski" / "chronik-outbox",
+        capture_executor=capture_executor,
+        read_executor=_chronik_read_only_executor(configuration),
+    )
+    receipt = _chronik_receipt(result, field="receipt_sha256")
+    base._append_audit({
+        "timestamp_unix": _now(),
+        "operation": "chronik-knowledge-publication",
+        "event_id": receipt.get("event_id"),
+        "record_sha256": receipt.get("record_sha256"),
+        "status": receipt["status"],
+        "queued": receipt["queued"],
+        "ledger_verified": receipt["ledger_verified"],
+        "outcome_unknown": receipt["outcome_unknown"],
+        "receipt_sha256": receipt["receipt_sha256"],
+    })
+    return receipt
+
+
 @mcp.tool(name="grabowski_chronik_full_search", annotations=READ_ONLY)
 def grabowski_chronik_full_search(
     event_id: str = "",
