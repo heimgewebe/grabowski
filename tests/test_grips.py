@@ -2108,6 +2108,7 @@ class GripFoundationTests(unittest.TestCase):
                 "bureau-pickup-release",
                 "bureau-pickup-status",
                 "captain-preflight",
+                "captain-settlement-prepare",
                 "captain-run",
                 "browser-semantic-observe",
                 "browser-semantic-act",
@@ -13044,7 +13045,7 @@ class CaptainAuthorityPathTests(unittest.TestCase):
         self.assertEqual(action["captain_receipt"]["recovery_path"], "revert the merge commit on main")
         self.assertIn("captain-preflight is read-only", output["why_no_mutation"])
 
-    def test_captain_preflight_prepares_exact_settlement_evidence(self) -> None:
+    def test_captain_settlement_prepare_exact_evidence(self) -> None:
         from unittest.mock import patch
         from pathlib import Path
         import grabowski_grip_orchestration as orchestration
@@ -13073,6 +13074,24 @@ class CaptainAuthorityPathTests(unittest.TestCase):
         status = {"healthy": True, "generated_at": datetime.now(timezone.utc).isoformat()}
         checks = {"status": "green", "required_check_count": 1,
                   "required_check_names": ["validate"]}
+        # Ordinary diagnostic calls retain their exact local-only transport
+        # classification. GitHub-backed preparation is never dispatched there.
+        self.assertFalse(grips.GRIP_SPECS["captain-preflight"].uses_github)
+        self.assertTrue(grips.GRIP_SPECS["captain-settlement-prepare"].uses_github)
+        import grabowski_operator as operator
+        transport_call = {"name": "captain-preflight", "profile": "captain",
+                          "parameters": {"actions": []}, "allow_mutation": False}
+        self.assertTrue(operator._transport_roundtrip_exempt_call("grip_run", transport_call))
+        self.assertFalse(operator._transport_roundtrip_exempt_call(
+            "grip_run", {**transport_call, "name": "captain-settlement-prepare"}
+        ))
+        with patch.object(orchestration, "prepare_captain_pr_settlement",
+                          side_effect=AssertionError("ordinary preflight must remain local")):
+            blocked = grips.grip_run("captain-preflight", request, profile="captain")
+            self.assertEqual("blocked", blocked["receipt"]["status"])
+            self.assertNotIn("prepared_parameters", blocked["output"])
+        blocked = grips.grip_run("captain-settlement-prepare", request, profile="operator")
+        self.assertEqual("blocked", blocked["receipt"]["status"])
         with patch.object(merge_guard, "merge_guard_repository_identity",
                           return_value=(Path(request["local_repo"]), action["target"]["repo"])), \
              patch.object(orchestration, "_settlement_read_sealed_review", return_value=audit), \
@@ -13080,7 +13099,7 @@ class CaptainAuthorityPathTests(unittest.TestCase):
              patch.object(grips, "_captain_pr_view", return_value=(live, {})), \
              patch.object(merge_guard, "required_pr_checks_probe", return_value=checks), \
              patch.object(merge_guard, "high_critical_review_pass_evidence_errors", return_value=[]):
-            result = grips.grip_run("captain-preflight", request, profile="captain")
+            result = grips.grip_run("captain-settlement-prepare", request, profile="captain")
             self.assertEqual("passed", result["receipt"]["status"], result["output"])
             prepared = result["output"]["prepared_parameters"]
             self.assertEqual(audit["head_sha"], prepared["expected_head"])
@@ -13099,6 +13118,20 @@ class CaptainAuthorityPathTests(unittest.TestCase):
             self.assertTrue(info["valid"])
             self.assertNotIn("execution_intent", request)
 
+            # MCP can decode structural integer fields as exact floats.
+            import copy
+            transported = copy.deepcopy(request)
+            transported["actions"][0]["target"]["pr"] = float(audit["pr"])
+            transported["actions"][0]["scope"]["max_targets"] = 1.0
+            floating = grips.grip_run("captain-settlement-prepare", transported, profile="captain")
+            self.assertEqual("passed", floating["receipt"]["status"], floating["output"])
+            self.assertIs(type(floating["output"]["prepared_parameters"]["actions"][0]["target"]["pr"]), int)
+            self.assertIs(type(transported["actions"][0]["target"]["pr"]), float)
+            transported["actions"][0]["target"]["pr"] = float(audit["pr"]) + 0.5
+            blocked = grips.grip_run("captain-settlement-prepare", transported, profile="captain")
+            self.assertEqual("blocked", blocked["receipt"]["status"])
+            self.assertNotIn("prepared_parameters", blocked["output"])
+
             for change in (
                 {"expected_head": "0" * 40},
                 {"allow_execution": False},
@@ -13106,24 +13139,24 @@ class CaptainAuthorityPathTests(unittest.TestCase):
                 {"prepare_pr_settlement": {"review_batch_id": "../outside", "actor_id": "operator", "purpose": "merge"}},
             ):
                 with self.subTest(change=change):
-                    blocked = grips.grip_run("captain-preflight", {**request, **change}, profile="captain")
+                    blocked = grips.grip_run("captain-settlement-prepare", {**request, **change}, profile="captain")
                     self.assertEqual("blocked", blocked["receipt"]["status"], blocked["output"])
                     self.assertNotIn("prepared_parameters", blocked["output"])
 
             with patch.object(grips, "_captain_pr_view", return_value=({**live, "headRefOid": "0" * 40}, {})):
-                blocked = grips.grip_run("captain-preflight", request, profile="captain")
+                blocked = grips.grip_run("captain-settlement-prepare", request, profile="captain")
                 self.assertEqual("blocked", blocked["receipt"]["status"])
                 self.assertNotIn("prepared_parameters", blocked["output"])
             with patch.object(merge_guard, "required_pr_checks_probe", return_value={"status": "green", "required_check_count": 0}):
-                blocked = grips.grip_run("captain-preflight", request, profile="captain")
+                blocked = grips.grip_run("captain-settlement-prepare", request, profile="captain")
                 self.assertEqual("blocked", blocked["receipt"]["status"])
                 self.assertNotIn("prepared_parameters", blocked["output"])
             with patch.object(orchestration, "_settlement_bureau_status", return_value={**status, "healthy": False}):
-                blocked = grips.grip_run("captain-preflight", request, profile="captain")
+                blocked = grips.grip_run("captain-settlement-prepare", request, profile="captain")
                 self.assertEqual("blocked", blocked["receipt"]["status"])
                 self.assertNotIn("prepared_parameters", blocked["output"])
             with patch.object(grips, "_captain_pr_view", side_effect=[(live, {}), ({**live, "baseRefOid": "0" * 40}, {})]):
-                blocked = grips.grip_run("captain-preflight", request, profile="captain")
+                blocked = grips.grip_run("captain-settlement-prepare", request, profile="captain")
                 self.assertEqual("blocked", blocked["receipt"]["status"])
                 self.assertNotIn("prepared_parameters", blocked["output"])
             for changed_audit in (
@@ -13135,21 +13168,21 @@ class CaptainAuthorityPathTests(unittest.TestCase):
                 with self.subTest(audit_change=changed_audit), patch.object(
                     orchestration, "_settlement_read_sealed_review", return_value=changed_audit
                 ):
-                    blocked = grips.grip_run("captain-preflight", request, profile="captain")
+                    blocked = grips.grip_run("captain-settlement-prepare", request, profile="captain")
                     self.assertEqual("blocked", blocked["receipt"]["status"])
                     self.assertNotIn("prepared_parameters", blocked["output"])
             with patch.object(merge_guard, "high_critical_review_pass_evidence_errors",
                               return_value=["high_critical_server_review_provenance_invalid"]):
-                blocked = grips.grip_run("captain-preflight", request, profile="captain")
+                blocked = grips.grip_run("captain-settlement-prepare", request, profile="captain")
                 self.assertEqual("blocked", blocked["receipt"]["status"])
                 self.assertNotIn("prepared_parameters", blocked["output"])
             with patch.object(orchestration, "_settlement_bureau_status",
                               return_value={**status, "generated_at": "2020-01-01T00:00:00Z"}):
-                blocked = grips.grip_run("captain-preflight", request, profile="captain")
+                blocked = grips.grip_run("captain-settlement-prepare", request, profile="captain")
                 self.assertEqual("blocked", blocked["receipt"]["status"])
                 self.assertNotIn("prepared_parameters", blocked["output"])
             with patch.object(grips, "_run_captain_pr_merge", side_effect=AssertionError("preview cannot merge")) as merge:
-                prepared_only = grips.grip_run("captain-preflight", request, profile="captain")
+                prepared_only = grips.grip_run("captain-settlement-prepare", request, profile="captain")
                 self.assertEqual("passed", prepared_only["receipt"]["status"])
                 merge.assert_not_called()
 
