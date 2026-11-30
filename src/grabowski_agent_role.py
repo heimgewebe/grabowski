@@ -996,6 +996,48 @@ def _is_claude_review_route(command: list[str]) -> bool:
     return bool(command) and Path(command[0]).name == "claude"
 
 
+def _claude_review_model(command: tuple[str, ...] | list[str]) -> str:
+    """Derive one exact enabled read-only Claude model from the validated catalogue.
+
+    Keep the runner and router on the same model binding. The outer job
+    admission remains responsible for authorization, including paid routes.
+    The runner never accepts a caller-selected alias or a writer prefix.
+    """
+    from grabowski_coding_agent_router import _load_catalog
+
+    if (
+        not command
+        or Path(command[0]).name != "claude"
+        or not command[-1].strip()
+        or command[-1].startswith("-")
+    ):
+        raise RuntimeError("Claude review route must use the exact catalogue prompt shape")
+    prefix = ("claude", *command[1:-1])
+    catalog, _ = _load_catalog()
+    matches = [
+        route for route in catalog["routes"]
+        if route.get("harness") == "claude"
+        and route.get("enabled") is True
+        and route.get("review_only") is True
+        and tuple(route.get("argv_prefix", ())) == prefix
+    ]
+    if len(matches) != 1 or prefix.count("--model") != 1:
+        raise RuntimeError("Claude review route must use the exact catalogue prompt shape")
+    index = prefix.index("--model") + 1
+    model = prefix[index] if index < len(prefix) else ""
+    if re.fullmatch(r"claude-[a-z0-9]+(?:-[a-z0-9]+)+", model) is None:
+        raise RuntimeError("Claude review requires an explicit model identity")
+    # Keep the existing restricted execution profiles; only the model
+    # identity is data-driven, not the runner's allowed execution flags.
+    if prefix[1:] not in (
+        ("--model", model, "--effort", "high", "--permission-mode", "plan"),
+        ("-p", "--safe-mode", "--permission-mode", "plan",
+         "--model", model, "--effort", "high"),
+    ):
+        raise RuntimeError("Claude review route must use the exact catalogue prompt shape")
+    return model
+
+
 def _claude_json_review_command(
     prepared_command: tuple[str, ...],
     *,
@@ -1018,25 +1060,9 @@ def _claude_json_review_command(
         diff_text = review_diff.decode("utf-8", errors="strict")
     except UnicodeDecodeError as exc:
         raise RuntimeError("Claude review diff is not valid UTF-8") from exc
-    # The V2 job provenance authenticates the *declared* catalogue argv.
-    # Accept only the two explicitly enabled high-critical review prefixes;
-    # do not infer authority from arbitrary caller-selected flags or models.
-    opus_prefix = (
-        "--model", "claude-opus-5-5", "--effort", "high",
-        "--permission-mode", "plan",
-    )
-    fable_prefix = (
-        "-p", "--safe-mode", "--permission-mode", "plan",
-        "--model", "claude-fable-5", "--effort", "high",
-    )
-    if (
-        not prepared_command
-        or Path(prepared_command[0]).name != "claude"
-        or tuple(prepared_command[1:-1]) not in (opus_prefix, fable_prefix)
-        or not prepared_command[-1].strip()
-        or prepared_command[-1].startswith("-")
-    ):
-        raise RuntimeError("Claude review route must use the exact catalogue prompt shape")
+    # Resolve the current enabled exact model from the same canonical catalogue
+    # used by job admission, without widening the execution-only flag contract.
+    _claude_review_model(prepared_command)
     execution_prefix = tuple(prepared_command[:-1])
     if "-p" not in execution_prefix:
         execution_prefix += ("-p",)
@@ -1395,6 +1421,8 @@ def _unique_review_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def _extract_claude_review_document(
     raw: bytes,
+    *,
+    expected_model: str | None = None,
 ) -> tuple[bytes | None, str | None, dict[str, Any]]:
     """Require the successful Claude JSON envelope, not model-authored prose."""
     metadata: dict[str, Any] = {
@@ -1436,6 +1464,17 @@ def _extract_claude_review_document(
     model_usage = envelope.get("modelUsage")
     if not isinstance(model_usage, dict) or not model_usage:
         return None, "Claude review model usage evidence is missing or invalid", metadata
+    if expected_model is not None:
+        metadata["review_requested_model"] = expected_model
+        if set(model_usage) != {expected_model}:
+            return None, "Claude review actual model identity does not match the requested model", metadata
+        stats = model_usage[expected_model]
+        if (
+            not isinstance(stats, dict)
+            or stats.get("canonicalModel") != expected_model
+        ):
+            return None, "Claude review canonical model identity is missing or mismatched", metadata
+        metadata["review_actual_model"] = expected_model
     for model_stats in model_usage.values():
         if (
             not isinstance(model_stats, dict)
@@ -1662,11 +1701,14 @@ def main(argv: list[str] | None = None) -> int:
     ):
         raise RuntimeError("writer binding changed before read-only role start")
     review_provider_contract: str | None = None
+    expected_claude_model: str | None = None
     review_input: bytes | None = None
     review_input_source: str | None = None
     review_stdin: bytes | None = None
     if args.role == "review":
         provider = Path(command[0]).name
+        if _is_claude_review_route(command):
+            expected_claude_model = _claude_review_model(command)
         if provider == "grok" or _is_claude_review_route(command):
             if expected_dirty:
                 if not review_artifact_declared:
@@ -1790,7 +1832,9 @@ def main(argv: list[str] | None = None) -> int:
                     )
             if review_provider_contract == CLAUDE_REVIEW_JSON_CONTRACT:
                 review_document, provider_error, provider_metadata = (
-                    _extract_claude_review_document(completed.stdout_content)
+                    _extract_claude_review_document(
+                        completed.stdout_content, expected_model=expected_claude_model,
+                    )
                 )
                 payload.update(provider_metadata)
                 if (

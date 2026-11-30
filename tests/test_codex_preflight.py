@@ -152,6 +152,52 @@ class CodexPreflightProtocolTests(unittest.TestCase):
         self.assertTrue(result["no_thread_request_sent"])
         self.assertIn("later_remote_model_inference_success", result["does_not_establish"])
 
+    def inventory(self, mode="valid"):
+        return preflight._check_protocol(
+            [sys.executable, "-u", "-c", FAKE_APP_SERVER, mode],
+            model=None, effort=None, deadline_seconds=3,
+        )
+
+    def test_inventory_defers_when_existing_reviewer_auth_lock_is_held(self):
+        import fcntl
+        import tempfile
+        from types import SimpleNamespace
+        from grabowski_agent_sandbox import CODEX_SANDBOX_AUTH_LOCK
+
+        with tempfile.TemporaryDirectory() as directory:
+            lock = pathlib.Path(directory) / "auth.lock"
+            lock.touch(mode=0o600)
+            prepared = SimpleNamespace(extra_read_write=((lock, CODEX_SANDBOX_AUTH_LOCK),))
+            self.assertFalse(preflight._inventory_auth_lock_busy(prepared))
+            with lock.open("rb+") as held:
+                fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+                self.assertTrue(preflight._inventory_auth_lock_busy(prepared))
+                with mock.patch("grabowski_agent_sandbox.prepare_external_agent_command",
+                                return_value=prepared), mock.patch.object(
+                                    preflight, "_check_protocol"
+                                ) as rpc:
+                    with self.assertRaises(preflight.CodexPreflightDenied) as caught:
+                        preflight.observe_codex_model_inventory()
+                    self.assertEqual("reviewer_auth_busy", caught.exception.code)
+                    rpc.assert_not_called()
+            self.assertFalse(preflight._inventory_auth_lock_busy(prepared))
+
+    def test_inventory_contains_exact_visible_model_and_efforts_without_inference(self):
+        result = self.inventory()
+        self.assertEqual("metadata_accepted", result["status"])
+        self.assertEqual({"gpt-5.6-sol": ["high"]}, result["models"])
+        self.assertTrue(result["remote_usage_authenticated"])
+        self.assertTrue(result["no_thread_request_sent"])
+        self.assertEqual({"gpt-5.6-sol": ["low"]}, self.inventory("wrong_effort")["models"])
+        for mode in ("hidden", "wrong_model", "no_model"):
+            self.assertEqual({}, self.inventory(mode)["models"])
+
+    def test_inventory_does_not_accept_cached_or_incomplete_provider_evidence(self):
+        for mode in ("revoked", "cached_model", "wrong_credential", "quota_denied",
+                     "duplicate_model", "account_changed_after_model", "trailing_semantic"):
+            with self.subTest(mode=mode), self.assertRaises(preflight.CodexPreflightDenied):
+                self.inventory(mode)
+
     def test_authoritative_unversioned_json_rpc_reply(self):
         self.assertEqual("metadata_accepted", self.probe("unversioned")["status"])
 
@@ -211,7 +257,27 @@ class CodexPreflightProtocolTests(unittest.TestCase):
         self.assertEqual("metadata_accepted", self.probe("refresh_forbidden")["status"])
 
     def test_revoked_token_blocks(self):
-        self.assert_denied("revoked", "invalid_rpc_reply")
+        for operation in (self.probe, self.inventory):
+            with self.subTest(operation=operation.__name__), self.assertRaises(preflight.CodexPreflightDenied) as caught:
+                operation("revoked")
+            self.assertEqual("invalid_rpc_reply", caught.exception.code)
+            self.assertEqual("account", caught.exception.phase)
+            self.assertEqual(401, caught.exception.rpc_error_code)
+            self.assertEqual("credential_rejected", caught.exception.rpc_error_kind)
+            self.assertNotIn("token_revoked", str(caught.exception))
+
+    def test_rpc_error_projection_does_not_conflate_workspace_and_auth_failures(self):
+        for message, code, expected in (
+            ("failed to load workspace requirements: sensitive-marker", -32603, "workspace_requirements_failed"),
+            ("workspace routing discovery failed", -32603, "workspace_routing_failed"),
+            ("workspace routing discovery timed out", -32603, "workspace_routing_timeout"),
+            ("duplicate workspace in routing discovery", -32603, "workspace_routing_ambiguous"),
+            ("unknown internal error", -32603, "unclassified"),
+            ("unknown", 401, "provider_auth_rejected"),
+            ("unknown", 429, "provider_rate_limited"),
+        ):
+            with self.subTest(expected=expected):
+                self.assertEqual(expected, preflight._rpc_error_kind({"message": message, "code": code}))
 
     def test_transient_refresh_or_usage_failures_block(self):
         self.assert_denied("transient", "invalid_rpc_reply")

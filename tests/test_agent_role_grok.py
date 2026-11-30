@@ -1047,6 +1047,10 @@ class GrokReviewRoleTests(unittest.TestCase):
                 "--effort", "high", "--permission-mode", "plan", "Review exact diff",
             ),
             (
+                "/opt/grabowski-external/claude", "--model", "claude-sonnet-5-5",
+                "--effort", "high", "--permission-mode", "plan", "Review exact diff",
+            ),
+            (
                 "/opt/grabowski-external/claude", "-p", "--safe-mode",
                 "--permission-mode", "plan", "--model", "claude-fable-5",
                 "--effort", "high", "Review exact diff",
@@ -1143,6 +1147,7 @@ class GrokReviewRoleTests(unittest.TestCase):
             }},
             "modelUsage": {"claude-opus-5-5": {
                 "inputTokens": 120, "outputTokens": 30, "webSearchRequests": 0,
+                "canonicalModel": "claude-opus-5-5",
             }},
             "subagent_stats": {
                 "spawned": 0,
@@ -1193,6 +1198,80 @@ class GrokReviewRoleTests(unittest.TestCase):
                 )
                 self.assertIsNone(document)
                 self.assertIsNotNone(rejected)
+
+    def test_claude_21308_observed_subscription_review_model_usage(self) -> None:
+        # Redacted projection of the two real 2026-11-30 synthetic sandbox
+        # review envelopes using _claude_json_review_command and the advisory
+        # prompt, not a provider receipt or a claim of a live test during CI.
+        # Original envelope SHA256:
+        # Opus   ddcd79bd4230745c0f1120b2a0dcc35b3b78b60372b6572635c80eda941a1945
+        # Sonnet 0a5d3d48726e76ad7ad27e58e344dca36ef600c9bbf56902ee4be755da043d66
+        for model, output, cached, created, thinking, cost in (
+            ("claude-opus-5-5", 938, 2185, 2896, 344, 0.042373),
+            ("claude-sonnet-5-5", 649, 0, 5083, 278, 0.026826),
+        ):
+            with self.subTest(model=model):
+                envelope = self._clean_claude_success_envelope()
+                envelope["modelUsage"] = {model: {
+                    "inputTokens": 2, "outputTokens": output,
+                    "cacheReadInputTokens": cached,
+                    "cacheCreationInputTokens": created,
+                    "webSearchRequests": 0, "costUSD": cost,
+                    "contextWindow": 1000000, "maxOutputTokens": 128000,
+                    "thinkingTokens": thinking, "canonicalModel": model,
+                    "provider": "firstParty", "costBasis": "list",
+                }}
+                envelope["subagent_stats"]["by_type"] = {}
+                # Retain the real NEEDS_CHANGE shape, with shortened findings
+                # for the synthetic example. List price is not actual billing.
+                envelope["structured_output"] = {
+                    "verdict": "NEEDS_CHANGE", "findings": [{
+                        "severity": "P2", "path": "example.py", "line": 1,
+                        "evidence": "def mean(xs): return sum(xs)/len(xs)",
+                        "impact": "Empty input raises ZeroDivisionError.",
+                        "minimal_fix": "Guard empty input and test it.",
+                    }],
+                }
+                document, error, metadata = role._extract_claude_review_document(
+                    json.dumps(envelope).encode(), expected_model=model,
+                )
+                self.assertIsNone(error)
+                self.assertEqual(model, metadata["review_actual_model"])
+                self.assertEqual(model, metadata["review_requested_model"])
+                self.assertEqual("NEEDS_CHANGE", json.loads(document)["verdict"])
+
+    def test_claude_receipt_rejects_unexpected_or_unattested_provider_model(self) -> None:
+        clean = self._clean_claude_success_envelope()
+        expected = "claude-opus-5-5"
+        result, error, metadata = role._extract_claude_review_document(
+            json.dumps(clean).encode(), expected_model=expected,
+        )
+        self.assertIsNone(error)
+        self.assertEqual(expected, metadata["review_requested_model"])
+        self.assertEqual(expected, metadata["review_actual_model"])
+        self.assertIsNotNone(result)
+        for actual in (
+            {"claude-opus-5": clean["modelUsage"][expected]},
+            {expected: {"webSearchRequests": 0}},
+            {expected: {"webSearchRequests": 0, "canonicalModel": "claude-opus-5"}},
+            {**clean["modelUsage"], "claude-sonnet-5": {"webSearchRequests": 0}},
+        ):
+            with self.subTest(actual=actual):
+                result, error, metadata = role._extract_claude_review_document(
+                    json.dumps({**clean, "modelUsage": actual}).encode(),
+                    expected_model=expected,
+                )
+                self.assertIsNone(result)
+                self.assertIsNotNone(error)
+                self.assertNotIn("review_actual_model", metadata)
+
+    def test_claude_review_model_rejects_alias_and_disabled_route(self) -> None:
+        for model in ("opus", "claude-opus-5", "claude-unqualified-99"):
+            with self.subTest(model=model), self.assertRaises(RuntimeError):
+                role._claude_review_model([
+                    "claude", "--model", model, "--effort", "high",
+                    "--permission-mode", "plan", "Review exact input",
+                ])
 
     def test_claude_full_semantic_v2_output_roundtrip(self) -> None:
         """Fixture validates bytes, not that a semantic reviewer actually ran."""
@@ -1627,6 +1706,8 @@ class GrokReviewRoleTests(unittest.TestCase):
         routes = (
             ("claude", "--model", "claude-opus-5-5", "--effort", "high",
              "--permission-mode", "plan", "Review the frozen change"),
+            ("claude", "--model", "claude-sonnet-5-5", "--effort", "high",
+             "--permission-mode", "plan", "Review the frozen change"),
             ("claude", "-p", "--safe-mode", "--permission-mode", "plan",
              "--model", "claude-fable-5", "--effort", "high", "Review the frozen change"),
         )
@@ -1639,6 +1720,15 @@ class GrokReviewRoleTests(unittest.TestCase):
             os.chmod(artifact, 0o600)
             sha = hashlib.sha256(patch).hexdigest()
             for index, command in enumerate(routes):
+                actual_model = command[command.index("--model") + 1]
+                observed = self._clean_claude_success_envelope()
+                stats = observed["modelUsage"].pop("claude-opus-5-5")
+                stats["canonicalModel"] = actual_model
+                observed["modelUsage"][actual_model] = stats
+                envelope = json.dumps(observed).encode()
+                completed.stdout_content = envelope
+                completed.stdout_bytes = len(envelope)
+                completed.stdout_sha256 = hashlib.sha256(envelope).hexdigest()
                 with (
                     self.subTest(command=command),
                     mock.patch.dict(os.environ, {}, clear=True),
@@ -1809,6 +1899,8 @@ class GrokReviewRoleTests(unittest.TestCase):
             receipt = json.loads(output.read_text(encoding="utf-8"))
             self.assertEqual("PASS", receipt["verdict"])
             self.assertEqual([], receipt["findings"])
+            self.assertEqual("claude-opus-5-5", receipt["review_actual_model"])
+            self.assertEqual("claude-opus-5-5", receipt["review_requested_model"])
             self.assertEqual("passed", receipt["failure_classification"])
             self.assertEqual(unit, receipt["review_attempt_unit"])
             self.assertEqual("d" * 64, receipt["review_attempt_origin_sha256"])
