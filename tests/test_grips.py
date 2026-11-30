@@ -9341,6 +9341,7 @@ class GripFoundationTests(unittest.TestCase):
         lane_lock_failure_after_initial: bool = False,
         locked_terminal: bool = False,
         locked_terminal_after_initial: bool = False,
+        source_role: object = None,
     ) -> tuple[dict[str, object], FakeRemoteMaterializeGit, types.ModuleType]:
         git, operator, lane_inputs, leases = self._remote_materialize_lane_case(
             tmp,
@@ -9355,6 +9356,8 @@ class GripFoundationTests(unittest.TestCase):
             "expected_local_head": "a" * len(git.materialize_remote_head),
             "expected_remote_head": git.materialize_remote_head,
         }
+        if source_role is not None:
+            params["source_role"] = source_role
         inspect = Mock(return_value=leases)
         if operator.lease_reads is not None:
             inspect.side_effect = operator.lease_reads
@@ -9475,6 +9478,167 @@ class GripFoundationTests(unittest.TestCase):
             "post_state",
         ):
             self.assertEqual("pass", checks[check_id])
+
+    def test_remote_head_materialize_protected_source_requires_explicit_mode(
+        self,
+    ) -> None:
+        for branch in ("main", "master"):
+            with self.subTest(branch=branch), tempfile.TemporaryDirectory() as tmp:
+                result, fake, _ = self._run_remote_materialize_case(
+                    tmp, fake_git=FakeRemoteMaterializeGit(remote_branch=branch)
+                )
+                self.assertEqual("blocked", result["receipt"]["status"])
+                self.assertFalse(any("fetch" in call or "ls-remote" in call for call in fake.calls))
+
+    def test_remote_head_materialize_protected_source_object_only(
+        self,
+    ) -> None:
+        for branch in ("main", "master"):
+            with self.subTest(branch=branch), tempfile.TemporaryDirectory() as tmp:
+                result, fake, operator = self._run_remote_materialize_case(
+                    tmp,
+                    fake_git=FakeRemoteMaterializeGit(remote_branch=branch),
+                    source_role="protected-base-object-only",
+                )
+                self.assertEqual("passed", result["receipt"]["status"])
+                self.assertEqual("object_imported", result["output"]["action"])
+                self.assertEqual("a" * 40, fake.head)
+                self.assertEqual("b" * 40, result["output"]["imported_head"])
+                self.assertTrue(result["output"]["lane_preserved"])
+                self.assertEqual("protected-base-object-only", result["output"]["source_role"])
+                fetch = next(call for call in fake.calls if "fetch" in call)
+                for flag in ("--no-write-fetch-head", "--refmap=", "--no-tags",
+                             "--no-recurse-submodules", "--no-prune"):
+                    self.assertIn(flag, fetch)
+                self.assertEqual("b" * 40, fetch[-1])
+                self.assertNotIn(f"refs/heads/{branch}", fetch)
+                operator.grabowski_git.assert_not_called()
+
+    def test_remote_head_materialize_protected_source_real_git_object_only(
+        self,
+    ) -> None:
+        # Use the actual grip-generated fetch flags on a real, local Git fixture.
+        # Only the transport endpoint and object id are substituted for the
+        # fixture; this test does not claim to verify production SSH identity.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            origin, primary, writer = (root / name for name in
+                                       ("origin", "primary", "writer"))
+            def git(repo: Path, *args: str) -> str:
+                return subprocess.run(
+                    ["git", "-C", str(repo), *args], check=True,
+                    capture_output=True, text=True,
+                ).stdout.strip()
+
+            origin.mkdir()
+            git(origin, "init", "-q", "-b", "main")
+            git(origin, "config", "user.email", "fixture@example.invalid")
+            git(origin, "config", "user.name", "Fixture")
+            (origin / "tracked").write_text("base")
+            git(origin, "add", "tracked")
+            git(origin, "commit", "-qm", "base")
+            base = git(origin, "rev-parse", "HEAD")
+            git(root, "clone", "-q", "--no-local", str(origin), str(primary))
+            git(primary, "worktree", "add", "-qb", "writer", str(writer), base)
+            (origin / "tracked").write_text("new")
+            git(origin, "commit", "-qam", "remote update")
+            remote_head = git(origin, "rev-parse", "HEAD")
+            git(origin, "tag", "remote-tag")
+            self.assertNotEqual(base, remote_head)
+            self.assertNotEqual(0, subprocess.run(
+                ["git", "-C", str(writer), "cat-file", "-e", remote_head],
+                capture_output=True,
+            ).returncode)
+
+            (primary / "tracked").write_text("personal dirty change")
+            (primary / "untracked").write_text("personal untracked data")
+            # Deliberately retain FETCH_HEAD in both linked worktrees.
+            def git_path(repo: Path, name: str) -> Path:
+                path = Path(git(repo, "rev-parse", "--git-path", name))
+                return path if path.is_absolute() else repo / path
+            for repo in (primary, writer):
+                git_path(repo, "FETCH_HEAD").write_text("preserve fixture\n")
+
+            def snapshot() -> dict[str, object]:
+                return {
+                    "refs": git(primary, "for-each-ref",
+                                "--format=%(refname) %(objectname)"),
+                    "heads": [git(repo, "rev-parse", "HEAD")
+                              for repo in (primary, writer)],
+                    "branches": [git(repo, "symbolic-ref", "HEAD")
+                                 for repo in (primary, writer)],
+                    "indexes": [git_path(repo, "index").read_bytes()
+                                for repo in (primary, writer)],
+                    "fetch_heads": [git_path(repo, "FETCH_HEAD").read_bytes()
+                                    for repo in (primary, writer)],
+                    "worktree_files": [
+                        (primary / "tracked").read_bytes(),
+                        (primary / "untracked").read_bytes(),
+                        (writer / "tracked").read_bytes(),
+                    ],
+                }
+
+            before = snapshot()
+            result, fake, _ = self._run_remote_materialize_case(
+                str(writer), fake_git=FakeRemoteMaterializeGit(remote_branch="main"),
+                source_role="protected-base-object-only",
+            )
+            self.assertEqual("passed", result["receipt"]["status"])
+            fetch = list(next(call for call in fake.calls if "fetch" in call))
+            alias = fetch[-2]
+            pin = f"url.{fake.effective_fetch_urls[0]}.insteadOf={alias}"
+            fetch[fetch.index(pin)] = f"url.{origin.as_uri()}.insteadOf={alias}"
+            fetch[-1] = remote_head
+            git(writer, "-c", "protocol.file.allow=always", *fetch)
+            self.assertEqual(remote_head, git(writer, "rev-parse",
+                                              f"{remote_head}^{{commit}}"))
+            git(writer, "merge-base", "--is-ancestor", base, remote_head)
+            self.assertEqual(before, snapshot())
+            self.assertNotIn("refs/tags/remote-tag", before["refs"])
+
+    def test_remote_head_materialize_protected_source_rejects_invalid_mode(
+        self,
+    ) -> None:
+        for branch, role in (("main", True), ("main", "wrong"),
+                             ("fix/pr-head", "protected-base-object-only")):
+            with self.subTest(branch=branch, role=role), tempfile.TemporaryDirectory() as tmp:
+                result, fake, _ = self._run_remote_materialize_case(
+                    tmp,
+                    fake_git=FakeRemoteMaterializeGit(remote_branch=branch),
+                    source_role=role,
+                )
+                self.assertEqual("blocked", result["receipt"]["status"])
+                self.assertFalse(any("fetch" in call or "ls-remote" in call for call in fake.calls))
+
+    def test_remote_head_materialize_protected_source_rejects_protected_lane(
+        self,
+    ) -> None:
+        for branch in ("main", "master"):
+            with self.subTest(branch=branch), tempfile.TemporaryDirectory() as tmp:
+                result, fake, _ = self._run_remote_materialize_case(
+                    tmp,
+                    fake_git=FakeRemoteMaterializeGit(branch=branch, remote_branch="main"),
+                    source_role="protected-base-object-only",
+                )
+                self.assertEqual("blocked", result["receipt"]["status"])
+                self.assertFalse(any("fetch" in call or "ls-remote" in call for call in fake.calls))
+
+    def test_remote_head_materialize_protected_source_retains_existing_guards(
+        self,
+    ) -> None:
+        cases = (
+            ({"missing_lease": True}, FakeRemoteMaterializeGit(remote_branch="main"), False),
+            ({}, FakeRemoteMaterializeGit(remote_branch="main", remote_heads=["c" * 40]), False),
+            ({}, FakeRemoteMaterializeGit(remote_branch="main", fast_forward=False), True),
+        )
+        for options, git, expect_fetch in cases:
+            with self.subTest(options=options, expect_fetch=expect_fetch), tempfile.TemporaryDirectory() as tmp:
+                result, fake, _ = self._run_remote_materialize_case(
+                    tmp, fake_git=git, source_role="protected-base-object-only", **options
+                )
+                self.assertNotEqual("passed", result["receipt"]["status"])
+                self.assertEqual(expect_fetch, any("fetch" in call for call in fake.calls))
+                self.assertEqual("a" * 40, fake.head)
 
     def test_remote_head_materialize_rejects_missing_lane_lease_before_network_effect(
         self,

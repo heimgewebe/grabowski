@@ -1043,7 +1043,7 @@ GRIP_SPECS: dict[str, GripSpec] = {
     ),
     "remote-head-materialize": GripSpec(
         name="remote-head-materialize",
-        version="1.0",
+        version="1.1",
         summary=(
             "Import one exact remote branch head into local Git object storage "
             "for an existing clean Grabowski-owned writer lane while preserving "
@@ -1338,6 +1338,7 @@ GRIP_RECOVERY_PATHS_BY_NAME = {
 GRIP_CONDITIONAL_PRECONDITIONS = {
     "remote-head-materialize": (
         "lane_id must bind the supplied existing writer checkout and every lane resource lease must be live and owned by that lane",
+        "main/master may be read as an exact source only with source_role=protected-base-object-only and a non-protected lane branch; default protected-source rejection remains; this mode grants no protected-ref mutation authority",
         "the effective remote must be SSH and the repository must be non-shallow; expected_remote_head must equal the advertised remote branch before, during and after object import; object import writes no FETCH_HEAD, tags, prune state or remote-tracking ref",
         "expected_local_head must be an ancestor of expected_remote_head; after import the durable lane and live leases are revalidated under the lane lock and the existing branch/worktree must still be clean at expected_local_head",
         "a differing remote head is handed off explicitly for successor work-acquire; this grip never moves the existing lane branch, pushes, changes PR metadata, merges a PR or grants Captain authority",
@@ -8004,7 +8005,15 @@ def _run_remote_head_materialize(
             "remote-head-materialize bound heads must use one Git object format"
         )
     remote_branch = _short_branch_name(parameters, "remote_branch")
-    if remote_branch in INTRINSIC_PROTECTED_BRANCHES:
+    protected_source = remote_branch in INTRINSIC_PROTECTED_BRANCHES
+    source_role = parameters.get("source_role")
+    if "source_role" in parameters and (
+        source_role != "protected-base-object-only" or not protected_source
+    ):
+        raise GripPreflightError(
+            "source_role must be protected-base-object-only for main/master only"
+        )
+    if protected_source and source_role != "protected-base-object-only":
         raise GripPreflightError(
             "remote-head-materialize refuses protected remote branches"
         )
@@ -8038,6 +8047,12 @@ def _run_remote_head_materialize(
             "remote-head-materialize target does not match the Work Lane"
         )
     _check(receipt, "lane_binding", "pass", f"{lane_id}:{lane_branch}")
+    if protected_source:
+        if lane_branch in INTRINSIC_PROTECTED_BRANCHES:
+            raise GripPreflightError(
+                "protected base object import requires a non-protected writer lane"
+            )
+        _check(receipt, "protected_source_object_only", "pass", remote_branch)
 
     resource_keys = lane.get("resource_keys")
     if (
@@ -8277,6 +8292,7 @@ def _run_remote_head_materialize(
             "branch": lane_branch,
             "remote": remote,
             "remote_branch": remote_branch,
+            **({"source_role": source_role} if protected_source else {}),
             "old_head": expected_remote_head,
             "new_head": expected_remote_head,
             "imported_head": expected_remote_head,
@@ -8413,6 +8429,7 @@ def _run_remote_head_materialize(
         "branch": lane_branch,
         "remote": remote,
         "remote_branch": remote_branch,
+        **({"source_role": source_role} if protected_source else {}),
         "old_head": expected_local_head,
         "new_head": expected_local_head,
         "imported_head": expected_remote_head,
