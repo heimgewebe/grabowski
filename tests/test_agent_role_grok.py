@@ -1143,6 +1143,7 @@ class GrokReviewRoleTests(unittest.TestCase):
             }},
             "modelUsage": {"claude-opus-5-5": {
                 "inputTokens": 120, "outputTokens": 30, "webSearchRequests": 0,
+                "canonicalModel": "claude-opus-5-5",
             }},
             "subagent_stats": {
                 "spawned": 0,
@@ -1193,6 +1194,39 @@ class GrokReviewRoleTests(unittest.TestCase):
                 )
                 self.assertIsNone(document)
                 self.assertIsNotNone(rejected)
+
+    def test_claude_receipt_rejects_unexpected_or_unattested_provider_model(self) -> None:
+        clean = self._clean_claude_success_envelope()
+        expected = "claude-opus-5-5"
+        result, error, metadata = role._extract_claude_review_document(
+            json.dumps(clean).encode(), expected_model=expected,
+        )
+        self.assertIsNone(error)
+        self.assertEqual(expected, metadata["review_requested_model"])
+        self.assertEqual(expected, metadata["review_actual_model"])
+        self.assertIsNotNone(result)
+        for actual in (
+            {"claude-opus-5": clean["modelUsage"][expected]},
+            {expected: {"webSearchRequests": 0}},
+            {expected: {"webSearchRequests": 0, "canonicalModel": "claude-opus-5"}},
+            {**clean["modelUsage"], "claude-sonnet-5": {"webSearchRequests": 0}},
+        ):
+            with self.subTest(actual=actual):
+                result, error, metadata = role._extract_claude_review_document(
+                    json.dumps({**clean, "modelUsage": actual}).encode(),
+                    expected_model=expected,
+                )
+                self.assertIsNone(result)
+                self.assertIsNotNone(error)
+                self.assertNotIn("review_actual_model", metadata)
+
+    def test_claude_review_model_rejects_alias_and_disabled_route(self) -> None:
+        for model in ("opus", "claude-opus-5", "claude-unqualified-99"):
+            with self.subTest(model=model), self.assertRaises(RuntimeError):
+                role._claude_review_model([
+                    "claude", "--model", model, "--effort", "high",
+                    "--permission-mode", "plan", "Review exact input",
+                ])
 
     def test_claude_full_semantic_v2_output_roundtrip(self) -> None:
         """Fixture validates bytes, not that a semantic reviewer actually ran."""
@@ -1639,6 +1673,15 @@ class GrokReviewRoleTests(unittest.TestCase):
             os.chmod(artifact, 0o600)
             sha = hashlib.sha256(patch).hexdigest()
             for index, command in enumerate(routes):
+                actual_model = command[command.index("--model") + 1]
+                observed = self._clean_claude_success_envelope()
+                stats = observed["modelUsage"].pop("claude-opus-5-5")
+                stats["canonicalModel"] = actual_model
+                observed["modelUsage"][actual_model] = stats
+                envelope = json.dumps(observed).encode()
+                completed.stdout_content = envelope
+                completed.stdout_bytes = len(envelope)
+                completed.stdout_sha256 = hashlib.sha256(envelope).hexdigest()
                 with (
                     self.subTest(command=command),
                     mock.patch.dict(os.environ, {}, clear=True),
@@ -1809,6 +1852,8 @@ class GrokReviewRoleTests(unittest.TestCase):
             receipt = json.loads(output.read_text(encoding="utf-8"))
             self.assertEqual("PASS", receipt["verdict"])
             self.assertEqual([], receipt["findings"])
+            self.assertEqual("claude-opus-5-5", receipt["review_actual_model"])
+            self.assertEqual("claude-opus-5-5", receipt["review_requested_model"])
             self.assertEqual("passed", receipt["failure_classification"])
             self.assertEqual(unit, receipt["review_attempt_unit"])
             self.assertEqual("d" * 64, receipt["review_attempt_origin_sha256"])
