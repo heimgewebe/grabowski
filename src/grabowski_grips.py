@@ -8936,8 +8936,10 @@ def _run_pr_create_or_update(
     else:
         raise GripPreflightError("body parameter must be a string when provided")
     binding_ids = _publication_task_ids(body)
-    bound_id = binding_ids[0] if len(binding_ids) == 1 else None
-    binding_fields = ",body,labels" if bound_id is not None else ""
+    if len(binding_ids) > 1 or (binding_ids and _publication_binding_exception(body)):
+        raise GripPreflightError("PR body has conflicting Bureau task markers")
+    bound_id = binding_ids[0] if binding_ids else None
+    binding_fields = ",body,labels"
     requested_draft: bool | None = None
     if "draft" in parameters:
         requested_draft = _bool_parameter(parameters, "draft", False)
@@ -9001,15 +9003,15 @@ def _run_pr_create_or_update(
         if existing.get("headRefOid") != expected_head:
             _check(receipt, "pr_head", "fail", f"actual={existing.get('headRefOid')} expected={expected_head}")
             raise GripPreflightError("existing PR head does not match expected_head")
-        if bound_id is not None:
-            existing_body = existing.get("body")
-            if (
-                not isinstance(existing_body, str)
-                or _publication_binding_exception(existing_body)
-                or any(item != bound_id for item in _publication_task_ids(existing_body))
-                or not _publication_binding_labels_compatible(existing, bound_id)
-            ):
-                raise GripPreflightError("existing PR Bureau binding is conflicting or unavailable")
+        existing_body = existing.get("body")
+        if (
+            not isinstance(existing_body, str)
+            or (_publication_binding_exception(existing_body) and
+                (bound_id is not None or not _publication_binding_exception(body)))
+            or any(item != bound_id for item in _publication_task_ids(existing_body))
+            or not _publication_binding_labels_compatible(existing, bound_id)
+        ):
+            raise GripPreflightError("existing PR Bureau binding is conflicting or unavailable")
         existing_draft = existing.get("isDraft")
         if not isinstance(existing_draft, bool):
             _check(receipt, "existing_pr_draft_state", "fail", f"actual={existing_draft!r}")
@@ -9077,8 +9079,12 @@ def _run_pr_create_or_update(
         _check(receipt, "pr_verify", "fail", json.dumps(viewed, sort_keys=True))
         raise GripActionError("PR verification did not match requested branch/base/head")
     _check(receipt, "pr_verify", "pass", str(viewed.get("number")))
-    if bound_id is not None and (
-        viewed.get("body") != body or not _publication_binding_labels_compatible(viewed, bound_id)
+    viewed_body = viewed.get("body")
+    if (
+        not isinstance(viewed_body, str)
+        or (bound_id is not None and viewed_body != body)
+        or any(item != bound_id for item in _publication_task_ids(viewed_body))
+        or not _publication_binding_labels_compatible(viewed, bound_id)
     ):
         raise GripActionError("PR Bureau binding readback is not exact")
     viewed_draft = viewed.get("isDraft")
@@ -10899,6 +10905,8 @@ def _verified_lane_publication_body(
         isinstance(value, dict) and value.get("kind") == "bureau_task"
         for value in (binding, source)
     ):
+        if _publication_task_ids(body):
+            raise GripPreflightError("external publication cannot declare an unverified Bureau task binding")
         return body
     if not isinstance(binding, dict) or binding != source:
         raise GripPreflightError("Bureau publication source binding drifted")
@@ -10938,7 +10946,7 @@ def _verified_lane_publication_body(
     return (body.rstrip() + "\n\n" if body.strip() else "") + f"Bureau-Task: {task_id}"
 
 
-def _publication_binding_labels_compatible(pr: dict[str, Any], task_id: str) -> bool:
+def _publication_binding_labels_compatible(pr: dict[str, Any], task_id: str | None) -> bool:
     labels = pr.get("labels")
     if not isinstance(labels, list):
         return False
@@ -10947,7 +10955,9 @@ def _publication_binding_labels_compatible(pr: dict[str, Any], task_id: str) -> 
         if not isinstance(name, str):
             return False
         if re.match(r"(?i)^\s*Bureau[-_ ]Task[-_ ]Binding[-_ ]Exception\s*(?::|/|=)", name):
-            return False
+            if task_id is not None:
+                return False
+            continue
         match = re.match(r"(?i)^\s*Bureau[-_ ]Tasks?\s*(?::|/|=)\s*(.+?)\s*$", name)
         if match and match.group(1).strip() != task_id:
             return False
@@ -10965,9 +10975,7 @@ def _candidate_open_pr_readback(
 ) -> dict[str, Any] | None:
     binding_ids = _publication_task_ids(expected_body or "")
     bound_id = binding_ids[0] if len(binding_ids) == 1 else None
-    fields = "number,url,state,baseRefName,headRefName,headRefOid,isDraft"
-    if bound_id is not None:
-        fields += ",body,labels"
+    fields = "number,url,state,baseRefName,headRefName,headRefOid,isDraft,body,labels"
     value = _json_stdout(
         _github(
             repo,
@@ -10992,10 +11000,10 @@ def _candidate_open_pr_readback(
         and item.get("headRefName") == branch
         and item.get("headRefOid") == expected_head
         and item.get("isDraft") is False
-        and (
-            bound_id is None
-            or (item.get("body") == expected_body and _publication_binding_labels_compatible(item, bound_id))
-        )
+        and isinstance(item.get("body"), str)
+        and (bound_id is None or item.get("body") == expected_body)
+        and not any(value != bound_id for value in _publication_task_ids(item["body"]))
+        and _publication_binding_labels_compatible(item, bound_id)
     ):
         return dict(item)
     return None
@@ -11051,9 +11059,7 @@ def _delivery_pr_readback(
 ) -> dict[str, Any]:
     binding_ids = _publication_task_ids(body)
     bound_id = binding_ids[0] if len(binding_ids) == 1 else None
-    fields = "number,url,state,baseRefName,headRefName,headRefOid,isDraft,title,body"
-    if bound_id is not None:
-        fields += ",labels"
+    fields = "number,url,state,baseRefName,headRefName,headRefOid,isDraft,title,body,labels"
     try:
         value = _json_stdout(
             _github(
@@ -11090,9 +11096,10 @@ def _delivery_pr_readback(
     )
     if not structural_exact:
         return {"state": "drifted", "pr": dict(item)}
-    if bound_id is not None and (
+    if (
         not isinstance(item.get("body"), str)
-        or _publication_binding_exception(item["body"])
+        or (_publication_binding_exception(item["body"]) and
+            (bound_id is not None or not _publication_binding_exception(body)))
         or any(value != bound_id for value in _publication_task_ids(item["body"]))
         or not _publication_binding_labels_compatible(item, bound_id)
     ):

@@ -687,6 +687,14 @@ class FakeGh:
                 value = self.existing
             else:
                 value = [self.existing]
+            if "--json" in argv and isinstance(value, list):
+                fields = argv[argv.index("--json") + 1].split(",")
+                value = [
+                    {**({"body": ""} if "body" in fields else {}),
+                     **({"labels": []} if "labels" in fields else {}), **item}
+                    if isinstance(item, dict) else item
+                    for item in value
+                ]
             return {"returncode": 0, "stdout": json.dumps(value), "stderr": ""}
         if argv[:2] == ["api", "graphql"] and not self.is_native_enqueue(argv):
             query = next(
@@ -894,7 +902,13 @@ class FakeGh:
             if self.merged and self.post_merge_view_failures > 0:
                 self.post_merge_view_failures -= 1
                 return {"returncode": 1, "stdout": "", "stderr": "transient PR view failure"}
-            return {"returncode": 0, "stdout": json.dumps(self.view), "stderr": ""}
+            fields = argv[argv.index("--json") + 1].split(",") if "--json" in argv else []
+            view = {
+                **({"body": ""} if "body" in fields else {}),
+                **({"labels": []} if "labels" in fields else {}),
+                **self.view,
+            }
+            return {"returncode": 0, "stdout": json.dumps(view), "stderr": ""}
         return {"returncode": 1, "stdout": "", "stderr": f"unexpected gh command: {argv}"}
 
 
@@ -9079,6 +9093,89 @@ class GripFoundationTests(unittest.TestCase):
             external = {"kind": "github_issue", "id": "42"}
             self.assertEqual("Details", grips._verified_lane_publication_body({"binding": external}, {"source": external}, "Details", runner))
             find.assert_not_called()
+
+    def test_external_lane_cannot_supply_unverified_bureau_task_marker(self) -> None:
+        for kind in ("github_issue", "direct", "thread_focus"):
+            source = {"kind": kind, "id": "42"}
+            manifest = {"binding": source}
+            inputs = {"source": source}
+            with self.subTest(kind=kind), patch(
+                "grabowski_bureau_intake.grabowski_bureau_task_find"
+            ) as find:
+                with self.assertRaises(grips.GripPreflightError):
+                    grips._verified_lane_publication_body(
+                        manifest, inputs, "Details\n\nBureau-Task: BUREAU-TEST-T001", Mock()
+                    )
+                find.assert_not_called()
+
+    def test_pr_publication_rejects_multiple_task_markers_before_github_effect(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for body in (
+                "Bureau-Tasks: BUREAU-TEST-T001, BUREAU-TEST-T002",
+                "Bureau-Task: BUREAU-TEST-T001\nBureau-Task: BUREAU-TEST-T001",
+                "Bureau-Task: BUREAU-TEST-T001\nBureau-Task-Binding-Exception: legacy",
+            ):
+                fake_gh = FakeGh()
+                with self.subTest(body=body):
+                    result = grips.run_grip(
+                        "pr-create-or-update",
+                        {"repo": tmp, "branch": "feat/work", "base": "main",
+                         "expected_head": "a" * 40, "title": "Test", "body": body},
+                        allow_mutation=True,
+                        command_runner=FakeGit(branch="feat/work", head="a" * 40),
+                        github_runner=fake_gh,
+                    )
+                    self.assertNotEqual("passed", result["receipt"]["status"])
+                    self.assertFalse(any(c[:2] in (
+                        ("pr", "create"), ("pr", "edit"), ("pr", "ready")
+                    ) for c in fake_gh.calls))
+
+    def test_unbound_publication_cannot_remove_existing_bureau_identity(self) -> None:
+        existing = {
+            "number": 7, "baseRefName": "main", "headRefName": "feat/work",
+            "headRefOid": "a" * 40, "isDraft": False, "body": "", "labels": [],
+        }
+        for change in (
+            {"body": "Bureau-Task: BUREAU-TEST-T001"},
+            {"labels": [{"name": "Bureau-Task: BUREAU-TEST-T001"}]},
+            {"body": "Bureau-Task-Binding-Exception: legacy"},
+            {"labels": None},
+        ):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
+                fake_gh = FakeGh(existing={**existing, **change})
+                result = grips.run_grip(
+                    "pr-create-or-update",
+                    {"repo": tmp, "branch": "feat/work", "base": "main",
+                     "expected_head": "a" * 40, "title": "Test", "body": "Details"},
+                    allow_mutation=True,
+                    command_runner=FakeGit(branch="feat/work", head="a" * 40),
+                    github_runner=fake_gh,
+                )
+                self.assertNotEqual("passed", result["receipt"]["status"])
+                self.assertFalse(any(c[:2] == ("pr", "edit") for c in fake_gh.calls))
+
+    def test_unbound_replay_does_not_adopt_pr_bound_to_another_task(self) -> None:
+        pr = {"number": 7, "baseRefName": "main", "headRefName": "feat/work",
+              "headRefOid": "a" * 40, "isDraft": False, "title": "Title",
+              "body": "Details", "labels": []}
+        for change in (
+            {}, {"body": "Bureau-Task: BUREAU-TEST-T001"},
+            {"labels": [{"name": "Bureau-Task: BUREAU-TEST-T001"}]},
+            {"labels": None},
+        ):
+            with self.subTest(change=change):
+                observed = {**pr, **change}
+                result = grips._candidate_open_pr_readback(
+                    Path("/repo"), FakeGh(existing=observed), branch="feat/work",
+                    base="main", expected_head="a" * 40, expected_body="Details",
+                )
+                self.assertEqual(not change, result is not None)
+                delivery = grips._delivery_pr_readback(
+                    Path("/repo"), FakeGh(existing=observed), branch="feat/work",
+                    base="main", expected_head="a" * 40, title="Title",
+                    body="Details", draft=False,
+                )
+                self.assertEqual("drifted" if change else "exact", delivery["state"])
 
     def test_candidate_pr_readback_requires_exact_bureau_body_and_compatible_labels(self) -> None:
         body = "Bureau-Task: BUREAU-TEST-T001"
