@@ -7,6 +7,7 @@ No provider output, account ID, token or raw error is retained.
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -456,6 +457,33 @@ def observe_codex_model_inventory() -> dict[str, Any]:
     return _authenticated_codex_metadata(model=None, effort=None)
 
 
+def _inventory_auth_lock_busy(prepared: Any) -> bool:
+    """Skip optional inventory when the existing reviewer auth lock is held.
+
+    This is only a contention hint, not admission authority. The actual
+    launcher still takes the same serialized lock under its RPC deadline,
+    including if a reviewer wins the lock after this check.
+    """
+    from grabowski_agent_sandbox import CODEX_SANDBOX_AUTH_LOCK, _private_lock_descriptor
+
+    matches = [
+        source for source, target in prepared.extra_read_write
+        if target == CODEX_SANDBOX_AUTH_LOCK
+    ]
+    if len(matches) != 1:
+        raise CodexPreflightDenied("sandbox_unavailable")
+    fd = _private_lock_descriptor(matches[0], "Codex dedicated auth lock")
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
 def _authenticated_codex_metadata(*, model: str | None, effort: str | None) -> dict[str, Any]:
     try:
         from grabowski_agent_sandbox import (
@@ -466,6 +494,8 @@ def _authenticated_codex_metadata(*, model: str | None, effort: str | None) -> d
         # the real Codex reviewer; never fall back to the host ~/.codex.
         command = ["codex", "app-server"] if model is None else ["codex", "--model", model, "app-server"]
         prepared = prepare_external_agent_command(command)
+        if model is None and _inventory_auth_lock_busy(prepared):
+            raise CodexPreflightDenied("reviewer_auth_busy")
         with tempfile.TemporaryDirectory(prefix="grabowski-codex-preflight-") as directory:
             sandbox_argv = minimal_sandbox_argv(
                 workspace=Path(directory),

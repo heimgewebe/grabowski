@@ -1094,7 +1094,7 @@
       "cost_mode": "subscription_included",
       "marginal_cost_usd": 0,
       "max_concurrency": 1,
-      "note": "Sonnet 5, Opus 5, and Opus 5.5 share one Claude Pro baseline. Opus 5 and Opus 5.5 were locally live-verified with exact model ids on Claude Code 2.1.284 on 2026-09-29; the opus alias resolved to 5.5. Fable 5 returned usage-credits-required and remains explicit-paid only.",
+      "note": "Sonnet 5, Sonnet 5.5, Opus 5, and Opus 5.5 share one Claude Pro baseline. Opus 5 and Opus 5.5 were locally live-verified with exact model ids on Claude Code 2.1.284 on 2026-09-29; the opus alias resolved to 5.5. Sonnet 5.5 and Opus 5.5 passed exact-model structured review smokes on Claude Code 2.1.308 on 2026-11-30. This is not a proof of remaining quota or authorization to consume credits. Fable 5 returned usage-credits-required and remains explicit-paid only.",
       "payg_fallback_allowed": false,
       "quota_mode": "shared-five-hour-and-weekly-plan-limits",
       "reserve_floor": 0.3,
@@ -1107,6 +1107,7 @@
       ],
       "included_models_live_verified": [
         "claude-sonnet-5",
+        "claude-sonnet-5.5",
         "claude-opus-5",
         "claude-opus-5.5"
       ],
@@ -1115,7 +1116,7 @@
       ],
       "overage_action": "block_and_surface",
       "plan": "Claude Pro",
-      "plan_evidence": "claude-auth-status-subscriptionType-pro; sonnet-5-and-opus-5-smoke-2026-07-29; claude-code-2.1.284-explicit-opus-5-explicit-opus-5.5-and-opus-alias-smokes-2026-09-29"
+      "plan_evidence": "claude-auth-status-subscriptionType-pro; sonnet-5-and-opus-5-smoke-2026-07-29; claude-code-2.1.284-explicit-opus-5-explicit-opus-5.5-and-opus-alias-smokes-2026-09-29; claude-code-2.1.308-exact-opus-5.5-and-sonnet-5.5-structured-review-sandbox-smokes-2026-11-30"
     },
     "cline-account": {
       "blocked_reason": "Exact FREE model entitlement not verified.",

@@ -1199,6 +1199,47 @@ class GrokReviewRoleTests(unittest.TestCase):
                 self.assertIsNone(document)
                 self.assertIsNotNone(rejected)
 
+    def test_claude_21308_observed_subscription_review_model_usage(self) -> None:
+        # Redacted projection of the two real 2026-11-30 synthetic sandbox
+        # review envelopes using _claude_json_review_command and the advisory
+        # prompt, not a provider receipt or a claim of a live test during CI.
+        # Original envelope SHA256:
+        # Opus   ddcd79bd4230745c0f1120b2a0dcc35b3b78b60372b6572635c80eda941a1945
+        # Sonnet 0a5d3d48726e76ad7ad27e58e344dca36ef600c9bbf56902ee4be755da043d66
+        for model, output, cached, created, thinking, cost in (
+            ("claude-opus-5-5", 938, 2185, 2896, 344, 0.042373),
+            ("claude-sonnet-5-5", 649, 0, 5083, 278, 0.026826),
+        ):
+            with self.subTest(model=model):
+                envelope = self._clean_claude_success_envelope()
+                envelope["modelUsage"] = {model: {
+                    "inputTokens": 2, "outputTokens": output,
+                    "cacheReadInputTokens": cached,
+                    "cacheCreationInputTokens": created,
+                    "webSearchRequests": 0, "costUSD": cost,
+                    "contextWindow": 1000000, "maxOutputTokens": 128000,
+                    "thinkingTokens": thinking, "canonicalModel": model,
+                    "provider": "firstParty", "costBasis": "list",
+                }}
+                envelope["subagent_stats"]["by_type"] = {}
+                # Retain the real NEEDS_CHANGE shape, with shortened findings
+                # for the synthetic example. List price is not actual billing.
+                envelope["structured_output"] = {
+                    "verdict": "NEEDS_CHANGE", "findings": [{
+                        "severity": "P2", "path": "example.py", "line": 1,
+                        "evidence": "def mean(xs): return sum(xs)/len(xs)",
+                        "impact": "Empty input raises ZeroDivisionError.",
+                        "minimal_fix": "Guard empty input and test it.",
+                    }],
+                }
+                document, error, metadata = role._extract_claude_review_document(
+                    json.dumps(envelope).encode(), expected_model=model,
+                )
+                self.assertIsNone(error)
+                self.assertEqual(model, metadata["review_actual_model"])
+                self.assertEqual(model, metadata["review_requested_model"])
+                self.assertEqual("NEEDS_CHANGE", json.loads(document)["verdict"])
+
     def test_claude_receipt_rejects_unexpected_or_unattested_provider_model(self) -> None:
         clean = self._clean_claude_success_envelope()
         expected = "claude-opus-5-5"

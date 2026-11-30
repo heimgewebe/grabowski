@@ -158,6 +158,30 @@ class CodexPreflightProtocolTests(unittest.TestCase):
             model=None, effort=None, deadline_seconds=3,
         )
 
+    def test_inventory_defers_when_existing_reviewer_auth_lock_is_held(self):
+        import fcntl
+        import tempfile
+        from types import SimpleNamespace
+        from grabowski_agent_sandbox import CODEX_SANDBOX_AUTH_LOCK
+
+        with tempfile.TemporaryDirectory() as directory:
+            lock = pathlib.Path(directory) / "auth.lock"
+            lock.touch(mode=0o600)
+            prepared = SimpleNamespace(extra_read_write=((lock, CODEX_SANDBOX_AUTH_LOCK),))
+            self.assertFalse(preflight._inventory_auth_lock_busy(prepared))
+            with lock.open("rb+") as held:
+                fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+                self.assertTrue(preflight._inventory_auth_lock_busy(prepared))
+                with mock.patch("grabowski_agent_sandbox.prepare_external_agent_command",
+                                return_value=prepared), mock.patch.object(
+                                    preflight, "_check_protocol"
+                                ) as rpc:
+                    with self.assertRaises(preflight.CodexPreflightDenied) as caught:
+                        preflight.observe_codex_model_inventory()
+                    self.assertEqual("reviewer_auth_busy", caught.exception.code)
+                    rpc.assert_not_called()
+            self.assertFalse(preflight._inventory_auth_lock_busy(prepared))
+
     def test_inventory_contains_exact_visible_model_and_efforts_without_inference(self):
         result = self.inventory()
         self.assertEqual("metadata_accepted", result["status"])
@@ -233,13 +257,14 @@ class CodexPreflightProtocolTests(unittest.TestCase):
         self.assertEqual("metadata_accepted", self.probe("refresh_forbidden")["status"])
 
     def test_revoked_token_blocks(self):
-        with self.assertRaises(preflight.CodexPreflightDenied) as caught:
-            self.inventory("revoked")
-        self.assertEqual("invalid_rpc_reply", caught.exception.code)
-        self.assertEqual("account", caught.exception.phase)
-        self.assertEqual(401, caught.exception.rpc_error_code)
-        self.assertEqual("credential_rejected", caught.exception.rpc_error_kind)
-        self.assertNotIn("token_revoked", str(caught.exception))
+        for operation in (self.probe, self.inventory):
+            with self.subTest(operation=operation.__name__), self.assertRaises(preflight.CodexPreflightDenied) as caught:
+                operation("revoked")
+            self.assertEqual("invalid_rpc_reply", caught.exception.code)
+            self.assertEqual("account", caught.exception.phase)
+            self.assertEqual(401, caught.exception.rpc_error_code)
+            self.assertEqual("credential_rejected", caught.exception.rpc_error_kind)
+            self.assertNotIn("token_revoked", str(caught.exception))
 
     def test_rpc_error_projection_does_not_conflate_workspace_and_auth_failures(self):
         for message, code, expected in (
