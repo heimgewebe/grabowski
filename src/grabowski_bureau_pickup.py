@@ -2045,6 +2045,464 @@ def _lease_binding(intent: dict[str, Any], run_dir: Path) -> Path:
     return path
 
 
+OWN_PR_CONVERGENCE_PROTOCOL = "operator-branch-cas-v1"
+OWN_PR_CONVERGENCE_TIMEOUT_SECONDS = 120
+OWN_PR_CONVERGENCE_INTENT_FILE = "own-pr-convergence-intent.json"
+OWN_PR_CONVERGENCE_RESULT_FILE = "own-pr-convergence-result.json"
+OWN_PR_CONVERGENCE_RECOVERY_FILE = "own-pr-convergence-recovery.json"
+
+
+def _own_pr_convergence_plan(intent: dict[str, Any]) -> dict[str, Any] | None:
+    approval = intent.get("operator_approval")
+    continuation = approval.get("own_pr_continuation") if isinstance(approval, dict) else None
+    if not isinstance(continuation, dict) or "fast_forward" not in continuation:
+        return None
+    proof = continuation["fast_forward"]
+    workspace = intent.get("workspace")
+    if (
+        not isinstance(proof, dict)
+        or proof.get("schema_version") != 1
+        or proof.get("materialization") != OWN_PR_CONVERGENCE_PROTOCOL
+        or not isinstance(workspace, dict)
+        or continuation.get("workspace") != workspace
+        or not isinstance(proof.get("preimage"), dict)
+    ):
+        raise BureauPickupError("own-pr-convergence-contract-unsupported")
+    preimage = proof["preimage"]
+    target, old_head = proof.get("target"), preimage.get("head")
+    repo, path, branch = (
+        workspace.get("repository"), workspace.get("workspace_path"),
+        workspace.get("workspace_branch"),
+    )
+    slug, pr = continuation.get("repository"), continuation.get("pull_request")
+    if (
+        not all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value)
+                for value in (target, old_head, continuation.get("base_oid")))
+        or target == old_head or target != continuation.get("head_oid")
+        or target != workspace.get("baseline_commit")
+        or not all(isinstance(value, str) and value for value in (repo, path, branch))
+        or not isinstance(slug, str) or re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", slug) is None
+        or isinstance(pr, bool) or not isinstance(pr, int) or pr < 1
+        or RUN_ID_RE.fullmatch(str(continuation.get("previous_run_id"))) is None
+        or SHA256_RE.fullmatch(str(continuation.get("previous_envelope_sha256"))) is None
+        or not isinstance(preimage.get("index_sha256"), str)
+        or SHA256_RE.fullmatch(preimage["index_sha256"]) is None
+        or not isinstance(preimage.get("physical_identity"), list)
+        or len(preimage["physical_identity"]) != 3
+    ):
+        raise BureauPickupError("own-pr-convergence-plan-invalid")
+    if (
+        not Path(repo).is_absolute() or not Path(path).is_absolute()
+        or Path(repo).resolve() != Path(repo) or Path(path).resolve() != Path(path)
+        or path == repo
+        or not {f"path:{path}", f"repo:{repo}:branch:{branch}",
+                f"repo:{path}:branch:{branch}"}.issubset(intent["required_resource_keys"])
+    ):
+        raise BureauPickupError("own-pr-convergence-workspace-authority-invalid")
+    return {
+        "schema_version": SCHEMA_VERSION, "kind": OWN_PR_CONVERGENCE_PROTOCOL,
+        "run_id": intent["run_id"], "task_id": intent["task_id"],
+        "claim_intent_sha256": intent["intent_sha256"], "owner_id": intent["lease_owner_id"],
+        "previous_run_id": continuation["previous_run_id"],
+        "previous_envelope_sha256": continuation["previous_envelope_sha256"],
+        "repository": slug, "pr": pr, "base_oid": continuation["base_oid"],
+        "workspace_path": path, "branch": branch, "target": target, "preimage": preimage,
+    }
+
+
+def _own_pr_convergence_live_leases(
+    intent: dict[str, Any], acquisition: dict[str, Any], *, minimum_seconds: int,
+) -> list[dict[str, Any]]:
+    _validate_acquisition(acquisition)
+    if any(acquisition.get(key) != value for key, value in {
+        "run_id": intent["run_id"], "task_id": intent["task_id"],
+        "owner_id": intent["lease_owner_id"], "claim_intent_sha256": intent["intent_sha256"],
+        "resource_keys": intent["required_resource_keys"],
+    }.items()):
+        raise BureauPickupError("own-pr-convergence-acquisition-drift")
+    keys = intent["required_resource_keys"]
+    original = {item["resource_key"]: item for item in acquisition["leases"]}
+    live = resources.inspect_resources(keys)
+    threshold = int(time.time()) + minimum_seconds
+    if sorted(original) != keys or sorted(live) != keys or not all(
+        _owner_lease_matches_snapshot(original[key], live[key])
+        and live[key]["expires_at_unix"] > threshold for key in keys
+    ):
+        raise BureauPickupError("own-pr-convergence-lease-drift")
+    return [_lease_snapshot(live[key]) for key in keys]
+
+
+def _own_pr_convergence_observe(plan: dict[str, Any]) -> dict[str, Any]:
+    """Reuse the existing branch-CAS preimage; also prove clean Git semantics."""
+    path = Path(plan["workspace_path"])
+    try:
+        actual = operator._git_branch_preimage(path)
+        physical = actual["physical_checkout"]
+        identities = [
+            [physical[key]["path"], physical[key]["device"], physical[key]["inode"]]
+            for key in ("root", "git_dir", "common_dir")
+        ]
+        git_dir = Path(physical["git_dir"]["path"])
+
+        def read(*args: str) -> bytes:
+            result = operator._git_probe_bytes(path, ["--no-replace-objects", *args])
+            if result.returncode:
+                raise BureauPickupError("own-pr-convergence-git-observation-failed")
+            return result.stdout
+
+        status = read("status", "--porcelain=v1", "-z", "--untracked-files=all",
+                      "--ignore-submodules=none")
+        flags = read("ls-files", "-v", "-z").split(b"\0")
+        stages = read("ls-files", "--stage", "-z")
+        index = (git_dir / "index").lstat()
+        if (
+            actual["repository"] != str(path)
+            or actual["branch"] != plan["branch"]
+            or identities != plan["preimage"]["physical_identity"]
+            or actual["operation_refs"] or status
+            or os.path.lexists(git_dir / "index.lock")
+            or os.path.lexists(git_dir / "MERGE_AUTOSTASH")
+            or not stat.S_ISREG(index.st_mode) or index.st_nlink != 1
+            or read("rev-parse", "--is-shallow-repository").strip() != b"false"
+            or any(not entry.startswith(b"H ") for entry in flags if entry)
+            or any(entry.startswith(b"160000 ") or
+                   entry.split(b"\t", 1)[0].split(b" ")[-1] != b"0"
+                   for entry in stages.split(b"\0") if entry)
+            or hashlib.sha256(stages).hexdigest() != actual["index_sha256"]
+            or operator._git_branch_preimage(path) != actual
+        ):
+            raise BureauPickupError("own-pr-convergence-checkout-not-clean")
+        if actual["head"] == plan["preimage"]["head"]:
+            if actual["index_sha256"] != plan["preimage"]["index_sha256"]:
+                raise BureauPickupError("own-pr-convergence-preimage-drift")
+            read("merge-base", "--is-ancestor", actual["head"], plan["target"])
+            if any(entry.startswith(b"160000 ") for entry in
+                   read("ls-tree", "-r", "-z", plan["target"]).split(b"\0")):
+                raise BureauPickupError("own-pr-convergence-target-submodule")
+            return {"state": "preimage", "branch_preimage": actual}
+        if actual["head"] == plan["target"]:
+            return {"state": "target", "branch_preimage": actual}
+        raise BureauPickupError("own-pr-convergence-head-drift")
+    except BureauPickupError:
+        raise
+    except Exception as exc:
+        raise BureauPickupError("own-pr-convergence-observation-unavailable",
+                                details={"error_type": type(exc).__name__}) from exc
+
+
+def _own_pr_convergence_pr_guard(plan: dict[str, Any]) -> None:
+    """Re-observe exact published identity; Bureau revalidates full scope at commit."""
+    result = operator.grabowski_github(
+        ["api", f"repos/{plan['repository']}/pulls/{plan['pr']}", "--jq",
+         "{state, head: {sha: .head.sha, ref: .head.ref, repo: .head.repo.full_name}, "
+         "base: {sha: .base.sha, ref: .base.ref, repo: .base.repo.full_name}}"]
+    )
+    if result.get("returncode") != 0 or result.get("stdout_truncated"):
+        raise BureauPickupError("own-pr-convergence-pr-observation-failed")
+    try:
+        observed = json.loads(result["stdout"])
+        slug = plan["repository"].casefold()
+        valid = (
+            observed["state"] == "open"
+            and observed["head"]["sha"] == plan["target"]
+            and observed["head"]["ref"] == plan["branch"]
+            and observed["head"]["repo"].casefold() == slug
+            and observed["base"]["sha"] == plan["base_oid"]
+            and observed["base"]["ref"] == "main"
+            and observed["base"]["repo"].casefold() == slug
+        )
+    except (TypeError, KeyError, ValueError, AttributeError):
+        valid = False
+    if not valid:
+        raise BureauPickupError("own-pr-convergence-pr-drift")
+
+
+def _own_pr_convergence_release_unclaimed(
+    intent: dict[str, Any], acquisition: dict[str, Any], run_dir: Path,
+) -> None:
+    # Only the exact original snapshots can be released. In particular the
+    # branch-attempt overlay must have been restored, never generically cleared.
+    snapshots = _own_pr_convergence_live_leases(intent, acquisition, minimum_seconds=0)
+    released = resources.release_resources(
+        intent["lease_owner_id"], intent["required_resource_keys"], expected_leases=snapshots,
+    )
+    _write_bound_json(run_dir / "compensation.json", {
+        "required": True, "status": "released", "result": released,
+    })
+
+
+def _own_pr_convergence_process_identity() -> dict[str, Any]:
+    boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    identity = operator._linux_process_identity(
+        os.getpid(), os.getppid(), os.readlink("/proc/self/exe"), boot_id=boot_id,
+    )
+    if identity is None or not boot_id:
+        raise BureauPickupError("own-pr-convergence-process-identity-unavailable")
+    return identity
+
+
+def _own_pr_convergence_process_gone(identity: dict[str, Any]) -> bool:
+    """Never infer terminality from an unreadable process or a PID alone."""
+    try:
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        pid, start_ticks = identity["pid"], identity["start_ticks"]
+        if not boot_id or not isinstance(pid, int) or pid <= 0 or not isinstance(start_ticks, int):
+            return False
+        if boot_id != identity["boot_id"]:
+            return True
+        try:
+            raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return True
+        end = raw.rfind(")")
+        return end >= 0 and int(raw[end + 2:].split()[19]) != start_ticks
+    except (OSError, KeyError, TypeError, ValueError, IndexError):
+        return False
+
+
+def _own_pr_convergence_pending_guard(
+    request: dict[str, Any], registry_binding: RegistryBinding, *, selected_task_id: str | None = None,
+) -> None:
+    """Settle only exact terminal/clean preclaim effects in the existing journal.
+
+    A missing Bureau run is not proof of no Git effect. An unknown in-flight
+    or partial checkout remains blocked across worker changes and lease expiry.
+    """
+    task_id = selected_task_id or request.get("task_id")
+    if task_id is None:
+        return
+    for run_id in _journal_run_ids():
+        run_dir = _absolute_path(STATE_ROOT) / "runs" / run_id
+        marker_path = run_dir / OWN_PR_CONVERGENCE_INTENT_FILE
+        if not os.path.lexists(marker_path):
+            continue
+        marker = _read_bound_json(marker_path, label="own-pr-convergence-intent")
+        if marker.get("task_id") != task_id:
+            continue
+        intent = _read_bound_json(run_dir / "intent.json", label="intent")
+        acquisition = _read_bound_json(run_dir / "acquisition.json", label="acquisition")
+        _validate_acquisition(acquisition)
+        plan = _own_pr_convergence_plan(intent)
+        attempt = marker.get("branch_attempt")
+        if (
+            plan is None or any(marker.get(key) != value for key, value in plan.items())
+            or plan["run_id"] != run_id or plan["task_id"] != task_id
+            or marker.get("acquisition_sha256") != acquisition["acquisition_sha256"]
+            or not isinstance(attempt, dict)
+            or attempt.get("owner_id") != intent["lease_owner_id"]
+            or attempt.get("operation_id") != f"own-pr-convergence:{run_id}"
+        ):
+            raise BureauPickupError("own-pr-convergence-journal-binding-invalid",
+                                    details={"run_id": run_id})
+        stored_request = _read_bound_json(run_dir / "request.json", label="request")
+        if stored_request.get("coordination_root") != request["coordination_root"]:
+            raise BureauPickupError("own-pr-convergence-journal-root-drift",
+                                    details={"run_id": run_id})
+        coordination = _bound_bureau_call(
+            registry_binding,
+            lambda: _coordination_status(
+                run_id, registry_root=request["registry_root"],
+                coordination_root=request["coordination_root"],
+            ),
+        )
+        if coordination.get("status") == "coordinated":
+            if coordination.get("claim_intent_sha256") != intent["intent_sha256"]:
+                raise BureauPickupError("own-pr-convergence-run-binding-drift")
+            # A committed run owns normal terminal/live lease settlement.
+            continue
+        if not _definitive_missing_run(coordination, expected_run_id=run_id):
+            raise BureauPickupError("own-pr-convergence-run-readback-unknown",
+                                    details={"run_id": run_id})
+        marker_sha256 = _sha256(marker)
+        terminal = None
+        result_path = run_dir / OWN_PR_CONVERGENCE_RESULT_FILE
+        recovery_path = run_dir / OWN_PR_CONVERGENCE_RECOVERY_FILE
+        for path, label in ((result_path, "own-pr-convergence-result"),
+                            (recovery_path, "own-pr-convergence-recovery")):
+            if not os.path.lexists(path):
+                continue
+            value = _read_bound_json(path, label=label)
+            if value.get("intent_sha256") != marker_sha256:
+                raise BureauPickupError("own-pr-convergence-result-binding-drift")
+            if value.get("outcome") in {"target", "preimage"}:
+                terminal = value["terminal_readback"]
+                if not isinstance(terminal, dict) or terminal.get("state") != value["outcome"]:
+                    raise BureauPickupError("own-pr-convergence-terminal-readback-invalid")
+                break
+        keys = intent["required_resource_keys"]
+        original = {item["resource_key"]: item for item in acquisition["leases"]}
+        rows = resources.list_resources(
+            owner_id=intent["lease_owner_id"], include_expired=True, limit=len(keys) + 1,
+        )
+        exact_rows = sorted(original) == keys and sorted(
+            item["resource_key"] for item in rows
+        ) == keys and all(
+            _owner_lease_matches_snapshot(original[item["resource_key"]], item) for item in rows
+        )
+        if terminal is not None and not rows:
+            continue
+        if not exact_rows:
+            raise BureauPickupError("own-pr-convergence-recovery-lease-drift",
+                                    details={"run_id": run_id, "lease_retained": True})
+        if not _own_pr_convergence_process_gone(marker.get("process_identity", {})):
+            raise BureauPickupError("own-pr-convergence-effect-recovery-required",
+                                    details={"run_id": run_id, "lease_retained": True})
+        # Exact lease snapshots exclude an in-flight branch-attempt overlay.
+        # A dead controller also excludes a concurrent later claim-commit.
+        # With that proof the branch can
+        # be re-observed, but partial/dirty state must never be repaired blindly.
+        try:
+            observed = _own_pr_convergence_observe(plan)
+        except BureauPickupError as exc:
+            raise BureauPickupError("own-pr-convergence-partial-checkout-recovery-required",
+                                    details={"run_id": run_id, "lease_retained": True}) from exc
+        if (
+            terminal is not None and observed != terminal
+            or observed["state"] == "preimage"
+            and observed["branch_preimage"]["preimage_sha256"] != attempt["expected_preimage_sha256"]
+        ):
+            raise BureauPickupError("own-pr-convergence-recovery-postimage-drift",
+                                    details={"run_id": run_id})
+        if terminal is None:
+            _write_bound_json(recovery_path, {
+                "schema_version": SCHEMA_VERSION, "intent_sha256": marker_sha256,
+                "outcome": observed["state"], "terminal_readback": observed,
+                "does_not_establish": ["Git effect attribution"],
+            })
+        # Re-read absence before snapshot release. Do not invent a run,
+        # effect result, or generic compensation from missing-run status alone.
+        fresh = _bound_bureau_call(
+            registry_binding,
+            lambda: _coordination_status(
+                run_id, registry_root=request["registry_root"],
+                coordination_root=request["coordination_root"],
+            ),
+        )
+        if not _definitive_missing_run(fresh, expected_run_id=run_id):
+            raise BureauPickupError("own-pr-convergence-recovery-run-drift")
+        released = resources.release_resources(
+            intent["lease_owner_id"], keys,
+            expected_leases=[_lease_snapshot(item) for item in rows],
+        )
+        _write_bound_json(run_dir / "compensation.json", {
+            "required": True, "status": "released", "result": released,
+        })
+
+
+def _own_pr_convergence_effect(
+    intent: dict[str, Any], acquisition: dict[str, Any], run_dir: Path,
+    *, request: dict[str, Any], registry_binding: RegistryBinding,
+) -> None:
+    plan = _own_pr_convergence_plan(intent)
+    if plan is None:
+        return
+    marker_path = run_dir / OWN_PR_CONVERGENCE_INTENT_FILE
+    if os.path.lexists(marker_path):
+        raise BureauPickupError("own-pr-convergence-existing-attempt-requires-readback",
+                                details={"run_id": intent["run_id"]})
+    # Any failure before the durable effect intent is a genuine no-effect
+    # refusal. Check all original owner leases, not only the branch lease.
+    try:
+        prior = _bound_bureau_call(
+            registry_binding,
+            lambda: _coordination_status(
+                plan["previous_run_id"], registry_root=request["registry_root"],
+                coordination_root=request["coordination_root"],
+            ),
+        )
+        prior_run = prior.get("run") if isinstance(prior, dict) else None
+        if not isinstance(prior_run, dict) or any(
+            prior_run.get(key) != value for key, value in {
+                "run_id": plan["previous_run_id"], "task_id": intent["task_id"],
+                "state": "failed", "workspace_path": plan["workspace_path"],
+                "workspace_branch": plan["branch"],
+                "envelope_sha256": plan["previous_envelope_sha256"],
+            }.items()
+        ):
+            raise BureauPickupError("own-pr-convergence-prior-run-drift")
+        _own_pr_convergence_pr_guard(plan)
+        observed = _own_pr_convergence_observe(plan)
+        if observed["state"] != "preimage":
+            raise BureauPickupError("own-pr-convergence-preimage-changed")
+        _assert_registry_binding(registry_binding)
+        _own_pr_convergence_live_leases(
+            intent, acquisition, minimum_seconds=OWN_PR_CONVERGENCE_TIMEOUT_SECONDS + 60,
+        )
+        if intent["expires_at_unix"] <= int(time.time()):
+            raise BureauPickupError("own-pr-convergence-intent-expired")
+        process_identity = _own_pr_convergence_process_identity()
+    except Exception:
+        # No Git mutation has been dispatched by this call. Never release
+        # if another attempt has already journaled this same run.
+        if not os.path.lexists(marker_path):
+            _own_pr_convergence_release_unclaimed(intent, acquisition, run_dir)
+        raise
+    attempt = {
+        "schema_version": 1, "owner_id": intent["lease_owner_id"],
+        "operation_id": f"own-pr-convergence:{intent['run_id']}", "attempt_id": "fast-forward-1",
+        "branch": plan["branch"],
+        "expected_preimage_sha256": observed["branch_preimage"]["preimage_sha256"],
+    }
+    marker = {**plan, "acquisition_sha256": acquisition["acquisition_sha256"],
+              "branch_attempt": attempt, "process_identity": process_identity,
+              "dispatch_nonce": os.urandom(16).hex()}
+    marker_sha256 = _write_bound_json(marker_path, marker)
+    result: dict[str, Any] | None = None
+    terminal: dict[str, Any] | None = None
+    error_type = None
+    try:
+        result = operator.grabowski_git(
+            plan["workspace_path"],
+            ["merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", plan["target"]],
+            timeout_seconds=OWN_PR_CONVERGENCE_TIMEOUT_SECONDS, branch_attempt=attempt,
+        )
+        receipt = result.get("branch_mutation")
+        if (
+            isinstance(receipt, dict)
+            and receipt.get("effect_attempted") is True
+            and receipt.get("repository") == plan["workspace_path"]
+            and receipt.get("branch") == plan["branch"]
+            and receipt.get("owner_id") == attempt["owner_id"]
+            and receipt.get("operation_id") == attempt["operation_id"]
+            and receipt.get("attempt_id") == attempt["attempt_id"]
+            and receipt.get("expected_preimage_sha256") == attempt["expected_preimage_sha256"]
+            and receipt.get("lease_origin") == "preexisting"
+            and isinstance(receipt.get("lease_cleanup"), dict)
+            and receipt["lease_cleanup"].get("action") == "restored"
+            and isinstance(receipt.get("receipt_sha256"), str)
+            and SHA256_RE.fullmatch(receipt["receipt_sha256"])
+        ):
+            terminal = _own_pr_convergence_observe(plan)
+            _own_pr_convergence_live_leases(intent, acquisition, minimum_seconds=0)
+            if receipt.get("postimage_sha256") != terminal["branch_preimage"]["preimage_sha256"]:
+                terminal = None
+            if (terminal is not None and terminal["state"] == "preimage" and
+                    terminal["branch_preimage"]["preimage_sha256"] != attempt["expected_preimage_sha256"]):
+                terminal = None
+        # A terminal branch attempt with exact clean target readback is
+        # sufficient even if its command response was an error. Never replay.
+    except Exception as exc:
+        error_type = type(exc).__name__
+        terminal = None
+    receipt = result.get("branch_mutation") if isinstance(result, dict) else None
+    outcome = terminal["state"] if terminal is not None else "unknown"
+    _write_bound_json(run_dir / OWN_PR_CONVERGENCE_RESULT_FILE, {
+        "schema_version": SCHEMA_VERSION, "intent_sha256": marker_sha256,
+        "outcome": outcome, "terminal_readback": terminal,
+        "branch_receipt": receipt, "error_type": error_type,
+    })
+    if outcome == "target":
+        return
+    if outcome == "preimage":
+        _own_pr_convergence_release_unclaimed(intent, acquisition, run_dir)
+        raise BureauPickupError("own-pr-convergence-not-applied",
+                                details={"run_id": intent["run_id"], "retryable_after_fresh_claim": True})
+    raise BureauPickupError("own-pr-convergence-effect-recovery-required", details={
+        "run_id": intent["run_id"], "journal": str(run_dir),
+        "lease_retained": True, "retryable": False,
+    })
+
+
 def _commit_claim(
     intent: dict[str, Any], request: dict[str, Any], run_dir: Path
 ) -> dict[str, Any]:
@@ -6561,6 +7019,7 @@ def grabowski_bureau_pickup_execute(
     )
     operator._require_operator_mutation("resource_lease")
     request_sha256 = _sha256(normalized)
+    _own_pr_convergence_pending_guard(normalized, registry_binding)
     orphan_recovery = _recover_orphaned_journal_before_claim(
         normalized, registry_binding, request_sha256
     )
@@ -6600,6 +7059,12 @@ def grabowski_bureau_pickup_execute(
                 registry_binding,
                 request_sha256,
                 selected_closeout_latch,
+            )
+    if not existing:
+        _own_pr_convergence_plan(intent)  # Reject unknown contracts before lease effects.
+        if normalized["task_id"] is None:
+            _own_pr_convergence_pending_guard(
+                normalized, registry_binding, selected_task_id=intent["task_id"],
             )
     acquisition_groups = (
         None if existing else _preflight_acquisition_groups(intent, normalized)
@@ -6852,6 +7317,9 @@ def grabowski_bureau_pickup_execute(
         run_dir,
         groups=acquisition_groups,
         registry_binding=registry_binding,
+    )
+    _own_pr_convergence_effect(
+        intent, acquisition, run_dir, request=normalized, registry_binding=registry_binding,
     )
     try:
         commit = _bound_bureau_call(
