@@ -1,0 +1,424 @@
+from __future__ import annotations
+
+import asyncio
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import grabowski_bureau_runtime_refresh_reconcile as rr
+
+SOURCE = "1" * 40
+MAIN = "2" * 40
+TARGET = "3" * 64
+INTENT = "4" * 64
+RESULT = "5" * 64
+EXECUTOR = "6" * 24
+KEYS = ["path:/a", "path:/b"]
+
+
+def stamp(seconds):
+    return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat()
+
+
+class Fake:
+    def __init__(self):
+        self.obs = {
+            "status": "candidate", "deployed_source_commit": SOURCE,
+            "main_commit": MAIN, "target_sha256": TARGET,
+        }
+        self.intents = {}
+        self.ready = {rr.standby(SOURCE), rr.standby(MAIN)}
+        self.busy = False
+        self.started = False
+        self.apply_result = None
+        self.launches = []
+        self.prepares = []
+        self.releases = []
+        self.closeouts = []
+        self.status_reads = []
+        self.launch_error = None
+        self.executor_state = "running"
+        self.lifecycle_valid = True
+        self.release_state = "complete"
+        self.closeout_pending = False
+
+    async def observe(self):
+        return dict(self.obs)
+
+    async def standby_ready(self, authority):
+        return authority in self.ready
+
+    async def prepare(self, observation, authority):
+        sha = f"{len(self.prepares) + 1:064x}"
+        self.prepares.append(sha)
+        self.intents[sha] = {
+            "intent_sha256": sha,
+            "approval_task_id": authority,
+            "target_sha256": observation["target_sha256"],
+            "expected_deployed_source_commit": observation["deployed_source_commit"],
+            "main_commit": observation["main_commit"],
+            "expires_at": stamp(900),
+            "merged_at": stamp(-60),
+            "required_resource_keys": KEYS,
+        }
+        return self.intents[sha]
+
+    def intent(self, sha):
+        return self.intents[sha]
+
+    def result(self, intent):
+        return self.apply_result
+
+    def attempt_started(self, intent):
+        return self.started
+
+    async def conflict(self, intent):
+        return self.busy
+
+    async def launch(self, intent):
+        self.launches.append(intent["intent_sha256"])
+        if self.launch_error:
+            raise self.launch_error
+        return EXECUTOR
+
+    async def task_status(self, task_id):
+        self.status_reads.append(task_id)
+        return {
+            "task_id": task_id, "state": self.executor_state,
+            "closeout": {
+                "terminal": self.executor_state not in rr.ACTIVE,
+                "lifecycle_evidence_valid": self.lifecycle_valid,
+            },
+        }
+
+    async def release(self, result):
+        self.releases.append(result["result_sha256"])
+        owner = "runtime-refresh:" + result["intent_sha256"][:16]
+        if self.release_state == "complete":
+            return {"state": "complete", "resource_keys": KEYS, "owner_id": owner,
+                    "released": [{"resource_key": key} for key in KEYS], "retained": []}
+        return {"state": self.release_state, "resource_keys": KEYS, "released": [],
+                "owner_id": owner,
+                "retained": [{"resource_key": key, "reason": "owner_changed"} for key in KEYS]}
+
+    async def closeout(self, intent, result):
+        self.closeouts.append(result["result_sha256"])
+        if self.closeout_pending:
+            return {"status": "running"}
+        return {
+            "closeout": {"status": "verified", "runtime_result_sha256": result["result_sha256"],
+                         "target_sha256": intent["target_sha256"],
+                         "intent_sha256": intent["intent_sha256"],
+                         "source_commit": intent["main_commit"]},
+            "task_id": intent["approval_task_id"],
+            "successor_standby": {"task_id": rr.standby(intent["main_commit"])},
+        }
+
+    def complete(self, cp):
+        intent = self.intent(cp.load()["intent_sha256"])
+        self.apply_result = {
+            **intent, "status": "deployed", "effect_started": True,
+            "result_sha256": RESULT,
+            "execution_context_preflight": {
+                "systemd_unit": f"grabowski-task-{EXECUTOR}-a1.service",
+            },
+        }
+        self.executor_state = "completed"
+
+
+def tick(native, cp):
+    return asyncio.run(rr.reconcile(native, cp))
+
+
+class ReconcileTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.native = Fake()
+        self.cp = rr.Checkpoint(Path(self.temp.name) / "checkpoint.json")
+
+    def tick(self):
+        return tick(self.native, self.cp)
+
+    def test_already_current_is_effect_free(self):
+        self.native.obs["status"] = "already_current"
+        self.assertEqual(self.tick()["status"], "already_current")
+        self.assertEqual(self.native.prepares, [])
+        self.assertEqual(self.native.launches, [])
+        self.assertIsNone(self.cp.load())
+
+    def test_missing_standby_blocks_even_if_current(self):
+        self.native.obs["status"] = "already_current"
+        self.native.ready.clear()
+        result = self.tick()
+        self.assertEqual(result["status"], "standby_unavailable")
+        self.assertTrue(result["degraded"])
+        self.assertEqual(self.native.launches, [])
+
+    def test_complete_native_chain(self):
+        for status in ("candidate", "alert"):
+            with self.subTest(status=status):
+                self.native = Fake()
+                self.native.obs["status"] = status
+                result = self.tick()
+                self.assertEqual(result["status"], "running")
+                self.assertEqual(result["degraded"], status == "alert")
+                self.assertEqual(len(self.native.launches), 1)
+                self.assertEqual(self.tick()["status"], "running")
+                self.native.complete(self.cp)
+                result = self.tick()
+                self.assertEqual(result["status"], "deployed")
+                self.assertEqual(result["successor"], rr.standby(MAIN))
+                self.assertEqual(self.native.releases, [RESULT])
+                self.assertEqual(self.native.closeouts, [RESULT])
+                self.assertIsNone(self.cp.load())
+
+    def test_conflict_defers_and_reuses_preparation(self):
+        self.native.busy = True
+        self.assertEqual(self.tick()["status"], "deferred_conflict")
+        self.assertEqual(self.tick()["status"], "deferred_conflict")
+        self.assertEqual(len(self.native.prepares), 1)
+        self.assertEqual(self.native.launches, [])
+        self.assertEqual(self.cp.load()["phase"], "prepared")
+        self.native.busy = False
+        self.assertEqual(self.tick()["status"], "running")
+        self.assertEqual(self.native.launches, self.native.prepares)
+
+    def test_new_main_supersedes_unstarted_intent(self):
+        self.native.busy = True
+        self.tick()
+        old = self.cp.load()["intent_sha256"]
+        self.native.obs.update(target_sha256="7" * 64, main_commit="8" * 40)
+        self.native.busy = False
+        self.assertEqual(self.tick()["status"], "running")
+        self.assertNotEqual(self.cp.load()["intent_sha256"], old)
+        self.assertEqual(self.native.launches, [self.native.prepares[-1]])
+
+    def test_expired_preparation_replaced(self):
+        self.native.busy = True
+        self.tick()
+        self.native.intents[self.native.prepares[0]]["expires_at"] = stamp(20)
+        self.native.busy = False
+        self.tick()
+        self.assertEqual(len(self.native.prepares), 2)
+        self.assertEqual(self.native.launches, [self.native.prepares[1]])
+
+    def test_existing_attempt_never_launches(self):
+        self.native.started = True
+        self.assertEqual(self.tick()["status"], "target_has_existing_attempt")
+        self.assertFalse(self.native.launches)
+
+    def test_unknown_launch_outcome_never_relaunches(self):
+        self.native.launch_error = rr.ReconcileError("lost reply")
+        with self.assertRaises(rr.ReconcileError):
+            self.tick()
+        self.assertEqual(self.cp.load()["phase"], "launching")
+        self.assertEqual(self.tick()["status"], "launch_outcome_unknown")
+        self.assertEqual(len(self.native.launches), 1)
+
+    def test_lost_launch_reply_recovers_only_exact_native_result(self):
+        self.native.launch_error = rr.ReconcileError("lost reply")
+        with self.assertRaises(rr.ReconcileError):
+            self.tick()
+        self.native.complete(self.cp)
+        self.assertEqual(self.tick()["status"], "deployed")
+        self.assertEqual(len(self.native.launches), 1)
+
+    def test_lost_launch_does_not_observe_foreign_executor(self):
+        self.native.launch_error = rr.ReconcileError("lost reply")
+        with self.assertRaises(rr.ReconcileError):
+            self.tick()
+        self.native.complete(self.cp)
+        self.native.apply_result["intent_sha256"] = "9" * 64
+        with self.assertRaises(rr.ReconcileError):
+            self.tick()
+        self.assertEqual(self.native.status_reads, [])
+        self.assertEqual(self.native.releases, [])
+
+    def test_unproven_terminal_never_releases(self):
+        self.tick()
+        self.native.complete(self.cp)
+        self.native.lifecycle_valid = False
+        self.assertEqual(self.tick()["status"], "executor_outcome_unknown")
+        self.assertFalse(self.native.releases)
+
+    def test_failed_effect_never_retried(self):
+        self.tick()
+        self.native.executor_state = "failed"
+        self.assertEqual(self.tick()["status"], "terminal_without_proven_deploy")
+        self.assertEqual(self.tick()["status"], "terminal_without_proven_deploy")
+        self.assertEqual(len(self.native.launches), 1)
+        self.assertFalse(self.native.releases)
+
+    def test_mismatched_result_never_releases(self):
+        self.tick()
+        self.native.complete(self.cp)
+        for field, value in (("target_sha256", "9" * 64),
+                             ("intent_sha256", "9" * 64),
+                             ("main_commit", "9" * 40)):
+            with self.subTest(field=field):
+                old = self.native.apply_result[field]
+                self.native.apply_result[field] = value
+                with self.assertRaises(rr.ReconcileError):
+                    self.tick()
+                self.native.apply_result[field] = old
+        self.assertFalse(self.native.releases)
+
+    def test_lease_release_pending_preserves_checkpoint(self):
+        self.tick()
+        self.native.complete(self.cp)
+        self.native.release_state = "partial"
+        self.assertEqual(self.tick()["status"], "lease_release_pending")
+        self.assertIsNotNone(self.cp.load())
+        self.assertFalse(self.native.closeouts)
+
+    def test_closeout_running_resumes(self):
+        self.tick()
+        self.native.complete(self.cp)
+        self.native.closeout_pending = True
+        self.assertEqual(self.tick()["status"], "closeout_running")
+        self.native.closeout_pending = False
+        self.assertEqual(self.tick()["status"], "deployed")
+        self.assertEqual(len(self.native.launches), 1)
+
+    def test_successor_not_ready_does_not_close_checkpoint(self):
+        self.tick()
+        self.native.complete(self.cp)
+        self.native.ready.remove(rr.standby(MAIN))
+        self.assertEqual(self.tick()["status"], "authority_closeout_pending")
+        self.assertIsNotNone(self.cp.load())
+
+    def test_resource_path_overlap(self):
+        self.assertTrue(rr.resource_overlap("path:/home/alex/.local/state/bureau",
+                                           "path:/home/alex/.local/state/bureau/runtime-refresh"))
+        self.assertFalse(rr.resource_overlap("path:/foo", "path:/foobar"))
+        self.assertTrue(rr.resource_overlap("service:x.service", "service:x.service"))
+        self.assertFalse(rr.resource_overlap("service:x.service", "service:y.service"))
+
+    def test_challenge_begin_refusal_returns_to_prepared(self):
+        self.native.launch_error = rr.LaunchNotAdmitted("not invoked")
+        self.assertEqual(self.tick()["status"], "launch_not_admitted")
+        self.assertEqual(self.cp.load()["phase"], "prepared")
+        self.native.launch_error = None
+        self.assertEqual(self.tick()["status"], "running")
+        self.assertEqual(len(self.native.prepares), 1)
+
+    def test_release_replay_already_absent(self):
+        intent = {"required_resource_keys": KEYS, "intent_sha256": INTENT}
+        receipt = {"state": "no_change", "resource_keys": KEYS, "released": [],
+                   "owner_id": "runtime-refresh:" + INTENT[:16],
+                   "retained": [{"resource_key": key, "reason": "already_absent"} for key in KEYS]}
+        self.assertTrue(rr.release_complete(receipt, intent))
+        receipt["retained"][1]["reason"] = "owner_changed"
+        self.assertFalse(rr.release_complete(receipt, intent))
+        receipt["retained"][1]["reason"] = "already_absent"
+        receipt["retained"][1]["resource_key"] = KEYS[0]
+        self.assertFalse(rr.release_complete(receipt, intent))
+
+    def test_two_successive_merges_use_successor(self):
+        self.tick()
+        self.native.complete(self.cp)
+        self.assertEqual(self.tick()["status"], "deployed")
+        next_main = "8" * 40
+        self.native.obs.update(deployed_source_commit=MAIN, main_commit=next_main,
+                               target_sha256="7" * 64)
+        self.native.ready.add(rr.standby(next_main))
+        self.native.apply_result = None
+        self.native.executor_state = "running"
+        self.assertEqual(self.tick()["status"], "running")
+        self.assertEqual(self.native.intent(self.cp.load()["intent_sha256"])["approval_task_id"],
+                         rr.standby(MAIN))
+        self.native.complete(self.cp)
+        self.assertEqual(self.tick()["successor"], rr.standby(next_main))
+
+    def test_checkpoint_shape_fails_closed(self):
+        self.cp.path.write_text('{"phase":"prepared","intent_sha256":"bad","task_id":null}')
+        with self.assertRaises(rr.ReconcileError):
+            self.cp.load()
+
+
+class NativeAdapterTests(unittest.TestCase):
+    def test_local_transport_has_exact_domain_arguments(self):
+        begin = SimpleNamespace(isError=False, structuredContent={
+            "status": "passed", "output": {"challenge_receipt_sha256": TARGET},
+        })
+        execute = SimpleNamespace(isError=False, structuredContent={
+            "status": "passed", "output": {
+                "state": "executed", "application_result_observed": True,
+                "target_result": {"task": {"task_id": EXECUTOR}},
+            },
+        })
+        session = SimpleNamespace(call_tool=AsyncMock(side_effect=[begin, execute]))
+        native = rr.Native(session)
+        intent = {"intent_sha256": INTENT, "approval_task_id": rr.standby(SOURCE)}
+        self.assertEqual(asyncio.run(native.launch(intent)), EXECUTOR)
+        calls = session.call_tool.await_args_list
+        self.assertEqual(len(calls), 2)
+        first, second = [item.args[1] for item in calls]
+        self.assertEqual(first["parameters"]["action"], "begin")
+        self.assertEqual(second["parameters"]["action"], "execute")
+        self.assertEqual(second["parameters"]["challenge_receipt_sha256"], TARGET)
+        args = first["parameters"]["target_arguments"]
+        self.assertEqual(args, second["parameters"]["target_arguments"])
+        self.assertEqual(args["argv"][0], rr.RESERVED_TASK_COMMAND)
+        self.assertEqual(args["resume_policy"], "never")
+        self.assertNotIn("resource_keys", args)
+        self.assertNotIn("operation_identity", args)
+        self.assertNotIn("reason", args)
+
+    def test_begin_failure_does_not_execute(self):
+        session = SimpleNamespace(call_tool=AsyncMock(return_value=SimpleNamespace(
+            isError=True, structuredContent=None)))
+        with self.assertRaises(rr.LaunchNotAdmitted):
+            asyncio.run(rr.Native(session).call("grabowski_task_start", {}))
+        self.assertEqual(session.call_tool.await_count, 1)
+
+    def test_execute_failure_is_not_safe_to_retry(self):
+        begin = SimpleNamespace(isError=False, structuredContent={
+            "status": "passed", "output": {"challenge_receipt_sha256": TARGET},
+        })
+        session = SimpleNamespace(call_tool=AsyncMock(side_effect=[
+            begin, SimpleNamespace(isError=True, structuredContent=None),
+        ]))
+        with self.assertRaises(rr.ReconcileError) as error:
+            asyncio.run(rr.Native(session).call("grabowski_task_start", {}))
+        self.assertNotIsInstance(error.exception, rr.LaunchNotAdmitted)
+        self.assertEqual(session.call_tool.await_count, 2)
+
+    def test_closeout_uses_exact_result_operation_identity(self):
+        intent = {"intent_sha256": INTENT, "approval_task_id": rr.standby(SOURCE),
+                  "main_commit": MAIN}
+        result = {"target_sha256": TARGET, "result_sha256": RESULT}
+        native = rr.Native(None)
+        native.call = AsyncMock(side_effect=[
+            {"task": {"task_id": EXECUTOR}},
+            {"task_id": EXECUTOR, "state": "running"},
+        ])
+        self.assertEqual(asyncio.run(native.closeout(intent, result))["status"], "running")
+        args = native.call.await_args_list[0].args[1]
+        self.assertEqual(args["operation_identity"]["repository_head"], MAIN)
+        self.assertEqual(args["operation_identity"]["source_fingerprint_sha256"], RESULT)
+        self.assertEqual(args["operation_identity"]["scope_sha256"], TARGET)
+        self.assertIn("closeout-authority", args["argv"])
+        self.assertNotIn("apply", args["argv"])
+
+    def test_native_digest_fixture_rejects_tampering(self):
+        import json
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "result.json"
+            value = {"status": "deployed"}
+            value["result_sha256"] = rr._bureau_payload_digest(value, "result_sha256")
+            path.write_text(json.dumps(value))
+            self.assertEqual(rr.native_json(path, "result_sha256"), value)
+            value["status"] = "unclear"
+            path.write_text(json.dumps(value))
+            with self.assertRaises(rr.ReconcileError):
+                rr.native_json(path, "result_sha256")
+
+
+if __name__ == "__main__":
+    unittest.main()
