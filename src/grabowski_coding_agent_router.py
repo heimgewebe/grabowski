@@ -1566,6 +1566,15 @@ def _route_available(
         return False, "Codex model is absent"
     if harness == "codex" and route.get("review_only") is True:
         inventory = providers.get("codex", {}).get("review_model_inventory")
+        if isinstance(inventory, dict) and inventory.get("status") == "unavailable":
+            if inventory.get("reason") in {
+                "chatgpt_auth_unavailable", "provider_auth_mismatch",
+                "workspace_identity_unavailable", "credential_workspace_mismatch",
+                "remote_usage_unavailable",
+            } or inventory.get("rpc_error_kind") in {
+                "credential_rejected", "provider_auth_rejected", "provider_rate_limited",
+            }:
+                return False, "Codex dedicated reviewer authentication or usage is unavailable"
         if isinstance(inventory, dict) and inventory.get("status") == "observed":
             observed = inventory.get("models")
             if not isinstance(observed, dict) or model_arg != model_id or model_id not in observed:

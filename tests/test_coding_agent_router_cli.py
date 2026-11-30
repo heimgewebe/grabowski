@@ -533,6 +533,29 @@ class CodingAgentRouterCliTests(unittest.TestCase):
         call.assert_not_called()
         self.assertEqual("binary_unavailable", absent["reason"])
 
+    def test_explicit_codex_review_auth_denial_excludes_reviewer_not_writer(self) -> None:
+        catalog, _ = router._load_catalog()
+        review = next(r for r in catalog["routes"] if r["id"] == "codex-astra-review-high")
+        writer = next(r for r in catalog["routes"]
+                      if r["harness"] == "codex" and r["model"] == review["model"]
+                      and not r.get("review_only"))
+        provider = {"models": [review["model"]], "review_model_inventory": {
+            "status": "unavailable", "reason": "chatgpt_auth_unavailable",
+        }}
+        state = {"catalog": {"harnesses": {"codex": {"available": True}},
+                             "providers": {"codex": provider}}}
+        self.assertFalse(router._route_available(review, catalog, state)[0])
+        self.assertTrue(router._route_available(writer, catalog, state)[0])
+        provider["review_model_inventory"] = {
+            "status": "unavailable", "reason": "invalid_rpc_reply",
+            "rpc_error_kind": "credential_rejected",
+        }
+        self.assertFalse(router._route_available(review, catalog, state)[0])
+        provider["review_model_inventory"]["rpc_error_kind"] = "workspace_routing_timeout"
+        available, reason = router._route_available(review, catalog, state)
+        self.assertTrue(available)
+        self.assertIn("exact pre-inference preflight required", reason)
+
     def test_configured_models_fail_closed_without_routes(self) -> None:
         with self.assertRaisesRegex(
             ValueError, "catalog routes are missing or invalid"

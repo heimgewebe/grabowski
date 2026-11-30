@@ -238,7 +238,21 @@ class CodexPreflightProtocolTests(unittest.TestCase):
         self.assertEqual("invalid_rpc_reply", caught.exception.code)
         self.assertEqual("account", caught.exception.phase)
         self.assertEqual(401, caught.exception.rpc_error_code)
+        self.assertEqual("credential_rejected", caught.exception.rpc_error_kind)
         self.assertNotIn("token_revoked", str(caught.exception))
+
+    def test_rpc_error_projection_does_not_conflate_workspace_and_auth_failures(self):
+        for message, code, expected in (
+            ("failed to load workspace requirements: sensitive-marker", -32603, "workspace_requirements_failed"),
+            ("workspace routing discovery failed", -32603, "workspace_routing_failed"),
+            ("workspace routing discovery timed out", -32603, "workspace_routing_timeout"),
+            ("duplicate workspace in routing discovery", -32603, "workspace_routing_ambiguous"),
+            ("unknown internal error", -32603, "unclassified"),
+            ("unknown", 401, "provider_auth_rejected"),
+            ("unknown", 429, "provider_rate_limited"),
+        ):
+            with self.subTest(expected=expected):
+                self.assertEqual(expected, preflight._rpc_error_kind({"message": message, "code": code}))
 
     def test_transient_refresh_or_usage_failures_block(self):
         self.assert_denied("transient", "invalid_rpc_reply")

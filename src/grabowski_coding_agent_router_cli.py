@@ -799,6 +799,7 @@ def _codex_review_inventory(catalog: dict[str, Any], *, available: bool) -> dict
     except CodexPreflightDenied as exc:
         return {"status": "unavailable", "reason": exc.code, "phase": exc.phase,
                 "rpc_error_code": exc.rpc_error_code,
+                "rpc_error_kind": exc.rpc_error_kind,
                 "models": {}, "unconfigured_models": []}
     models = observation["models"]
     return {

@@ -36,6 +36,7 @@ class CodexPreflightDenied(RuntimeError):
         self.code = code
         self.phase: str | None = None
         self.rpc_error_code: int | None = None
+        self.rpc_error_kind: str | None = None
         super().__init__(code)
 
 
@@ -95,6 +96,29 @@ def _exact_reviewer_model(command: list[str], route: dict[str, Any]) -> tuple[st
     if observed_prefix != expected_prefix:
         raise CodexPreflightDenied("route_identity_mismatch")
     return model, efforts[0]
+
+
+def _rpc_error_kind(error: dict[str, Any]) -> str:
+    """Project only fixed categories; never expose remote error text or data."""
+    message = error.get("message")
+    if not isinstance(message, str) or len(message) > 4096:
+        return "unclassified"
+    normalized = message.casefold()
+    if any(value in normalized for value in ("token_revoked", "refresh_token_reused", "invalid_grant")):
+        return "credential_rejected"
+    if "duplicate workspace" in normalized:
+        return "workspace_routing_ambiguous"
+    if "workspace routing discovery timed out" in normalized:
+        return "workspace_routing_timeout"
+    if "workspace routing discovery failed" in normalized:
+        return "workspace_routing_failed"
+    if "failed to load workspace requirements" in normalized:
+        return "workspace_requirements_failed"
+    if error.get("code") in (401, 403):
+        return "provider_auth_rejected"
+    if error.get("code") == 429:
+        return "provider_rate_limited"
+    return "unclassified"
 
 
 class _Rpc:
@@ -165,6 +189,7 @@ class _Rpc:
                                               -32000, -32001, 400, 401, 403, 429, 500, 503}
                     ):
                         denial.rpc_error_code = error["code"]
+                        denial.rpc_error_kind = _rpc_error_kind(error)
                     raise denial
                 result = item.get("result")
                 if not isinstance(result, dict):
