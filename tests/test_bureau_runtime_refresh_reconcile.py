@@ -44,6 +44,9 @@ class Fake:
         self.launch_error = None
         self.executor_state = "running"
         self.lifecycle_valid = True
+        self.terminal_outcome_sha = None
+        self.pre_effect_reason = None
+        self.pre_effect_releases = []
         self.release_state = "complete"
         self.closeout_pending = False
 
@@ -93,6 +96,7 @@ class Fake:
             "closeout": {
                 "terminal": self.executor_state not in rr.ACTIVE,
                 "lifecycle_evidence_valid": self.lifecycle_valid,
+                "outcome_receipt_sha256": self.terminal_outcome_sha,
             },
         }
 
@@ -105,6 +109,20 @@ class Fake:
         return {"state": self.release_state, "resource_keys": KEYS, "released": [],
                 "owner_id": owner,
                 "retained": [{"resource_key": key, "reason": "owner_changed"} for key in KEYS]}
+
+    async def release_pre_effect(self, intent, task_id, outcome_sha):
+        self.pre_effect_releases.append((intent["intent_sha256"], task_id, outcome_sha))
+        if self.pre_effect_reason is None:
+            return {}
+        return {"state": "complete", "resource_keys": KEYS,
+                "owner_id": "runtime-refresh:" + intent["intent_sha256"][:16],
+                "released": [{"resource_key": key} for key in KEYS], "retained": [],
+                "terminal_evidence": {
+                    "kind": "grabowski_runtime_refresh_pre_effect_terminal",
+                    "intent_sha256": intent["intent_sha256"], "target_sha256": intent["target_sha256"],
+                    "executor_task_id": task_id, "outcome_receipt_sha256": outcome_sha,
+                    "effect_started": False, "reason_code": self.pre_effect_reason,
+                }}
 
     async def closeout(self, intent, result):
         self.closeouts.append(result["result_sha256"])
@@ -274,6 +292,52 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(self.tick()["status"], "terminal_without_proven_deploy")
         self.assertEqual(len(self.native.launches), 1)
         self.assertFalse(self.native.releases)
+
+    def test_terminal_main_drift_reobserves_fresh_target_without_fabricated_result(self):
+        self.tick()
+        self.native.executor_state = "failed"
+        self.native.terminal_outcome_sha = "7" * 64
+        self.native.pre_effect_reason = "main-drift"
+        self.assertEqual(self.tick()["status"], "deferred_terminal_main_drift")
+        self.assertIsNone(self.cp.load())
+        self.assertEqual(len(self.native.pre_effect_releases), 1)
+        self.assertEqual(self.native.closeouts, [])
+        self.native.obs.update(main_commit="8" * 40, target_sha256="9" * 64)
+        self.native.executor_state = "running"
+        self.assertEqual(self.tick()["status"], "running")
+        self.assertEqual(len(self.native.launches), 2)
+        self.assertNotEqual(self.native.launches[0], self.native.launches[1])
+
+    def test_terminal_pre_apply_failure_defers_same_main_until_target_changes(self):
+        self.tick()
+        self.native.executor_state = "failed"
+        self.native.terminal_outcome_sha = "7" * 64
+        self.native.pre_effect_reason = "blocked_before_apply"
+        self.assertEqual(self.tick()["status"], "terminal_pre_effect_blocked")
+        self.assertIsNotNone(self.cp.load())
+        self.assertEqual(self.tick()["status"], "terminal_pre_effect_blocked")
+        self.assertEqual(len(self.native.launches), 1)
+        self.native.obs.update(main_commit="8" * 40, target_sha256="9" * 64)
+        self.assertEqual(self.tick()["status"], "deferred_terminal_target_changed")
+        self.assertIsNone(self.cp.load())
+
+    def test_terminal_pre_effect_without_native_proof_remains_blocked(self):
+        self.tick()
+        self.native.executor_state = "failed"
+        self.native.terminal_outcome_sha = "7" * 64
+        self.assertEqual(self.tick()["status"], "terminal_without_proven_deploy")
+        self.assertIsNotNone(self.cp.load())
+        self.assertEqual(len(self.native.launches), 1)
+
+    def test_terminal_with_native_unclear_result_never_attempts_pre_effect_release(self):
+        self.tick()
+        self.native.complete(self.cp)
+        self.native.apply_result.update(status="unclear", effect_started=True)
+        self.native.executor_state = "failed"
+        self.native.terminal_outcome_sha = "7" * 64
+        self.native.pre_effect_reason = "main-drift"
+        self.assertEqual(self.tick()["status"], "terminal_without_proven_deploy")
+        self.assertFalse(self.native.pre_effect_releases)
 
     def test_mismatched_result_never_releases(self):
         self.tick()

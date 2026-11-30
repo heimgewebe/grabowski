@@ -37,7 +37,14 @@ manual invocations.
   it must not coexist with an effect attempt. It is not a deployment. Both
   paths run the existing authority closeout through normal operator
   admission; clear the pointer only after verified closeout and a ready
-  successor. A terminal executor without a native result remains blocked.
+  successor.
+* A failed reserved executor without a result can release only its own
+  unchanged leases through the native terminal pre-effect proof: exact
+  task lifecycle receipt, bound intent, original lease snapshots and a
+  positively identified pre-effect output. Main drift permits a fresh
+  observation; a blocked-before-apply result stays degraded on unchanged
+  main. Neither path fabricates an effect result or closes authority.
+  Unproven terminal failures remain blocked.
 * Unknown or unproven effects stay visible and blocked. They are not retries.
   Process success and the reported degraded state are distinct.
 

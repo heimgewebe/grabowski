@@ -306,6 +306,16 @@ class Native:
             arguments["intent_sha256"] = digest(result["intent_sha256"])
         return await self.call("grabowski_runtime_refresh_lease_release", arguments)
 
+    async def release_pre_effect(
+        self, intent: dict[str, Any], task_id: str, outcome_sha256: str,
+    ) -> dict[str, Any]:
+        return await self.call("grabowski_runtime_refresh_lease_release", {
+            "target_sha256": digest(intent["target_sha256"]),
+            "intent_sha256": digest(intent["intent_sha256"]),
+            "executor_task_id": digest(task_id, TASK_ID),
+            "outcome_receipt_sha256": digest(outcome_sha256),
+        })
+
     async def closeout(self, intent: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
         # Execute the existing exact, idempotent CAS through normal operator
         # admission. The deterministic operation identity recovers a lost reply.
@@ -417,6 +427,40 @@ async def resume(native: Any, checkpoint: Checkpoint, pointer: dict[str, Any]) -
         return report("executor_outcome_unknown", degraded=True, task_id=task_id)
     # A result can have appeared after the first read; authenticate again.
     result = native.result(intent)
+    if result is None and status.get("state") == "failed":
+        outcome_sha = closeout.get("outcome_receipt_sha256")
+        if isinstance(outcome_sha, str) and SHA256.fullmatch(outcome_sha):
+            # The resource authority re-reads the exact reserved task, native
+            # output, lifecycle and post-bind snapshots itself. Missing result
+            # is only a selector, never proof that no effect occurred.
+            released = await native.release_pre_effect(intent, task_id, outcome_sha)
+            terminal = released.get("terminal_evidence", {})
+            if (
+                terminal.get("kind") == "grabowski_runtime_refresh_pre_effect_terminal"
+                and terminal.get("intent_sha256") == intent["intent_sha256"]
+                and terminal.get("target_sha256") == intent["target_sha256"]
+                and terminal.get("executor_task_id") == task_id
+                and terminal.get("outcome_receipt_sha256") == outcome_sha
+                and terminal.get("effect_started") is False
+                and terminal.get("reason_code") in {"main-drift", "blocked_before_apply"}
+                and release_complete(released, intent)
+            ):
+                if terminal["reason_code"] == "main-drift":
+                    checkpoint.clear()
+                    return report("deferred_terminal_main_drift", task_id=task_id)
+                # A persistent pre-apply failure (e.g. unwritable namespace)
+                # is not permission to repeat the identical launch every tick.
+                observation = await native.observe()
+                if (
+                    observation.get("status") in {"candidate", "alert", "already_current"}
+                    and isinstance(observation.get("main_commit"), str)
+                    and SHA40.fullmatch(observation["main_commit"])
+                    and observation["main_commit"] != intent["main_commit"]
+                ):
+                    checkpoint.clear()
+                    return report("deferred_terminal_target_changed", task_id=task_id)
+                return report("terminal_pre_effect_blocked", degraded=True, task_id=task_id,
+                              reason_code=terminal["reason_code"])
     deployed = result is not None and result.get("status") == "deployed" and result.get("effect_started") is True
     no_effect = result is not None and result.get("status") == "already_current" and result.get("effect_started") is False
     if not (deployed or no_effect):

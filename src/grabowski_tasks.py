@@ -10029,6 +10029,9 @@ def grabowski_task_start(
                 "intent_sha256": executor_lease_binding_request["intent_sha256"],
                 "request_sha256": executor_lease_binding_request["request_sha256"],
                 "binding_sha256": executor_lease_binding["binding_sha256"],
+                # Retain exact post-bind snapshots in the existing task record.
+                # A terminal pre-effect failure has no Bureau attempt result.
+                "bound_leases": executor_lease_binding["bound_leases"],
                 "binding_plan_sha256": executor_lease_binding_plan["plan_sha256"],
                 "journal_sha256": executor_lease_binding_journal["journal_sha256"],
                 "executor_unit": unit,

@@ -2105,7 +2105,7 @@
     },
     {
       "category": "resource",
-      "description": "Release exact terminal attempt leases, or an explicitly intent-bound no-effect result.",
+      "description": "Release exact native result-bound or proven terminal pre-effect executor leases.",
       "effects": [
         "lease-remove",
         "audit-append",

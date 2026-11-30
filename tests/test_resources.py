@@ -7178,6 +7178,139 @@ class ResourceTests(unittest.TestCase):
                 self._release_native_no_effect(fixture)
         self.assertTrue(all(resources.inspect_resource(key) is not None for key in fixture["resource_keys"]))
 
+    def _terminal_pre_effect_fixture(self, *, main_drift=False):
+        import grabowski_tasks as tasks
+        import grabowski_bureau_runtime_refresh_executor as executor
+        fixture = self._native_no_effect_fixture()
+        fixture["result_path"].unlink()
+        record = fixture["record"]
+        argv = json.loads(record["argv_json"])
+        binding = {
+            "schema_version": 1,
+            "kind": "grabowski_bureau_runtime_refresh_prelaunch_lease_binding",
+            "intent_sha256": fixture["intent_sha256"],
+            "executor_unit": record["unit"],
+            "resource_count": len(fixture["resource_keys"]),
+            "resource_keys_sha256": tasks._sha256_json(fixture["resource_keys"]),
+            "bound_leases": fixture["snapshots"],
+        }
+        binding["evidence_sha256"] = tasks._sha256_json(binding)
+        record.update(state="failed", host="heim-pc", cwd=str(tasks.operator.HOME),
+                      execution_backend="systemd-user", systemd_scope="user",
+                      argv_sha256=tasks._sha256_json(argv),
+                      launcher_json=json.dumps({"runtime_refresh_executor_lease_binding": binding}))
+        outcome = {"schema_version": 2, "observed_at_unix": int(time.time()),
+                   "observation": {"properties": {"ActiveState": "failed", "Result": "exit-code",
+                                                   "ExecMainCode": "1", "ExecMainStatus": "2"}}}
+        authority = {"revision": 7, "spec_sha256": "a" * 64, "execution_contract_sha256": "b" * 64}
+        if main_drift:
+            identity = {"schema_version": 1, "task_id": record["task_id"],
+                        "systemd_unit": record["unit"], "execution_backend": "systemd-user"}
+            identity["task_identity_sha256"] = executor._sha256_json(identity)
+            intent = json.loads((fixture["state_root"] / "intents" / (fixture["intent_sha256"] + ".json")).read_text())
+            preflight = {"schema_version": 1, "kind": "grabowski_bureau_runtime_refresh_execution_context_preflight",
+                         "intent_sha256": fixture["intent_sha256"], "target_sha256": fixture["target_sha256"],
+                         "approval_task_id": intent["approval_task_id"], "writable": True,
+                         "authority_revision": authority["revision"], "authority_spec_sha256": authority["spec_sha256"],
+                         "execution_contract_sha256": authority["execution_contract_sha256"], "task_identity": identity}
+            preflight["execution_context_sha256"] = executor._sha256_json(preflight)
+            lines = [preflight, {"schema_version": 1, "kind": "bureau_runtime_refresh_error", "status": "blocked",
+                                "error": {"code": "main-drift", "message": "GitHub main changed after intent creation",
+                                          "details": {}}}]
+        else:
+            lines = [{"schema_version": 1, "kind": "grabowski_bureau_runtime_refresh_executor_failure",
+                      "status": "blocked_before_apply", "error": "mutation root is not writable"}]
+        output = {"output_reader": "local-descriptor-v1", "stdout_truncated": False, "stderr_truncated": False,
+                  "stdout": "\n".join(json.dumps(line) for line in lines), "stderr": ""}
+        fixture.update(outcome=outcome, outcome_sha="e" * 64, output=output, authority=authority)
+        return fixture
+
+    def _terminal_pre_effect_context(self, fixture):
+        import grabowski_tasks as tasks
+        import grabowski_task_attention as attention
+        import grabowski_bureau_runtime_refresh_executor as executor
+        stack = self._native_no_effect_context(fixture)
+        stack.enter_context(patch.object(executor, "CANONICAL_STATE_ROOT", fixture["state_root"]))
+        stack.enter_context(patch.object(attention, "_read_valid_outcome", return_value=(
+            fixture["outcome"], fixture["outcome_sha"], "d" * 64)))
+        stack.enter_context(patch.object(tasks, "_read_local_task_output_files", return_value=fixture["output"]))
+        stack.enter_context(patch.object(executor, "validate_authority_execution_contract", return_value=fixture["authority"]))
+        return stack
+
+    def _release_terminal_pre_effect(self, fixture):
+        return resources.release_runtime_refresh_terminal_leases(
+            target_sha256=fixture["target_sha256"], intent_sha256=fixture["intent_sha256"],
+            executor_task_id=fixture["record"]["task_id"], outcome_receipt_sha256=fixture["outcome_sha"],
+        )
+
+    def test_runtime_refresh_terminal_pre_effect_releases_exact_bound_snapshots(self):
+        fixture = self._terminal_pre_effect_fixture()
+        with self._terminal_pre_effect_context(fixture):
+            receipt = self._release_terminal_pre_effect(fixture)
+            self.assertEqual("complete", receipt["state"])
+            self.assertEqual("blocked_before_apply", receipt["terminal_evidence"]["reason_code"])
+            self.assertEqual("no_change", self._release_terminal_pre_effect(fixture)["state"])
+        self.assertFalse(fixture["result_path"].exists())
+        self.assertFalse((fixture["attempt_dir"] / "started.json").exists())
+        self.assertTrue(all(resources.inspect_resource(key) is None for key in fixture["resource_keys"]))
+
+    def test_runtime_refresh_terminal_main_drift_releases_only_with_original_authority(self):
+        fixture = self._terminal_pre_effect_fixture(main_drift=True)
+        with self._terminal_pre_effect_context(fixture):
+            receipt = self._release_terminal_pre_effect(fixture)
+        self.assertEqual("complete", receipt["state"])
+        self.assertEqual("main-drift", receipt["terminal_evidence"]["reason_code"])
+
+    def test_runtime_refresh_terminal_main_drift_rejects_authority_drift(self):
+        fixture = self._terminal_pre_effect_fixture(main_drift=True)
+        fixture["authority"]["revision"] += 1
+        with self._terminal_pre_effect_context(fixture):
+            with self.assertRaisesRegex(resources.nonconflict.NonConflictDenied, "does not prove"):
+                self._release_terminal_pre_effect(fixture)
+        self.assertTrue(all(resources.inspect_resource(key) is not None for key in fixture["resource_keys"]))
+
+    def test_runtime_refresh_terminal_pre_effect_rejects_missing_or_generic_output(self):
+        fixture = self._terminal_pre_effect_fixture()
+        for value in ("", '{"status":"failed"}'):
+            fixture["output"]["stdout"] = value
+            with self._terminal_pre_effect_context(fixture):
+                with self.assertRaisesRegex(resources.nonconflict.NonConflictDenied, "does not prove"):
+                    self._release_terminal_pre_effect(fixture)
+        self.assertTrue(all(resources.inspect_resource(key) is not None for key in fixture["resource_keys"]))
+
+    def test_runtime_refresh_terminal_pre_effect_rejects_native_attempt(self):
+        fixture = self._terminal_pre_effect_fixture()
+        (fixture["attempt_dir"] / "started.json").write_text("{}")
+        with self._terminal_pre_effect_context(fixture):
+            with self.assertRaisesRegex(resources.nonconflict.NonConflictDenied, "conflicts with attempt ledger"):
+                self._release_terminal_pre_effect(fixture)
+        self.assertTrue(all(resources.inspect_resource(key) is not None for key in fixture["resource_keys"]))
+
+    def test_runtime_refresh_terminal_pre_effect_rejects_missing_bound_snapshot(self):
+        fixture = self._terminal_pre_effect_fixture()
+        import grabowski_tasks as tasks
+        launcher = json.loads(fixture["record"]["launcher_json"])
+        binding = launcher["runtime_refresh_executor_lease_binding"]
+        binding.pop("bound_leases")
+        binding.pop("evidence_sha256")
+        binding["evidence_sha256"] = tasks._sha256_json(binding)
+        fixture["record"]["launcher_json"] = json.dumps(launcher)
+        with self._terminal_pre_effect_context(fixture):
+            with self.assertRaisesRegex(ValueError, "one snapshot per resource"):
+                self._release_terminal_pre_effect(fixture)
+        self.assertTrue(all(resources.inspect_resource(key) is not None for key in fixture["resource_keys"]))
+
+    def test_runtime_refresh_terminal_pre_effect_preserves_foreign_lease(self):
+        fixture = self._terminal_pre_effect_fixture()
+        key = fixture["resource_keys"][0]
+        resources.release_resources(fixture["owner"], [key], expected_leases=[fixture["snapshots"][0]])
+        resources.acquire_resources("operator:foreign", [key], purpose="foreign work", ttl_seconds=360)
+        with self._terminal_pre_effect_context(fixture):
+            receipt = self._release_terminal_pre_effect(fixture)
+        self.assertEqual("partial", receipt["state"])
+        self.assertEqual("operator:foreign", resources.inspect_resource(key)["owner_id"])
+        self.assertTrue(any(row["reason"] == "owner_changed" for row in receipt["retained"]))
+
     def test_runtime_refresh_terminal_release_accepts_pre_effect_failure(self) -> None:
         fixture = self._runtime_refresh_fixture(status="failed", effect_started=False)
         source = {

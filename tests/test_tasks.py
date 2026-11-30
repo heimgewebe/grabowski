@@ -16652,6 +16652,16 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(result["task"]["unit"], evidence["executor_unit"])
         self.assertEqual(len(fixture["resource_keys"]), evidence["resource_count"])
         self.assertEqual(
+            evidence["bound_leases"],
+            [tasks.resources._runtime_refresh_executor_lease_snapshot(
+                tasks.resources.inspect_resource(key)
+            ) for key in fixture["resource_keys"]],
+        )
+        self.assertEqual(
+            tasks._sha256_json({key: value for key, value in evidence.items() if key != "evidence_sha256"}),
+            evidence["evidence_sha256"],
+        )
+        self.assertEqual(
             evidence,
             result["task"]["launcher"]["runtime_refresh_executor_lease_binding"],
         )

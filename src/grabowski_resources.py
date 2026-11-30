@@ -3095,9 +3095,216 @@ def _verify_runtime_refresh_terminal_source(
     return dict(material["terminal_evidence"])
 
 
-def release_runtime_refresh_terminal_leases(
-    *, target_sha256: str, result_sha256: str, intent_sha256: str | None = None,
+def _runtime_refresh_terminal_pre_effect_material(
+    *, target_sha256: str, intent_sha256: str, executor_task_id: str,
+    outcome_receipt_sha256: str,
 ) -> dict[str, Any]:
+    """Derive no-effect authority from the existing reserved task and native output.
+
+    No absent file, generic failure, exit status alone, or caller-supplied output
+    can authorize release. Old tasks without exact post-bind snapshots fail closed.
+    """
+    import grabowski_tasks as tasks
+    import grabowski_task_attention as attention
+    import grabowski_bureau_runtime_refresh_executor as executor
+
+    for value in (target_sha256, intent_sha256, outcome_receipt_sha256):
+        if not isinstance(value, str) or SHA256_RE.fullmatch(value) is None:
+            raise ValueError("pre-effect terminal digest is invalid")
+    if not isinstance(executor_task_id, str) or tasks.TASK_ID.fullmatch(executor_task_id) is None:
+        raise ValueError("pre-effect executor task identity is invalid")
+    unit = f"grabowski-task-{executor_task_id}-a1.service"
+    owner = "runtime-refresh:" + intent_sha256[:16]
+    record = tasks._row_raw(executor_task_id)
+    argv = json.loads(record["argv_json"])
+    request = executor.parse_executor_module_request(argv)
+    intent = executor.load_bound_intent(request)
+    if (
+        record.get("task_id") != executor_task_id
+        or record.get("unit") != unit
+        or tasks._authoritative_unit(record) != unit
+        or record.get("attempt") != 1
+        or record.get("host") != "heim-pc"
+        or record.get("cwd") != str(operator.HOME)
+        or record.get("execution_backend") != "systemd-user"
+        or record.get("systemd_scope") != "user"
+        or record.get("resume_policy") != "never"
+        or record.get("state") != "failed"
+        or tasks._sha256_json(argv) != record.get("argv_sha256")
+        or request.get("expected_intent_sha256") != intent_sha256
+        or request.get("lease_owner") != owner
+        or intent.get("target_sha256") != target_sha256
+    ):
+        raise nonconflict.NonConflictDenied(
+            "terminal-evidence-invalid", "pre-effect executor identity differs from intent",
+        )
+    outcome, verified_sha, _ = attention._read_valid_outcome(
+        record, expected_receipt_sha256=outcome_receipt_sha256,
+        allowed_states=frozenset({"failed"}),
+    )
+    properties = outcome.get("observation", {}).get("properties", {})
+    if (
+        verified_sha != outcome_receipt_sha256
+        or outcome.get("schema_version") != 2
+        or properties.get("Result") != "exit-code"
+        or properties.get("ActiveState") != "failed"
+        or properties.get("ExecMainCode") != "1"
+        or properties.get("ExecMainStatus") != "2"
+    ):
+        raise nonconflict.NonConflictDenied(
+            "terminal-evidence-invalid", "reserved executor has no exact pre-effect exit evidence",
+        )
+    root = _runtime_refresh_private_root()
+    if intent.get("state_root") != str(root):
+        raise nonconflict.NonConflictDenied(
+            "terminal-evidence-invalid", "pre-effect intent state root differs",
+        )
+    for parent, path_names in (
+        (root / "attempts", (target_sha256,)),
+        (root / "no-effect-results", (intent_sha256 + ".json",)),
+    ):
+        if os.path.lexists(parent):
+            _runtime_refresh_private_directory(parent, parent.name)
+            for name in path_names:
+                path = parent / name
+                if parent.name == "attempts":
+                    if os.path.lexists(path):
+                        _runtime_refresh_private_directory(path, "attempt")
+                        if any(os.path.lexists(path / item) for item in ("started.json", "result.json")):
+                            raise nonconflict.NonConflictDenied(
+                                "terminal-evidence-invalid", "pre-effect proof conflicts with attempt ledger",
+                            )
+                elif os.path.lexists(path):
+                    raise nonconflict.NonConflictDenied(
+                        "terminal-evidence-invalid", "pre-effect proof conflicts with no-effect result",
+                    )
+
+    output = tasks._read_local_task_output_files(record, max_lines=10)
+    if (
+        not isinstance(output, dict)
+        or output.get("output_reader") != "local-descriptor-v1"
+        or output.get("stdout_truncated") is not False
+        or output.get("stderr_truncated") is not False
+        or output.get("stderr", "").strip()
+    ):
+        raise nonconflict.NonConflictDenied(
+            "terminal-evidence-invalid", "reserved executor output is incomplete or ambiguous",
+        )
+    lines = [json.loads(line) for line in output["stdout"].splitlines() if line.strip()]
+    reason_code = None
+    if len(lines) == 1:
+        failure = lines[0]
+        if (
+            isinstance(failure, dict)
+            and set(failure) == {"schema_version", "kind", "status", "error"}
+            and failure.get("schema_version") == 1
+            and failure.get("kind") == "grabowski_bureau_runtime_refresh_executor_failure"
+            and failure.get("status") == "blocked_before_apply"
+            and isinstance(failure.get("error"), str) and failure["error"]
+        ):
+            reason_code = "blocked_before_apply"
+    elif len(lines) == 2:
+        preflight, failure = lines
+        if (
+            isinstance(preflight, dict)
+            and preflight.get("schema_version") == 1
+            and preflight.get("kind") == "grabowski_bureau_runtime_refresh_execution_context_preflight"
+            and preflight.get("intent_sha256") == intent_sha256
+            and preflight.get("target_sha256") == target_sha256
+            and preflight.get("approval_task_id") == intent.get("approval_task_id")
+            and preflight.get("writable") is True
+            and preflight.get("execution_context_sha256") == executor._sha256_json(
+                {k: v for k, v in preflight.items() if k != "execution_context_sha256"}
+            )
+            and isinstance(preflight.get("task_identity"), dict)
+            and preflight["task_identity"].get("task_id") == executor_task_id
+            and preflight["task_identity"].get("systemd_unit") == unit
+            and preflight["task_identity"].get("execution_backend") == "systemd-user"
+            and preflight["task_identity"].get("task_identity_sha256") == executor._sha256_json(
+                {k: v for k, v in preflight["task_identity"].items() if k != "task_identity_sha256"}
+            )
+            and failure == {
+                "schema_version": 1, "kind": "bureau_runtime_refresh_error", "status": "blocked",
+                "error": {"code": "main-drift", "message": "GitHub main changed after intent creation",
+                          "details": {}},
+            }
+        ):
+            # Bureau's native main-drift check precedes the attempt and authority
+            # consumption. Require the exact original authority to remain current.
+            authority = executor.validate_authority_execution_contract(intent)
+            if (
+                preflight.get("authority_revision") == authority["revision"]
+                and preflight.get("authority_spec_sha256") == authority["spec_sha256"]
+                and preflight.get("execution_contract_sha256") == authority["execution_contract_sha256"]
+            ):
+                reason_code = "main-drift"
+    if reason_code is None:
+        raise nonconflict.NonConflictDenied(
+            "terminal-evidence-invalid", "terminal executor output does not prove a native pre-effect failure",
+        )
+
+    launcher = json.loads(record["launcher_json"])
+    binding = launcher.get("runtime_refresh_executor_lease_binding")
+    keys = intent.get("required_resource_keys")
+    if (
+        not isinstance(binding, dict)
+        or not isinstance(keys, list) or not keys
+        or keys != normalize_resource_keys(keys)
+        or binding.get("schema_version") != 1
+        or binding.get("kind") != "grabowski_bureau_runtime_refresh_prelaunch_lease_binding"
+        or binding.get("intent_sha256") != intent_sha256
+        or binding.get("executor_unit") != unit
+        or binding.get("resource_count") != len(keys)
+        or binding.get("resource_keys_sha256") != tasks._sha256_json(keys)
+        or binding.get("evidence_sha256") != tasks._sha256_json(
+            {k: v for k, v in binding.items() if k != "evidence_sha256"}
+        )
+    ):
+        raise nonconflict.NonConflictDenied(
+            "terminal-evidence-invalid", "pre-effect executor lease evidence is invalid",
+        )
+    snapshots = _normalize_mutation_lease_snapshots(
+        binding.get("bound_leases"), expected_owner_id=owner, resource_keys=keys,
+    )
+    observed_at = outcome.get("observed_at_unix")
+    if type(observed_at) is not int or any(
+        item["updated_at_unix"] > observed_at for item in snapshots
+    ):
+        raise nonconflict.NonConflictDenied(
+            "terminal-evidence-drift", "pre-effect executor lease timestamps differ from terminal outcome",
+        )
+    return {
+        "owner_id": owner,
+        "resource_keys": keys,
+        "lease_snapshots": snapshots,
+        "terminal_evidence": {
+            "kind": "grabowski_runtime_refresh_pre_effect_terminal",
+            "target_sha256": target_sha256,
+            "intent_sha256": intent_sha256,
+            "executor_task_id": executor_task_id,
+            "outcome_receipt_sha256": outcome_receipt_sha256,
+            "reason_code": reason_code,
+            "effect_started": False,
+            "lease_evidence_sha256": binding["evidence_sha256"],
+        },
+    }
+
+
+def release_runtime_refresh_terminal_leases(
+    *, target_sha256: str, result_sha256: str | None = None, intent_sha256: str | None = None,
+    executor_task_id: str | None = None, outcome_receipt_sha256: str | None = None,
+) -> dict[str, Any]:
+    if executor_task_id is not None or outcome_receipt_sha256 is not None:
+        if result_sha256 is not None or None in (intent_sha256, executor_task_id, outcome_receipt_sha256):
+            raise ValueError("choose exact result or exact terminal executor, not both")
+        material = _runtime_refresh_terminal_pre_effect_material(
+            target_sha256=target_sha256, intent_sha256=intent_sha256,
+            executor_task_id=executor_task_id, outcome_receipt_sha256=outcome_receipt_sha256,
+        )
+        return _reconcile_verified_leases(
+            owner=material["owner_id"], keys=material["resource_keys"],
+            snapshots=material["lease_snapshots"], terminal_evidence=material["terminal_evidence"],
+        )
     terminal_source = {
         "kind": BUREAU_RUNTIME_REFRESH_RESULT_KIND,
         "target_sha256": target_sha256,
@@ -8517,15 +8724,19 @@ def grabowski_resource_nonconflict_assess(
 @mcp.tool(name="grabowski_runtime_refresh_lease_release", annotations=MUTATING)
 def grabowski_runtime_refresh_lease_release(
     target_sha256: str,
-    result_sha256: str,
+    result_sha256: str | None = None,
     intent_sha256: str | None = None,
+    executor_task_id: str | None = None,
+    outcome_receipt_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Release exact terminal attempt leases, or an explicitly intent-bound no-effect result."""
+    """Release exact native result-bound or proven terminal pre-effect executor leases."""
     operator._require_operator_mutation("resource_lease")
     result = release_runtime_refresh_terminal_leases(
         target_sha256=target_sha256,
         result_sha256=result_sha256,
         **({"intent_sha256": intent_sha256} if intent_sha256 is not None else {}),
+        **({"executor_task_id": executor_task_id, "outcome_receipt_sha256": outcome_receipt_sha256}
+           if executor_task_id is not None or outcome_receipt_sha256 is not None else {}),
     )
     base._append_audit(
         {
@@ -8538,6 +8749,8 @@ def grabowski_runtime_refresh_lease_release(
             "retained_count": len(result["retained"]),
             "target_sha256": target_sha256,
             "result_sha256": result_sha256,
+            **({"executor_task_id": executor_task_id, "outcome_receipt_sha256": outcome_receipt_sha256}
+               if executor_task_id is not None else {}),
             "receipt_sha256": result["receipt_sha256"],
         }
     )
