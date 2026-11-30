@@ -2497,6 +2497,112 @@ class WorktreeEnsureTests(unittest.TestCase):
             self.assertNotEqual(str(denied_path), result["worktree_receipt"]["durable_receipt_path"])
             self.assertEqual(denied_bytes, denied_path.read_bytes())
 
+    def test_native_handoff_cas_excludes_concurrent_resource_writer(self) -> None:
+        import sqlite3
+        with self.native_same_checkout_fixture() as (acquire, params, prior, successor, invoke, ensure_fn, publication):
+            original = acquire._validate_same_checkout_handoff_cas
+            def contend(*args, **kwargs):
+                original(*args, **kwargs)
+                with closing(sqlite3.connect(acquire.resources.RESOURCE_DB, timeout=0)) as competitor:
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                        competitor.execute("BEGIN IMMEDIATE")
+            with patch.object(acquire, "_validate_same_checkout_handoff_cas", side_effect=contend) as validated:
+                result = invoke(successor)
+            validated.assert_called_once()
+            self.assertEqual("ready", result["state"], result)
+            with closing(sqlite3.connect(acquire.resources.RESOURCE_DB, timeout=0)) as competitor:
+                competitor.execute("BEGIN IMMEDIATE")
+                competitor.rollback()
+
+    def test_native_handoff_reacquires_expired_leases_after_reservation(self) -> None:
+        with self.native_same_checkout_fixture() as (acquire, params, prior, successor, invoke, ensure_fn, publication):
+            with patch.object(checkouts, "_reserve_checkout_lifecycle",
+                              side_effect=SystemExit("after identity reservation")):
+                with self.assertRaisesRegex(SystemExit, "after identity reservation"):
+                    invoke(successor)
+            normalized = acquire._normalize(successor)
+            pending_path = acquire._state_root() / f"{normalized['lane_id']}.json"
+            pending = acquire._read_state(pending_path)
+            expiry = max(row["expires_at_unix"] for row in pending["lease_receipt"]["leases"])
+            original = pending["lease_receipt"]["leases"]
+            with patch.object(acquire.time, "time", return_value=expiry + 1):
+                result = invoke(successor)
+            self.assertEqual("ready", result["state"], result)
+            self.assertEqual(pending["checkout_handoff"], result["checkout_handoff"])
+            self.assertEqual(pending["lease_receipt"], result["handoff_recovery_original_lease_receipt"])
+            for before, after in zip(original, result["lease_receipt"]["leases"]):
+                self.assertNotEqual(before["metadata_sha256"], after["metadata_sha256"])
+                self.assertGreater(after["acquired_at_unix"], before["expires_at_unix"])
+            self.assertFalse(result["interrupted_ensure_recovery"]["same_lease_generations"])
+            self.assertTrue(result["interrupted_ensure_recovery"]["fresh_lease_authority"])
+            self.assertEqual("ALREADY_CORRECT", result["worktree_receipt"]["result_state"])
+
+    def test_native_handoff_expired_after_sidecar_recovers_lost_lease_reply(self) -> None:
+        with self.native_same_checkout_fixture() as (acquire, params, prior, successor, invoke, ensure_fn, publication):
+            normalized = acquire._normalize(successor)
+            lane_id = normalized["lane_id"]
+            pending_path = acquire._state_root() / f"{lane_id}.json"
+            real_write = worktree_ensure._write_receipt
+            def interrupt_complete(path, record):
+                if record["state"] == "complete":
+                    raise SystemExit("after sidecar effect")
+                return real_write(path, record)
+            with patch.object(worktree_ensure, "_write_receipt", side_effect=interrupt_complete):
+                with self.assertRaisesRegex(SystemExit, "after sidecar effect"):
+                    invoke(successor)
+            pending = acquire._read_state(pending_path)
+            expiry = max(row["expires_at_unix"] for row in pending["lease_receipt"]["leases"])
+            pointer = Path(params["target_path"]) / ".adler/inbox.json"
+            self.assertTrue(os.readlink(pointer).endswith(f"{lane_id}.json"))
+            lost = []
+            def lost_reply(*args, **kwargs):
+                lost.append(acquire.resources.acquire_resources(*args, **kwargs))
+                raise SystemExit("after lease acquisition")
+            with patch.object(acquire.time, "time", return_value=expiry + 1):
+                with self.assertRaisesRegex(SystemExit, "after lease acquisition"):
+                    acquire.acquire_work(successor, acquire_resources_fn=lost_reply,
+                        ensure_worktree_fn=ensure_fn, runner=acquire._git_runner)
+                self.assertEqual("acquiring", acquire._read_state(pending_path)["handoff_recovery_lease"]["state"])
+                result = invoke(successor)
+            self.assertEqual("ready", result["state"], result)
+            self.assertEqual(pending["checkout_handoff"], result["checkout_handoff"])
+            self.assertEqual([row["metadata_sha256"] for row in lost[0]["leases"]],
+                             [row["metadata_sha256"] for row in result["lease_receipt"]["leases"]])
+            self.assertTrue(result["interrupted_ensure_recovery"]["fresh_lease_authority"])
+            self.assertTrue(os.readlink(pointer).endswith(f"{lane_id}.json"))
+
+    def test_native_handoff_expired_recovery_rejects_foreign_lease(self) -> None:
+        with self.native_same_checkout_fixture() as (acquire, params, prior, successor, invoke, ensure_fn, publication):
+            with patch.object(checkouts, "_reserve_checkout_lifecycle",
+                              side_effect=SystemExit("after identity reservation")):
+                with self.assertRaisesRegex(SystemExit, "after identity reservation"):
+                    invoke(successor)
+            normalized = acquire._normalize(successor)
+            pending_path = acquire._state_root() / f"{normalized['lane_id']}.json"
+            pending = acquire._read_state(pending_path)
+            expiry = max(row["expires_at_unix"] for row in pending["lease_receipt"]["leases"])
+            pointer = Path(params["target_path"]) / ".adler/inbox.json"
+            old_pointer = os.readlink(pointer)
+            key = pending["lease_receipt"]["leases"][0]["resource_key"]
+            with patch.object(acquire.time, "time", return_value=expiry + 1):
+                # An unrelated owner may legitimately reserve the resource
+                # after expiry; recovery cannot reclaim or disturb that lease.
+                other = acquire.resources.acquire_resources(
+                    "operator:foreign-recovery-test", [key],
+                    purpose="foreign live lease", ttl_seconds=3600,
+                )
+                before = pending_path.read_bytes()
+                result = invoke(successor)
+                self.assertEqual("outcome_unknown", result["state"], result)
+                self.assertEqual(before, pending_path.read_bytes())
+                self.assertEqual("operator:foreign-recovery-test", acquire.resources.inspect_resource(key)["owner_id"])
+                self.assertEqual(old_pointer, os.readlink(pointer))
+                acquire.resources.release_resources(
+                    "operator:foreign-recovery-test", [key], expected_leases=other["leases"],
+                )
+                recovered = invoke(successor)
+            self.assertEqual("ready", recovered["state"], recovered)
+
     def test_native_handoff_recovers_with_guarded_lease_renewal(self) -> None:
         with self.native_same_checkout_fixture() as (acquire, params, prior, successor, invoke, ensure_fn, publication):
             with patch.object(checkouts, "_reserve_checkout_lifecycle",

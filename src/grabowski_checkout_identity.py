@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import ExitStack, closing
 import hashlib
 import json
 from pathlib import Path
@@ -949,9 +949,19 @@ def prepare(inputs: dict[str, Any]) -> dict[str, Any]:
     }
     intent_key = _intent_key(prepared_inputs, identity)
     now = _now()
-    with closing(_checkouts()._database()) as connection, connection:
+    with closing(_checkouts()._database()) as connection, connection, ExitStack() as guard:
         connection.execute("BEGIN IMMEDIATE")
         _ensure_schema(connection)
+        if supersession is not None:
+            import grabowski_work_acquire as work_acquire
+            if supersession["reason"] == work_acquire.SAME_CHECKOUT_HANDOFF_REASON:
+                # The existing checkout operation lock precedes the checkout
+                # transaction. Pin the ResourceStore writer slot only through
+                # the native CAS/commit, excluding lease changes after its
+                # final preimage observation. No ResourceStore rows are changed.
+                import grabowski_resources as resources
+                resource_guard = guard.enter_context(closing(resources._database()))
+                resource_guard.execute("BEGIN IMMEDIATE")
         existing_reservation = _row_dict(
             connection.execute(
                 "SELECT * FROM checkout_identity_reservations WHERE intent_key=?",

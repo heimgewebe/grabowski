@@ -4318,7 +4318,9 @@ def _same_handoff_lease_generation(before: dict[str, Any], after: dict[str, Any]
     )
 
 
-def _same_checkout_handoff_journal(ensure_inputs: dict[str, Any]) -> dict[str, Any]:
+def _same_checkout_handoff_journal(
+    ensure_inputs: dict[str, Any], *, require_live_leases: bool = True,
+) -> dict[str, Any]:
     """Read the exact server-written successor intent, including live leases."""
     owner = ensure_inputs["lease_owner_id"]
     lane_id = owner.removeprefix("lane:")
@@ -4355,6 +4357,23 @@ def _same_checkout_handoff_journal(ensure_inputs: dict[str, Any]) -> dict[str, A
         ])
     ):
         raise RuntimeError("same-checkout handoff successor lease scope or generation binding drifted")
+    if not require_live_leases:
+        return handoff
+    recovery = record.get("handoff_recovery_lease")
+    if recovery is not None:
+        if (
+            not isinstance(recovery, dict)
+            or recovery.get("state") != "acquired"
+            or recovery.get("handoff_sha256") != handoff["handoff_sha256"]
+            or recovery.get("owner_id") != owner
+            or not isinstance(recovery.get("lease_receipt"), dict)
+            or recovery["lease_receipt"].get("owner_id") != owner
+            or recovery.get("lease_receipt_sha256") != _sha(recovery["lease_receipt"])
+        ):
+            raise RuntimeError("same-checkout handoff recovery lease journal invalid")
+        snapshots = recovery["lease_receipt"].get("leases") or []
+        if sorted(row["resource_key"] for row in snapshots) != inputs["resource_keys"]:
+            raise RuntimeError("same-checkout handoff recovery lease scope drifted")
     for row in snapshots:
         observed = resources.inspect_resource(row["resource_key"])
         if (
@@ -4455,6 +4474,119 @@ def _lane_authority(
     }
 
 
+def _work_lane_lease_metadata(
+    inputs: dict[str, Any], lifecycle_source: dict[str, str],
+) -> dict[str, Any]:
+    return {
+        "schema_version": 1, "kind": LANE_KIND,
+        "lane_id": inputs["lane_id"],
+        "controller_actor": inputs["controller"]["actor"],
+        "controller_role": "controller",
+        "scoped_writer_actor": (inputs["scoped_writer"] or {}).get("actor"),
+        "source": inputs["source"], "lifecycle_source": lifecycle_source,
+        "repo": inputs["repo"], "branch": inputs["branch"],
+        "target_path": inputs["target_path"],
+    }
+
+
+def _recover_expired_handoff_leases(
+    existing: dict[str, Any], inputs: dict[str, Any],
+    lifecycle_source: dict[str, str], receipt_path: Path,
+    *, acquire_resources_fn: Callable[..., dict[str, Any]],
+    inspect_resource_fn: Callable[[str], dict[str, Any] | None],
+) -> dict[str, Any]:
+    """Acquire fresh authority for an unfinished native handoff, never renew an expired lease.
+
+    The caller holds the exact lane lock. Original handoff/lease evidence stays
+    immutable. A lost acquisition response is replayed only via native
+    same-owner/same-metadata admission, not by accepting unbound observed rows.
+    No ensure effect is authorized until the complete new bundle is persisted.
+    """
+    ensure_inputs = worktree_ensure._normalize_inputs(
+        _ensure_parameters(inputs, lifecycle_source, existing["checkout_handoff"])
+    )
+    handoff = _same_checkout_handoff_journal(ensure_inputs, require_live_leases=False)
+    prior = _read_state(_state_root() / f"{handoff['predecessor_lane_id']}.json")
+    if prior is None:
+        raise RuntimeError("handoff predecessor missing")
+    if _handoff_publication(prior, _terminal_closeout_assessment(prior)) != handoff["publication"]:
+        raise RuntimeError("handoff recovery publication drifted")
+    workspace = _same_checkout_workspace_preimage(prior, inputs)
+    if workspace["checkout_key"] != handoff["checkout_key"] or workspace["physical_checkout"] != handoff["physical_checkout"]:
+        raise RuntimeError("handoff recovery physical identity drifted")
+    # Confirm the existing reservation (or untouched predecessor) before
+    # acquiring resources. The native prepare CAS repeats this at the effect.
+    from grabowski_checkout_identity import (
+        _current_generation, _intent_key, _load_evidence, _requested_identity,
+    )
+    prepared = {
+        **ensure_inputs, "checkout_key": handoff["checkout_key"],
+        "repo_common_dir": workspace["repo_common_dir"],
+    }
+    intent = _intent_key(prepared, _requested_identity(prepared))
+    connection = checkouts._readonly_connection(checkouts.CHECKOUT_DB)
+    if connection is None:
+        raise RuntimeError("handoff recovery checkout store unavailable")
+    with closing(connection):
+        connection.execute("BEGIN")
+        generation = _current_generation(connection, handoff["checkout_key"])
+        reservation = connection.execute(
+            "SELECT * FROM checkout_identity_reservations WHERE intent_key=?", (intent,),
+        ).fetchone()
+        if reservation is None:
+            current = _same_checkout_local_preimage(
+                prior, inputs, _load_evidence(connection, handoff["checkout_key"], checkouts._now()),
+                generation,
+            )
+            if any(current[key] != handoff.get(key) for key in current):
+                raise RuntimeError("handoff recovery initial preimage drifted")
+        elif (
+            generation is None or generation["generation_id"] != reservation["generation_id"]
+            or generation["state"] not in {"reserved", "active"}
+            or reservation["state"] not in {"reserved", "active"}
+            or reservation["checkout_key"] != handoff["checkout_key"]
+            or json.loads(reservation["requested_identity_json"]) != _requested_identity(prepared)
+        ):
+            raise RuntimeError("handoff recovery reservation is no longer current")
+    owner = inputs["lease_owner_id"]
+    # Reentry is legal only with fresh native lease admission. A foreign
+    # resource is not a stale lease to replace.
+    for key in inputs["resource_keys"]:
+        current = inspect_resource_fn(key)
+        if current is not None and current["owner_id"] != owner:
+            raise LeaseAcquisitionOutcomeUnknown("handoff recovery resource has a foreign owner")
+    plan = _resource_acquisition_plan(inputs["resource_keys"])
+    journal = {
+        "state": "acquiring", "owner_id": owner,
+        "handoff_sha256": handoff["handoff_sha256"],
+        "previous": existing.get("handoff_recovery_lease", {}).get("lease_receipt_sha256"),
+        "started_at_unix": int(time.time()),
+    }
+    existing = _write_state(receipt_path, {**existing, "handoff_recovery_lease": journal})
+    acquisitions = []
+    for group in plan:
+        receipt = acquire_resources_fn(
+            owner, group["resource_keys"], purpose=inputs["purpose"],
+            ttl_seconds=inputs["ttl_seconds"], metadata=_work_lane_lease_metadata(inputs, lifecycle_source),
+        )
+        acquisitions.append(_acquisition_evidence(group, receipt, owner_id=owner))
+    bundle = _acquisition_bundle(owner, plan, acquisitions)
+    for row in bundle["leases"]:
+        current = inspect_resource_fn(row["resource_key"])
+        if (
+            current is None
+            or _lease_snapshot(current, owner_id=owner) != _lease_snapshot(row, owner_id=owner)
+            or current["expires_at_unix"] <= int(time.time()) + SUCCESSOR_HANDOFF_MIN_LEASE_REMAINING_SECONDS
+        ):
+            raise LeaseAcquisitionOutcomeUnknown("handoff recovery acquired lease drifted")
+    return _write_state(receipt_path, {
+        **existing, "handoff_recovery_lease": {
+            **journal, "state": "acquired", "lease_receipt": bundle,
+            "lease_receipt_sha256": _sha(bundle),
+        },
+    })
+
+
 def _recover_interrupted_ensure(
     existing: dict[str, Any],
     inputs: dict[str, Any],
@@ -4465,6 +4597,7 @@ def _recover_interrupted_ensure(
     ensure_worktree_fn: Callable[..., dict[str, Any]],
     release_resources_fn: Callable[..., dict[str, Any]],
     renew_resources_fn: Callable[..., dict[str, Any]],
+    acquire_resources_fn: Callable[..., dict[str, Any]],
     runner: Callable[[Path, list[str]], dict[str, Any]],
     audit_fn: Callable[[dict[str, Any]], None] | None,
 ) -> dict[str, Any] | None:
@@ -4506,7 +4639,27 @@ def _recover_interrupted_ensure(
             raise LeaseAcquisitionOutcomeUnknown("interrupted ensure lease scope differs")
 
         recovery_renewal_rows: dict[str, dict[str, Any]] = {}
+        fresh_reentry = False
         if existing.get("error_class") == "CHECKOUT_HANDOFF_PENDING":
+            recovery = existing.get("handoff_recovery_lease")
+            if recovery is not None and recovery.get("state") == "acquired":
+                snapshots = {
+                    row["resource_key"]: _lease_snapshot(row, owner_id=owner)
+                    for row in recovery["lease_receipt"]["leases"]
+                }
+                fresh_reentry = True
+            if (recovery is not None and recovery.get("state") != "acquired") or any(
+                inspect_resource_fn(key) is None for key in snapshots
+            ):
+                existing = _recover_expired_handoff_leases(
+                    existing, inputs, lifecycle_source, receipt_path,
+                    acquire_resources_fn=acquire_resources_fn, inspect_resource_fn=inspect_resource_fn,
+                )
+                snapshots = {
+                    row["resource_key"]: _lease_snapshot(row, owner_id=owner)
+                    for row in existing["handoff_recovery_lease"]["lease_receipt"]["leases"]
+                }
+                fresh_reentry = True
             # Keep the original journal/digest immutable. A renewal of its
             # exact lease generation is admissible, a replacement is not.
             for key, original in snapshots.items():
@@ -4656,7 +4809,7 @@ def _recover_interrupted_ensure(
             "worktree_receipt": output,
             **({
                 "lease_receipt": {
-                    **lease_receipt,
+                    **(existing["handoff_recovery_lease"]["lease_receipt"] if fresh_reentry else lease_receipt),
                     "leases": [recovery_renewal_rows[key] for key in sorted(recovery_renewal_rows)],
                     "expires_at_unix": min(row["expires_at_unix"] for row in recovery_renewal_rows.values()),
                 },
@@ -4692,7 +4845,8 @@ def _recover_interrupted_ensure(
                         "previous_receipt_sha256": existing["receipt_sha256"],
                         "error_class": existing["error_class"],
                         "error": existing.get("error"),
-                        "same_lease_generations": True,
+                        "same_lease_generations": not fresh_reentry,
+                        "fresh_lease_authority": fresh_reentry,
                         "git_create_repeated": False,
                     },
                 },
@@ -4830,6 +4984,7 @@ def acquire_work(
                 ensure_worktree_fn=ensure_worktree_fn,
                 release_resources_fn=release_resources_fn,
                 renew_resources_fn=renew_resources_fn,
+                acquire_resources_fn=acquire_resources_fn,
                 runner=runner,
                 audit_fn=audit_fn,
             )
@@ -4895,19 +5050,7 @@ def acquire_work(
                 else {}
             ),
         }
-        metadata = {
-            "schema_version": 1,
-            "kind": LANE_KIND,
-            "lane_id": lane_id,
-            "controller_actor": inputs["controller"]["actor"],
-            "controller_role": "controller",
-            "scoped_writer_actor": (inputs["scoped_writer"] or {}).get("actor"),
-            "source": inputs["source"],
-            "lifecycle_source": lifecycle_source,
-            "repo": inputs["repo"],
-            "branch": inputs["branch"],
-            "target_path": inputs["target_path"],
-        }
+        metadata = _work_lane_lease_metadata(inputs, lifecycle_source)
         acquisitions: list[dict[str, Any]] = []
         for group_index, group in enumerate(acquisition_plan):
             _write_state(
