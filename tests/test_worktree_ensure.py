@@ -2514,6 +2514,59 @@ class WorktreeEnsureTests(unittest.TestCase):
                 competitor.execute("BEGIN IMMEDIATE")
                 competitor.rollback()
 
+    def _assert_native_handoff_recovers_after_publication_drift(self, *, expired: bool) -> None:
+        with self.native_same_checkout_fixture() as (acquire, params, prior, successor, invoke, ensure_fn, publication):
+            with patch.object(checkouts, "_reserve_checkout_lifecycle",
+                              side_effect=SystemExit("after identity reservation")):
+                with self.assertRaisesRegex(SystemExit, "after identity reservation"):
+                    invoke(successor)
+            lane_id = acquire._normalize(successor)["lane_id"]
+            pending_path = acquire._state_root() / f"{lane_id}.json"
+            pending = acquire._read_state(pending_path)
+            expiry = max(row["expires_at_unix"] for row in pending["lease_receipt"]["leases"])
+            publication.side_effect = RuntimeError("PR closed after committed identity reservation")
+            calls = publication.call_count
+            if expired:
+                with patch.object(acquire.time, "time", return_value=expiry + 1):
+                    recovered = invoke(successor)
+            else:
+                recovered = invoke(successor)
+            self.assertEqual("ready", recovered["state"], recovered.get("recovery_blocker"))
+            self.assertEqual(calls, publication.call_count)
+            self.assertEqual(pending["checkout_handoff"], recovered["checkout_handoff"])
+            self.assertEqual(expired, recovered["interrupted_ensure_recovery"]["fresh_lease_authority"])
+            self.assertEqual("ALREADY_CORRECT", recovered["worktree_receipt"]["result_state"])
+            self.assertEqual("active", recovered["worktree_receipt"]["lifecycle"]["identity"]["state"])
+            self.assertEqual("", self._git(Path(params["target_path"]), "status", "--porcelain").stdout)
+
+    def test_native_handoff_recovers_committed_cas_after_pr_closure(self) -> None:
+        self._assert_native_handoff_recovers_after_publication_drift(expired=False)
+
+    def test_native_handoff_recovers_expired_committed_cas_after_pr_closure(self) -> None:
+        self._assert_native_handoff_recovers_after_publication_drift(expired=True)
+
+    def test_native_handoff_pre_cas_recovery_still_requires_live_publication(self) -> None:
+        with self.native_same_checkout_fixture() as (acquire, params, prior, successor, invoke, ensure_fn, publication):
+            def interrupt(*args, **kwargs):
+                raise SystemExit("before identity CAS")
+            with self.assertRaisesRegex(SystemExit, "before identity CAS"):
+                invoke(successor, interrupt)
+            lane_id = acquire._normalize(successor)["lane_id"]
+            pending_path = acquire._state_root() / f"{lane_id}.json"
+            pending = acquire._read_state(pending_path)
+            with closing(checkouts._database()) as connection:
+                before = list(connection.iterdump())
+            target = Path(params["target_path"])
+            pointer = os.readlink(target / ".adler/inbox.json")
+            publication.side_effect = RuntimeError("PR closed before identity reservation")
+            result = invoke(successor)
+            self.assertEqual("outcome_unknown", result["state"])
+            self.assertIn("PR closed before identity reservation", result["recovery_blocker"])
+            with closing(checkouts._database()) as connection:
+                self.assertEqual(before, list(connection.iterdump()))
+            self.assertEqual(pointer, os.readlink(target / ".adler/inbox.json"))
+            self.assertEqual(pending, acquire._read_state(pending_path))
+
     def test_native_handoff_reacquires_expired_leases_after_reservation(self) -> None:
         with self.native_same_checkout_fixture() as (acquire, params, prior, successor, invoke, ensure_fn, publication):
             with patch.object(checkouts, "_reserve_checkout_lifecycle",

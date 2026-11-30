@@ -4489,6 +4489,63 @@ def _work_lane_lease_metadata(
     }
 
 
+def _committed_handoff_reservation(
+    ensure_inputs: dict[str, Any], handoff: dict[str, Any],
+    connection: sqlite3.Connection,
+) -> bool:
+    """Distinguish a committed exact CAS from a fresh publication admission.
+
+    This is observation only. The native prepare transaction revalidates the
+    reservation, current generation, physical checkout and live lease before
+    completing any effects. An aborted or superseded intent is not absence.
+    """
+    from grabowski_checkout_identity import (
+        _current_generation, _intent_key, _requested_identity,
+    )
+    prepared = {
+        **ensure_inputs, "checkout_key": handoff["checkout_key"],
+        "repo_common_dir": handoff["physical_checkout"]["common_dir"]["path"],
+    }
+    identity = _requested_identity(prepared)
+    intent = _intent_key(prepared, identity)
+    reservation = connection.execute(
+        "SELECT * FROM checkout_identity_reservations WHERE intent_key=?", (intent,),
+    ).fetchone()
+    if reservation is None:
+        return False
+    generation = _current_generation(connection, handoff["checkout_key"])
+    if (
+        generation is None or generation["generation_id"] != reservation["generation_id"]
+        or generation["state"] not in {"reserved", "active"}
+        or reservation["state"] not in {"reserved", "active"}
+        or reservation["action"] != "supersession"
+        or reservation["checkout_key"] != handoff["checkout_key"]
+        or json.loads(reservation["requested_identity_json"]) != identity
+        or json.loads(generation["identity_json"]) != identity
+        or json.loads(reservation["supersession_json"] or "null") != _handoff_supersession(handoff)
+    ):
+        raise RuntimeError("handoff recovery reservation is no longer current")
+    return True
+
+
+def _check_handoff_publication_before_reservation(
+    ensure_inputs: dict[str, Any], handoff: dict[str, Any], prior: dict[str, Any],
+) -> None:
+    # Once the identity CAS commits, replay completes that local transaction;
+    # it does not assert that the historical PR is still open. Fresh effects
+    # continue to require live publication admission.
+    connection = checkouts._readonly_connection(checkouts.CHECKOUT_DB)
+    if connection is None:
+        raise RuntimeError("handoff recovery checkout store unavailable")
+    with closing(connection):
+        connection.execute("BEGIN")
+        committed = _committed_handoff_reservation(ensure_inputs, handoff, connection)
+    if not committed and _handoff_publication(
+        prior, _terminal_closeout_assessment(prior),
+    ) != handoff["publication"]:
+        raise RuntimeError("handoff recovery publication drifted")
+
+
 def _recover_expired_handoff_leases(
     existing: dict[str, Any], inputs: dict[str, Any],
     lifecycle_source: dict[str, str], receipt_path: Path,
@@ -4509,45 +4566,29 @@ def _recover_expired_handoff_leases(
     prior = _read_state(_state_root() / f"{handoff['predecessor_lane_id']}.json")
     if prior is None:
         raise RuntimeError("handoff predecessor missing")
-    if _handoff_publication(prior, _terminal_closeout_assessment(prior)) != handoff["publication"]:
-        raise RuntimeError("handoff recovery publication drifted")
     workspace = _same_checkout_workspace_preimage(prior, inputs)
     if workspace["checkout_key"] != handoff["checkout_key"] or workspace["physical_checkout"] != handoff["physical_checkout"]:
         raise RuntimeError("handoff recovery physical identity drifted")
     # Confirm the existing reservation (or untouched predecessor) before
     # acquiring resources. The native prepare CAS repeats this at the effect.
-    from grabowski_checkout_identity import (
-        _current_generation, _intent_key, _load_evidence, _requested_identity,
-    )
-    prepared = {
-        **ensure_inputs, "checkout_key": handoff["checkout_key"],
-        "repo_common_dir": workspace["repo_common_dir"],
-    }
-    intent = _intent_key(prepared, _requested_identity(prepared))
+    from grabowski_checkout_identity import _current_generation, _load_evidence
     connection = checkouts._readonly_connection(checkouts.CHECKOUT_DB)
     if connection is None:
         raise RuntimeError("handoff recovery checkout store unavailable")
     with closing(connection):
         connection.execute("BEGIN")
-        generation = _current_generation(connection, handoff["checkout_key"])
-        reservation = connection.execute(
-            "SELECT * FROM checkout_identity_reservations WHERE intent_key=?", (intent,),
-        ).fetchone()
-        if reservation is None:
+        committed = _committed_handoff_reservation(ensure_inputs, handoff, connection)
+        if not committed:
             current = _same_checkout_local_preimage(
                 prior, inputs, _load_evidence(connection, handoff["checkout_key"], checkouts._now()),
-                generation,
+                _current_generation(connection, handoff["checkout_key"]),
             )
             if any(current[key] != handoff.get(key) for key in current):
                 raise RuntimeError("handoff recovery initial preimage drifted")
-        elif (
-            generation is None or generation["generation_id"] != reservation["generation_id"]
-            or generation["state"] not in {"reserved", "active"}
-            or reservation["state"] not in {"reserved", "active"}
-            or reservation["checkout_key"] != handoff["checkout_key"]
-            or json.loads(reservation["requested_identity_json"]) != _requested_identity(prepared)
-        ):
-            raise RuntimeError("handoff recovery reservation is no longer current")
+    if not committed and _handoff_publication(
+        prior, _terminal_closeout_assessment(prior),
+    ) != handoff["publication"]:
+        raise RuntimeError("handoff recovery publication drifted")
     owner = inputs["lease_owner_id"]
     # Reentry is legal only with fresh native lease admission. A foreign
     # resource is not a stale lease to replace.

@@ -1728,13 +1728,9 @@ def ensure_worktree(
             prior = work_acquire._read_state(
                 work_acquire._state_root() / f"{handoff['predecessor_lane_id']}.json"
             )
-            if (
-                prior is None or prior.get("receipt_sha256") != handoff["predecessor_receipt_sha256"]
-                or work_acquire._handoff_publication(
-                    prior, work_acquire._terminal_closeout_assessment(prior),
-                ) != handoff["publication"]
-            ):
-                raise WorktreeEnsureAction("same-checkout handoff publication changed during recovery")
+            if prior is None or prior.get("receipt_sha256") != handoff["predecessor_receipt_sha256"]:
+                raise WorktreeEnsureAction("same-checkout handoff predecessor receipt drifted")
+            work_acquire._check_handoff_publication_before_reservation(inputs, handoff, prior)
 
         if not native_handoff and (existing is None or existing.get("state") == "intent"):
             owner = str(inputs["lease_owner_id"])
