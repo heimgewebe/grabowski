@@ -497,6 +497,100 @@ class CodingAgentRouterCliTests(unittest.TestCase):
         self.assertEqual(null_tier["status"], "entitlement-mismatch")
         self.assertFalse(null_tier["authenticated"])
 
+    def _claude_picker_fixture(self, *, opus: str = "claude-opus-5-5", sonnet: str = "claude-sonnet-5-5") -> dict:
+        return {
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": cli._CLAUDE_PICKER_REQUEST_ID,
+                "pending_permission_requests": [],
+                "response": {
+                    "claude_code_version": "2.1.308",
+                    "account": {"email": "private-account-marker", "tokenSource": "private-token-marker"},
+                    "models": [
+                        {"value": "opus", "resolvedModel": opus,
+                         "supportedEffortLevels": ["low", "high"]},
+                        {"value": "sonnet", "resolvedModel": sonnet,
+                         "supportedEffortLevels": ["low", "high"]},
+                        {"value": "default", "resolvedModel": "claude-fable-5-2"},
+                        {"value": "fable", "resolvedModel": "claude-fable-5-2",
+                         "description": "private-description-marker"},
+                    ],
+                },
+            },
+        }
+
+    def test_claude_picker_detects_exact_family_drift_without_promoting_paid_or_alias_routes(self) -> None:
+        catalog, _ = router._load_catalog()
+        message = self._claude_picker_fixture(opus="claude-opus-6")
+        result = cli._claude_picker_projection(json.dumps(message), catalog)
+        self.assertEqual("observed", result["status"])
+        self.assertEqual({"opus": "claude-opus-6", "sonnet": "claude-sonnet-5-5"}, result["aliases"])
+        self.assertEqual(["claude-opus-6"], result["unconfigured_models"])
+        self.assertEqual(["claude-opus-6"], result["qualification_required"])
+        self.assertFalse(result["subscription_entitlement_verified"])
+        self.assertFalse(result["model_execution_verified"])
+        self.assertTrue(result["no_model_request_sent"])
+        serialized = json.dumps(result)
+        self.assertNotIn("private-", serialized)
+        self.assertNotIn("fable", serialized)
+        cli._assert_probe_digest_safe(result)
+        route = next(r for r in catalog["routes"] if r["id"] == "claude-opus-5.5-high")
+        state = {"catalog": {"harnesses": {"claude": {"available": True}},
+                             "providers": {"claude": {"auth": {"logged_in": True,
+                                "auth_method": "claude.ai", "subscription_type": "pro"},
+                                "review_model_inventory": result}}}}
+        available, reason = router._route_available(route, catalog, state)
+        self.assertTrue(available)
+        self.assertIn("requires qualification", reason)
+        result = cli._claude_picker_projection(json.dumps(self._claude_picker_fixture()), catalog)
+        state["catalog"]["providers"]["claude"]["review_model_inventory"] = result
+        self.assertEqual([], result["qualification_required"])
+        self.assertIn("matches configured exact reviewer", router._route_available(route, catalog, state)[1])
+        state["catalog"]["providers"]["claude"]["review_model_inventory"] = {"status": "unavailable"}
+        self.assertIn("picker unavailable", router._route_available(route, catalog, state)[1])
+
+    def test_claude_picker_rejects_ambiguous_malformed_or_model_turn_envelopes(self) -> None:
+        catalog, _ = router._load_catalog()
+        for case in ("wrong-id", "missing-family", "duplicate-family", "wrong-family", "bad-effort", "pending-permission", "model-turn"):
+            with self.subTest(case=case):
+                msg = self._claude_picker_fixture()
+                response = msg["response"]
+                rows = response["response"]["models"]
+                if case == "wrong-id":
+                    response["request_id"] = "different"
+                elif case == "missing-family":
+                    rows.pop(0)
+                elif case == "duplicate-family":
+                    rows.append(dict(rows[0]))
+                elif case == "wrong-family":
+                    rows[0]["resolvedModel"] = "claude-fable-5-2"
+                elif case == "bad-effort":
+                    rows[0]["supportedEffortLevels"] = ["high", {"invalid": True}]
+                elif case == "pending-permission":
+                    response["pending_permission_requests"] = [{}]
+                raw = json.dumps(msg)
+                if case == "model-turn":
+                    raw += "\n" + json.dumps({"type": "assistant", "message": {}})
+                with self.assertRaises((ValueError, TypeError)):
+                    cli._claude_picker_projection(raw, catalog)
+
+    def test_claude_picker_auth_unavailable_does_not_spawn(self) -> None:
+        catalog, _ = router._load_catalog()
+        with mock.patch.object(cli, "_run_metadata") as run:
+            result = cli._claude_review_inventory(catalog, available=True, auth={})
+        run.assert_not_called()
+        self.assertEqual("subscription_auth_unavailable", result["reason"])
+        self.assertFalse(result["model_execution_verified"])
+
+    def test_metadata_bounded_stdin_delivers_exact_bytes_and_eof(self) -> None:
+        catalog, _ = router._load_catalog()
+        argv = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"]
+        result = cli._run_metadata(argv, catalog, stdin_data=b"initialize only", timeout=5)
+        self.assertTrue(result["ok"])
+        self.assertEqual("initialize only", result["stdout"])
+        self.assertEqual("input_limit", cli._run_metadata(argv, catalog, stdin_data=b"x" * 1025)["error_type"])
+
     def test_codex_review_inventory_preserves_new_model_and_exact_efforts(self) -> None:
         catalog, _ = router._load_catalog()
         observation = {

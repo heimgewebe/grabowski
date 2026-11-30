@@ -1646,6 +1646,19 @@ def _route_available(
             return True, "configured Codex reviewer fallback; exact pre-inference preflight required"
         return True, "exact reviewer model and effort observed in authenticated Codex inventory"
     if harness == "claude":
+        if route.get("review_only") is True and route.get("paid_only") is not True:
+            inventory = providers.get("claude", {}).get("review_model_inventory")
+            if isinstance(inventory, dict) and inventory.get("status") == "observed":
+                aliases = inventory.get("aliases", {})
+                pending = inventory.get("qualification_required", [])
+                if isinstance(aliases, dict) and isinstance(pending, list):
+                    for family in ("opus", "sonnet"):
+                        if isinstance(model_arg, str) and model_arg.startswith("claude-" + family + "-"):
+                            newest = aliases.get(family)
+                            if newest != model_arg or newest in pending:
+                                return True, "configured exact Claude reviewer fallback; current family picker requires qualification"
+                            return True, "Claude family picker matches configured exact reviewer; execution entitlement remains unverified"
+            return True, "configured exact Claude reviewer fallback; current family picker unavailable"
         return True, "Claude subscription authenticated; exact model execution not established by probe"
     return True, "live catalog route is available"
 

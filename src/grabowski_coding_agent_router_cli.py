@@ -144,13 +144,25 @@ def _terminate_metadata_process(process: subprocess.Popen[bytes]) -> None:
 
 
 def _run_metadata(
-    argv: list[str], catalog: dict[str, Any], *, timeout: int = COMMAND_TIMEOUT_SECONDS
+    argv: list[str], catalog: dict[str, Any], *, timeout: int = COMMAND_TIMEOUT_SECONDS,
+    stdin_data: bytes | None = None,
 ) -> dict[str, Any]:
     if not argv or not Path(argv[0]).is_absolute():
         return {"ok": False, "error_type": "non_absolute_executable"}
+    if stdin_data is not None and (not isinstance(stdin_data, bytes) or len(stdin_data) > 1024):
+        return {"ok": False, "error_type": "input_limit"}
+    input_file = None
     try:
+        if stdin_data is not None:
+            # Small fixed control request, with immediate EOF and no prompt.
+            # A temporary file avoids a blocking pipe write before the output
+            # and process deadlines are enforced.
+            input_file = tempfile.TemporaryFile()
+            input_file.write(stdin_data)
+            input_file.seek(0)
         process = subprocess.Popen(
             argv,
+            stdin=input_file,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=_clean_environment(catalog),
@@ -158,6 +170,9 @@ def _run_metadata(
         )
     except OSError as exc:
         return {"ok": False, "error_type": type(exc).__name__}
+    finally:
+        if input_file is not None:
+            input_file.close()
     assert process.stdout is not None and process.stderr is not None
     streams = {process.stdout: bytearray(), process.stderr: bytearray()}
     selector = selectors.DefaultSelector()
@@ -813,6 +828,149 @@ def _codex_review_inventory(catalog: dict[str, Any], *, available: bool) -> dict
     }
 
 
+# The official Claude Agent SDK obtains model picker metadata from its
+# initialize control response, before the first user message. Use only that
+# bounded exchange with the installed reviewer CLI: no SDK installation,
+# inference, API key, model fallback, or raw account/description persistence.
+_CLAUDE_PICKER_REQUEST_ID = "grabowski-review-model-inventory"
+_CLAUDE_PICKER_FAMILIES = ("opus", "sonnet")
+_CLAUDE_PICKER_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+
+
+def _claude_picker_projection(stdout: str, catalog: dict[str, Any]) -> dict[str, Any]:
+    records = [json.loads(line) for line in stdout.splitlines() if line.strip()]
+    if len(records) != 1 or not isinstance(records[0], dict):
+        raise ValueError("unexpected initialize envelope")
+    message = records[0]
+    response = message.get("response")
+    if (
+        message.get("type") != "control_response"
+        or not isinstance(response, dict)
+        or response.get("request_id") != _CLAUDE_PICKER_REQUEST_ID
+        or response.get("subtype") != "success"
+        or response.get("pending_permission_requests", []) != []
+    ):
+        raise ValueError("initialize response not bound")
+    payload = response.get("response")
+    if not isinstance(payload, dict):
+        raise ValueError("invalid initialize payload")
+    rows = payload.get("models")
+    version = payload.get("claude_code_version")
+    if (
+        not isinstance(rows, list) or not 1 <= len(rows) <= 128
+        or not isinstance(version, str)
+        or re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) is None
+        or len(version) > 32
+    ):
+        raise ValueError("invalid model picker metadata")
+    configured: dict[str, set[str]] = {}
+    for route in catalog["routes"]:
+        if (
+            route.get("harness") == "claude"
+            and route.get("enabled") is True
+            and route.get("review_only") is True
+            and route.get("paid_only") is not True
+        ):
+            model_arg = router._configured_model_arg(route)
+            if isinstance(model_arg, str):
+                configured.setdefault(model_arg, set()).add(route["effort"])
+    aliases: dict[str, str] = {}
+    models: dict[str, list[str]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("invalid model picker row")
+        family = row.get("value")
+        if family not in _CLAUDE_PICKER_FAMILIES:
+            continue
+        model = row.get("resolvedModel")
+        efforts = row.get("supportedEffortLevels")
+        if (
+            family in aliases
+            or not isinstance(model, str)
+            or len(model) > 80
+            or re.fullmatch(r"claude-" + family + r"-[0-9]+(?:-[0-9]+)*", model) is None
+            or not isinstance(efforts, list)
+            or any(not isinstance(effort, str) or effort not in _CLAUDE_PICKER_EFFORTS
+                   for effort in efforts)
+            or len(efforts) != len(set(efforts))
+        ):
+            raise ValueError("ambiguous or unsupported family resolution")
+        aliases[family] = model
+        models[model] = sorted(efforts)
+    if set(aliases) != set(_CLAUDE_PICKER_FAMILIES):
+        raise ValueError("incomplete subscription family picker")
+    # Picker visibility is not provider entitlement or proof of execution.
+    # Never promote an alias dynamically, and never infer Fable eligibility.
+    pending = sorted(model for model, efforts in models.items()
+                     if "high" not in configured.get(model, set()) or "high" not in efforts)
+    return {
+        "status": "observed",
+        "source": "claude-cli-initialize-model-picker",
+        "cli_version": version,
+        "aliases": aliases,
+        "models": models,
+        "unconfigured_models": sorted(set(models) - set(configured)),
+        "qualification_required": pending,
+        "model_execution_verified": False,
+        "subscription_entitlement_verified": False,
+        "no_model_request_sent": True,
+    }
+
+
+def _claude_review_inventory(
+    catalog: dict[str, Any], *, available: bool, auth: dict[str, Any],
+) -> dict[str, Any]:
+    def unavailable(reason: str) -> dict[str, Any]:
+        return {"status": "unavailable", "reason": reason, "models": {},
+                "unconfigured_models": [], "qualification_required": [],
+                "model_execution_verified": False, "subscription_entitlement_verified": False}
+
+    if not available:
+        return unavailable("binary_unavailable")
+    if not router._claude_subscription_route_authenticated(auth):
+        return unavailable("subscription_auth_unavailable")
+    try:
+        from grabowski_agent_sandbox import (
+            prepare_external_agent_command, minimal_sandbox_argv, runtime_sandbox_argv,
+        )
+        # The alias selects a startup configuration only. No user prompt or
+        # model turn is sent; all actual review jobs remain exact-ID bound.
+        prepared = prepare_external_agent_command([
+            "claude", "-p", "--safe-mode", "--strict-mcp-config", "--tools=",
+            "--permission-mode", "plan", "--no-session-persistence", "--model", "opus",
+            "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+        ])
+        request = {
+            "type": "control_request",
+            "request_id": _CLAUDE_PICKER_REQUEST_ID,
+            "request": {"subtype": "initialize", "hooks": None},
+        }
+        with tempfile.TemporaryDirectory(prefix="grabowski-claude-model-metadata-") as directory:
+            argv = runtime_sandbox_argv(minimal_sandbox_argv(
+                workspace=Path(directory),
+                command=list(prepared.command),
+                workspace_writable=False,
+                extra_read_only=prepared.extra_read_only,
+                extra_read_write=prepared.extra_read_write,
+                extra_directories=prepared.extra_directories,
+            ))
+            result = _run_metadata(
+                argv, catalog, stdin_data=(json.dumps(request) + "\n").encode("utf-8"),
+                timeout=10,
+            )
+    except Exception:
+        return unavailable("sandbox_unavailable")
+    if result.get("ok") is not True:
+        reason = result.get("error_type")
+        if reason not in ("TimeoutExpired", "output_limit"):
+            reason = "initialize_failed"
+        return unavailable(reason)
+    try:
+        return _claude_picker_projection(str(result.get("stdout", "")), catalog)
+    except (ValueError, TypeError):
+        return unavailable("invalid_initialize_response")
+
+
 def _probe(catalog: dict[str, Any]) -> dict[str, Any]:
     harnesses = _binary_versions(catalog)
     providers: dict[str, Any] = {}
@@ -846,10 +1004,11 @@ def _probe(catalog: dict[str, Any]) -> dict[str, Any]:
         "auth": claude_auth,
         "models": _configured_models(catalog, "claude"),
         "models_source": "configured-only",
-        "review_model_inventory": {
-            "status": "unverified",
-            "reason": "auth-status-is-not-model-inventory",
-        },
+        "review_model_inventory": _claude_review_inventory(
+            catalog,
+            available=harnesses.get("claude", {}).get("available") is True,
+            auth=claude_auth,
+        ),
     }
 
     antigravity = _run_harness_metadata(
@@ -1449,6 +1608,7 @@ def parser() -> argparse.ArgumentParser:
     probe.add_argument("--no-write", action="store_true")
     commands.add_parser("inventory")
     commands.add_parser("codex-review-inventory")
+    commands.add_parser("claude-review-inventory")
     commands.add_parser("status")
 
     recommend = commands.add_parser("recommend")
@@ -1509,6 +1669,17 @@ def main(argv: list[str] | None = None) -> int:
                 _write_probe(output, validation)
         elif arguments.command == "codex-review-inventory":
             output = _codex_review_inventory(catalog, available=True)
+        elif arguments.command == "claude-review-inventory":
+            executable = _resolve_executable(catalog["harnesses"]["claude"]["binary"])
+            auth_result = (_run_metadata([executable, "auth", "status"], catalog)
+                           if executable is not None else {})
+            auth = {}
+            if auth_result.get("ok") is True:
+                try:
+                    auth = _claude_auth_summary(json.loads(str(auth_result.get("stdout", ""))))
+                except json.JSONDecodeError:
+                    pass
+            output = _claude_review_inventory(catalog, available=executable is not None, auth=auth)
         elif arguments.command == "inventory":
             output = router.grabowski_coding_agent_catalog(include_disabled=True)
         elif arguments.command == "status":
