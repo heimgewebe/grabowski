@@ -1960,6 +1960,12 @@ class ReadSurfaceTests(unittest.TestCase):
             projected = read_surface.grabowski_audit_projection(
                 fields=["findings_sha256"]
             )
+            timing = read_surface.grabowski_audit_projection(fields=["effect_timing"])
+        self.assertNotIn("effect_timing", minimal)
+        self.assertNotIn("effect_timing", evidence)
+        self.assertIn("effect_timing", timing)
+        self.assertIn("source_binding", timing)
+        self.assertEqual(timing["effect_timing"]["all"]["count"], 0)
         self.assertNotIn("top_failure_reasons", minimal["windows"][0])
         self.assertNotIn("operation_counts", minimal["windows"][0])
         self.assertIn("top_failure_reasons", evidence["windows"][0])
@@ -1975,6 +1981,89 @@ class ReadSurfaceTests(unittest.TestCase):
         self.assertIn(
             "projection_sha256", projected["projection"]["required_fields_preserved"]
         )
+
+    def test_audit_effect_timing_pairs_exact_window_endpoints(self) -> None:
+        now = 1_800_000_000
+
+        def admission(key, timestamp, *, request="private-request", tool="tool_a"):
+            return {
+                "operation": "effect-admission",
+                "admission_sha256": key * 64,
+                "request_id": request,
+                "tool": tool,
+                "timestamp_unix": timestamp,
+                "admitted_at_unix": timestamp,
+            }
+
+        def completion(key, timestamp, *, request="private-request"):
+            return {
+                "operation": "effect-completion",
+                "admission_sha256": key * 64,
+                "request_id": request,
+                "timestamp_unix": timestamp,
+                "completed_at_unix": timestamp,
+            }
+
+        records = [
+            admission("a", now - 20), completion("a", now - 10),
+            admission("b", now - 12), completion("b", now - 8),
+            admission("c", now - 10, tool="tool_b"), completion("c", now - 10),
+            admission("d", now - 5), completion("d", now - 4, request="other"),
+            admission("e", now - 4), admission("e", now - 4), completion("e", now - 3),
+            admission("f", now - 86_401), completion("f", now - 1),
+            admission("1", now - 2), completion("1", now + 1),
+            admission("2", now - 1), completion("2", now - 2),
+            admission("3", now - 8, tool="secret path /private"),
+            completion("3", now - 7),
+            admission("4", now - 6), completion("4", now - 5),
+            {**completion("4", now - 5), "completed_at_unix": now - 4},
+            admission("5", now - 2), {**completion("5", now - 1), "timestamp_unix": None},
+        ]
+        result = read_surface._audit_effect_timing(
+            records, as_of_unix=now, top_limit=1, scan_truncated=True,
+        )
+        self.assertFalse(result["coverage_complete"])
+        self.assertEqual(result["all"], {
+            "count": 3, "p50_seconds": 4.0, "p95_seconds": 10,
+            "max_seconds": 10, "sum_effect_seconds": 14,
+        })
+        self.assertEqual(result["ambiguous_pair_keys"], 4)
+        self.assertEqual(result["unpaired_admission_keys"], 2)
+        self.assertEqual(result["unpaired_completion_keys"], 2)
+        self.assertEqual(result["malformed_records_in_window"], 2)
+        self.assertEqual(result["invalid_timestamp_records_in_scan"], 1)
+        self.assertEqual(len(result["top_by_sum"]), 1)
+        self.assertEqual(result["top_by_sum"][0]["tool"], "tool_a")
+        self.assertEqual(result["top_by_p95_min20"], [])
+        self.assertNotIn("private-request", json.dumps(result))
+        self.assertNotIn("/private", json.dumps(result))
+        self.assertNotIn("a" * 64, json.dumps(result))
+
+    def test_audit_effect_timing_empty_and_p95_minimum_sample(self) -> None:
+        now = 1_800_000_000
+        empty = read_surface._audit_effect_timing(
+            [], as_of_unix=now, top_limit=2, scan_truncated=False,
+        )
+        self.assertTrue(empty["coverage_complete"])
+        self.assertIsNone(empty["all"]["p50_seconds"])
+        self.assertIsNone(empty["all"]["p95_seconds"])
+        records = []
+        for i in range(20):
+            identity = f"{i:064x}"
+            records.extend([
+                {"operation": "effect-admission", "admission_sha256": identity,
+                 "request_id": str(i), "tool": "tool_a", "timestamp_unix": now - 20,
+                 "admitted_at_unix": now - 20},
+                {"operation": "effect-completion", "admission_sha256": identity,
+                 "request_id": str(i), "timestamp_unix": now - 20 + i,
+                 "completed_at_unix": now - 20 + i},
+            ])
+        result = read_surface._audit_effect_timing(
+            records, as_of_unix=now, top_limit=2, scan_truncated=False,
+        )
+        self.assertEqual(result["all"]["p50_seconds"], 9.5)
+        self.assertEqual(result["all"]["p95_seconds"], 18)
+        self.assertEqual(result["top_by_p95_min20"][0]["count"], 20)
 
     def test_audit_projection_parses_each_timestamp_once(self) -> None:
         now = 1_800_000_000
