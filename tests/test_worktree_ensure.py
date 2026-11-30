@@ -2293,7 +2293,11 @@ class WorktreeEnsureTests(unittest.TestCase):
             historical = invoke(successor)
             self.assertEqual("terminal", historical["state"])
             self.assertIsNone(historical["authority"])
-            self.assertEqual(closed["receipt_sha256"], historical["receipt_sha256"])
+            self.assertNotIn("receipt_sha256", historical)
+            self.assertEqual(closed["receipt_sha256"], historical["historical_receipt_sha256"])
+            durable = acquire._read_state(acquire._state_root() / f"{lane_id}.json")
+            self.assertEqual(closed["receipt_sha256"], durable["receipt_sha256"])
+            self.assertEqual("ready", durable["state"])
             second_ensure = acquire._ensure_parameters(
                 result["inputs"], result["lifecycle_source"], result["checkout_handoff"],
             )
@@ -2438,7 +2442,9 @@ class WorktreeEnsureTests(unittest.TestCase):
                 pending = acquire._read_state(pending_path)
                 self.assertEqual("CHECKOUT_HANDOFF_PENDING", pending["error_class"])
                 self.assertEqual(prior["receipt_sha256"], pending["checkout_handoff"]["predecessor_receipt_sha256"])
-                inner_path, _ = worktree_ensure._receipt_paths(f"work-acquire:{lane_id}")
+                inner_path, _ = worktree_ensure._receipt_paths(
+                    acquire._ensure_idempotency_key(lane_id, pending["checkout_handoff"])
+                )
                 self.assertFalse(inner_path.exists())
                 self.assertEqual(before, checkout_snapshot())
 
@@ -2465,6 +2471,78 @@ class WorktreeEnsureTests(unittest.TestCase):
             self.assertEqual(pending["checkout_handoff"], result["checkout_handoff"])
             self.assertEqual(f"lane:{lane_id}", checkouts._strict_lifecycle_binding(key)["owner_id"])
             self.assertEqual("", self._git(target, "status", "--porcelain").stdout)
+
+    def test_native_handoff_retries_same_inputs_after_no_effect_denial(self) -> None:
+        with self.native_same_checkout_fixture() as (acquire, params, prior, successor, invoke, ensure, publication):
+            late_key = f"path:{self.root / 'late-predecessor-retry'}"
+            def lease_race(parameters, runner, inspect_resource, **kwargs):
+                acquire.resources.acquire_resources(
+                    prior["inputs"]["lease_owner_id"], [late_key],
+                    purpose="isolated CAS race", ttl_seconds=3600,
+                )
+                return ensure(parameters, runner, inspect_resource, **kwargs)
+            denied = invoke(successor, lease_race)
+            self.assertEqual("blocked", denied["state"], denied)
+            self.assertFalse(denied["effect_observed"])
+            self.assertEqual("CHECKOUT_HANDOFF_PREIMAGE_DENIED", denied["worktree_receipt"]["error_class"])
+            denied_path = Path(denied["worktree_receipt"]["durable_receipt_path"])
+            denied_bytes = denied_path.read_bytes()
+            lease = acquire.resources.inspect_resource(late_key)
+            acquire.resources.release_resources(
+                prior["inputs"]["lease_owner_id"], [late_key], expected_leases=[lease],
+            )
+            result = invoke(successor)
+            self.assertEqual("ready", result["state"], result)
+            self.assertEqual(denied["lane_id"], result["lane_id"])
+            self.assertNotEqual(str(denied_path), result["worktree_receipt"]["durable_receipt_path"])
+            self.assertEqual(denied_bytes, denied_path.read_bytes())
+
+    def test_native_handoff_recovers_with_guarded_lease_renewal(self) -> None:
+        with self.native_same_checkout_fixture() as (acquire, params, prior, successor, invoke, ensure_fn, publication):
+            with patch.object(checkouts, "_reserve_checkout_lifecycle",
+                              side_effect=SystemExit("after identity reservation")):
+                with self.assertRaisesRegex(SystemExit, "after identity reservation"):
+                    invoke(successor)
+            normalized = acquire._normalize(successor)
+            pending_path = acquire._state_root() / f"{normalized['lane_id']}.json"
+            pending = acquire._read_state(pending_path)
+            self.assertEqual("CHECKOUT_HANDOFF_PENDING", pending["error_class"])
+            expiry = min(row["expires_at_unix"] for row in pending["lease_receipt"]["leases"])
+            original = pending["lease_receipt"]["leases"]
+            with patch.object(acquire.time, "time", return_value=expiry - 15):
+                result = invoke(successor)
+            self.assertEqual("ready", result["state"], result)
+            self.assertEqual(pending["checkout_handoff"], result["checkout_handoff"])
+            self.assertEqual(pending["lease_receipt"], result["handoff_recovery_original_lease_receipt"])
+            for before, after in zip(original, result["lease_receipt"]["leases"]):
+                self.assertEqual(before["acquired_at_unix"], after["acquired_at_unix"])
+                self.assertEqual(before["metadata_sha256"], after["metadata_sha256"])
+                self.assertGreater(after["expires_at_unix"], before["expires_at_unix"])
+            self.assertTrue(result["interrupted_ensure_recovery"]["same_lease_generations"])
+            self.assertEqual("ALREADY_CORRECT", result["worktree_receipt"]["result_state"])
+
+    def test_native_success_replay_rejects_physical_replacement(self) -> None:
+        with self.native_same_checkout_fixture() as (acquire, params, prior, successor, invoke, ensure_fn, publication):
+            result = invoke(successor)
+            self.assertEqual("ready", result["state"], result)
+            target = Path(params["target_path"])
+            lifecycle = result["worktree_receipt"]["lifecycle"]
+            receipt = Path(result["worktree_receipt"]["durable_receipt_path"])
+            original_receipt = receipt.read_bytes()
+            args = acquire._ensure_parameters(result["inputs"], result["lifecycle_source"], result["checkout_handoff"])
+            valid = self._ensure(args, inspect_lease=acquire.resources.inspect_resource)
+            self.assertEqual("ALREADY_CORRECT", valid["result_state"])
+            self.assertEqual(original_receipt, receipt.read_bytes())
+            self._git(self.repo, "worktree", "remove", "--force", str(target))
+            self._git(self.repo, "worktree", "add", str(target), params["branch"])
+            self.assertFalse((target / ".adler").exists())
+            with self.assertRaises(worktree_ensure.physical_checkout.PhysicalCheckoutIdentityError):
+                worktree_ensure.physical_checkout.verify_physical_checkout_identity(lifecycle["physical_checkout"])
+            replay = self._ensure(args, inspect_lease=acquire.resources.inspect_resource)
+            self.assertEqual("CONFLICT", replay["result_state"])
+            self.assertEqual("CHECKOUT_IDENTITY_REPLAY_DRIFT", replay["error_class"])
+            self.assertFalse((target / ".adler").exists())
+            self.assertEqual(original_receipt, receipt.read_bytes())
 
     def test_caller_supersession_digest_cannot_authorize_handoff(self) -> None:
         import grabowski_work_acquire as acquire

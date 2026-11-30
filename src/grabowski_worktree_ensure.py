@@ -1338,6 +1338,17 @@ def _replay_identity_current(lifecycle: dict[str, Any]) -> bool:
         )
 
 
+def _replay_physical_identity_current(lifecycle: dict[str, Any]) -> bool:
+    expected = lifecycle.get("physical_checkout")
+    if not isinstance(expected, dict):
+        return False
+    try:
+        physical_checkout.verify_physical_checkout_identity(expected)
+    except (physical_checkout.PhysicalCheckoutIdentityError, OSError, ValueError):
+        return False
+    return True
+
+
 def _legacy_success_lifecycle_projection(inputs: dict[str, Any]) -> dict[str, Any] | None:
     """Read only the matching current lifecycle; never re-admit old receipts."""
     import grabowski_checkouts as checkouts
@@ -1431,7 +1442,9 @@ def _handoff_adler_predecessor_evidence(
         prior = work_acquire._read_state(work_acquire._state_root() / f"{predecessor}.json")
         if prior is None or prior.get("receipt_sha256") != handoff["predecessor_receipt_sha256"]:
             return None
-        receipt_path, _ = _receipt_paths(f"work-acquire:{predecessor}")
+        receipt_path, _ = _receipt_paths(work_acquire._ensure_idempotency_key(
+            predecessor, prior.get("checkout_handoff"),
+        ))
         receipt = _read_receipt(receipt_path)
         if (
             receipt is None or receipt.get("state") != "complete"
@@ -1812,7 +1825,10 @@ def ensure_worktree(
                 if (
                     result_state in SUCCESS_STATES
                     and isinstance(lifecycle, dict)
-                    and not _replay_identity_current(lifecycle)
+                    and (
+                        not _replay_identity_current(lifecycle)
+                        or not _replay_physical_identity_current(lifecycle)
+                    )
                 ):
                     if recover_existing_only:
                         raise WorktreeEnsureAction(

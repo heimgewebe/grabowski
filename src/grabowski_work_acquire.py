@@ -4307,6 +4307,17 @@ def _handoff_supersession(handoff: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _same_handoff_lease_generation(before: dict[str, Any], after: dict[str, Any]) -> bool:
+    """A guarded renewal preserves the server-owned generation nonce in metadata."""
+    return (
+        all(before[key] == after[key] for key in (
+            "resource_key", "owner_id", "acquired_at_unix", "metadata_sha256",
+        ))
+        and before["updated_at_unix"] <= after["updated_at_unix"]
+        and before["expires_at_unix"] <= after["expires_at_unix"]
+    )
+
+
 def _same_checkout_handoff_journal(ensure_inputs: dict[str, Any]) -> dict[str, Any]:
     """Read the exact server-written successor intent, including live leases."""
     owner = ensure_inputs["lease_owner_id"]
@@ -4346,8 +4357,13 @@ def _same_checkout_handoff_journal(ensure_inputs: dict[str, Any]) -> dict[str, A
         raise RuntimeError("same-checkout handoff successor lease scope or generation binding drifted")
     for row in snapshots:
         observed = resources.inspect_resource(row["resource_key"])
-        if (observed is None or _lease_snapshot(observed, owner_id=owner) != _lease_snapshot(row, owner_id=owner)
-            or row["expires_at_unix"] <= int(time.time()) + SUCCESSOR_HANDOFF_MIN_LEASE_REMAINING_SECONDS):
+        if (
+            observed is None
+            or not _same_handoff_lease_generation(
+                _lease_snapshot(row, owner_id=owner), _lease_snapshot(observed, owner_id=owner),
+            )
+            or observed["expires_at_unix"] <= int(time.time()) + SUCCESSOR_HANDOFF_MIN_LEASE_REMAINING_SECONDS
+        ):
             raise RuntimeError("same-checkout handoff successor lease generation drifted")
     return handoff
 
@@ -4369,8 +4385,9 @@ def _validate_same_checkout_handoff_reservation_replay(ensure_inputs: dict[str, 
 def _validate_same_checkout_handoff_cas(
     ensure_inputs: dict[str, Any], evidence: dict[str, Any], generation: dict[str, Any] | None,
 ) -> None:
-    # No predecessor lane lock: terminal receipts are read atomically under
-    # the checkout transaction which excludes other generation changes.
+    # The checkout transaction excludes competing checkout generation changes.
+    # Lane receipts and lease observations are separate stores; this is a
+    # fresh preimage check, not a transaction spanning those stores.
     handoff = _same_checkout_handoff_journal(ensure_inputs)
     record = _read_state(_state_root() / f"{handoff['successor_lane_id']}.json")
     prior = _read_state(_state_root() / f"{handoff['predecessor_lane_id']}.json")
@@ -4379,6 +4396,14 @@ def _validate_same_checkout_handoff_cas(
     current = _same_checkout_local_preimage(prior, record["inputs"], evidence, generation)
     if any(current[key] != handoff.get(key) for key in current):
         raise RuntimeError("same-checkout handoff CAS preimage drifted")
+
+
+def _ensure_idempotency_key(lane_id: str, handoff: dict[str, Any] | None = None) -> str:
+    # Each newly derived, server-bound handoff attempt has its own immutable
+    # inner receipt. Recovery of a committed attempt retains the same digest.
+    return f"work-acquire:{lane_id}" + (
+        f":{handoff['handoff_sha256']}" if handoff is not None else ""
+    )
 
 
 def _ensure_parameters(
@@ -4397,7 +4422,7 @@ def _ensure_parameters(
         "source_id": lifecycle_source["id"],
         "artifact_class": inputs["artifact_class"],
         "retention_until_unix": inputs["retention_until_unix"],
-        "idempotency_key": f"work-acquire:{inputs['lane_id']}",
+        "idempotency_key": _ensure_idempotency_key(inputs["lane_id"], handoff),
         "system_convergence": inputs["system_convergence"],
         "system_convergence_plan_sha256": inputs["system_convergence_plan"][
             "plan_sha256"
@@ -4439,6 +4464,7 @@ def _recover_interrupted_ensure(
     inspect_resource_fn: Callable[[str], dict[str, Any] | None],
     ensure_worktree_fn: Callable[..., dict[str, Any]],
     release_resources_fn: Callable[..., dict[str, Any]],
+    renew_resources_fn: Callable[..., dict[str, Any]],
     runner: Callable[[Path, list[str]], dict[str, Any]],
     audit_fn: Callable[[dict[str, Any]], None] | None,
 ) -> dict[str, Any] | None:
@@ -4478,6 +4504,47 @@ def _recover_interrupted_ensure(
             lease_receipt["leases"]
         ):
             raise LeaseAcquisitionOutcomeUnknown("interrupted ensure lease scope differs")
+
+        recovery_renewal_rows: dict[str, dict[str, Any]] = {}
+        if existing.get("error_class") == "CHECKOUT_HANDOFF_PENDING":
+            # Keep the original journal/digest immutable. A renewal of its
+            # exact lease generation is admissible, a replacement is not.
+            for key, original in snapshots.items():
+                current = inspect_resource_fn(key)
+                if current is None:
+                    raise LeaseAcquisitionOutcomeUnknown("handoff recovery lease missing")
+                actual = _lease_snapshot(current, owner_id=owner)
+                if (
+                    not _same_handoff_lease_generation(original, actual)
+                    or actual["expires_at_unix"] <= int(time.time())
+                ):
+                    raise LeaseAcquisitionOutcomeUnknown("handoff recovery lease expired or replaced")
+                recovery_renewal_rows[key] = current
+            for group in _resource_acquisition_plan(inputs["resource_keys"]):
+                keys = [key for key in group["resource_keys"]
+                        if recovery_renewal_rows[key]["expires_at_unix"] <=
+                        int(time.time()) + SUCCESSOR_HANDOFF_MIN_LEASE_REMAINING_SECONDS]
+                if not keys:
+                    continue
+                before = [_lease_snapshot(recovery_renewal_rows[key], owner_id=owner) for key in keys]
+                renewed = renew_resources_fn(owner, keys, ttl_seconds=inputs["ttl_seconds"], expected_leases=before)
+                if (
+                    not isinstance(renewed, dict) or renewed.get("owner_id") != owner
+                    or renewed.get("snapshot_guarded") is not True
+                    or not isinstance(renewed.get("leases"), list)
+                    or sorted(row["resource_key"] for row in renewed["leases"]) != sorted(keys)
+                ):
+                    raise LeaseAcquisitionOutcomeUnknown("handoff recovery renewal receipt invalid")
+                for row in renewed["leases"]:
+                    key = row["resource_key"]
+                    actual = _lease_snapshot(row, owner_id=owner)
+                    if not _same_handoff_lease_generation(snapshots[key], actual):
+                        raise LeaseAcquisitionOutcomeUnknown("handoff recovery renewed a different generation")
+                    recovery_renewal_rows[key] = row
+            snapshots = {
+                key: _lease_snapshot(row, owner_id=owner)
+                for key, row in recovery_renewal_rows.items()
+            }
 
         def inspect_exact(key: str) -> dict[str, Any]:
             current = inspect_resource_fn(key)
@@ -4587,6 +4654,14 @@ def _recover_interrupted_ensure(
             **existing,
             "state": "ready",
             "worktree_receipt": output,
+            **({
+                "lease_receipt": {
+                    **lease_receipt,
+                    "leases": [recovery_renewal_rows[key] for key in sorted(recovery_renewal_rows)],
+                    "expires_at_unix": min(row["expires_at_unix"] for row in recovery_renewal_rows.values()),
+                },
+                "handoff_recovery_original_lease_receipt": lease_receipt,
+            } if recovery_renewal_rows else {}),
         }
         preimage = _continuation_preimage(candidate, inputs, lifecycle_source, runner)
         if (
@@ -4678,8 +4753,10 @@ def acquire_work(
             # Preserve the durable receipt; do not present its historic ready
             # state and controller authority as current execution permission.
             return {
-                **existing, "state": "terminal", "decision": "TERMINAL_CLOSEOUT_RECORDED",
+                **{key: value for key, value in existing.items() if key != "receipt_sha256"},
+                "state": "terminal", "decision": "TERMINAL_CLOSEOUT_RECORDED",
                 "authority": None, "next_action": "none",
+                "historical_receipt_sha256": existing["receipt_sha256"],
                 "durable_receipt_path": str(receipt_path), "replayed": True,
             }
         predecessor = _same_checkout_predecessor(inputs)
@@ -4752,6 +4829,7 @@ def acquire_work(
                 inspect_resource_fn=inspect_resource_fn,
                 ensure_worktree_fn=ensure_worktree_fn,
                 release_resources_fn=release_resources_fn,
+                renew_resources_fn=renew_resources_fn,
                 runner=runner,
                 audit_fn=audit_fn,
             )
