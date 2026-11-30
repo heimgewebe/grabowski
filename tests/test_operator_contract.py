@@ -2825,6 +2825,46 @@ class OperatorContractTests(unittest.TestCase):
         self.assertFalse(contract["client_selected_timeout_supported"])
         self.assertFalse(contract["client_selected_output_limit_supported"])
 
+    def test_terminal_environment_removes_only_serving_site_directory(self) -> None:
+        operator = _load_operator_module()
+        site = "/installed/lib/python3.12/site-packages"
+        cases = [
+            (site, None),
+            (f"/user/project{os.pathsep}{site}{os.pathsep}/other", f"/user/project{os.pathsep}/other"),
+            (f"{site}{os.pathsep}{site}", None),
+            ("/user/project", "/user/project"),
+            (None, None),
+        ]
+        for value, expected in cases:
+            with self.subTest(value=value):
+                original = {"PATH": "/bin", "GRABOWSKI_TRUSTED_OWNER": "1"}
+                if value is not None:
+                    original["PYTHONPATH"] = value
+                with patch.object(operator, "_safe_environment", return_value=dict(original)), patch.object(
+                    operator, "__file__", site + "/grabowski_operator.py"
+                ), patch.object(operator.sysconfig, "get_path", return_value=site):
+                    environment = operator._terminal_environment()
+                self.assertEqual(environment.get("PYTHONPATH"), expected)
+                self.assertEqual(environment["PATH"], "/bin")
+                self.assertEqual(environment["GRABOWSKI_TRUSTED_OWNER"], "1")
+
+    def test_terminal_environment_preserves_source_checkout_paths(self) -> None:
+        operator = _load_operator_module()
+        source = "/repo/src"
+        with patch.object(operator, "_safe_environment", return_value={"PYTHONPATH": source}), patch.object(
+            operator, "__file__", source + "/grabowski_operator.py"
+        ), patch.object(operator.sysconfig, "get_path", return_value="/installed/site-packages"):
+            self.assertEqual(operator._terminal_environment()["PYTHONPATH"], source)
+
+    def test_terminal_run_uses_terminal_environment(self) -> None:
+        operator = _load_operator_module()
+        environment = {"PATH": "/bin"}
+        with patch.object(operator, "_require_operator_mutation"), patch.object(
+            operator, "_terminal_environment", return_value=environment
+        ), patch.object(operator, "_run", return_value={"returncode": 0}) as run:
+            operator.grabowski_terminal_run(["printf", "ok"])
+        self.assertIs(run.call_args.kwargs["environment"], environment)
+
     def test_terminal_run_gate_prevents_process_start(self) -> None:
         operator = _load_operator_module()
         with patch.object(operator, "_run") as run:
