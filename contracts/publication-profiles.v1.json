@@ -1,16 +1,16 @@
 {
   "canonical_contract": {
     "path": "config/runtime-entrypoint.json",
-    "sha256": "07fba47985cb36ef626c025d88fd78ac57bf2c6d92df79419d6034befb9ccd89"
+    "sha256": "905c7fd9acc38068f9b837db21e0b66a0a2ae6dfe2306f8cf100ee71cd8ed76e"
   },
   "capability_catalog": {
     "path": "contracts/capability-catalog.v1.json",
-    "sha256": "b55bd91212e2e19f3604f8b3766164f06814a4a72e3282f741aeab8d6e2c2688"
+    "sha256": "1301a9829dc57b27f639952dbde9f1e9ef1527eaf2c630ae85c7e84b27c53974"
   },
   "counts": {
     "core": 25,
-    "full": 208,
-    "operator": 192
+    "full": 209,
+    "operator": 193
   },
   "profiles": {
     "core": [
@@ -163,6 +163,7 @@
       "grabowski_task_resume",
       "grabowski_task_list",
       "grabowski_chronik_outbox_import",
+      "grabowski_chronik_knowledge_publish",
       "grabowski_chronik_full_search",
       "grabowski_chronik_history",
       "grabowski_operator_historical_recall",
@@ -358,6 +359,7 @@
       "grabowski_task_resume",
       "grabowski_task_list",
       "grabowski_chronik_outbox_import",
+      "grabowski_chronik_knowledge_publish",
       "grabowski_chronik_full_search",
       "grabowski_chronik_history",
       "grabowski_operator_historical_recall",

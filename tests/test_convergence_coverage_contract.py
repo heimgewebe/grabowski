@@ -10,6 +10,17 @@ AUDIT = ROOT / "docs" / "convergence-closure-surface-coverage.md"
 
 # This explicit current-code delta must not rewrite the historical July proof.
 CURRENT_SURFACE_ADDITIONS = {
+    "tool:grabowski_chronik_knowledge_publish": {
+        "surface_kind": "tool",
+        "surface_id": "grabowski_chronik_knowledge_publish",
+        "classification": "preflight_or_evidence",
+        "convergence_requirement": "not_a_closeout",
+        "reason": (
+            "Append-only historical knowledge capture and exact ledger readback "
+            "supply evidence; queued records and historical observations do not "
+            "establish system closure."
+        ),
+    },
     "grip:saga-external-merge-closeout": {
         "surface_kind": "grip",
         "surface_id": "saga-external-merge-closeout",

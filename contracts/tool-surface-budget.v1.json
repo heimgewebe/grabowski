@@ -682,6 +682,32 @@
         "tool": "grabowski_chronik_history"
       }
     },
+    "grabowski_chronik_knowledge_publish": {
+      "evidence_refs": [
+        "bureau:event-21750",
+        "docs:docs/chronik-full-ledger-mcp.md",
+        "tests:tests/test_chronik_knowledge_publication.py"
+      ],
+      "exception_detail": {
+        "claim": "One bounded semantic record crosses the existing operator mutation boundary into Chronik's canonical capture and readback contract.",
+        "evidence": "Fixed runtime, producer and outbox; canonical schema validation; exact record identity and ledger comparison; pending and unknown outcomes never claim verified delivery."
+      },
+      "justification_kind": "distinct_authority_boundary",
+      "operation_alternative_considered": "The existing agent-event import consumes JSONL run events, not minimized semantic records. Generic execution would expose arbitrary command and path authority and require caller-managed temporary files and receipts.",
+      "rationale": "A dedicated append-only semantic publication contract removes repeated manual CLI and identity handling without introducing a second storage or import authority.",
+      "tool_contract": {
+        "authority_class": "mutation",
+        "category": "coding-memory",
+        "effects": [
+          "audit-append",
+          "state-create"
+        ],
+        "read_only": false,
+        "reversibility": "append-only-observation",
+        "risk_class": "medium",
+        "tool": "grabowski_chronik_knowledge_publish"
+      }
+    },
     "grabowski_chronik_outbox_import": {
       "evidence_refs": [
         "bureau:CCM-V1-T002",

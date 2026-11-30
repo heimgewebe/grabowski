@@ -187,7 +187,8 @@ class RepositoryContractTests(unittest.TestCase):
             ],
         )
         tools = set(contract["expected_tools"])
-        self.assertEqual(len(tools), 208)
+        self.assertEqual(len(tools), 209)
+        self.assertIn("grabowski_chronik_knowledge_publish", tools)
         self.assertIn("grabowski_operational_guidance", tools)
         self.assertIn("report_outcome", tools)
         self.assertNotIn("grabowski_agent_workspace_adopt", tools)
@@ -204,7 +205,9 @@ class RepositoryContractTests(unittest.TestCase):
         profiles = json.loads(
             (ROOT / "contracts" / "publication-profiles.v1.json").read_text(encoding="utf-8")
         )
-        self.assertEqual(profiles["counts"], {"core": 25, "full": 208, "operator": 192})
+        self.assertEqual(profiles["counts"], {"core": 25, "full": 209, "operator": 193})
+        self.assertIn("grabowski_chronik_knowledge_publish", profiles["profiles"]["operator"])
+        self.assertNotIn("grabowski_chronik_knowledge_publish", profiles["profiles"]["core"])
         self.assertNotIn("grabowski_task_reconcile", profiles["profiles"]["full"])
         self.assertNotIn("grabowski_task_reconcile", profiles["profiles"]["operator"])
         self.assertTrue(
