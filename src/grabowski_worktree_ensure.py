@@ -1293,6 +1293,51 @@ def _adler_sidecar_provenance_evidence(
     }
 
 
+def _replay_identity_current(lifecycle: dict[str, Any]) -> bool:
+    """A historical receipt is not authority over a successor generation."""
+    import grabowski_checkouts as checkouts
+
+    identity = lifecycle.get("identity")
+    if not isinstance(identity, dict):
+        # Legacy receipts without a generation cannot authorize effects on
+        # a checkout for which a current identity generation now exists.
+        expected_generation = None
+    else:
+        expected_generation = identity.get("generation_id")
+        if not isinstance(expected_generation, str) or not expected_generation:
+            return False
+    key = lifecycle.get("checkout_key")
+    if not isinstance(key, str) or not key:
+        return False
+    connection = checkouts._readonly_connection(checkouts.CHECKOUT_DB)
+    if connection is None:
+        return False
+    with closing(connection):
+        connection.execute("BEGIN")
+        row = connection.execute(
+            "SELECT owner_id, checkout_path, expected_branch FROM lifecycle_bindings WHERE checkout_key=?",
+            (key,),
+        ).fetchone()
+        if row is None or any(
+            row[field] != lifecycle.get(field)
+            for field in ("owner_id", "checkout_path", "expected_branch")
+        ):
+            return False
+        has_generation_table = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='checkout_identity_generations'"
+        ).fetchone()
+        generation = (
+            checkout_identity._current_generation(connection, key)
+            if has_generation_table else None
+        )
+        if generation is None:
+            return expected_generation is None
+        return (
+            generation["state"] == "active"
+            and generation["generation_id"] == expected_generation
+        )
+
+
 def _previous_adler_sidecar_evidence(
     record: dict[str, Any],
     provenance: dict[str, Any] | None = None,
@@ -1618,6 +1663,29 @@ def ensure_worktree(
                         "non_claims": ["the prior durable receipt remains immutable evidence of the earlier result"],
                     }
             lifecycle = existing.get("lifecycle")
+            if (
+                result_state in SUCCESS_STATES
+                and isinstance(lifecycle, dict)
+                and not _replay_identity_current(lifecycle)
+            ):
+                if recover_existing_only:
+                    raise WorktreeEnsureAction(
+                        "existing success checkout identity has been superseded or drifted"
+                    )
+                return {
+                    **_public_output(existing, receipt_path, replayed=True, recovered=False),
+                    "receipt_status": "blocked",
+                    "result_state": "CONFLICT",
+                    "error_class": "CHECKOUT_IDENTITY_REPLAY_DRIFT",
+                    "error": "historical success receipt does not bind the current checkout identity",
+                    "post_state": observation,
+                    "lifecycle": None,
+                    "lifecycle_integrity": {
+                        "sha256": None, "source": None, "bound_to_durable_receipt": False,
+                    },
+                    "adler_sidecar": None,
+                    "non_claims": ["prior receipt remains immutable historical evidence"],
+                }
             if recover_existing_only:
                 if (
                     not isinstance(lifecycle, dict)

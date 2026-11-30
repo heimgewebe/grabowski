@@ -2162,6 +2162,76 @@ class WorktreeEnsureTests(unittest.TestCase):
             "",
         )
 
+    def test_superseded_success_receipt_cannot_authorize_replay(self) -> None:
+        old_id = "a" * 32
+        new_id = "b" * 32
+        old = self._parameters(key="old-replay-owner", owner=f"lane:{old_id}")
+        new = self._parameters(key="new-replay-owner", owner=f"lane:{new_id}")
+        old.update(source_kind="work_lane", source_id=old_id)
+        new.update(source_kind="work_lane", source_id=new_id)
+
+        def lease(owner):
+            return lambda key: {
+                "resource_key": key, "owner_id": owner,
+                "expires_at_unix": int(time.time()) + 3600,
+            }
+
+        with patch.dict(os.environ, {"GROSSER_ADLER_STATE_ROOT": str(self.root / "old-adler")}):
+            first = self._ensure(old, inspect_lease=lease(old["lease_owner_id"]))
+            self.assertEqual(first["result_state"], "CREATED")
+            self.assertEqual(first["adler_sidecar"]["state"], "configured")
+            lifecycle = first["lifecycle"]
+            new["identity_supersession"] = {
+                "schema_version": 1,
+                "expected_checkout_key": lifecycle["checkout_key"],
+                "expected_generation_id": lifecycle["identity"]["generation_id"],
+                "expected_archive_id": None,
+                "expected_owner_id": old["lease_owner_id"],
+                "expected_head": self.head,
+                "expected_branch": old["branch"],
+                "authorized_by_owner_id": old["lease_owner_id"],
+                "handoff_receipt_sha256": "a" * 64,  # isolated synthetic fixture
+                "new_owner_id": new["lease_owner_id"],
+                "reason": "synthetic exact owner handoff",
+            }
+            second = self._ensure(new, inspect_lease=lease(new["lease_owner_id"]))
+        self.assertEqual(second["result_state"], "ALREADY_CORRECT")
+        self.assertEqual(second["lifecycle"]["owner_id"], new["lease_owner_id"])
+        self.assertNotEqual(second["lifecycle"]["identity"]["generation_id"],
+                            lifecycle["identity"]["generation_id"])
+        pointer = Path(str(old["target_path"])) / ".adler" / "inbox.json"
+        before = os.readlink(pointer)
+        receipt_path = Path(first["durable_receipt_path"])
+        receipt_bytes = receipt_path.read_bytes()
+        with patch.dict(os.environ, {"GROSSER_ADLER_STATE_ROOT": str(self.root / "changed-adler")}), patch.object(
+            worktree_ensure, "_configure_adler_sidecar_pointer_with_live_lease",
+            wraps=worktree_ensure._configure_adler_sidecar_pointer_with_live_lease,
+        ) as sidecar:
+            replay = self._ensure(old, inspect_lease=lease(old["lease_owner_id"]))
+        self.assertEqual(replay["result_state"], "CONFLICT")
+        self.assertEqual(replay["error_class"], "CHECKOUT_IDENTITY_REPLAY_DRIFT")
+        self.assertEqual(replay["durable_receipt_sha256"], first["durable_receipt_sha256"])
+        sidecar.assert_not_called()
+        self.assertEqual(os.readlink(pointer), before)
+        self.assertEqual(receipt_path.read_bytes(), receipt_bytes)
+        self.assertEqual(checkouts._strict_lifecycle_binding(lifecycle["checkout_key"])["owner_id"],
+                         new["lease_owner_id"])
+        with patch.dict(
+            os.environ, {"GRABOWSKI_WORKTREE_ENSURE_RECEIPT_ROOT": str(self.receipt_root)}
+        ), patch.object(
+            worktree_ensure, "_configure_adler_sidecar_pointer_with_live_lease"
+        ) as recovery_sidecar:
+            with self.assertRaisesRegex(
+                worktree_ensure.WorktreeEnsureAction, "identity has been superseded"
+            ):
+                worktree_ensure.ensure_worktree(
+                    old, grips._default_command_runner, lease(old["lease_owner_id"]),
+                    recover_existing_only=True,
+                )
+        recovery_sidecar.assert_not_called()
+        self.assertEqual(receipt_path.read_bytes(), receipt_bytes)
+        self.assertEqual(os.readlink(pointer), before)
+
     def test_successful_replay_reconfigures_current_adler_pointer(self) -> None:
         lane_id = "c" * 32
         owner = f"lane:{lane_id}"
