@@ -72,6 +72,43 @@ class FrictionLedgerContractTests(unittest.TestCase):
 
 
 class FrictionFailureRuntimeTests(unittest.TestCase):
+    def test_denial_reports_do_not_generate_route_proposals(self) -> None:
+        module = self._load_module()
+        event = {
+            "event_id": "denial-1", "kind": "platform_filter",
+            "surface": "connector", "symptom": "HTTP 502 and review gate",
+        }
+        self.assertEqual(module.classify_friction_event(event), "platform_filter")
+        self.assertEqual(module._proposal_pattern_hits(event, "connector_transport"), [])
+        self.assertEqual(
+            module.connector_transport_diagnostics([event])["event_count"], 0
+        )
+        self.assertIn(
+            "Do not retry or redirect", module.FAILURE_CLASS_DECISIONS["platform_filter"]
+        )
+        provenance = module._compact_friction_event(event)["observation_provenance"]
+        self.assertEqual(provenance["source"], "recorded_friction_report")
+        self.assertEqual(provenance["reported_kind"], "platform_filter")
+        self.assertIsNone(provenance["provider_request_id"])
+        self.assertIsNone(provenance["runtime_ingress_verified"])
+
+    def test_observation_coverage_has_no_invented_denominator(self) -> None:
+        module = self._load_module()
+        event = {"event_id": "denial-1", "kind": "platform_filter"}
+        coverage = module._friction_observation_coverage([
+            event, dict(event), {"kind": "operator_bug"}
+        ])
+        self.assertEqual(coverage["recorded_event_count"], 3)
+        self.assertEqual(coverage["distinct_event_id_count"], 1)
+        self.assertEqual(coverage["duplicate_event_id_record_count"], 1)
+        self.assertEqual(coverage["missing_event_id_count"], 1)
+        self.assertEqual(coverage["distinct_reported_platform_filter_event_id_count"], 1)
+        self.assertIsNone(coverage["attempt_denominator"])
+        self.assertIsNone(coverage["platform_denial_rate"])
+        self.assertIsNone(coverage["provider_decision_verified"])
+        self.assertIsNone(coverage["runtime_ingress_verified"])
+        self.assertEqual(module.friction_summary()["observation_coverage"]["recorded_event_count"], 0)
+
     def _load_module(self):
         sys_mod = __import__("sys")
         types_mod = __import__("types")
