@@ -1857,6 +1857,17 @@ def ensure_worktree(
                 )
                 record["lease"] = lease
                 record["recovery_without_live_lease"] = not lease["valid"]
+                # A recovered Git effect is not authorization for a sidecar
+                # write. Reconcile the exact lifecycle before touching metadata.
+                record["lifecycle"] = _bind_checkout_lifecycle(
+                    inputs, observation, lease,
+                    newly_created=isinstance(verified_create, dict),
+                    reserved_lifecycle=reserved_lifecycle,
+                    expected_physical=(
+                        verified_create["physical_checkout"]
+                        if isinstance(verified_create, dict) else None
+                    ),
+                )
                 previous_sidecar = _previous_adler_sidecar_evidence(
                     existing, adler_provenance
                 )
@@ -1882,16 +1893,21 @@ def ensure_worktree(
                             recovery_provenance,
                         )
 
-                record["adler_sidecar"] = _configure_adler_sidecar_pointer_with_live_lease(
-                    inputs,
-                    inspect_lease,
-                    previous_sidecar=recovery_provenance or previous_sidecar,
-                    before_mutation=(
-                        journal_recovery_provenance
-                        if recovery_provenance is not None
-                        else None
-                    ),
-                )
+                with _replay_identity_effect_guard(record["lifecycle"]):
+                    if not _replay_identity_current(record["lifecycle"]):
+                        raise WorktreeEnsureAction(
+                            "recovered checkout identity changed before sidecar mutation"
+                        )
+                    record["adler_sidecar"] = _configure_adler_sidecar_pointer_with_live_lease(
+                        inputs,
+                        inspect_lease,
+                        previous_sidecar=recovery_provenance or previous_sidecar,
+                        before_mutation=(
+                            journal_recovery_provenance
+                            if recovery_provenance is not None
+                            else None
+                        ),
+                    )
                 sidecar_plan = (
                     current_sidecar_plan
                     if isinstance(current_sidecar_plan, dict)
@@ -1899,15 +1915,6 @@ def ensure_worktree(
                 )
                 if isinstance(sidecar_plan, dict):
                     record["adler_sidecar_plan"] = sidecar_plan
-                record["lifecycle"] = _bind_checkout_lifecycle(
-                    inputs, observation, lease,
-                    newly_created=isinstance(verified_create, dict),
-                    reserved_lifecycle=reserved_lifecycle,
-                    expected_physical=(
-                        verified_create["physical_checkout"]
-                        if isinstance(verified_create, dict) else None
-                    ),
-                )
                 if verified_create is not None:
                     record["verified_post_create"] = verified_create
                 written = _write_receipt(receipt_path, record)

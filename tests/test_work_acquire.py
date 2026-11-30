@@ -9083,6 +9083,37 @@ class WorkAcquireTests(unittest.TestCase):
             self.assertEqual("pr_opened", result["terminal_closeout"]["closeout_state"])
             self.assertEqual(receipt["receipt_sha256"], result["terminal_closeout"]["expected_receipt_sha256"])
             self.assertEqual(SHA, result["terminal_closeout"]["assessment"]["terminal_head_sha"])
+            publication = result["terminal_closeout"]["published_pr"]
+            self.assertEqual(1845, publication["pr_number"])
+            self.assertEqual("opened", publication["pr_origin"])
+            self.assertEqual(SHA, publication["head_sha"])
+            self.assertEqual(result["lane_id"], publication["lane_id"])
+            self.assertEqual(
+                result["terminal_closeout"]["assessment"]["observation_sha256"],
+                publication["observation_sha256"],
+            )
+            self.assertEqual(
+                publication,
+                work_acquire._published_pr_receipt_binding(
+                    result, result["terminal_closeout"]["assessment"],
+                    pr_number=1845, pr_origin="opened",
+                ),
+            )
+            for wrong_number, wrong_origin in ((1846, "opened"), (1845, "updated")):
+                with self.assertRaises(RuntimeError):
+                    work_acquire._published_pr_receipt_binding(
+                        result, result["terminal_closeout"]["assessment"],
+                        pr_number=wrong_number, pr_origin=wrong_origin,
+                    )
+            tampered = {
+                **result, "terminal_closeout": {
+                    **result["terminal_closeout"], "published_pr": {
+                        **publication, "head_sha": "b" * 40,
+                    },
+                },
+            }
+            with self.assertRaisesRegex(RuntimeError, "publication|published PR receipt"):
+                work_acquire._terminal_closeout_assessment(tampered)
             self.assertNotEqual(receipt["receipt_sha256"], result["receipt_sha256"])
             self.assertEqual(result["receipt_sha256"], work_acquire._read_state(path)["receipt_sha256"])
             self.assertFalse(result["replayed"])
@@ -9169,6 +9200,7 @@ class WorkAcquireTests(unittest.TestCase):
                 invoke()
             pending = work_acquire._read_state(path)
             self.assertIn("terminal_closeout_pending", pending)
+            self.assertEqual(1845, pending["terminal_closeout_pending"]["published_pr"]["pr_number"])
             self.assertNotEqual(receipt["receipt_sha256"], pending["receipt_sha256"])
             with self.assertRaisesRegex(RuntimeError, "publication intent"):
                 invoke(number=1846)

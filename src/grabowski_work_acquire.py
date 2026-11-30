@@ -427,6 +427,85 @@ def _terminal_pending_retry_equivalent(
     return not live_owner_leases
 
 
+def _published_pr_receipt_binding(
+    record: dict[str, Any],
+    assessment: dict[str, Any],
+    *,
+    pr_number: int,
+    pr_origin: str,
+) -> dict[str, Any]:
+    """Recover the exact native publication preimage from a terminal receipt.
+
+    This binds a PR identity to the historical observation; it does not prove
+    that the PR or checkout is still current. The two lease observations are
+    the only permitted difference between native terminalization and replay.
+    """
+    inputs = record.get("inputs")
+    if (
+        not isinstance(inputs, dict)
+        or record.get("inputs_sha256") != _sha(inputs)
+        or inputs.get("lane_id") != record.get("lane_id")
+        or inputs.get("lease_owner_id") != f"lane:{record.get('lane_id')}"
+        or inputs.get("scoped_writer") is not None
+        or (inputs.get("source") or {}).get("kind") not in DIRECT_SOURCE_KINDS
+        or type(pr_number) is not int
+        or pr_number <= 0
+        or pr_origin not in lane_closeout.PR_ORIGINS
+    ):
+        raise RuntimeError("published PR receipt input binding is invalid")
+    validated = lane_closeout.validate_terminal_assessment(assessment)
+    head = validated.get("terminal_head_sha")
+    expected_state = "pr_updated" if pr_origin == "updated" else "pr_opened"
+    if (
+        not isinstance(head, str)
+        or SHA40_RE.fullmatch(head) is None
+        or validated.get("lane_id") != record.get("lane_id")
+        or validated.get("closeout_state") != expected_state
+        or validated.get("lease_release_ready") is not True
+    ):
+        raise RuntimeError("published PR receipt terminal binding is invalid")
+    for lease_active in (True, False):
+        observation = lane_closeout.LaneCloseoutObservation(
+            lane_id=record["lane_id"], repository=inputs["repo"],
+            workspace=inputs["target_path"], branch=inputs["branch"],
+            base_revision=inputs["base_head"], writer_state="completed",
+            task_active=False, process_active=False, lease_active=lease_active,
+            git_dirty=False, head_sha=head, remote_head_sha=head,
+            ahead_commits=0, behind_commits=0, pr_number=pr_number,
+            pr_state="open", pr_head_sha=head, pr_origin=pr_origin,
+        )
+        observed = lane_closeout.assess(
+            observation, observed_at_unix=validated["observed_at_unix"]
+        )
+        if _terminal_assessment_replay_equivalent(validated, observed):
+            return {
+                "schema_version": 1,
+                "kind": "grabowski.work_lane_published_pr",
+                "lane_id": record["lane_id"],
+                "repository": inputs["repo"],
+                "checkout_path": inputs["target_path"],
+                "branch": inputs["branch"],
+                "head_sha": head,
+                "pr_number": pr_number,
+                "pr_origin": pr_origin,
+                "observation_sha256": validated["observation_sha256"],
+            }
+    raise RuntimeError("published PR receipt does not reproduce terminal observation")
+
+
+def _validate_published_pr_receipt_binding(
+    record: dict[str, Any], wrapper: dict[str, Any], assessment: dict[str, Any]
+) -> None:
+    publication = wrapper.get("published_pr")
+    if publication is None:
+        return
+    if not isinstance(publication, dict) or publication != _published_pr_receipt_binding(
+        record, assessment, pr_number=publication.get("pr_number"),
+        pr_origin=publication.get("pr_origin"),
+    ):
+        raise RuntimeError("published PR receipt binding drifted")
+
+
 def _terminal_closeout_assessment(record: dict[str, Any]) -> dict[str, Any] | None:
     terminal = record.get("terminal_closeout")
     if terminal is None:
@@ -446,6 +525,7 @@ def _terminal_closeout_assessment(record: dict[str, Any]) -> dict[str, Any] | No
         or terminal.get("closeout_state") != validated.get("closeout_state")
         or terminal.get("assessment_sha256") != validated.get("assessment_sha256")):
         raise RuntimeError("work-lane terminal closeout binding is invalid")
+    _validate_published_pr_receipt_binding(record, terminal, validated)
     return validated
 
 
@@ -532,6 +612,7 @@ def _terminal_closeout_pending_assessment(
         or re.fullmatch(r"[0-9a-f]{64}", expected_receipt_sha256) is None
     ):
         raise RuntimeError("work-lane terminal closeout pending binding is invalid")
+    _validate_published_pr_receipt_binding(record, pending, validated)
     return validated
 
 
@@ -1330,6 +1411,13 @@ def _persist_terminal_closeout_impl(
                 raise RuntimeError("published PR closeout assessment is bound to another lane")
             expected_receipt_sha256 = record["receipt_sha256"]
 
+        publication_binding = (
+            _published_pr_receipt_binding(
+                record, validated, pr_number=_published_pr["pr_number"],
+                pr_origin=_published_pr["pr_origin"],
+            )
+            if _published_pr is not None else None
+        )
         existing = _terminal_closeout_assessment(record)
         if existing is not None:
             if not _terminal_assessment_replay_equivalent(existing, validated):
@@ -1373,6 +1461,13 @@ def _persist_terminal_closeout_impl(
         terminal_physical_identity: dict[str, Any] | None
         if pending is not None:
             pending_wrapper = record["terminal_closeout_pending"]
+            previous_publication = pending_wrapper.get("published_pr")
+            if previous_publication is not None and (
+                publication_binding is None
+                or any(previous_publication.get(key) != publication_binding.get(key)
+                       for key in ("pr_number", "pr_origin", "branch", "head_sha"))
+            ):
+                raise RuntimeError("native published PR pending intent requires the same publication")
             pending_physical = pending_wrapper.get("checkout_physical_identity")
             has_managed_lifecycle = isinstance(
                 (record.get("worktree_receipt") or {}).get("lifecycle")
@@ -1422,6 +1517,7 @@ def _persist_terminal_closeout_impl(
                 "assessment_sha256": validated["assessment_sha256"],
                 "expected_receipt_sha256": expected_receipt_sha256,
                 "assessment": validated,
+                **({"published_pr": publication_binding} if publication_binding is not None else {}),
                 **(
                     {"checkout_physical_identity": terminal_physical_identity}
                     if terminal_physical_identity is not None
@@ -1457,6 +1553,7 @@ def _persist_terminal_closeout_impl(
             "assessment_sha256": effective["assessment_sha256"],
             "expected_receipt_sha256": pending_wrapper["expected_receipt_sha256"],
             "assessment": effective,
+            **({"published_pr": publication_binding} if publication_binding is not None else {}),
             **(
                 {"checkout_physical_identity": terminal_physical_identity}
                 if terminal_physical_identity is not None

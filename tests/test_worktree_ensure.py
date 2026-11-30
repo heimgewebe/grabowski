@@ -2393,6 +2393,39 @@ class WorktreeEnsureTests(unittest.TestCase):
         self.assertEqual(recovered["adler_sidecar"]["state"], "configured")
         self.assertEqual(os.readlink(pointer), str(expected))
 
+    def test_interrupted_recovery_denied_lifecycle_has_no_sidecar_effect(self) -> None:
+        lane_id = "6" * 32
+        owner = f"lane:{lane_id}"
+        parameters = self._parameters(key="adler-recovery-denial", owner=owner)
+        parameters.update(source_kind="work_lane", source_id=lane_id)
+
+        def live_lease(key):
+            return {
+                "resource_key": key, "owner_id": owner,
+                "expires_at_unix": int(time.time()) + 3600,
+            }
+
+        with patch.object(
+            worktree_ensure, "_after_worktree_mutation",
+            side_effect=SystemExit("simulated process loss"),
+        ):
+            with self.assertRaises(SystemExit):
+                self._ensure(parameters, inspect_lease=live_lease)
+
+        receipt_path = next(self.receipt_root.glob("*.json"))
+        before = receipt_path.read_bytes()
+        with patch.object(
+            worktree_ensure, "_bind_checkout_lifecycle",
+            side_effect=worktree_ensure.checkout_identity.CheckoutIdentityConflict("superseded"),
+        ), patch.object(
+            worktree_ensure, "_configure_adler_sidecar_pointer_with_live_lease",
+        ) as sidecar:
+            with self.assertRaisesRegex(worktree_ensure.checkout_identity.CheckoutIdentityConflict, "superseded"):
+                self._ensure(parameters, inspect_lease=live_lease)
+        sidecar.assert_not_called()
+        self.assertFalse((Path(str(parameters["target_path"])) / ".adler").exists())
+        self.assertEqual(receipt_path.read_bytes(), before)
+
     def test_interrupted_recovery_journals_plan_before_sidecar_mutation(self) -> None:
         lane_id = "5" * 32
         owner = f"lane:{lane_id}"
@@ -2436,6 +2469,13 @@ class WorktreeEnsureTests(unittest.TestCase):
         self.assertNotIn("adler_sidecar_plan", initial_intent)
 
         first_state_root = self.root / "adler-recovery-state-a"
+        configure = worktree_ensure._configure_adler_sidecar_pointer_with_live_lease
+
+        def configure_then_interrupt(*args, **kwargs):
+            result = configure(*args, **kwargs)
+            self.assertEqual(result["state"], "configured")
+            raise SystemExit("simulated second process loss")
+
         with patch.dict(
             os.environ,
             {
@@ -2444,8 +2484,8 @@ class WorktreeEnsureTests(unittest.TestCase):
             },
         ), patch.object(
             worktree_ensure,
-            "_bind_checkout_lifecycle",
-            side_effect=SystemExit("simulated second process loss"),
+            "_configure_adler_sidecar_pointer_with_live_lease",
+            side_effect=configure_then_interrupt,
         ):
             with self.assertRaises(SystemExit):
                 worktree_ensure.ensure_worktree(
