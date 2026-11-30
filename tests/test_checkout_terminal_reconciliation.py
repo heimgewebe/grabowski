@@ -318,6 +318,234 @@ class CheckoutTerminalReconciliationTests(unittest.TestCase):
                 reconciliation.CONFIRMATION,
             )
 
+
+    def _legacy_missing_retention_fixture(self):
+        binding = self._present_binding(
+            source_kind="thread_focus", source_id="legacy-review"
+        )
+        key = str(binding["checkout_key"])
+        lane_id = "a" * 32
+        owner = "lane:" + lane_id
+        until = int(time.time()) - 3600
+        with checkouts._database() as connection:
+            connection.execute(
+                "UPDATE lifecycle_bindings SET owner_id=?, retention_until_unix=?, "
+                "created_at_unix=?, updated_at_unix=? WHERE checkout_key=?",
+                (owner, until, until - 100, until - 100, key)
+            )
+            connection.execute("DELETE FROM retention WHERE checkout_key=?", (key,))
+        binding = checkouts._lifecycle_bindings([key])[key]
+        inputs = {
+            "lane_id": lane_id,
+            "lease_owner_id": owner,
+            "repo": binding["repo_path"],
+            "target_path": binding["checkout_path"],
+            "base_head": binding["expected_head"],
+            "branch": binding["expected_branch"],
+            "source": binding["source"],
+            "purpose": binding["purpose"],
+            "artifact_class": binding["artifact_class"],
+            "retention_until_unix": until,
+        }
+        lane_root = self.root / "lanes"
+        lane_root.mkdir()
+        record = work_acquire._write_state(
+            lane_root / (lane_id + ".json"),
+            {
+                "schema_version": work_acquire.SCHEMA_VERSION,
+                "kind": work_acquire.LANE_KIND,
+                "lane_id": lane_id,
+                "inputs": inputs,
+                "inputs_sha256": work_acquire._sha(inputs),
+                "state": "outcome_unknown",
+                "lifecycle_source": binding["source"],
+                "error_class": "ResourceSchemaInventoryChanged",
+                "compensation": None,
+                "terminal_closeout": {
+                    "assessment_sha256": "b" * 64,
+                    "closeout_state": "no_change_proven",
+                },
+            },
+        )
+        evidence = {
+            "schema_version": 1,
+            "kind": "thread_focus",
+            "source_id": binding["source"]["id"],
+            "terminal_state": "completed_without_current_obligation",
+            "completion_basis": "terminal_work_lanes",
+            "work_lanes": [{
+                "lane_id": lane_id,
+                "terminal_state": "no_change_proven",
+                "terminal_head_sha": self.head,
+                "assessment_sha256": "b" * 64,
+                "terminal_closeout_audit_record_sha256": "c" * 64,
+                "evidence_sha256": "d" * 64,
+            }],
+        }
+        evidence["work_lane_set_sha256"] = checkouts._sha256_json(evidence["work_lanes"])
+        evidence["evidence_sha256"] = checkouts._sha256_json(evidence)
+        return binding, lane_root, record, evidence
+
+    def test_exact_legacy_missing_retention_is_recovered_only_at_terminal_cas(self):
+        binding, lane_root, record, evidence = self._legacy_missing_retention_fixture()
+        key = str(binding["checkout_key"])
+        with (
+            patch.object(work_acquire, "_state_root", return_value=lane_root),
+            patch.object(sources, "source_terminal_evidence", return_value=evidence),
+            patch.object(checkouts, "_remote_secured_observation", return_value=self._remote_secured()),
+        ):
+            preview = reconciliation.preview(key)
+            self.assertTrue(preview["safe_to_apply"], preview["blockers"])
+            self.assertIsNone(preview["retention"])
+            self.assertEqual({}, checkouts._retention_records([key]))
+            result = reconciliation.apply(
+                key, binding["owner_id"], preview["preview_sha256"],
+                preview["preview_created_at_unix"], reconciliation.CONFIRMATION,
+            )
+        receipt = result["receipt"]
+        self.assertIsNone(receipt["retention_before"])
+        self.assertIn("legacy_missing_retention_recovered", receipt["effects"])
+        self.assertEqual(record["receipt_sha256"], receipt["legacy_retention_recovery"]["lane_receipt_sha256"])
+        self.assertEqual("completed_retained", receipt["binding_after"]["phase"])
+        retained = checkouts._retention_records([key])[key]
+        for field in ("owner_id", "checkout_path", "expected_head", "expected_branch", "retention_until_unix"):
+            self.assertEqual(binding[field], retained[field])
+        self.assertGreaterEqual(retained["created_at_unix"], receipt["applied_at_unix"])
+        self.assertTrue(self.checkout.is_dir())
+        self.assertEqual({}, checkouts._latest_archives([key]))
+        self.assertIn("archive_or_cleanup_authority", receipt["does_not_establish"])
+
+    def test_missing_retention_recovery_rejects_unproven_terminal_head(self):
+        binding, lane_root, _record, evidence = self._legacy_missing_retention_fixture()
+        key = str(binding["checkout_key"])
+        evidence["work_lanes"][0]["terminal_head_sha"] = "0" * 40
+        with (
+            patch.object(work_acquire, "_state_root", return_value=lane_root),
+            patch.object(sources, "source_terminal_evidence", return_value=evidence),
+            patch.object(checkouts, "_remote_secured_observation", return_value=self._remote_secured()),
+        ):
+            preview = reconciliation.preview(key)
+            self.assertFalse(preview["safe_to_apply"])
+            self.assertIn("legacy-missing-retention-source-not-exact", preview["blockers"])
+        self.assertEqual({}, checkouts._retention_records([key]))
+        self.assertEqual("active", checkouts._lifecycle_bindings([key])[key]["phase"])
+
+
+    def test_missing_retention_recovery_rejects_missing_or_mismatched_intent(self):
+        binding, lane_root, record, evidence = self._legacy_missing_retention_fixture()
+        key = str(binding["checkout_key"])
+        path = lane_root / ("a" * 32 + ".json")
+        with (
+            patch.object(work_acquire, "_state_root", return_value=lane_root),
+            patch.object(sources, "source_terminal_evidence", return_value=evidence),
+        ):
+            for field, value in (
+                ("state", "ready"),
+                ("error_class", "other"),
+                ("lifecycle_source", {"kind": "thread_focus", "id": "other"}),
+            ):
+                changed = dict(record, **{field: value})
+                work_acquire._write_state(path, changed)
+                with self.assertRaisesRegex(RuntimeError, "retention binding is missing"):
+                    reconciliation.preview(key)
+            changed = dict(record)
+            inputs = dict(record["inputs"], branch="other")
+            changed.update(inputs=inputs, inputs_sha256=work_acquire._sha(inputs))
+            work_acquire._write_state(path, changed)
+            with self.assertRaisesRegex(RuntimeError, "retention binding is missing"):
+                reconciliation.preview(key)
+            path.unlink()
+            with self.assertRaisesRegex(RuntimeError, "retention binding is missing"):
+                reconciliation.preview(key)
+        self.assertEqual({}, checkouts._retention_records([key]))
+
+    def test_missing_retention_recovery_rejects_dirty_or_unsecured_checkout(self):
+        binding, lane_root, _record, evidence = self._legacy_missing_retention_fixture()
+        key = str(binding["checkout_key"])
+        with (
+            patch.object(work_acquire, "_state_root", return_value=lane_root),
+            patch.object(sources, "source_terminal_evidence", return_value=evidence),
+            patch.object(checkouts, "_remote_secured_observation", return_value={"remote_secured": False}),
+        ):
+            preview = reconciliation.preview(key)
+            self.assertFalse(preview["safe_to_apply"])
+            self.assertIn("checkout-head-not-remote-secured", preview["blockers"])
+        (self.checkout / "README.md").write_text("dirty", encoding="utf-8")
+        with (
+            patch.object(work_acquire, "_state_root", return_value=lane_root),
+            patch.object(sources, "source_terminal_evidence", return_value=evidence),
+            patch.object(checkouts, "_remote_secured_observation", return_value=self._remote_secured()),
+        ):
+            preview = reconciliation.preview(key)
+            self.assertFalse(preview["safe_to_apply"])
+            self.assertIn("legacy-missing-retention-checkout-not-exact", preview["blockers"])
+        self.assertEqual({}, checkouts._retention_records([key]))
+
+    def test_missing_retention_recovery_rejects_row_created_after_preview(self):
+        binding, lane_root, _record, evidence = self._legacy_missing_retention_fixture()
+        key = str(binding["checkout_key"])
+        with (
+            patch.object(work_acquire, "_state_root", return_value=lane_root),
+            patch.object(sources, "source_terminal_evidence", return_value=evidence),
+            patch.object(checkouts, "_remote_secured_observation", return_value=self._remote_secured()),
+        ):
+            preview = reconciliation.preview(key)
+            self.assertTrue(preview["safe_to_apply"])
+            with checkouts._database() as connection:
+                checkouts._upsert_retention_in_connection(
+                    connection, checkout_key=key,
+                    repo_common_dir=Path(binding["repo_common_dir"]),
+                    repo_path=self.repo, checkout_path=self.checkout,
+                    owner_id=binding["owner_id"], purpose=binding["purpose"],
+                    retention_until_unix=int(time.time()) + 3600,
+                    expected_head=self.head, expected_branch="topic",
+                )
+            before = checkouts._retention_records([key])[key]
+            with self.assertRaisesRegex(RuntimeError, "preview is stale"):
+                reconciliation.apply(
+                    key, binding["owner_id"], preview["preview_sha256"],
+                    preview["preview_created_at_unix"], reconciliation.CONFIRMATION,
+                )
+            self.assertEqual(before, checkouts._retention_records([key])[key])
+            self.assertEqual("active", checkouts._lifecycle_bindings([key])[key]["phase"])
+
+
+    def test_missing_retention_recovery_accepts_only_native_adler_sidecar(self):
+        import grabowski_worktree_ensure as worktree_ensure
+
+        binding, lane_root, _record, evidence = self._legacy_missing_retention_fixture()
+        key = str(binding["checkout_key"])
+        inbox_root = self.root / "inboxes"
+        inbox_root.mkdir()
+        target = inbox_root / ("a" * 32 + ".json")
+        sidecar = self.checkout / ".adler"
+        sidecar.mkdir(mode=0o700)
+        ignore = sidecar / ".gitignore"
+        ignore.write_bytes(b"*\n")
+        ignore.chmod(0o600)
+        pointer = sidecar / "inbox.json"
+        pointer.symlink_to(target)
+        with (
+            patch.object(work_acquire, "_state_root", return_value=lane_root),
+            patch.object(sources, "source_terminal_evidence", return_value=evidence),
+            patch.object(checkouts, "_remote_secured_observation", return_value=self._remote_secured()),
+            patch.object(worktree_ensure, "_grosser_adler_inbox_root", return_value=inbox_root),
+        ):
+            preview = reconciliation.preview(key)
+            self.assertTrue(preview["safe_to_apply"], preview["blockers"])
+            self.assertEqual(str(target), preview["checkout_observation"]["legacy_adler_sidecar_target"])
+            pointer.unlink()
+            pointer.symlink_to(inbox_root / "wrong.json")
+            wrong = reconciliation.preview(key)
+            self.assertFalse(wrong["safe_to_apply"])
+            self.assertIn("review-evidence-legacy-adler-sidecar-invalid", wrong["blockers"])
+            pointer.unlink()
+            pointer.symlink_to(target)
+            (sidecar / "unrecognized").write_text("preserve", encoding="utf-8")
+            extra = reconciliation.preview(key)
+            self.assertFalse(extra["safe_to_apply"])
+        self.assertEqual({}, checkouts._retention_records([key]))
+
     def test_preview_and_apply_are_evidence_only(self) -> None:
         binding = self._missing_binding()
         preview = self._preview(binding)
@@ -681,10 +909,10 @@ class CheckoutTerminalReconciliationTests(unittest.TestCase):
         injected = False
 
         def observation_with_late_commit(
-            record: dict[str, object], status: dict[str, object]
+            record: dict[str, object], status: dict[str, object], **kwargs
         ) -> dict[str, object]:
             nonlocal injected
-            result = real_observation(record, status)
+            result = real_observation(record, status, **kwargs)
             if not injected:
                 self._git(
                     "commit",
@@ -860,10 +1088,10 @@ class CheckoutTerminalReconciliationTests(unittest.TestCase):
         injected = False
 
         def paths_with_late_audit(
-            checkout: Path, status: dict[str, object]
+            checkout: Path, status: dict[str, object], **kwargs
         ) -> tuple[list[str], list[str]]:
             nonlocal injected
-            result = real_paths(checkout, status)
+            result = real_paths(checkout, status, **kwargs)
             if not injected:
                 evidence_root = self.checkout / ".review-audits"
                 evidence_root.mkdir()

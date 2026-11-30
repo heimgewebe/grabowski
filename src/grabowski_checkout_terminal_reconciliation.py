@@ -79,6 +79,74 @@ def _reconciliation_mode(receipt: dict[str, Any]) -> str | None:
     return None
 
 
+def _legacy_missing_retention_intent(binding: dict[str, Any]) -> dict[str, Any] | None:
+    """Recover only a witnessed interrupted, exact no-change review reservation.
+
+    A missing row is not terminal evidence. Preserve the original owner and
+    expired deadline; the caller must independently verify source terminality
+    and the present, clean, exact remote-secured checkout before committing.
+    """
+    source = binding.get("source")
+    owner = binding.get("owner_id")
+    until = binding.get("retention_until_unix")
+    if (
+        binding.get("phase") != "active"
+        or not isinstance(source, dict)
+        or source.get("kind") != "thread_focus"
+        or not isinstance(owner, str)
+        or re.fullmatch(r"lane:[0-9a-f]{32}", owner) is None
+        or type(until) is not int
+        or type(binding.get("created_at_unix")) is not int
+        or not 0 < binding["created_at_unix"] < until <= checkouts._now()
+    ):
+        return None
+
+    import grabowski_work_acquire as work_acquire
+
+    lane_id = owner.removeprefix("lane:")
+    record = work_acquire._read_state(work_acquire._state_root() / f"{lane_id}.json")
+    if not isinstance(record, dict) or record.get("lane_id") != lane_id:
+        return None
+    inputs = record.get("inputs")
+    if (
+        record.get("state") != "outcome_unknown"
+        or record.get("error_class") != "ResourceSchemaInventoryChanged"
+        or record.get("compensation") is not None
+        or record.get("lifecycle_source") != source
+        or not isinstance(inputs, dict)
+        or record.get("inputs_sha256") != work_acquire._sha(inputs)
+    ):
+        return None
+    expected = {
+        "lane_id": lane_id,
+        "lease_owner_id": owner,
+        "repo": binding["repo_path"],
+        "target_path": binding["checkout_path"],
+        "base_head": binding["expected_head"],
+        "branch": binding["expected_branch"],
+        "source": source,
+        "purpose": binding["purpose"],
+        "artifact_class": binding["artifact_class"],
+        "retention_until_unix": until,
+    }
+    if any(inputs.get(field) != value for field, value in expected.items()):
+        return None
+    terminal = record.get("terminal_closeout")
+    if (
+        not isinstance(terminal, dict)
+        or terminal.get("closeout_state") != "no_change_proven"
+        or not isinstance(terminal.get("assessment_sha256"), str)
+        or checkouts.SHA256_RE.fullmatch(terminal["assessment_sha256"]) is None
+    ):
+        return None
+    return {
+        "kind": "interrupted_exact_review_retention",
+        "lane_id": lane_id,
+        "lane_receipt_sha256": record["receipt_sha256"],
+        "assessment_sha256": terminal["assessment_sha256"],
+    }
+
+
 def _snapshot(checkout_key: str) -> dict[str, Any]:
     connection = checkouts._readonly_connection(checkouts.CHECKOUT_DB)
     if connection is None:
@@ -100,9 +168,26 @@ def _snapshot(checkout_key: str) -> dict[str, Any]:
         connection.close()
     if binding_row is None:
         raise RuntimeError("checkout lifecycle binding is missing")
-    if retention_row is None:
-        raise RuntimeError("checkout retention binding is missing")
     binding = checkouts._lifecycle_public(binding_row)
+    if retention_row is None:
+        recovery = _legacy_missing_retention_intent(binding)
+        if recovery is None:
+            raise RuntimeError("checkout retention binding is missing")
+        if (
+            not isinstance(binding.get("expected_head"), str)
+            or checkouts.GIT_OBJECT_RE.fullmatch(binding["expected_head"]) is None
+            or not isinstance(binding.get("expected_branch"), str)
+        ):
+            raise RuntimeError("legacy retention recovery requires exact stored head and branch")
+        return {
+            "binding": binding,
+            "binding_sha256": checkouts._sha256_json(binding),
+            "retention": None,
+            "retention_sha256": checkouts._sha256_json(None),
+            "archive_count": int(archive_count),
+            "identity_catchup": None,
+            "legacy_retention_recovery": recovery,
+        }
     retention = checkouts._retention_public(retention_row)
     identity_fields = (
         "checkout_key",
@@ -256,7 +341,9 @@ def _nul_paths(completed: Any) -> list[str]:
     return sorted(item for item in completed.stdout.split("\0") if item)
 
 
-def _review_evidence_ignored_roots(checkout: Path) -> tuple[list[str], list[str]]:
+def _review_evidence_ignored_roots(
+    checkout: Path, *, legacy_adler_target: Path | None = None,
+) -> tuple[list[str], list[str]]:
     completed = checkouts._git_read(
         checkout,
         [
@@ -273,7 +360,21 @@ def _review_evidence_ignored_roots(checkout: Path) -> tuple[list[str], list[str]
         return [], ["review-evidence-ignored-status-unobservable"]
     paths = _nul_paths(completed)
     blockers: list[str] = []
-    if any(path != f"{_REVIEW_EVIDENCE_DIR}/" for path in paths):
+    allowed = {f"{_REVIEW_EVIDENCE_DIR}/"}
+    if legacy_adler_target is not None:
+        # Only the existing exact owner-bound metadata pointer is admissible.
+        # Do not dereference the inbox or grant archive/cleanup authority.
+        import grabowski_worktree_ensure as worktree_ensure
+
+        try:
+            worktree_ensure._validate_adler_sidecar(
+                checkout / ".adler", legacy_adler_target
+            )
+        except (OSError, worktree_ensure.WorktreeEnsureAction):
+            blockers.append("review-evidence-legacy-adler-sidecar-invalid")
+        else:
+            allowed.update({".adler/", ".adler/.gitignore", ".adler/inbox.json"})
+    if any(path not in allowed for path in paths):
         blockers.append("review-evidence-ignored-content-outside-allowlist")
     return paths, blockers
 
@@ -295,7 +396,7 @@ def _review_evidence_index_flags(checkout: Path) -> tuple[list[str], list[str]]:
 
 
 def _thread_focus_review_evidence_paths(
-    checkout: Path, status: dict[str, Any]
+    checkout: Path, status: dict[str, Any], *, legacy_adler_target: Path | None = None,
 ) -> tuple[list[str], list[str]]:
     blockers: list[str] = []
     tracked_entries = checkouts._git_read(
@@ -334,7 +435,9 @@ def _thread_focus_review_evidence_paths(
     else:
         untracked_paths = _nul_paths(untracked)
 
-    _, ignored_root_blockers = _review_evidence_ignored_roots(checkout)
+    _, ignored_root_blockers = _review_evidence_ignored_roots(
+        checkout, legacy_adler_target=legacy_adler_target
+    )
     blockers.extend(ignored_root_blockers)
 
     ignored_audits = checkouts._git_read(
@@ -643,14 +746,17 @@ def _review_evidence_root_members(root_descriptor: int) -> tuple[list[str], list
 
 
 def _thread_focus_review_evidence_observation(
-    record: dict[str, Any], status: dict[str, Any]
+    record: dict[str, Any], status: dict[str, Any], *,
+    legacy_adler_target: Path | None = None,
 ) -> dict[str, Any]:
     checkout = Path(record["path"])
-    paths, blockers = _thread_focus_review_evidence_paths(checkout, status)
+    paths, blockers = _thread_focus_review_evidence_paths(
+        checkout, status, legacy_adler_target=legacy_adler_target
+    )
     index_flags_before_hash, index_flag_blockers = _review_evidence_index_flags(checkout)
     blockers.extend(index_flag_blockers)
     ignored_roots_before_hash, ignored_root_blockers = _review_evidence_ignored_roots(
-        checkout
+        checkout, legacy_adler_target=legacy_adler_target
     )
     blockers.extend(ignored_root_blockers)
     if not paths:
@@ -721,13 +827,13 @@ def _thread_focus_review_evidence_observation(
             if final_root_members != expected_root_members:
                 blockers.append("review-evidence-root-membership-drift")
             ignored_roots_after_hash, ignored_root_blockers = _review_evidence_ignored_roots(
-                checkout
+                checkout, legacy_adler_target=legacy_adler_target
             )
             blockers.extend(ignored_root_blockers)
             if ignored_roots_after_hash != ignored_roots_before_hash:
                 blockers.append("review-evidence-ignored-inventory-drift")
             final_paths, final_path_blockers = _thread_focus_review_evidence_paths(
-                checkout, status
+                checkout, status, legacy_adler_target=legacy_adler_target
             )
             blockers.extend(final_path_blockers)
             if final_paths != paths:
@@ -765,7 +871,9 @@ def _thread_focus_review_evidence_observation(
     }
 
 
-def _present_checkout_observation(binding: dict[str, Any]) -> dict[str, Any]:
+def _present_checkout_observation(
+    binding: dict[str, Any], *, legacy_lane_id: str | None = None,
+) -> dict[str, Any]:
     repo = checkouts._resolve_repo(binding["repo_path"])
     common_dir = checkouts._git_common_dir(repo)
     top_level, observed_common, records = checkouts._worktree_records(repo)
@@ -802,6 +910,7 @@ def _present_checkout_observation(binding: dict[str, Any]) -> dict[str, Any]:
     status: dict[str, Any] | None = None
     remote_security: dict[str, Any] | None = None
     review_evidence: dict[str, Any] | None = None
+    legacy_adler_target: Path | None = None
     if record is not None:
         if record.get("prunable"):
             blockers.append("checkout-record-prunable")
@@ -832,7 +941,13 @@ def _present_checkout_observation(binding: dict[str, Any]) -> dict[str, Any]:
             isinstance(source, dict) and source.get("kind") == "thread_focus"
         )
         if source_is_thread_focus:
-            observed_review_evidence = _thread_focus_review_evidence_observation(record, status)
+            if legacy_lane_id is not None and os.path.lexists(checkout_path / ".adler"):
+                import grabowski_worktree_ensure as worktree_ensure
+
+                legacy_adler_target = worktree_ensure._grosser_adler_inbox_root() / f"{legacy_lane_id}.json"
+            observed_review_evidence = _thread_focus_review_evidence_observation(
+                record, status, legacy_adler_target=legacy_adler_target,
+            )
             if observed_review_evidence.get("classification") != "not_applicable":
                 review_evidence = observed_review_evidence
             blockers.extend(observed_review_evidence.get("blockers", []))
@@ -924,15 +1039,20 @@ def _present_checkout_observation(binding: dict[str, Any]) -> dict[str, Any]:
         "status": status,
         "remote_security": remote_security,
         "review_evidence": review_evidence,
+        **({"legacy_adler_sidecar_target": str(legacy_adler_target)} if legacy_adler_target is not None else {}),
         "blockers": sorted(set(blockers)),
     }
 
 
-def _terminal_checkout_observation(binding: dict[str, Any]) -> dict[str, Any]:
+def _terminal_checkout_observation(
+    binding: dict[str, Any], *, legacy_lane_id: str | None = None,
+) -> dict[str, Any]:
     _path, checkout_exists, _blockers = _lexical_checkout_path_observation(
         binding["checkout_path"]
     )
     if checkout_exists:
+        if legacy_lane_id is not None:
+            return _present_checkout_observation(binding, legacy_lane_id=legacy_lane_id)
         return _present_checkout_observation(binding)
     return _missing_checkout_observation(binding)
 
@@ -1056,9 +1176,40 @@ def _preview_state(
     if binding["phase"] not in _ALLOWED_SOURCE_PHASES:
         raise RuntimeError("only active or completed-retained bindings may be reconciled")
     source_evidence = sources.source_terminal_evidence(binding)
-    checkout = _terminal_checkout_observation(binding)
+    recovery = snapshot.get("legacy_retention_recovery")
+    checkout = (
+        _terminal_checkout_observation(binding, legacy_lane_id=recovery["lane_id"])
+        if recovery is not None else _terminal_checkout_observation(binding)
+    )
     coordination = _coordination(binding, ignore_lease_owner=ignore_lease_owner)
     blockers = list(checkout["blockers"])
+    if recovery is not None:
+        lanes = source_evidence.get("work_lanes")
+        lane = lanes[0] if isinstance(lanes, list) and len(lanes) == 1 else None
+        if (
+            source_evidence.get("kind") != "thread_focus"
+            or source_evidence.get("source_id") != binding["source"]["id"]
+            or source_evidence.get("terminal_state") != "completed_without_current_obligation"
+            or source_evidence.get("completion_basis") != "terminal_work_lanes"
+            or not isinstance(lane, dict)
+            or lane.get("lane_id") != recovery["lane_id"]
+            or lane.get("terminal_state") != "no_change_proven"
+            or lane.get("terminal_head_sha") != binding["expected_head"]
+            or lane.get("assessment_sha256") != recovery["assessment_sha256"]
+            or not isinstance(lane.get("terminal_closeout_audit_record_sha256"), str)
+            or checkouts.SHA256_RE.fullmatch(lane["terminal_closeout_audit_record_sha256"]) is None
+        ):
+            blockers.append("legacy-missing-retention-source-not-exact")
+        status = checkout.get("status")
+        if (
+            existing is not None
+            or checkout.get("mode") != "present"
+            or checkout.get("branch_head_relation") != "exact"
+            or checkout.get("branch_head") != binding["expected_head"]
+            or not isinstance(status, dict)
+            or status.get("dirty") is not False
+        ):
+            blockers.append("legacy-missing-retention-checkout-not-exact")
     if snapshot["identity_catchup"] is not None and checkout.get("mode") != "present":
         blockers.append("thread-focus-retention-head-catchup-requires-present-checkout")
     if snapshot["archive_count"]:
@@ -1090,7 +1241,8 @@ def _preview_state(
         elif source_is_thread_focus:
             if source_evidence.get("terminal_state") != "completed_without_current_obligation":
                 blockers.append("thread-focus-terminal-evidence-invalid")
-            if checkout.get("branch_head") != snapshot["retention"].get("expected_head"):
+            retained_identity = binding if recovery is not None else snapshot["retention"]
+            if checkout.get("branch_head") != retained_identity.get("expected_head"):
                 blockers.append("thread-focus-head-not-retention-bound")
             status = checkout.get("status")
             review_evidence = checkout.get("review_evidence")
@@ -1121,6 +1273,7 @@ def _preview_state(
         "retention": snapshot["retention"],
         "retention_sha256": snapshot["retention_sha256"],
         "identity_catchup": snapshot["identity_catchup"],
+        **({"legacy_retention_recovery": recovery} if recovery is not None else {}),
         "source_evidence": source_evidence,
         **(
             {
@@ -1340,10 +1493,13 @@ def apply(
                     "SELECT * FROM retention WHERE checkout_key=?",
                     (key,),
                 ).fetchone()
-                if binding_row is None or retention_row is None:
+                recovery = planned.get("legacy_retention_recovery")
+                if binding_row is None or (retention_row is None and recovery is None):
                     raise RuntimeError("checkout lifecycle state disappeared before apply")
                 binding_before = checkouts._lifecycle_public(binding_row)
-                retention_before = checkouts._retention_public(retention_row)
+                retention_before = (
+                    None if retention_row is None else checkouts._retention_public(retention_row)
+                )
                 if (
                     checkouts._sha256_json(binding_before) != planned["binding_sha256"]
                     or checkouts._sha256_json(retention_before) != planned["retention_sha256"]
@@ -1394,7 +1550,35 @@ def apply(
                 )
                 if updated.rowcount != 1:
                     raise RuntimeError("checkout lifecycle CAS transition was not applied exactly")
-                if rebind_head != retention_before["expected_head"]:
+                if recovery is not None:
+                    # Missing is part of the CAS preimage, not an expired owner
+                    # takeover. Insert only this exact historical reservation.
+                    # New timestamps describe recovery; never invent old ones.
+                    if (
+                        retention_before is not None
+                        or mode != "present"
+                        or relation != "exact"
+                        or rebind_head != binding_before["expected_head"]
+                    ):
+                        raise RuntimeError("legacy missing retention recovery preimage drifted")
+                    connection.execute(
+                        """
+                        INSERT INTO retention(
+                            checkout_key, repo_common_dir, repo_path, checkout_path,
+                            owner_id, purpose, retention_until_unix, expected_head,
+                            expected_branch, created_at_unix, updated_at_unix
+                        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            key, binding_before["repo_common_dir"],
+                            binding_before["repo_path"], binding_before["checkout_path"],
+                            owner, binding_before["purpose"],
+                            binding_before["retention_until_unix"],
+                            rebind_head, binding_before["expected_branch"],
+                            applied_at, applied_at,
+                        ),
+                    )
+                elif rebind_head != retention_before["expected_head"]:
                     retention_updated_at = max(
                         applied_at, int(retention_before["updated_at_unix"]) + 1
                     )
@@ -1464,6 +1648,8 @@ def apply(
                 effects = ["lifecycle_phase_transition"]
                 if mode == "present":
                     effects.append("active_capacity_release")
+                if recovery is not None:
+                    effects.append("legacy_missing_retention_recovered")
                 if branch_head_rebind is not None:
                     effects.append("terminal_head_rebind")
                 if identity_catchup is not None:
@@ -1488,6 +1674,7 @@ def apply(
                     "retention_before_sha256": planned["retention_sha256"],
                     "retention_after": retention_after,
                     "retention_after_sha256": checkouts._sha256_json(retention_after),
+                    **({"legacy_retention_recovery": recovery} if recovery is not None else {}),
                     "branch_head_rebind": branch_head_rebind,
                     "identity_catchup": planned.get("identity_catchup"),
                     "review_evidence_manifest": checkout_observation.get("review_evidence"),
