@@ -251,6 +251,27 @@
       "resolved_alias": "sonnet",
       "resolved_model": "claude-sonnet-5"
     },
+    "claude-sonnet-5.5": {
+      "availability": "live-verified-via-claude-pro",
+      "base_quality_rank": 87,
+      "evidence": "claude-pro-sonnet-alias-and-explicit-claude-sonnet-5-5-high-synthetic-review-live-2026-11-30; quality prior inherited conservatively from Sonnet 5",
+      "family": "anthropic-sonnet-5.5",
+      "identity_kind": "model",
+      "name": "Claude Sonnet 5.5",
+      "provider_family": "anthropic",
+      "quality": {
+        "architecture": 9,
+        "autonomy": 8,
+        "coding": 9,
+        "context": 9,
+        "debugging": 9,
+        "reliability": 9,
+        "review": 9,
+        "speed": 7
+      },
+      "quality_prior_class": "A",
+      "resolved_model": "claude-sonnet-5-5"
+    },
     "deepseek-v4-flash": {
       "availability": "route-stale-disabled",
       "evidence": "opencode-model-list-exact-opencode/deepseek-v4-flash-free-slug-absent-2026-09-13",
@@ -830,6 +851,7 @@
         "codex-astra-review-high",
         "codex-sol-medium",
         "claude-opus-5.5-high",
+        "claude-sonnet-5.5-review-high",
         "codex-terra-high",
         "claude-sonnet-5-high"
       ],
@@ -856,6 +878,7 @@
           "claude-opus-5.5",
           "gpt-5.6-terra",
           "claude-sonnet-5",
+          "claude-sonnet-5.5",
           "grok-4.6",
           "grok-4.7"
         ]
@@ -3112,6 +3135,42 @@
         "security-review"
       ],
       "tier": "critical"
+    },
+    {
+      "argv_prefix": [
+        "claude",
+        "--model",
+        "claude-sonnet-5-5",
+        "--effort",
+        "high",
+        "--permission-mode",
+        "plan"
+      ],
+      "base_quality_rank": 87,
+      "burn_weight": 1.6,
+      "delegation_overhead_minutes": 6,
+      "effort": "high",
+      "enabled": true,
+      "harness": "claude",
+      "harness_quality": 9,
+      "id": "claude-sonnet-5.5-review-high",
+      "independence_group": "anthropic-claude-pro",
+      "min_duration_minutes": 10,
+      "model": "claude-sonnet-5.5",
+      "priority": 106,
+      "quality_class": "A",
+      "quota_pools": [
+        "claude-pro"
+      ],
+      "review_only": true,
+      "risk_affinity": {},
+      "task_affinity": {
+        "independent-review": 16
+      },
+      "task_classes": [
+        "independent-review"
+      ],
+      "tier": "deep"
     },
     {
       "argv_prefix": [

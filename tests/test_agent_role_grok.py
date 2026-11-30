@@ -1047,6 +1047,10 @@ class GrokReviewRoleTests(unittest.TestCase):
                 "--effort", "high", "--permission-mode", "plan", "Review exact diff",
             ),
             (
+                "/opt/grabowski-external/claude", "--model", "claude-sonnet-5-5",
+                "--effort", "high", "--permission-mode", "plan", "Review exact diff",
+            ),
+            (
                 "/opt/grabowski-external/claude", "-p", "--safe-mode",
                 "--permission-mode", "plan", "--model", "claude-fable-5",
                 "--effort", "high", "Review exact diff",
@@ -1660,6 +1664,8 @@ class GrokReviewRoleTests(unittest.TestCase):
         )
         routes = (
             ("claude", "--model", "claude-opus-5-5", "--effort", "high",
+             "--permission-mode", "plan", "Review the frozen change"),
+            ("claude", "--model", "claude-sonnet-5-5", "--effort", "high",
              "--permission-mode", "plan", "Review the frozen change"),
             ("claude", "-p", "--safe-mode", "--permission-mode", "plan",
              "--model", "claude-fable-5", "--effort", "high", "Review the frozen change"),
