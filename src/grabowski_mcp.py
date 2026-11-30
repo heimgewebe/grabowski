@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -4150,96 +4150,102 @@ def _read_audit_chain_unlocked(
         if resolved in seen:
             raise ValueError("audit-segment-cycle")
         seen.add(resolved)
-        cached: dict[str, Any] | None = None
-        cache_key: tuple[Any, ...] | None = None
-        verification_key: tuple[Any, ...] | None = None
-        if expected is not None and use_segment_cache:
-            cache_key = (
-                _segment_snapshot_revalidation_key(current, expected)
-                if verification_snapshot is not None
-                else _segment_cache_key(current, expected)
-            )
-            cached = _segment_cache_get(cache_key)
-        if (
-            cached is not None
-            and cache_key is not None
-            and verification_snapshot is None
-            and _segment_cache_key(current, expected) != cache_key
-        ):
-            cached = None
-        if cached is not None:
-            verification_key = cache_key
-            data = b""
-            status = cached["status"]
-            observed_sha = str(cached["sha256"])
-            first_record = cached.get("first_record")
-        else:
-            if expected is not None and verification_snapshot is not None:
-                verification_key = cache_key or _segment_cache_key(
-                    current,
-                    expected,
+        # Reuse the existing reentrant cache lock for one archived segment's
+        # entire lookup/verification/publication. Concurrent cold readers must
+        # not repeat immutable segment parsing. Active-head and explicitly
+        # uncached reads remain outside this lock.
+        with (AUDIT_SEGMENT_CACHE_LOCK if expected is not None and use_segment_cache
+              else nullcontext()):
+            cached: dict[str, Any] | None = None
+            cache_key: tuple[Any, ...] | None = None
+            verification_key: tuple[Any, ...] | None = None
+            if expected is not None and use_segment_cache:
+                cache_key = (
+                    _segment_snapshot_revalidation_key(current, expected)
+                    if verification_snapshot is not None
+                    else _segment_cache_key(current, expected)
                 )
-            data, status = _read_audit_file(current)
-            if not status["valid"]:
-                if expected is None and current == path:
-                    raise ValueError(str(status["error"]))
-                raise ValueError(f"audit-segment-invalid:{status['error']}")
-            observed_sha = hashlib.sha256(data).hexdigest()
-            first_record = _first_audit_record(data)
-        if expected is not None:
-            if observed_sha != expected.get("sha256"):
-                raise ValueError("audit-segment-sha256-mismatch")
-            expected_bytes = expected.get("bytes")
-            observed_bytes = int(status.get("active_bytes") or 0)
-            if expected_bytes is not None and expected_bytes != observed_bytes:
-                raise ValueError("audit-segment-byte-count-mismatch")
-            if status["records"] != expected.get("records"):
-                raise ValueError("audit-segment-record-count-mismatch")
-            if status["last_record_sha256"] != expected.get("last_record_sha256"):
-                raise ValueError("audit-segment-last-hash-mismatch")
+                cached = _segment_cache_get(cache_key)
             if (
-                expected.get("legacy_records") is not None
-                and status["legacy_records"] != expected.get("legacy_records")
+                cached is not None
+                and cache_key is not None
+                and verification_snapshot is None
+                and _segment_cache_key(current, expected) != cache_key
             ):
-                raise ValueError("audit-segment-legacy-count-mismatch")
-            if (
-                expected.get("v2_records") is not None
-                and status["v2_records"] != expected.get("v2_records")
-            ):
-                raise ValueError("audit-segment-v2-count-mismatch")
-            if cached is None:
-                _validate_segment_manifest(
-                    expected,
-                    segment_status=status,
-                    segment_bytes=data,
-                )
-                if use_segment_cache and cache_key is not None:
-                    _segment_cache_put(
-                        cache_key,
-                        status=status,
-                        sha256=observed_sha,
-                        first_record=first_record,
-                    )
-            compatibility_evidence = compatibility_evidence or bool(
-                expected.get("compatibility")
-            )
-            if verification_snapshot is not None:
-                current_key = _segment_snapshot_revalidation_key(
-                    current,
-                    expected,
-                )
-                if verification_key is None:
-                    verification_key = _segment_cache_key(
+                cached = None
+            if cached is not None:
+                verification_key = cache_key
+                data = b""
+                status = cached["status"]
+                observed_sha = str(cached["sha256"])
+                first_record = cached.get("first_record")
+            else:
+                if expected is not None and verification_snapshot is not None:
+                    verification_key = cache_key or _segment_cache_key(
                         current,
                         expected,
                     )
-                if current_key != verification_key:
-                    raise RuntimeError(
-                        "audit-segment-changed-after-verification"
+                data, status = _read_audit_file(current)
+                if not status["valid"]:
+                    if expected is None and current == path:
+                        raise ValueError(str(status["error"]))
+                    raise ValueError(f"audit-segment-invalid:{status['error']}")
+                observed_sha = hashlib.sha256(data).hexdigest()
+                first_record = _first_audit_record(data)
+            if expected is not None:
+                if observed_sha != expected.get("sha256"):
+                    raise ValueError("audit-segment-sha256-mismatch")
+                expected_bytes = expected.get("bytes")
+                observed_bytes = int(status.get("active_bytes") or 0)
+                if expected_bytes is not None and expected_bytes != observed_bytes:
+                    raise ValueError("audit-segment-byte-count-mismatch")
+                if status["records"] != expected.get("records"):
+                    raise ValueError("audit-segment-record-count-mismatch")
+                if status["last_record_sha256"] != expected.get("last_record_sha256"):
+                    raise ValueError("audit-segment-last-hash-mismatch")
+                if (
+                    expected.get("legacy_records") is not None
+                    and status["legacy_records"] != expected.get("legacy_records")
+                ):
+                    raise ValueError("audit-segment-legacy-count-mismatch")
+                if (
+                    expected.get("v2_records") is not None
+                    and status["v2_records"] != expected.get("v2_records")
+                ):
+                    raise ValueError("audit-segment-v2-count-mismatch")
+                if cached is None:
+                    _validate_segment_manifest(
+                        expected,
+                        segment_status=status,
+                        segment_bytes=data,
                     )
-                verification_snapshot.append(
-                    (dict(expected), verification_key)
+                    if use_segment_cache and cache_key is not None:
+                        _segment_cache_put(
+                            cache_key,
+                            status=status,
+                            sha256=observed_sha,
+                            first_record=first_record,
+                        )
+                compatibility_evidence = compatibility_evidence or bool(
+                    expected.get("compatibility")
                 )
+                if verification_snapshot is not None:
+                    current_key = _segment_snapshot_revalidation_key(
+                        current,
+                        expected,
+                    )
+                    if verification_key is None:
+                        verification_key = _segment_cache_key(
+                            current,
+                            expected,
+                        )
+                    if current_key != verification_key:
+                        raise RuntimeError(
+                            "audit-segment-changed-after-verification"
+                        )
+                    verification_snapshot.append(
+                        (dict(expected), verification_key)
+                    )
         component_status = dict(status)
         component_status["segment_sha256"] = observed_sha
         component_data = data
