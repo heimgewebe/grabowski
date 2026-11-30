@@ -2497,6 +2497,30 @@ class WorktreeEnsureTests(unittest.TestCase):
             self.assertNotEqual(str(denied_path), result["worktree_receipt"]["durable_receipt_path"])
             self.assertEqual(denied_bytes, denied_path.read_bytes())
 
+    def test_same_path_successor_preserves_unprotected_terminal_reuse(self) -> None:
+        with self.native_same_checkout_fixture() as (acquire, params, prior, successor, invoke, ensure_fn, publication):
+            target = Path(params["target_path"])
+            self._git(self.repo, "worktree", "remove", "--force", str(target))
+            self._git(self.repo, "branch", "-D", params["branch"])
+            self.assertFalse(target.exists())
+            expiry = params["retention_until_unix"]
+            successor = {**successor, "retention_until_unix": expiry + 86400}
+            # A missing checkout alone does not permit overriding protected
+            # retention, even when both path and branch are absent.
+            protected = invoke(successor)
+            self.assertEqual("blocked", protected["state"])
+            self.assertFalse(protected["effect_observed"])
+            self.assertFalse(target.exists())
+            calls = publication.call_count
+            with patch.object(acquire.time, "time", return_value=expiry + 1):
+                result = invoke(successor)
+            self.assertEqual("ready", result["state"], result.get("error"))
+            self.assertNotIn("checkout_handoff", result)
+            self.assertEqual(successor["source_id"], result["lifecycle_source"]["id"])
+            self.assertEqual("CREATED", result["worktree_receipt"]["result_state"])
+            self.assertEqual("terminal_reuse", result["worktree_receipt"]["lifecycle"]["identity"]["action"])
+            self.assertEqual(calls, publication.call_count)
+
     def test_native_handoff_cas_excludes_concurrent_resource_writer(self) -> None:
         import sqlite3
         with self.native_same_checkout_fixture() as (acquire, params, prior, successor, invoke, ensure_fn, publication):

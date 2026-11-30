@@ -4088,6 +4088,20 @@ def _same_checkout_predecessor(inputs: dict[str, Any]) -> dict[str, Any] | None:
         return None  # preserve existing separate-checkout successor semantics
     if bound.get("repo") != inputs["repo"]:
         raise RuntimeError("same-checkout predecessor repository drifted")
+    # Native handoff is an exception to protected-identity admission, not
+    # a replacement for ordinary terminal reuse after retention has expired.
+    # This preliminary read selects a path only; the normal identity CAS
+    # still checks current protection before every new admission.
+    from grabowski_checkout_identity import _load_evidence
+    key = checkouts._checkout_key(
+        checkouts._git_common_dir(Path(inputs["repo"])), Path(inputs["target_path"]),
+    )
+    connection = checkouts._readonly_connection(checkouts.CHECKOUT_DB)
+    if connection is not None:
+        with closing(connection):
+            connection.execute("BEGIN")
+            if not _load_evidence(connection, key, checkouts._now())["protected"]:
+                return None
     return prior
 
 
@@ -4957,7 +4971,18 @@ def acquire_work(
         predecessor = _same_checkout_predecessor(inputs)
         if predecessor is not None:
             lifecycle_source = {"kind": "work_lane", "id": lane_id}
-        if existing is not None and existing.get("checkout_handoff") is not None:
+        prior_handoff = existing.get("checkout_handoff") if existing else None
+        if (
+            prior_handoff is not None and predecessor is None
+            and existing.get("state") == "blocked"
+            and existing.get("effect_observed") is False
+            and (existing.get("compensation") or {}).get("state") == "complete"
+        ):
+            # A fully compensated attempt had no identity effect. If the
+            # checkout has since become unprotected, ordinary admission
+            # must not inherit that obsolete handoff authorization.
+            prior_handoff = None
+        if prior_handoff is not None:
             lifecycle_source = existing["lifecycle_source"]
         elif existing is not None and existing.get("state") == "ready":
             # Historical receipts predate lifecycle_source. Preserve their
@@ -5079,7 +5104,7 @@ def acquire_work(
             "attempt_count": attempt,
             "created_at_unix": existing.get("created_at_unix", int(time.time())) if existing else int(time.time()),
             "updated_at_unix": int(time.time()),
-            **({"checkout_handoff": existing["checkout_handoff"]} if existing and existing.get("checkout_handoff") else {}),
+            **({"checkout_handoff": prior_handoff} if prior_handoff is not None else {}),
             **(
                 {"writer_job": existing_writer_job}
                 if existing_writer_job is not None
