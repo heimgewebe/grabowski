@@ -24,6 +24,10 @@ class CheckoutIdentityConflict(CheckoutIdentityError):
     pass
 
 
+class CheckoutIdentitySupersessionRequired(CheckoutIdentityConflict):
+    """Protected identity denied before the reservation transaction commits."""
+
+
 def _checkouts() -> Any:
     # Keep the identity contract import-safe for minimal runtime and RepoGround probes.
     import grabowski_checkouts
@@ -984,7 +988,7 @@ def prepare(inputs: dict[str, Any]) -> dict[str, Any]:
             )
         )
         if evidence["protected"] and not exact_replay and supersession is None:
-            raise CheckoutIdentityConflict(
+            raise CheckoutIdentitySupersessionRequired(
                 "checkout path is protected by "
                 + ", ".join(evidence["protected_reasons"])
                 + "; explicit owner-bound supersession is required"

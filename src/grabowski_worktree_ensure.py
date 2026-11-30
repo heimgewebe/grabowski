@@ -1904,12 +1904,29 @@ def ensure_worktree(
                 created_at_unix=intent_created_at,
             )
             record["lease"] = lease
+            # Prove lifecycle admission before touching a retained checkout's sidecar.
+            # Only the transactional missing-handoff denial is a known no-effect case.
+            try:
+                record["lifecycle"] = _bind_checkout_lifecycle(inputs, observation, lease)
+            except checkout_identity.CheckoutIdentitySupersessionRequired as exc:
+                denied = _durable_record(
+                    inputs=inputs,
+                    parameters_sha256=parameters_sha256,
+                    state="complete",
+                    result_state="CONFLICT",
+                    post_state=observation,
+                    error_class="CHECKOUT_IDENTITY_SUPERSESSION_REQUIRED",
+                    error=_bounded_text(exc),
+                    created_at_unix=intent_created_at,
+                )
+                denied["lease"] = lease
+                written = _write_receipt(receipt_path, denied)
+                return _public_output(written, receipt_path, replayed=False, recovered=False)
             record["adler_sidecar"] = _configure_adler_sidecar_pointer_with_live_lease(
                 inputs, inspect_lease, previous_sidecar=sidecar_plan
             )
             if sidecar_plan is not None:
                 record["adler_sidecar_plan"] = sidecar_plan
-            record["lifecycle"] = _bind_checkout_lifecycle(inputs, observation, lease)
             written = _write_receipt(receipt_path, record)
             return _public_output(written, receipt_path, replayed=False, recovered=False)
 

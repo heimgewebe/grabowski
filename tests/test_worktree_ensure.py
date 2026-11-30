@@ -1399,6 +1399,45 @@ class WorktreeEnsureTests(unittest.TestCase):
         self.assertEqual(result["lifecycle"]["terminal_decision"], "retain")
         self.assertFalse(result["lifecycle"]["automatic_cleanup_authorized"])
 
+    def test_protected_existing_checkout_denial_has_no_checkout_effect(self) -> None:
+        first = self._parameters(key="retained-first")
+        created = self._ensure(first)
+        self.assertEqual(created["result_state"], "CREATED")
+        second = self._parameters(key="retained-denied", owner="successor-owner")
+        target = Path(str(first["target_path"]))
+
+        def snapshot():
+            with closing(checkouts._database()) as connection:
+                return list(connection.iterdump())
+
+        before = snapshot()
+        git_before = self._git(target, "status", "--porcelain=v1", "--branch").stdout
+        with patch.object(
+            worktree_ensure, "_configure_adler_sidecar_pointer_with_live_lease"
+        ) as sidecar:
+            result = self._ensure(
+                second,
+                inspect_lease=lambda key: {**self._lease(key), "owner_id": "successor-owner"},
+            )
+        sidecar.assert_not_called()
+        self.assertEqual(result["result_state"], "CONFLICT")
+        self.assertEqual(result["error_class"], "CHECKOUT_IDENTITY_SUPERSESSION_REQUIRED")
+        self.assertEqual(result["post_state"]["classification"], "ALREADY_CORRECT")
+        self.assertFalse(result.get("mutation"))
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(self._git(target, "status", "--porcelain=v1", "--branch").stdout, git_before)
+        self.assertEqual(self._git(target, "rev-parse", "HEAD").stdout.strip(), self.head)
+        self.assertEqual(json.loads(Path(result["durable_receipt_path"]).read_text())["state"], "complete")
+
+    def test_other_lifecycle_conflict_is_not_classified_as_no_effect(self) -> None:
+        self.assertEqual(self._ensure(self._parameters(key="create-first"))["result_state"], "CREATED")
+        with patch.object(
+            worktree_ensure, "_bind_checkout_lifecycle",
+            side_effect=worktree_ensure.checkout_identity.CheckoutIdentityConflict("ambiguous late conflict"),
+        ):
+            with self.assertRaisesRegex(worktree_ensure.checkout_identity.CheckoutIdentityConflict, "ambiguous late"):
+                self._ensure(self._parameters(key="late-conflict"))
+
     def test_conflicting_target_fails_closed_and_records_friction(self) -> None:
         target = self.worktree_root / "occupied"
         target.mkdir()
