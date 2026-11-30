@@ -307,6 +307,42 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(self.tick()["status"], "running")
         self.assertEqual(len(self.native.prepares), 1)
 
+    def test_atomic_conflict_after_advisory_recovers(self):
+        self.native.launch_error = rr.NativePrelaunchDenied("resource_conflict")
+        self.assertEqual(self.tick()["status"], "deferred_conflict")
+        self.assertEqual(self.cp.load()["phase"], "prepared")
+        first = self.cp.load()["intent_sha256"]
+        self.native.launch_error = None
+        self.assertEqual(self.tick()["status"], "running")
+        self.assertEqual(self.native.launches, [first, first])
+        self.assertEqual(len(self.native.prepares), 1)
+        self.native.complete(self.cp)
+        self.assertEqual(self.tick()["status"], "deployed")
+
+    def test_stale_native_prelaunch_reobserves_fresh_target(self):
+        for reason in ("intent_expiring", "authority_validation_denied"):
+            with self.subTest(reason=reason):
+                self.native = Fake()
+                self.native.launch_error = rr.NativePrelaunchDenied(reason)
+                self.assertEqual(self.tick()["status"], "deferred_stale_prelaunch")
+                self.assertIsNone(self.cp.load())
+                old = self.native.prepares[0]
+                self.native.obs.update(target_sha256="7" * 64, main_commit="8" * 40)
+                self.native.launch_error = None
+                self.assertEqual(self.tick()["status"], "running")
+                self.assertNotEqual(self.cp.load()["intent_sha256"], old)
+                self.native.complete(self.cp)
+                self.native.ready.add(rr.standby("8" * 40))
+                self.assertEqual(self.tick()["status"], "deployed")
+
+    def test_unknown_launch_cannot_be_resolved_by_later_denial(self):
+        self.native.launch_error = rr.ReconcileError("lost execute reply")
+        with self.assertRaises(rr.ReconcileError):
+            self.tick()
+        self.native.launch_error = rr.NativePrelaunchDenied("resource_conflict")
+        self.assertEqual(self.tick()["status"], "launch_outcome_unknown")
+        self.assertEqual(len(self.native.launches), 1)
+
     def test_release_replay_already_absent(self):
         intent = {"required_resource_keys": KEYS, "intent_sha256": INTENT}
         receipt = {"state": "no_change", "resource_keys": KEYS, "released": [],
@@ -388,6 +424,50 @@ class NativeAdapterTests(unittest.TestCase):
             asyncio.run(rr.Native(session).call("grabowski_task_start", {}))
         self.assertNotIsInstance(error.exception, rr.LaunchNotAdmitted)
         self.assertEqual(session.call_tool.await_count, 2)
+
+    def test_native_prelaunch_denial_requires_exact_synchronous_binding(self):
+        intent = {"intent_sha256": INTENT, "target_sha256": TARGET,
+                  "approval_task_id": rr.standby(SOURCE)}
+        valid = {
+            "schema_version": 1,
+            "kind": "grabowski_bureau_runtime_refresh_prelaunch_denial",
+            "status": "not_started",
+            "reason_code": "resource_conflict",
+            "intent_sha256": INTENT,
+            "target_sha256": TARGET,
+            "approval_task_id": intent["approval_task_id"],
+            "lease_owner": "runtime-refresh:" + INTENT[:16],
+            "no_task_record_created": True,
+            "no_process_started": True,
+            "current_invocation_prelaunch_cleanup_complete": True,
+        }
+        native = rr.Native(None)
+        native.call = AsyncMock(return_value={
+            "task": None, "runtime_refresh_prelaunch_denial": valid,
+        })
+        with self.assertRaises(rr.NativePrelaunchDenied) as exc:
+            asyncio.run(native.launch(intent))
+        self.assertEqual(exc.exception.reason_code, "resource_conflict")
+        for field, altered in (
+            ("schema_version", 2), ("kind", "other"), ("status", "unknown"),
+            ("reason_code", "other"), ("intent_sha256", "9" * 64),
+            ("target_sha256", "9" * 64), ("approval_task_id", "foreign"),
+            ("lease_owner", "foreign"), ("no_task_record_created", False),
+            ("no_process_started", False), ("current_invocation_prelaunch_cleanup_complete", False),
+        ):
+            with self.subTest(field=field):
+                native.call = AsyncMock(return_value={
+                    "task": None, "runtime_refresh_prelaunch_denial": {**valid, field: altered},
+                })
+                with self.assertRaises(rr.ReconcileError) as error:
+                    asyncio.run(native.launch(intent))
+                self.assertNotIsInstance(error.exception, rr.LaunchNotAdmitted)
+        native.call = AsyncMock(return_value={
+            "task": {"task_id": EXECUTOR}, "runtime_refresh_prelaunch_denial": valid,
+        })
+        with self.assertRaises(rr.ReconcileError) as error:
+            asyncio.run(native.launch(intent))
+        self.assertNotIsInstance(error.exception, rr.LaunchNotAdmitted)
 
     def test_closeout_uses_exact_result_operation_identity(self):
         intent = {"intent_sha256": INTENT, "approval_task_id": rr.standby(SOURCE),

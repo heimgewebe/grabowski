@@ -49,6 +49,14 @@ class LaunchNotAdmitted(ReconcileError):
     """The target invocation demonstrably never crossed its effect boundary."""
 
 
+class NativePrelaunchDenied(LaunchNotAdmitted):
+    """A fresh, exact server response proves this invocation did not dispatch."""
+
+    def __init__(self, reason_code: str):
+        super().__init__(reason_code)
+        self.reason_code = reason_code
+
+
 def digest(value: Any, pattern: re.Pattern[str] = SHA256) -> str:
     if not isinstance(value, str) or pattern.fullmatch(value) is None:
         raise ReconcileError("invalid native identity")
@@ -257,6 +265,23 @@ class Native:
                      "--lease-task-id", intent["approval_task_id"]],
             "resume_policy": "never", "runtime_seconds": 900, "view": "compact",
         })
+        if "runtime_refresh_prelaunch_denial" in task:
+            denial = task["runtime_refresh_prelaunch_denial"]
+            reason = denial.get("reason_code") if isinstance(denial, dict) else None
+            if (task.get("task", False) is not None
+                    or reason not in {"resource_conflict", "intent_expiring", "authority_validation_denied"}
+                    or denial.get("schema_version") != 1
+                    or denial.get("kind") != "grabowski_bureau_runtime_refresh_prelaunch_denial"
+                    or denial.get("status") != "not_started"
+                    or denial.get("intent_sha256") != sha
+                    or denial.get("target_sha256") != intent["target_sha256"]
+                    or denial.get("approval_task_id") != intent["approval_task_id"]
+                    or denial.get("lease_owner") != "runtime-refresh:" + sha[:16]
+                    or denial.get("no_task_record_created") is not True
+                    or denial.get("no_process_started") is not True
+                    or denial.get("current_invocation_prelaunch_cleanup_complete") is not True):
+                raise ReconcileError("native prelaunch denial binding invalid")
+            raise NativePrelaunchDenied(reason)
         return digest(task.get("task", {}).get("task_id"), TASK_ID)
 
     async def task_status(self, task_id: str) -> dict[str, Any]:
@@ -454,6 +479,16 @@ async def reconcile(native: Any, checkpoint: Checkpoint) -> dict[str, Any]:
     checkpoint.save({"intent_sha256": sha, "task_id": None, "phase": "launching"})
     try:
         task_id = await native.launch(intent)
+    except NativePrelaunchDenied as denied:
+        # Only the synchronous, transport-bound native receipt for this very
+        # invocation can reset the launch boundary. A later receipt cannot
+        # retroactively resolve an earlier lost reply.
+        if denied.reason_code == "resource_conflict":
+            checkpoint.save({"intent_sha256": sha, "task_id": None, "phase": "prepared"})
+            return report("deferred_conflict", degraded=status == "alert", authority=authority)
+        checkpoint.clear()
+        return report("deferred_stale_prelaunch", degraded=status == "alert",
+                      authority=authority, reason_code=denied.reason_code)
     except LaunchNotAdmitted:
         checkpoint.save({"intent_sha256": sha, "task_id": None, "phase": "prepared"})
         return report("launch_not_admitted", degraded=True, authority=authority)

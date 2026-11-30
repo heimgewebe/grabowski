@@ -23,9 +23,14 @@ manual invocations.
 * A positive lease conflict defers; a later tick checks fresh main and reuses
   only an unexpired matching intent. The actual reserved executor independently
   checks the complete live resource set.
-* Record the launch boundary before starting. Never repeat an ambiguous
-  executor launch. A lost reply can only be recovered using a native,
-  digest-valid result bound to an actual terminal task.
+* Record the launch boundary before starting. A synchronous, exact native
+  `runtime_refresh_prelaunch_denial` receipt proves that this invocation did
+  not dispatch and its own prelaunch cleanup completed. An atomic lease
+  conflict returns to prepared; stale authority or expiry causes a fresh
+  observation next tick. Never infer no effect from generic errors, missing
+  results or a later denial. Never repeat an ambiguous executor launch. A
+  lost reply can only be recovered using a native, digest-valid result bound
+  to an actual terminal task.
 * Release only the native result-bound leases. Run the existing authority
   closeout through normal operator admission; clear the pointer only after
   verified closeout and a ready successor.
