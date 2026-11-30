@@ -9053,6 +9053,41 @@ class GripFoundationTests(unittest.TestCase):
                 github_runner=case["fake_gh"],
             )
 
+    def test_verified_lane_publication_body_binds_only_current_exact_bureau_task(self) -> None:
+        task_id = "BUREAU-TEST-T001"
+        source = {"kind": "bureau_task", "id": task_id}
+        manifest = {"binding": source, "repository": "/repo"}
+        inputs = {"source": source, "repo": "/repo"}
+        runner = Mock(return_value={"returncode": 0, "stdout": "git@github.com:heimgewebe/grabowski.git", "stderr": ""})
+        observed = {"status": "ok", "matching_count": 1, "tasks": [{"task_id": task_id, "effective_state": "ready"}]}
+        with patch("grabowski_bureau_intake.grabowski_bureau_task_find", return_value=observed) as find:
+            body = grips._verified_lane_publication_body(manifest, inputs, "Details", runner)
+            self.assertEqual("Details\n\nBureau-Task: " + task_id, body)
+            self.assertEqual(body, grips._verified_lane_publication_body(manifest, inputs, body, runner))
+            find.assert_called_with("heimgewebe/grabowski", task_id=task_id, limit=1)
+            with self.assertRaises(grips.GripPreflightError):
+                grips._verified_lane_publication_body(manifest, inputs, "Bureau-Task: OTHER-TASK", runner)
+            with self.assertRaises(grips.GripPreflightError):
+                grips._verified_lane_publication_body(manifest, {"source": {"kind": "github_issue", "id": "42"}}, "Details", runner)
+        for state in ("verified", "cancelled", "superseded"):
+            terminal = deepcopy(observed)
+            terminal["tasks"][0]["effective_state"] = state
+            with patch("grabowski_bureau_intake.grabowski_bureau_task_find", return_value=terminal):
+                with self.assertRaises(grips.GripPreflightError):
+                    grips._verified_lane_publication_body(manifest, inputs, "Details", runner)
+        with patch("grabowski_bureau_intake.grabowski_bureau_task_find") as find:
+            external = {"kind": "github_issue", "id": "42"}
+            self.assertEqual("Details", grips._verified_lane_publication_body({"binding": external}, {"source": external}, "Details", runner))
+            find.assert_not_called()
+
+    def test_candidate_pr_readback_requires_exact_bureau_body_and_compatible_labels(self) -> None:
+        body = "Bureau-Task: BUREAU-TEST-T001"
+        pr = {"number": 7, "baseRefName": "main", "headRefName": "feat/work", "headRefOid": "a" * 40, "isDraft": False, "body": body, "labels": []}
+        for change in ({}, {"body": ""}, {"labels": [{"name": "Bureau-Task: OTHER-TASK"}]}, {"labels": [{"name": "Bureau-Task-Binding-Exception: legacy"}]}):
+            observed = {**pr, **change}
+            result = grips._candidate_open_pr_readback(Path("/repo"), FakeGh(existing=observed), branch="feat/work", base="main", expected_head="a" * 40, expected_body=body)
+            self.assertEqual(not change, result is not None)
+
     def test_candidate_integration_ready_composes_exact_happy_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             case = self._candidate_integration_case(tmp)
