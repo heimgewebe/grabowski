@@ -230,10 +230,18 @@ class Native:
                            "intent_sha256")
 
     def result(self, intent: dict[str, Any]) -> dict[str, Any] | None:
-        path = CANONICAL_STATE_ROOT / "attempts" / digest(intent["target_sha256"]) / "result.json"
-        if not os.path.lexists(path):
+        effect = CANONICAL_STATE_ROOT / "attempts" / digest(intent["target_sha256"]) / "result.json"
+        no_effect = CANONICAL_STATE_ROOT / "no-effect-results" / (digest(intent["intent_sha256"]) + ".json")
+        if os.path.lexists(no_effect):
+            if os.path.lexists(effect) or self.attempt_started(intent):
+                raise ReconcileError("no-effect result conflicts with effect attempt")
+            value = native_json(no_effect, "result_sha256")
+            if value.get("status") != "already_current" or value.get("effect_started") is not False:
+                raise ReconcileError("native no-effect result is inconsistent")
+            return value
+        if not os.path.lexists(effect):
             return None
-        return native_json(path, "result_sha256")
+        return native_json(effect, "result_sha256")
 
     def attempt_started(self, intent: dict[str, Any]) -> bool:
         path = CANONICAL_STATE_ROOT / "attempts" / digest(intent["target_sha256"]) / "started.json"
@@ -290,10 +298,13 @@ class Native:
         })
 
     async def release(self, result: dict[str, Any]) -> dict[str, Any]:
-        return await self.call("grabowski_runtime_refresh_lease_release", {
+        arguments = {
             "target_sha256": digest(result["target_sha256"]),
             "result_sha256": digest(result["result_sha256"]),
-        })
+        }
+        if result.get("status") == "already_current" and result.get("effect_started") is False:
+            arguments["intent_sha256"] = digest(result["intent_sha256"])
+        return await self.call("grabowski_runtime_refresh_lease_release", arguments)
 
     async def closeout(self, intent: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
         # Execute the existing exact, idempotent CAS through normal operator
@@ -406,7 +417,9 @@ async def resume(native: Any, checkpoint: Checkpoint, pointer: dict[str, Any]) -
         return report("executor_outcome_unknown", degraded=True, task_id=task_id)
     # A result can have appeared after the first read; authenticate again.
     result = native.result(intent)
-    if not result or result.get("status") != "deployed" or result.get("effect_started") is not True:
+    deployed = result is not None and result.get("status") == "deployed" and result.get("effect_started") is True
+    no_effect = result is not None and result.get("status") == "already_current" and result.get("effect_started") is False
+    if not (deployed or no_effect):
         return report("terminal_without_proven_deploy", degraded=True, task_id=task_id)
     if any(result.get(key) != intent.get(key) for key in ("target_sha256", "intent_sha256", "main_commit")):
         raise ReconcileError("native result binding mismatch")
@@ -431,8 +444,9 @@ async def resume(native: Any, checkpoint: Checkpoint, pointer: dict[str, Any]) -
             or not await native.standby_ready(successor)):
         return report("authority_closeout_pending", degraded=True, task_id=task_id)
     checkpoint.clear()
-    return report("deployed", task_id=task_id, main_commit=intent["main_commit"],
-                  result_sha256=result["result_sha256"], successor=successor)
+    return report("deployed" if deployed else "already_current", task_id=task_id,
+                  main_commit=intent["main_commit"], result_sha256=result["result_sha256"],
+                  successor=successor)
 
 
 async def reconcile(native: Any, checkpoint: Checkpoint) -> dict[str, Any]:

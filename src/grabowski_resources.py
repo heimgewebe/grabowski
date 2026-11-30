@@ -2419,12 +2419,99 @@ def _runtime_refresh_private_root() -> Path:
     return root
 
 
+def _runtime_refresh_private_directory(directory: Path, label: str) -> None:
+    try:
+        info = directory.lstat()
+    except OSError as exc:
+        raise nonconflict.NonConflictDenied(
+            "terminal-evidence-missing",
+            f"runtime-refresh {label} directory is unavailable",
+        ) from exc
+    if (
+        stat.S_ISLNK(info.st_mode)
+        or not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.getuid()
+        or stat.S_IMODE(info.st_mode) != 0o700
+    ):
+        raise PermissionError(f"runtime-refresh {label} directory is not private and owned")
+
+
+def _runtime_refresh_no_effect_executor(
+    result: dict[str, Any], intent: dict[str, Any], binding: dict[str, Any],
+) -> None:
+    """Authenticate the completed reserved executor, not an invented start receipt."""
+    import grabowski_tasks as tasks
+    import grabowski_task_attention as attention
+    import grabowski_bureau_runtime_refresh_executor as executor
+
+    context = result.get("execution_context_preflight")
+    scheduler = result.get("scheduler")
+    authority = result.get("authority_task_spec")
+    target_binding = authority.get("target_binding_receipt") if isinstance(authority, dict) else None
+    if (
+        not isinstance(context, dict)
+        or not isinstance(scheduler, dict)
+        or scheduler.get("kind") != "bureau_runtime_scheduler_readback"
+        or scheduler.get("source_commit") != intent["main_commit"]
+        or scheduler.get("authoritative") is not True
+        or not isinstance(result.get("manifest_sha256"), str)
+        or SHA256_RE.fullmatch(result["manifest_sha256"]) is None
+        or not isinstance(authority, dict)
+        or authority.get("task_id") != intent.get("approval_task_id")
+        or not isinstance(target_binding, dict)
+        or any(target_binding.get(key) != intent.get(key) for key in ("target_sha256", "intent_sha256"))
+        or target_binding.get("task_id") != intent.get("approval_task_id")
+        or binding.get("owner_id") != "runtime-refresh:" + intent["intent_sha256"][:16]
+        or binding.get("task_id") != intent.get("approval_task_id")
+    ):
+        raise nonconflict.NonConflictDenied(
+            "terminal-evidence-invalid", "native no-effect result binding is invalid",
+        )
+    unit = _runtime_refresh_executor_unit(context.get("systemd_unit"))
+    if binding.get("required_metadata_sha256") != _metadata({"executor_unit": unit})[1]:
+        raise nonconflict.NonConflictDenied(
+            "terminal-evidence-invalid", "no-effect executor metadata binding is invalid",
+        )
+    executor_id = unit.removeprefix("grabowski-task-").removesuffix("-a1.service")
+    try:
+        record = tasks._row_raw(executor_id)
+        request = executor.parse_executor_module_request(json.loads(record["argv_json"]))
+        closeout = attention.terminal_closeout_plan(record)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+        raise nonconflict.NonConflictDenied(
+            "terminal-evidence-invalid", "no-effect executor lifecycle is unavailable",
+        ) from exc
+    if (
+        record.get("task_id") != executor_id
+        or record.get("unit") != unit
+        or tasks._authoritative_unit(record) != unit
+        or record.get("attempt") != 1
+        or record.get("state") != "completed"
+        or record.get("resume_policy") != "never"
+        or request.get("expected_intent_sha256") != intent["intent_sha256"]
+        or request.get("lease_owner") != binding["owner_id"]
+        or request.get("lease_task_id") != binding["task_id"]
+        or closeout.get("terminal") is not True
+        or closeout.get("lifecycle_evidence_valid") is not True
+    ):
+        raise nonconflict.NonConflictDenied(
+            "owner-work-nonterminal", "no-effect executor is not proven successfully terminal",
+        )
+
+
 def _runtime_refresh_terminal_material(
     terminal_source: Mapping[str, Any],
 ) -> dict[str, Any]:
     source = dict(terminal_source)
-    if set(source) != {"kind", "target_sha256", "result_sha256"}:
+    keys = {"kind", "target_sha256", "result_sha256"}
+    if set(source) not in (keys, keys | {"intent_sha256"}):
         raise ValueError("runtime-refresh terminal_source keys are invalid")
+    no_effect = "intent_sha256" in source
+    selected_intent = source.get("intent_sha256")
+    if no_effect and (
+        not isinstance(selected_intent, str) or SHA256_RE.fullmatch(selected_intent) is None
+    ):
+        raise ValueError("runtime-refresh no-effect intent digest is invalid")
     if source.get("kind") != BUREAU_RUNTIME_REFRESH_RESULT_KIND:
         raise ValueError("runtime-refresh terminal_source kind is invalid")
     target_sha256 = source.get("target_sha256")
@@ -2442,38 +2529,35 @@ def _runtime_refresh_terminal_material(
     intents_root = root / "intents"
     observations_root = root / "observations"
     attempt_dir = attempts_root / target_sha256
-    for directory, label in (
-        (attempts_root, "attempts"),
-        (intents_root, "intents"),
-        (observations_root, "observations"),
-        (attempt_dir, "attempt"),
-    ):
-        try:
-            info = directory.lstat()
-        except OSError as exc:
-            raise nonconflict.NonConflictDenied(
-                "terminal-evidence-missing",
-                f"runtime-refresh {label} directory is unavailable",
-            ) from exc
-        if (
-            stat.S_ISLNK(info.st_mode)
-            or not stat.S_ISDIR(info.st_mode)
-            or info.st_uid != os.getuid()
-            or stat.S_IMODE(info.st_mode) != 0o700
-        ):
-            raise PermissionError(
-                f"runtime-refresh {label} directory is not private and owned"
-            )
+    for directory, label in ((intents_root, "intents"), (observations_root, "observations")):
+        _runtime_refresh_private_directory(directory, label)
 
     result_path = attempt_dir / "result.json"
     started_path = attempt_dir / "started.json"
+    started = None
+    if no_effect:
+        no_effect_root = root / "no-effect-results"
+        _runtime_refresh_private_directory(no_effect_root, "no-effect-results")
+        if os.path.lexists(attempts_root):
+            _runtime_refresh_private_directory(attempts_root, "attempts")
+            if os.path.lexists(attempt_dir):
+                _runtime_refresh_private_directory(attempt_dir, "attempt")
+                if os.path.lexists(started_path) or os.path.lexists(result_path):
+                    raise nonconflict.NonConflictDenied(
+                        "terminal-evidence-invalid", "no-effect result conflicts with effect attempt",
+                    )
+        result_path = no_effect_root / f"{selected_intent}.json"
+    else:
+        _runtime_refresh_private_directory(attempts_root, "attempts")
+        _runtime_refresh_private_directory(attempt_dir, "attempt")
     try:
         result = _load_private_receipt_json(
             result_path, max_bytes=MAX_RUNTIME_REFRESH_RECEIPT_BYTES
         )
-        started = _load_private_receipt_json(
-            started_path, max_bytes=MAX_RUNTIME_REFRESH_RECEIPT_BYTES
-        )
+        if not no_effect:
+            started = _load_private_receipt_json(
+                started_path, max_bytes=MAX_RUNTIME_REFRESH_RECEIPT_BYTES
+            )
     except FileNotFoundError as exc:
         raise nonconflict.NonConflictDenied(
             "terminal-evidence-missing", "runtime-refresh result or start receipt is absent"
@@ -2483,12 +2567,15 @@ def _runtime_refresh_terminal_material(
             "terminal-evidence-drift", "runtime-refresh result identity changed"
         )
     _verify_runtime_refresh_digest(result, "result_sha256", label="result")
-    _verify_runtime_refresh_digest(started, "start_sha256", label="attempt start")
+    if started is not None:
+        _verify_runtime_refresh_digest(started, "start_sha256", label="attempt start")
     if (
         result.get("schema_version") != 1
         or result.get("kind") != BUREAU_RUNTIME_REFRESH_RESULT_KIND
-        or started.get("schema_version") != 1
-        or started.get("kind") != BUREAU_RUNTIME_REFRESH_START_KIND
+        or (started is not None and (
+            started.get("schema_version") != 1
+            or started.get("kind") != BUREAU_RUNTIME_REFRESH_START_KIND
+        ))
     ):
         raise nonconflict.NonConflictDenied(
             "terminal-evidence-invalid", "runtime-refresh receipt contract is invalid"
@@ -2496,6 +2583,10 @@ def _runtime_refresh_terminal_material(
 
     status = result.get("status")
     effect_started = result.get("effect_started")
+    if no_effect and (status != "already_current" or effect_started is not False):
+        raise nonconflict.NonConflictDenied(
+            "terminal-evidence-invalid", "explicit no-effect result is not already-current success",
+        )
     if status not in RUNTIME_REFRESH_RELEASABLE_STATUSES:
         raise nonconflict.NonConflictDenied(
             "owner-work-nonterminal",
@@ -2525,7 +2616,8 @@ def _runtime_refresh_terminal_material(
     if (
         not isinstance(intent_sha256, str)
         or SHA256_RE.fullmatch(intent_sha256) is None
-        or started.get("intent_sha256") != intent_sha256
+        or (started is not None and started.get("intent_sha256") != intent_sha256)
+        or (no_effect and selected_intent != intent_sha256)
     ):
         raise nonconflict.NonConflictDenied(
             "terminal-evidence-invalid", "runtime-refresh intent binding is invalid"
@@ -2734,7 +2826,12 @@ def _runtime_refresh_terminal_material(
             "terminal-evidence-invalid", "runtime-refresh merge commit binding is invalid"
         )
 
-    if status != "already_current":
+    if no_effect:
+        if result.get("target_sha256") != target_sha256:
+            raise nonconflict.NonConflictDenied(
+                "terminal-evidence-invalid", "no-effect target differs from its intent",
+            )
+    elif status != "already_current":
         if (
             result.get("target_sha256") != target_sha256
             or started.get("target_sha256") != target_sha256
@@ -2752,14 +2849,15 @@ def _runtime_refresh_terminal_material(
             "terminal-evidence-invalid",
             "already-current attempt has inconsistent optional target bindings",
         )
-    if started.get("effect_started") is not False:
+    if started is not None and started.get("effect_started") is not False:
         raise nonconflict.NonConflictDenied(
             "terminal-evidence-invalid", "runtime-refresh start receipt is inconsistent"
         )
 
     result_binding = result.get("lease_binding")
-    started_binding = started.get("lease_binding")
-    if not isinstance(result_binding, dict) or result_binding != started_binding:
+    if not isinstance(result_binding, dict) or (
+        started is not None and result_binding != started.get("lease_binding")
+    ):
         raise nonconflict.NonConflictDenied(
             "terminal-evidence-invalid",
             "runtime-refresh result and start lease bindings differ",
@@ -2899,23 +2997,25 @@ def _runtime_refresh_terminal_material(
             "terminal-evidence-invalid",
             "runtime-refresh terminal timestamp is invalid",
         ) from exc
-    started_at = started.get("started_at")
-    try:
-        parsed_started = datetime.fromisoformat(str(started_at).replace("Z", "+00:00"))
-        if parsed_started.tzinfo is None or parsed_started.utcoffset() is None:
-            raise ValueError("timezone missing")
-        started_at_unix = int(parsed_started.timestamp())
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise nonconflict.NonConflictDenied(
-            "terminal-evidence-invalid",
-            "runtime-refresh start timestamp is invalid",
-        ) from exc
+    started_at_unix = None
+    if started is not None:
+        started_at = started.get("started_at")
+        try:
+            parsed_started = datetime.fromisoformat(str(started_at).replace("Z", "+00:00"))
+            if parsed_started.tzinfo is None or parsed_started.utcoffset() is None:
+                raise ValueError("timezone missing")
+            started_at_unix = int(parsed_started.timestamp())
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise nonconflict.NonConflictDenied(
+                "terminal-evidence-invalid", "runtime-refresh start timestamp is invalid"
+            ) from exc
+    lease_cutoff = observed_at_unix if no_effect else started_at_unix
     if (
-        observed_at_unix > started_at_unix
-        or started_at_unix > finished_at_unix
+        observed_at_unix > lease_cutoff
+        or lease_cutoff > finished_at_unix
         or any(
-            snapshot["acquired_at_unix"] > started_at_unix
-            or snapshot["updated_at_unix"] > started_at_unix
+            snapshot["acquired_at_unix"] > lease_cutoff
+            or snapshot["updated_at_unix"] > lease_cutoff
             for snapshot in snapshots
         )
     ):
@@ -2923,6 +3023,9 @@ def _runtime_refresh_terminal_material(
             "terminal-evidence-drift",
             "runtime-refresh lease changed at or after the terminal result",
         )
+
+    if no_effect:
+        _runtime_refresh_no_effect_executor(result, intent, result_binding)
 
     if status == "deployed":
         source_identity = result.get("source_identity")
@@ -2963,6 +3066,7 @@ def _runtime_refresh_terminal_material(
                 contract_version if contract_version is not None else "legacy-null"
             ),
             "started_at_unix": started_at_unix,
+            **({"lease_observed_at_unix": observed_at_unix} if no_effect else {}),
             "finished_at_unix": finished_at_unix,
         },
         "owner_id": owner_id,
@@ -2992,13 +3096,15 @@ def _verify_runtime_refresh_terminal_source(
 
 
 def release_runtime_refresh_terminal_leases(
-    *, target_sha256: str, result_sha256: str
+    *, target_sha256: str, result_sha256: str, intent_sha256: str | None = None,
 ) -> dict[str, Any]:
     terminal_source = {
         "kind": BUREAU_RUNTIME_REFRESH_RESULT_KIND,
         "target_sha256": target_sha256,
         "result_sha256": result_sha256,
     }
+    if intent_sha256 is not None:
+        terminal_source["intent_sha256"] = intent_sha256
     material = _runtime_refresh_terminal_material(terminal_source)
     return _reconcile_verified_leases(
         owner=material["owner_id"],
@@ -8412,12 +8518,14 @@ def grabowski_resource_nonconflict_assess(
 def grabowski_runtime_refresh_lease_release(
     target_sha256: str,
     result_sha256: str,
+    intent_sha256: str | None = None,
 ) -> dict[str, Any]:
-    """Release one terminal runtime-refresh attempt's exact unchanged resource leases."""
+    """Release exact terminal attempt leases, or an explicitly intent-bound no-effect result."""
     operator._require_operator_mutation("resource_lease")
     result = release_runtime_refresh_terminal_leases(
         target_sha256=target_sha256,
         result_sha256=result_sha256,
+        **({"intent_sha256": intent_sha256} if intent_sha256 is not None else {}),
     )
     base._append_audit(
         {

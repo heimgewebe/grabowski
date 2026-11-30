@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import grabowski_bureau_runtime_refresh_reconcile as rr
 
@@ -176,6 +177,26 @@ class ReconcileTests(unittest.TestCase):
                 self.assertEqual(self.native.releases, [RESULT])
                 self.assertEqual(self.native.closeouts, [RESULT])
                 self.assertIsNone(self.cp.load())
+
+    def test_native_no_effect_success_closes_authority_without_deployment(self):
+        self.tick()
+        self.native.complete(self.cp)
+        self.native.apply_result.update(status="already_current", effect_started=False)
+        outcome = self.tick()
+        self.assertEqual(outcome["status"], "already_current")
+        self.assertEqual(outcome["result_sha256"], RESULT)
+        self.assertEqual(self.native.releases, [RESULT])
+        self.assertEqual(self.native.closeouts, [RESULT])
+        self.assertIsNone(self.cp.load())
+        self.assertEqual(len(self.native.launches), 1)
+
+    def test_no_effect_with_effect_started_never_releases(self):
+        self.tick()
+        self.native.complete(self.cp)
+        self.native.apply_result.update(status="already_current", effect_started=True)
+        self.assertEqual(self.tick()["status"], "terminal_without_proven_deploy")
+        self.assertEqual(self.native.releases, [])
+        self.assertIsNotNone(self.cp.load())
 
     def test_conflict_defers_and_reuses_preparation(self):
         self.native.busy = True
@@ -378,6 +399,41 @@ class ReconcileTests(unittest.TestCase):
 
 
 class NativeAdapterTests(unittest.TestCase):
+    def test_native_reads_intent_bound_no_effect_result_and_rejects_conflict(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "no-effect-results" / (INTENT + ".json")
+            path.parent.mkdir()
+            result = {"status": "already_current", "effect_started": False,
+                      "intent_sha256": INTENT, "target_sha256": TARGET, "main_commit": MAIN}
+            result["result_sha256"] = rr._bureau_payload_digest(result, "result_sha256")
+            path.write_text(json.dumps(result))
+            native = rr.Native(None)
+            intent = {"intent_sha256": INTENT, "target_sha256": TARGET}
+            with patch.object(rr, "CANONICAL_STATE_ROOT", root):
+                self.assertEqual(native.result(intent), result)
+                effect = root / "attempts" / TARGET / "started.json"
+                effect.parent.mkdir(parents=True)
+                effect.write_text("{}")
+                with self.assertRaisesRegex(rr.ReconcileError, "conflicts with effect attempt"):
+                    native.result(intent)
+
+    def test_native_release_selects_no_effect_by_exact_intent(self):
+        native = rr.Native(None)
+        native.call = AsyncMock(return_value={})
+        result = {"status": "already_current", "effect_started": False,
+                  "intent_sha256": INTENT, "target_sha256": TARGET, "result_sha256": RESULT}
+        asyncio.run(native.release(result))
+        native.call.assert_awaited_once_with("grabowski_runtime_refresh_lease_release", {
+            "target_sha256": TARGET, "result_sha256": RESULT, "intent_sha256": INTENT,
+        })
+        native.call.reset_mock()
+        result.update(status="deployed", effect_started=True)
+        asyncio.run(native.release(result))
+        native.call.assert_awaited_once_with("grabowski_runtime_refresh_lease_release", {
+            "target_sha256": TARGET, "result_sha256": RESULT,
+        })
+
     def test_local_transport_has_exact_domain_arguments(self):
         begin = SimpleNamespace(isError=False, structuredContent={
             "status": "passed", "output": {"challenge_receipt_sha256": TARGET},

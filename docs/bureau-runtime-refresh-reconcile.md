@@ -31,9 +31,13 @@ manual invocations.
   results or a later denial. Never repeat an ambiguous executor launch. A
   lost reply can only be recovered using a native, digest-valid result bound
   to an actual terminal task.
-* Release only the native result-bound leases. Run the existing authority
-  closeout through normal operator admission; clear the pointer only after
-  verified closeout and a ready successor.
+* Release only the native result-bound leases. A deployed result uses the
+  existing attempt ledger. An `already_current` result uses its explicit
+  intent-bound `no-effect-results` receipt and completed reserved executor;
+  it must not coexist with an effect attempt. It is not a deployment. Both
+  paths run the existing authority closeout through normal operator
+  admission; clear the pointer only after verified closeout and a ready
+  successor. A terminal executor without a native result remains blocked.
 * Unknown or unproven effects stay visible and blocked. They are not retries.
   Process success and the reported degraded state are distinct.
 
