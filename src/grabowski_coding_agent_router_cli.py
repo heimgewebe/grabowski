@@ -24,6 +24,10 @@ import time
 from typing import Any
 
 import grabowski_coding_agent_router as router
+from grabowski_codex_preflight import (
+    CodexPreflightDenied,
+    observe_codex_model_inventory,
+)
 
 MAX_COMMAND_OUTPUT_BYTES = 256 * 1024
 MAX_GROK_AUTH_BYTES = 128 * 1024
@@ -785,13 +789,43 @@ def _opencode_free_model_verified(models: list[str]) -> bool:
     )
 
 
+def _codex_review_inventory(catalog: dict[str, Any], *, available: bool) -> dict[str, Any]:
+    configured = set(_configured_models(catalog, "codex"))
+    if not available:
+        return {"status": "unavailable", "reason": "binary_unavailable",
+                "models": {}, "unconfigured_models": []}
+    try:
+        observation = observe_codex_model_inventory()
+    except CodexPreflightDenied as exc:
+        return {"status": "unavailable", "reason": exc.code, "phase": exc.phase,
+                "rpc_error_code": exc.rpc_error_code,
+                "models": {}, "unconfigured_models": []}
+    models = observation["models"]
+    return {
+        "status": "observed",
+        "source": "authenticated-codex-app-server",
+        "models": models,
+        "unconfigured_models": sorted(set(models) - configured),
+        "configured_models_absent": sorted(configured - set(models)),
+        "remote_usage_authenticated": True,
+        "no_thread_request_sent": True,
+    }
+
+
 def _probe(catalog: dict[str, Any]) -> dict[str, Any]:
     harnesses = _binary_versions(catalog)
     providers: dict[str, Any] = {}
 
+    codex_available = harnesses.get("codex", {}).get("available") is True
     providers["codex"] = {
-        "available": harnesses.get("codex", {}).get("available") is True,
+        "available": codex_available,
+        # Keep the existing writer-route contract distinct from the authenticated
+        # review inventory: the dedicated reviewer account can differ.
         "models": _configured_models(catalog, "codex"),
+        "models_source": "configured-only",
+        "review_model_inventory": _codex_review_inventory(
+            catalog, available=codex_available,
+        ),
     }
 
     claude_status = _run_harness_metadata(
@@ -810,6 +844,11 @@ def _probe(catalog: dict[str, Any]) -> dict[str, Any]:
         "available": harnesses.get("claude", {}).get("available") is True,
         "auth": claude_auth,
         "models": _configured_models(catalog, "claude"),
+        "models_source": "configured-only",
+        "review_model_inventory": {
+            "status": "unverified",
+            "reason": "auth-status-is-not-model-inventory",
+        },
     }
 
     antigravity = _run_harness_metadata(
@@ -1408,6 +1447,7 @@ def parser() -> argparse.ArgumentParser:
     probe = commands.add_parser("probe")
     probe.add_argument("--no-write", action="store_true")
     commands.add_parser("inventory")
+    commands.add_parser("codex-review-inventory")
     commands.add_parser("status")
 
     recommend = commands.add_parser("recommend")
@@ -1466,6 +1506,8 @@ def main(argv: list[str] | None = None) -> int:
             output = _probe(catalog)
             if not arguments.no_write:
                 _write_probe(output, validation)
+        elif arguments.command == "codex-review-inventory":
+            output = _codex_review_inventory(catalog, available=True)
         elif arguments.command == "inventory":
             output = router.grabowski_coding_agent_catalog(include_disabled=True)
         elif arguments.command == "status":

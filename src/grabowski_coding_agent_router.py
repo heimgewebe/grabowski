@@ -1564,6 +1564,15 @@ def _route_available(
         "models", []
     ):
         return False, "Codex model is absent"
+    if harness == "codex" and route.get("review_only") is True:
+        inventory = providers.get("codex", {}).get("review_model_inventory")
+        if isinstance(inventory, dict) and inventory.get("status") == "observed":
+            observed = inventory.get("models")
+            if not isinstance(observed, dict) or model_arg != model_id or model_id not in observed:
+                return False, "Codex exact reviewer model is absent from observed inventory"
+            efforts = observed[model_id]
+            if not isinstance(efforts, list) or route.get("effort") not in efforts:
+                return False, "Codex reviewer effort is absent from observed inventory"
     if harness == "claude":
         auth = providers.get("claude", {}).get("auth", {})
         if not _claude_subscription_route_authenticated(auth):
@@ -1622,6 +1631,13 @@ def _route_available(
         }.get(model_id)
         if expected is not None and expected not in local_names:
             return False, "local model is absent"
+    if harness == "codex" and route.get("review_only") is True:
+        inventory = providers.get("codex", {}).get("review_model_inventory")
+        if not isinstance(inventory, dict) or inventory.get("status") != "observed":
+            return True, "configured Codex reviewer fallback; exact pre-inference preflight required"
+        return True, "exact reviewer model and effort observed in authenticated Codex inventory"
+    if harness == "claude":
+        return True, "Claude subscription authenticated; exact model execution not established by probe"
     return True, "live catalog route is available"
 
 
@@ -2714,6 +2730,14 @@ def grabowski_coding_agent_catalog(include_disabled: bool = False) -> dict[str, 
             else "unavailable"
         ),
         "state_error_type": state_error_type,
+        "review_model_inventory": {
+            provider: state.get("catalog", {}).get("providers", {}).get(provider, {}).get(
+                "review_model_inventory", {"status": "unverified"}
+            )
+            for provider in ("codex", "claude")
+        } if _state_catalog_fresh(state) else {
+            provider: {"status": "stale"} for provider in ("codex", "claude")
+        },
         "frontier_model_policy": catalog["policy"].get("frontier_model_policy"),
         "provider_peer_balance": catalog["policy"].get("provider_peer_balance"),
         "quality_classes": catalog["policy"].get("quality_classes"),

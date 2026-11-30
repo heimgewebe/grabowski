@@ -152,6 +152,28 @@ class CodexPreflightProtocolTests(unittest.TestCase):
         self.assertTrue(result["no_thread_request_sent"])
         self.assertIn("later_remote_model_inference_success", result["does_not_establish"])
 
+    def inventory(self, mode="valid"):
+        return preflight._check_protocol(
+            [sys.executable, "-u", "-c", FAKE_APP_SERVER, mode],
+            model=None, effort=None, deadline_seconds=3,
+        )
+
+    def test_inventory_contains_exact_visible_model_and_efforts_without_inference(self):
+        result = self.inventory()
+        self.assertEqual("metadata_accepted", result["status"])
+        self.assertEqual({"gpt-5.6-sol": ["high"]}, result["models"])
+        self.assertTrue(result["remote_usage_authenticated"])
+        self.assertTrue(result["no_thread_request_sent"])
+        self.assertEqual({"gpt-5.6-sol": ["low"]}, self.inventory("wrong_effort")["models"])
+        for mode in ("hidden", "wrong_model", "no_model"):
+            self.assertEqual({}, self.inventory(mode)["models"])
+
+    def test_inventory_does_not_accept_cached_or_incomplete_provider_evidence(self):
+        for mode in ("revoked", "cached_model", "wrong_credential", "quota_denied",
+                     "duplicate_model", "account_changed_after_model", "trailing_semantic"):
+            with self.subTest(mode=mode), self.assertRaises(preflight.CodexPreflightDenied):
+                self.inventory(mode)
+
     def test_authoritative_unversioned_json_rpc_reply(self):
         self.assertEqual("metadata_accepted", self.probe("unversioned")["status"])
 
@@ -211,7 +233,12 @@ class CodexPreflightProtocolTests(unittest.TestCase):
         self.assertEqual("metadata_accepted", self.probe("refresh_forbidden")["status"])
 
     def test_revoked_token_blocks(self):
-        self.assert_denied("revoked", "invalid_rpc_reply")
+        with self.assertRaises(preflight.CodexPreflightDenied) as caught:
+            self.inventory("revoked")
+        self.assertEqual("invalid_rpc_reply", caught.exception.code)
+        self.assertEqual("account", caught.exception.phase)
+        self.assertEqual(401, caught.exception.rpc_error_code)
+        self.assertNotIn("token_revoked", str(caught.exception))
 
     def test_transient_refresh_or_usage_failures_block(self):
         self.assert_denied("transient", "invalid_rpc_reply")

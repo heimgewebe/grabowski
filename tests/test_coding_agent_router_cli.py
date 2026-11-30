@@ -497,6 +497,42 @@ class CodingAgentRouterCliTests(unittest.TestCase):
         self.assertEqual(null_tier["status"], "entitlement-mismatch")
         self.assertFalse(null_tier["authenticated"])
 
+    def test_codex_review_inventory_preserves_new_model_and_exact_efforts(self) -> None:
+        catalog, _ = router._load_catalog()
+        observation = {
+            "models": {"gpt-6-astra": ["high"], "gpt-new-test": ["high", "xhigh"]},
+        }
+        with mock.patch.object(cli, "observe_codex_model_inventory", return_value=observation):
+            result = cli._codex_review_inventory(catalog, available=True)
+        self.assertEqual("observed", result["status"])
+        self.assertEqual(["gpt-new-test"], result["unconfigured_models"])
+        self.assertEqual(observation["models"], result["models"])
+        self.assertTrue(result["no_thread_request_sent"])
+        route = next(r for r in catalog["routes"] if r["id"] == "codex-astra-review-high")
+        state = {"catalog": {"harnesses": {"codex": {"available": True}},
+                             "providers": {"codex": {"models": ["gpt-6-astra"],
+                                                     "review_model_inventory": result}}}}
+        self.assertTrue(router._route_available(route, catalog, state)[0])
+        result["models"]["gpt-6-astra"] = ["low"]
+        self.assertFalse(router._route_available(route, catalog, state)[0])
+        del result["models"]["gpt-6-astra"]
+        self.assertFalse(router._route_available(route, catalog, state)[0])
+
+    def test_codex_review_inventory_failure_never_claims_configured_models_observed(self) -> None:
+        catalog, _ = router._load_catalog()
+        denial = cli.CodexPreflightDenied("invalid_rpc_reply")
+        denial.phase = "account"
+        with mock.patch.object(cli, "observe_codex_model_inventory", side_effect=denial):
+            result = cli._codex_review_inventory(catalog, available=True)
+        self.assertEqual("unavailable", result["status"])
+        self.assertEqual("account", result["phase"])
+        self.assertEqual({}, result["models"])
+        self.assertEqual([], result["unconfigured_models"])
+        with mock.patch.object(cli, "observe_codex_model_inventory") as call:
+            absent = cli._codex_review_inventory(catalog, available=False)
+        call.assert_not_called()
+        self.assertEqual("binary_unavailable", absent["reason"])
+
     def test_configured_models_fail_closed_without_routes(self) -> None:
         with self.assertRaisesRegex(
             ValueError, "catalog routes are missing or invalid"

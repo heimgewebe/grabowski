@@ -34,6 +34,8 @@ class CodexPreflightDenied(RuntimeError):
         if re.fullmatch(r"[a-z_]{2,64}", code) is None:
             code = "invalid_preflight_error"
         self.code = code
+        self.phase: str | None = None
+        self.rpc_error_code: int | None = None
         super().__init__(code)
 
 
@@ -150,7 +152,20 @@ class _Rpc:
                     or "error" in item
                     or set(item) - {"jsonrpc", "id", "result"}
                 ):
-                    raise CodexPreflightDenied("invalid_rpc_reply")
+                    denial = CodexPreflightDenied("invalid_rpc_reply")
+                    # Preserve only a recognized numeric protocol error, never a
+                    # provider-controlled message, error data or account identity.
+                    error = item.get("error")
+                    if (
+                        type(item.get("id")) is int
+                        and item["id"] == request_id
+                        and isinstance(error, dict)
+                        and type(error.get("code")) is int
+                        and error["code"] in {-32700, -32600, -32601, -32602, -32603,
+                                              -32000, -32001, 400, 401, 403, 429, 500, 503}
+                    ):
+                        denial.rpc_error_code = error["code"]
+                    raise denial
                 result = item.get("result")
                 if not isinstance(result, dict):
                     raise CodexPreflightDenied("invalid_rpc_result")
@@ -236,8 +251,10 @@ class _Rpc:
             self.pending += chunk
 
 
-def _check_protocol(argv: list[str], *, model: str, effort: str, deadline_seconds: int = PREFLIGHT_SECONDS) -> dict[str, Any]:
+def _check_protocol(argv: list[str], *, model: str | None, effort: str | None, deadline_seconds: int = PREFLIGHT_SECONDS) -> dict[str, Any]:
     """Only supported non-model metadata RPCs, with bounded owner process lifetime."""
+    if (model is None) != (effort is None):
+        raise CodexPreflightDenied("invalid_launch")
     if not argv or deadline_seconds < 1 or deadline_seconds > 30:
         raise CodexPreflightDenied("invalid_launch")
     try:
@@ -247,6 +264,7 @@ def _check_protocol(argv: list[str], *, model: str, effort: str, deadline_second
         )
     except (OSError, ValueError):
         raise CodexPreflightDenied("launch_failed") from None
+    phase = "initialize"
     try:
         rpc = _Rpc(process, time.monotonic() + deadline_seconds)
         init = rpc.call(1, "initialize", {
@@ -258,6 +276,7 @@ def _check_protocol(argv: list[str], *, model: str, effort: str, deadline_second
         rpc.notify("initialized")
         # Do not force a write/rotation of the shared dedicated refresh token.
         # The following usage RPC authenticates against the remote provider.
+        phase = "account"
         account = rpc.call(2, "account/read", {"refreshToken": False})
         if not isinstance(account.get("account"), dict) or account["account"].get("type") != "chatgpt":
             raise CodexPreflightDenied("chatgpt_auth_unavailable")
@@ -268,6 +287,7 @@ def _check_protocol(argv: list[str], *, model: str, effort: str, deadline_second
             raise CodexPreflightDenied("workspace_identity_unavailable")
         # Any subsequent account/updated invalidates the bound identity.
         rpc.account_observed = True
+        phase = "usage"
         limits = rpc.call(3, "account/rateLimits/read", {
             "supportsLunaReserve": False, "excludeResetCreditDetails": True,
         })
@@ -275,8 +295,10 @@ def _check_protocol(argv: list[str], *, model: str, effort: str, deadline_second
             raise CodexPreflightDenied("remote_usage_unavailable")
         if limits.get("accountId") != routing["chatgptAccountId"]:
             raise CodexPreflightDenied("credential_workspace_mismatch")
+        phase = "models"
         cursor = None
         matched = False
+        inventory: dict[str, list[str]] = {}
         for page in range(MAX_MODEL_PAGES):
             params: dict[str, Any] = {"includeHidden": False, "limit": 100}
             if cursor is not None:
@@ -288,6 +310,27 @@ def _check_protocol(argv: list[str], *, model: str, effort: str, deadline_second
             for row in data:
                 if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not isinstance(row.get("model"), str):
                     raise CodexPreflightDenied("invalid_model_catalog")
+                if model is None:
+                    # Only exact, visible model identities and recognized effort
+                    # values survive the metadata boundary. Aliases are not proof.
+                    identifier = row["id"]
+                    if row.get("hidden") is not False:
+                        continue
+                    if identifier != row["model"]:
+                        continue
+                    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{1,99}", identifier) is None:
+                        raise CodexPreflightDenied("invalid_model_catalog")
+                    if identifier in inventory:
+                        raise CodexPreflightDenied("model_identity_mismatch")
+                    efforts = row.get("supportedReasoningEfforts")
+                    if not isinstance(efforts, list):
+                        raise CodexPreflightDenied("invalid_model_catalog")
+                    inventory[identifier] = sorted({
+                        item["reasoningEffort"] for item in efforts
+                        if isinstance(item, dict)
+                        and item.get("reasoningEffort") in ("low", "medium", "high", "xhigh", "max", "minimal", "none")
+                    })
+                    continue
                 if row["id"] != model and row["model"] != model:
                     continue
                 if matched or row["id"] != model or row["model"] != model or row.get("hidden") is not False:
@@ -304,11 +347,21 @@ def _check_protocol(argv: list[str], *, model: str, effort: str, deadline_second
             if not isinstance(next_cursor, str) or not next_cursor or page + 1 >= MAX_MODEL_PAGES:
                 raise CodexPreflightDenied("model_catalog_incomplete")
             cursor = next_cursor
-        if not matched:
+        if model is not None and not matched:
             raise CodexPreflightDenied("exact_model_unavailable")
         # No approval until the complete bounded metadata stream terminates
         # at EOF without any deferred semantic response or malformed extension.
+        phase = "finish"
         rpc.finish()
+        if model is None:
+            return {
+                "kind": "grabowski.codex_model_inventory",
+                "schema_version": 1,
+                "status": "metadata_accepted",
+                "models": inventory,
+                "remote_usage_authenticated": True,
+                "no_thread_request_sent": True,
+            }
         return {
             "kind": "grabowski.codex_preinference_preflight",
             "schema_version": 1,
@@ -326,6 +379,9 @@ def _check_protocol(argv: list[str], *, model: str, effort: str, deadline_second
                 "absence_of_historical_inference",
             ],
         }
+    except CodexPreflightDenied as exc:
+        exc.phase = phase
+        raise
     finally:
         if process.returncode is None:
             try:
@@ -367,6 +423,15 @@ def require_codex_review_preflight(command: list[str], route: dict[str, Any]) ->
             raise CodexPreflightDenied("not_codex")
         return None
     model, effort = _exact_reviewer_model(command, route)
+    return _authenticated_codex_metadata(model=model, effort=effort)
+
+
+def observe_codex_model_inventory() -> dict[str, Any]:
+    """Read the exact visible model/effort inventory without a model turn."""
+    return _authenticated_codex_metadata(model=None, effort=None)
+
+
+def _authenticated_codex_metadata(*, model: str | None, effort: str | None) -> dict[str, Any]:
     try:
         from grabowski_agent_sandbox import (
             BWRAP, prepare_external_agent_command, minimal_sandbox_argv,
@@ -374,7 +439,8 @@ def require_codex_review_preflight(command: list[str], route: dict[str, Any]) ->
         )
         # The same dedicated, owner-private auth file and serialized lock as
         # the real Codex reviewer; never fall back to the host ~/.codex.
-        prepared = prepare_external_agent_command(["codex", "--model", model, "app-server"])
+        command = ["codex", "app-server"] if model is None else ["codex", "--model", model, "app-server"]
+        prepared = prepare_external_agent_command(command)
         with tempfile.TemporaryDirectory(prefix="grabowski-codex-preflight-") as directory:
             sandbox_argv = minimal_sandbox_argv(
                 workspace=Path(directory),
