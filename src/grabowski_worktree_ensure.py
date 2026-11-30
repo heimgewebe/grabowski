@@ -1338,6 +1338,28 @@ def _replay_identity_current(lifecycle: dict[str, Any]) -> bool:
         )
 
 
+@contextmanager
+def _replay_identity_effect_guard(lifecycle: Any) -> Iterator[None]:
+    """Serialize modern replay authorization with checkout identity mutations.
+
+    Receipt locking alone excludes only replays of the same idempotency key.
+    A successor uses a different key; the checkout DB writer transaction
+    prevents its identity CAS from crossing the authorization/effect boundary.
+    Legacy receipts without lifecycle evidence retain the existing recovery path.
+    """
+    if not isinstance(lifecycle, dict):
+        yield
+        return
+    import grabowski_checkouts as checkouts
+
+    with checkouts._operation_lock(), closing(checkouts._database()) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        finally:
+            connection.rollback()
+
+
 def _previous_adler_sidecar_evidence(
     record: dict[str, Any],
     provenance: dict[str, Any] | None = None,
@@ -1663,85 +1685,86 @@ def ensure_worktree(
                         "non_claims": ["the prior durable receipt remains immutable evidence of the earlier result"],
                     }
             lifecycle = existing.get("lifecycle")
-            if (
-                result_state in SUCCESS_STATES
-                and isinstance(lifecycle, dict)
-                and not _replay_identity_current(lifecycle)
-            ):
-                if recover_existing_only:
-                    raise WorktreeEnsureAction(
-                        "existing success checkout identity has been superseded or drifted"
-                    )
-                return {
-                    **_public_output(existing, receipt_path, replayed=True, recovered=False),
-                    "receipt_status": "blocked",
-                    "result_state": "CONFLICT",
-                    "error_class": "CHECKOUT_IDENTITY_REPLAY_DRIFT",
-                    "error": "historical success receipt does not bind the current checkout identity",
-                    "post_state": observation,
-                    "lifecycle": None,
-                    "lifecycle_integrity": {
-                        "sha256": None, "source": None, "bound_to_durable_receipt": False,
-                    },
-                    "adler_sidecar": None,
-                    "non_claims": ["prior receipt remains immutable historical evidence"],
-                }
-            if recover_existing_only:
+            with _replay_identity_effect_guard(lifecycle if result_state in SUCCESS_STATES else None):
                 if (
-                    not isinstance(lifecycle, dict)
-                    or not isinstance(lifecycle.get("physical_checkout"), dict)
-                    or not _lease_state(inputs, inspect_lease)["valid"]
+                    result_state in SUCCESS_STATES
+                    and isinstance(lifecycle, dict)
+                    and not _replay_identity_current(lifecycle)
                 ):
-                    raise WorktreeEnsureAction("existing success lacks exact live recovery evidence")
-                physical_checkout.verify_physical_checkout_identity(
-                    lifecycle["physical_checkout"]
-                )
-                return _public_output(existing, receipt_path, replayed=True, recovered=True)
-            if result_state in SUCCESS_STATES and not isinstance(lifecycle, dict):
-                assert observation is not None
-                lifecycle = _bind_checkout_lifecycle(inputs, observation, existing["lease"])
-            previous_sidecar = _previous_adler_sidecar_evidence(
-                existing, adler_provenance
-            )
-            sidecar_plan = (
-                _adler_sidecar_plan(inputs) if result_state in SUCCESS_STATES else None
-            )
-            replay_provenance = _adler_sidecar_provenance_evidence(
-                previous_sidecar, sidecar_plan
-            )
-
-            def journal_replay_provenance() -> None:
-                if replay_provenance is not None:
-                    _write_adler_sidecar_provenance(
-                        adler_provenance_path, parameters_sha256, replay_provenance
+                    if recover_existing_only:
+                        raise WorktreeEnsureAction(
+                            "existing success checkout identity has been superseded or drifted"
+                        )
+                    return {
+                        **_public_output(existing, receipt_path, replayed=True, recovered=False),
+                        "receipt_status": "blocked",
+                        "result_state": "CONFLICT",
+                        "error_class": "CHECKOUT_IDENTITY_REPLAY_DRIFT",
+                        "error": "historical success receipt does not bind the current checkout identity",
+                        "post_state": observation,
+                        "lifecycle": None,
+                        "lifecycle_integrity": {
+                            "sha256": None, "source": None, "bound_to_durable_receipt": False,
+                        },
+                        "adler_sidecar": None,
+                        "non_claims": ["prior receipt remains immutable historical evidence"],
+                    }
+                if recover_existing_only:
+                    if (
+                        not isinstance(lifecycle, dict)
+                        or not isinstance(lifecycle.get("physical_checkout"), dict)
+                        or not _lease_state(inputs, inspect_lease)["valid"]
+                    ):
+                        raise WorktreeEnsureAction("existing success lacks exact live recovery evidence")
+                    physical_checkout.verify_physical_checkout_identity(
+                        lifecycle["physical_checkout"]
                     )
+                    return _public_output(existing, receipt_path, replayed=True, recovered=True)
+                if result_state in SUCCESS_STATES and not isinstance(lifecycle, dict):
+                    assert observation is not None
+                    lifecycle = _bind_checkout_lifecycle(inputs, observation, existing["lease"])
+                previous_sidecar = _previous_adler_sidecar_evidence(
+                    existing, adler_provenance
+                )
+                sidecar_plan = (
+                    _adler_sidecar_plan(inputs) if result_state in SUCCESS_STATES else None
+                )
+                replay_provenance = _adler_sidecar_provenance_evidence(
+                    previous_sidecar, sidecar_plan
+                )
 
-            current_adler_sidecar = (
-                _configure_adler_sidecar_pointer_with_live_lease(
-                    inputs,
-                    inspect_lease,
-                    previous_sidecar=replay_provenance or previous_sidecar,
-                    before_mutation=(
-                        journal_replay_provenance
-                        if replay_provenance is not None
+                def journal_replay_provenance() -> None:
+                    if replay_provenance is not None:
+                        _write_adler_sidecar_provenance(
+                            adler_provenance_path, parameters_sha256, replay_provenance
+                        )
+
+                current_adler_sidecar = (
+                    _configure_adler_sidecar_pointer_with_live_lease(
+                        inputs,
+                        inspect_lease,
+                        previous_sidecar=replay_provenance or previous_sidecar,
+                        before_mutation=(
+                            journal_replay_provenance
+                            if replay_provenance is not None
+                            else None
+                        ),
+                    )
+                    if result_state in SUCCESS_STATES
+                    else None
+                )
+                return _public_output(
+                    existing,
+                    receipt_path,
+                    replayed=True,
+                    recovered=False,
+                    lifecycle_override=(
+                        lifecycle
+                        if isinstance(lifecycle, dict) and not isinstance(existing.get("lifecycle"), dict)
                         else None
                     ),
+                    adler_sidecar_override=current_adler_sidecar,
                 )
-                if result_state in SUCCESS_STATES
-                else None
-            )
-            return _public_output(
-                existing,
-                receipt_path,
-                replayed=True,
-                recovered=False,
-                lifecycle_override=(
-                    lifecycle
-                    if isinstance(lifecycle, dict) and not isinstance(existing.get("lifecycle"), dict)
-                    else None
-                ),
-                adler_sidecar_override=current_adler_sidecar,
-            )
 
         recovering_intent = existing is not None and existing.get("state") == "intent"
         recovery_friction: dict[str, Any] | None = None

@@ -63,6 +63,11 @@ class WorktreeEnsureTests(unittest.TestCase):
         self.receipt_root = self.root / "receipts"
         self.checkout_state = self.root / "checkout-state"
         self.checkout_patches = [
+            patch.object(
+                checkouts,
+                "MAX_ACTIVE_CHECKOUTS_PER_REPO",
+                checkouts.DEFAULT_MAX_ACTIVE_CHECKOUTS_PER_REPO,
+            ),
             patch.object(checkouts, "CHECKOUT_DB", self.checkout_state / "checkouts.sqlite3"),
             patch.object(checkouts, "CHECKOUT_LOCK", self.checkout_state / "checkouts.lock"),
             patch.object(checkouts, "ARCHIVE_ROOT", self.checkout_state / "archives"),
@@ -2231,6 +2236,42 @@ class WorktreeEnsureTests(unittest.TestCase):
         recovery_sidecar.assert_not_called()
         self.assertEqual(receipt_path.read_bytes(), receipt_bytes)
         self.assertEqual(os.readlink(pointer), before)
+
+    def test_successful_replay_excludes_concurrent_identity_writer(self) -> None:
+        import sqlite3
+
+        lane_id = "d" * 32
+        owner = f"lane:{lane_id}"
+        parameters = self._parameters(key="adler-replay-lock", owner=owner)
+        parameters.update(source_kind="work_lane", source_id=lane_id)
+
+        def lane_lease(key):
+            return {
+                "resource_key": key, "owner_id": owner,
+                "expires_at_unix": int(time.time()) + 3600,
+            }
+
+        with patch.dict(os.environ, {"GROSSER_ADLER_STATE_ROOT": str(self.root / "old-adler")}):
+            created = self._ensure(parameters, inspect_lease=lane_lease)
+        self.assertEqual(created["result_state"], "CREATED")
+        original = worktree_ensure._configure_adler_sidecar_pointer
+
+        def contend(*args, **kwargs):
+            with closing(sqlite3.connect(checkouts.CHECKOUT_DB, timeout=0)) as competitor:
+                with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                    competitor.execute("BEGIN IMMEDIATE")
+            return original(*args, **kwargs)
+
+        with patch.dict(os.environ, {"GROSSER_ADLER_STATE_ROOT": str(self.root / "new-adler")}), patch.object(
+            worktree_ensure, "_configure_adler_sidecar_pointer", side_effect=contend,
+        ) as sidecar:
+            replay = self._ensure(parameters, inspect_lease=lane_lease)
+        sidecar.assert_called_once()
+        self.assertEqual(replay["result_state"], "CREATED")
+        self.assertEqual(replay["adler_sidecar"]["state"], "configured")
+        with closing(sqlite3.connect(checkouts.CHECKOUT_DB, timeout=0)) as competitor:
+            competitor.execute("BEGIN IMMEDIATE")
+            competitor.rollback()
 
     def test_successful_replay_reconfigures_current_adler_pointer(self) -> None:
         lane_id = "c" * 32
