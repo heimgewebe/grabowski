@@ -2167,75 +2167,340 @@ class WorktreeEnsureTests(unittest.TestCase):
             "",
         )
 
-    def test_superseded_success_receipt_cannot_authorize_replay(self) -> None:
-        old_id = "a" * 32
-        new_id = "b" * 32
-        old = self._parameters(key="old-replay-owner", owner=f"lane:{old_id}")
-        new = self._parameters(key="new-replay-owner", owner=f"lane:{new_id}")
-        old.update(source_kind="work_lane", source_id=old_id)
-        new.update(source_kind="work_lane", source_id=new_id)
+    @contextmanager
+    def native_same_checkout_fixture(self):
+        import grabowski_work_acquire as acquire
 
-        def lease(owner):
-            return lambda key: {
-                "resource_key": key, "owner_id": owner,
-                "expires_at_unix": int(time.time()) + 3600,
-            }
+        params = {
+            "source_kind": "direct", "source_id": "test:handoff",
+            "controller_actor": "test:controller", "repo": str(self.repo),
+            "base_head": self.head, "branch": "feat/native-handoff",
+            "target_path": str(self.worktree_root / "native"),
+            "purpose": "native handoff integration fixture",
+            "artifact_class": "implementation-worktree",
+            "retention_until_unix": self.retention_until,
+            "idempotency_key": "native-original", "ttl_seconds": 3600,
+        }
+        original_runner = grips._default_command_runner
+        remote_head = self.head
 
-        with patch.dict(os.environ, {"GROSSER_ADLER_STATE_ROOT": str(self.root / "old-adler")}):
-            first = self._ensure(old, inspect_lease=lease(old["lease_owner_id"]))
-            self.assertEqual(first["result_state"], "CREATED")
-            self.assertEqual(first["adler_sidecar"]["state"], "configured")
-            lifecycle = first["lifecycle"]
-            new["identity_supersession"] = {
-                "schema_version": 1,
-                "expected_checkout_key": lifecycle["checkout_key"],
-                "expected_generation_id": lifecycle["identity"]["generation_id"],
-                "expected_archive_id": None,
-                "expected_owner_id": old["lease_owner_id"],
-                "expected_head": self.head,
-                "expected_branch": old["branch"],
-                "authorized_by_owner_id": old["lease_owner_id"],
-                "handoff_receipt_sha256": "a" * 64,  # isolated synthetic fixture
-                "new_owner_id": new["lease_owner_id"],
-                "reason": "synthetic exact owner handoff",
-            }
-            second = self._ensure(new, inspect_lease=lease(new["lease_owner_id"]))
-        self.assertEqual(second["result_state"], "ALREADY_CORRECT")
-        self.assertEqual(second["lifecycle"]["owner_id"], new["lease_owner_id"])
-        self.assertNotEqual(second["lifecycle"]["identity"]["generation_id"],
-                            lifecycle["identity"]["generation_id"])
-        pointer = Path(str(old["target_path"])) / ".adler" / "inbox.json"
-        before = os.readlink(pointer)
-        receipt_path = Path(first["durable_receipt_path"])
-        receipt_bytes = receipt_path.read_bytes()
-        with patch.dict(os.environ, {"GROSSER_ADLER_STATE_ROOT": str(self.root / "changed-adler")}), patch.object(
-            worktree_ensure, "_configure_adler_sidecar_pointer_with_live_lease",
-            wraps=worktree_ensure._configure_adler_sidecar_pointer_with_live_lease,
-        ) as sidecar:
-            replay = self._ensure(old, inspect_lease=lease(old["lease_owner_id"]))
-        self.assertEqual(replay["result_state"], "CONFLICT")
-        self.assertEqual(replay["error_class"], "CHECKOUT_IDENTITY_REPLAY_DRIFT")
-        self.assertEqual(replay["durable_receipt_sha256"], first["durable_receipt_sha256"])
-        sidecar.assert_not_called()
-        self.assertEqual(os.readlink(pointer), before)
-        self.assertEqual(receipt_path.read_bytes(), receipt_bytes)
-        self.assertEqual(checkouts._strict_lifecycle_binding(lifecycle["checkout_key"])["owner_id"],
-                         new["lease_owner_id"])
-        with patch.dict(
-            os.environ, {"GRABOWSKI_WORKTREE_ENSURE_RECEIPT_ROOT": str(self.receipt_root)}
-        ), patch.object(
-            worktree_ensure, "_configure_adler_sidecar_pointer_with_live_lease"
-        ) as recovery_sidecar:
-            with self.assertRaisesRegex(
-                worktree_ensure.WorktreeEnsureAction, "identity has been superseded"
-            ):
-                worktree_ensure.ensure_worktree(
-                    old, grips._default_command_runner, lease(old["lease_owner_id"]),
-                    recover_existing_only=True,
+        def git_read(repo, argv, **kwargs):
+            if argv[0] == "ls-remote":
+                return {"returncode": 0, "stdout": f"{remote_head}\trefs/heads/{params['branch']}\n"}
+            return original_runner(repo, argv, **kwargs)
+
+        def pr_read(repo, *, pr_number, branch, head, required_state, require_ready_same_repo=False):
+            self.assertEqual(42, pr_number)
+            self.assertEqual(params["branch"], branch)
+            self.assertEqual(remote_head, head)
+            self.assertEqual("OPEN", required_state)
+            self.assertTrue(require_ready_same_repo)
+            return {"repository": "test/repo", "pr_number": pr_number, "state": "OPEN",
+                    "head_ref_name": branch, "head_sha": head}
+
+        def ensure(parameters, runner, inspect_resource, **kwargs):
+            return worktree_ensure.ensure_worktree(
+                parameters, runner, inspect_resource,
+                assess_admission=lambda **kw: {
+                    "decision": "execute",
+                    "system_convergence_plan": worktree_ensure.work_admission.plan_system_convergence(
+                        parameters["system_convergence"]
+                    ),
+                },
+                record_friction=self._record_friction, resolve_friction=self._resolve_friction,
+                **kwargs,
+            )
+
+        with patch.dict(os.environ, {
+            "GRABOWSKI_WORK_LANE_ROOT": str(self.root / "lanes"),
+            "GRABOWSKI_WORKTREE_ENSURE_RECEIPT_ROOT": str(self.receipt_root),
+            "GROSSER_ADLER_STATE_ROOT": str(self.root / "adler-native"),
+        }), patch.object(acquire, "_git_runner", side_effect=git_read), patch.object(
+            acquire, "_github_pr_exact_head", side_effect=pr_read,
+        ) as publication:
+            def invoke(parameters, ensure_fn=ensure):
+                return acquire.acquire_work(
+                    parameters, ensure_worktree_fn=ensure_fn,
+                    runner=original_runner,
                 )
-        recovery_sidecar.assert_not_called()
-        self.assertEqual(receipt_path.read_bytes(), receipt_bytes)
-        self.assertEqual(os.readlink(pointer), before)
+            first = invoke(params)
+            self.assertEqual("ready", first["state"], first)
+            target = Path(params["target_path"])
+            self.assertEqual("configured", first["worktree_receipt"]["adler_sidecar"]["state"])
+            # Normal progress means the original identity generation's HEAD
+            # is older than the terminal PR head.
+            (target / "README.md").write_text("published change\n")
+            self._git(target, "add", "README.md")
+            self._git(target, "commit", "-m", "published change")
+            remote_head = self._git(target, "rev-parse", "HEAD").stdout.strip()
+            closed = acquire._persist_terminal_closeout_impl(
+                first["lane_id"], None, expected_receipt_sha256=None,
+                _published_pr={"expected_inputs": first["inputs"], "pr_number": 42, "pr_origin": "opened"},
+            )
+            self.assertEqual("pr_opened", closed["terminal_closeout"]["closeout_state"])
+            self.assertFalse(acquire._terminal_lane_resource_observation(closed)[2])
+            successor = {**params, "source_kind": "work_lane", "source_id": first["lane_id"],
+                         "base_head": remote_head, "idempotency_key": "native-successor"}
+            yield acquire, params, closed, successor, invoke, ensure, publication
+
+    def test_native_same_checkout_handoff_uses_existing_cas_and_transfers_pointer(self) -> None:
+        with self.native_same_checkout_fixture() as (acquire, params, prior, successor, invoke, ensure, publication):
+            target = Path(params["target_path"])
+            pointer = target / ".adler" / "inbox.json"
+            old_target = os.readlink(pointer)
+            prior_receipt = Path(prior["worktree_receipt"]["durable_receipt_path"])
+            before = prior_receipt.read_bytes()
+            old_ensure = acquire._ensure_parameters(prior["inputs"], prior["lifecycle_source"])
+            old_ensure["idempotency_key"] = "terminal-owner-new-key"
+            old_ensure["base_head"] = successor["base_head"]
+            def old_lease(key):
+                return {"resource_key": key, "owner_id": prior["inputs"]["lease_owner_id"],
+                        "expires_at_unix": int(time.time()) + 3600}
+            with self.assertRaisesRegex(worktree_ensure.WorktreeEnsurePreflight, "terminal Work Lane"):
+                self._ensure(old_ensure, inspect_lease=old_lease)
+            result = invoke(successor)
+            self.assertEqual("ready", result["state"], result)
+            lane_id = result["lane_id"]
+            self.assertNotEqual(prior["lane_id"], lane_id)
+            self.assertEqual({"kind": "work_lane", "id": prior["lane_id"]}, result["inputs"]["source"])
+            self.assertEqual({"kind": "work_lane", "id": lane_id}, result["lifecycle_source"])
+            self.assertEqual("ALREADY_CORRECT", result["worktree_receipt"]["result_state"])
+            lifecycle = result["worktree_receipt"]["lifecycle"]
+            self.assertEqual(f"lane:{lane_id}", lifecycle["owner_id"])
+            self.assertEqual("supersession", lifecycle["identity"]["action"])
+            self.assertEqual(42, result["checkout_handoff"]["publication"]["pr_number"])
+            self.assertEqual(prior["receipt_sha256"], result["checkout_handoff"]["predecessor_receipt_sha256"])
+            self.assertNotEqual(old_target, os.readlink(pointer))
+            self.assertEqual("configured", result["worktree_receipt"]["adler_sidecar"]["state"])
+            self.assertTrue(os.readlink(pointer).endswith(f"{lane_id}.json"))
+            self.assertFalse(lifecycle["automatic_cleanup_authorized"])
+            self.assertEqual(before, prior_receipt.read_bytes())
+            self.assertEqual(successor["base_head"], self._git(target, "rev-parse", "HEAD").stdout.strip())
+            self.assertEqual("", self._git(target, "status", "--porcelain").stdout)
+            replay = invoke(successor)
+            self.assertEqual("ready", replay["state"], replay)
+            self.assertEqual(result["checkout_handoff"], replay["checkout_handoff"])
+            self.assertEqual(lifecycle["identity"], replay["worktree_receipt"]["lifecycle"]["identity"])
+            # The successor can itself become a native terminal PR predecessor.
+            closed = acquire._persist_terminal_closeout_impl(
+                lane_id, None, expected_receipt_sha256=None,
+                _published_pr={"expected_inputs": replay["inputs"], "pr_number": 42, "pr_origin": "updated"},
+            )
+            third = invoke({**successor, "source_id": lane_id, "idempotency_key": "native-third"})
+            self.assertEqual("ready", third["state"], third)
+            self.assertEqual(closed["receipt_sha256"], third["checkout_handoff"]["predecessor_receipt_sha256"])
+            self.assertTrue(os.readlink(pointer).endswith(f"{third['lane_id']}.json"))
+            historical = invoke(successor)
+            self.assertEqual("terminal", historical["state"])
+            self.assertIsNone(historical["authority"])
+            self.assertEqual(closed["receipt_sha256"], historical["receipt_sha256"])
+            second_ensure = acquire._ensure_parameters(
+                result["inputs"], result["lifecycle_source"], result["checkout_handoff"],
+            )
+            second_receipt = Path(result["worktree_receipt"]["durable_receipt_path"])
+            second_bytes = second_receipt.read_bytes()
+            latest_pointer = os.readlink(pointer)
+            def stale_lease(key):
+                return {"resource_key": key, "owner_id": result["inputs"]["lease_owner_id"],
+                        "expires_at_unix": int(time.time()) + 3600}
+            with patch.object(worktree_ensure, "_configure_adler_sidecar_pointer_with_live_lease") as sidecar:
+                stale = self._ensure(second_ensure, inspect_lease=stale_lease)
+                self.assertEqual("CHECKOUT_IDENTITY_REPLAY_DRIFT", stale["error_class"])
+                with self.assertRaisesRegex(worktree_ensure.WorktreeEnsureAction, "identity has been superseded"):
+                    worktree_ensure.ensure_worktree(
+                        second_ensure, grips._default_command_runner, stale_lease,
+                        recover_existing_only=True,
+                    )
+                sidecar.assert_not_called()
+            self.assertEqual(second_bytes, second_receipt.read_bytes())
+            self.assertEqual(latest_pointer, os.readlink(pointer))
+            legacy = worktree_ensure._read_receipt(second_receipt)
+            legacy.pop("lifecycle")
+            worktree_ensure._write_receipt(second_receipt, legacy)
+            legacy_bytes = second_receipt.read_bytes()
+            stale = self._ensure(second_ensure, inspect_lease=stale_lease)
+            self.assertEqual("CHECKOUT_IDENTITY_REPLAY_DRIFT", stale["error_class"])
+            self.assertEqual(legacy_bytes, second_receipt.read_bytes())
+            self.assertEqual(latest_pointer, os.readlink(pointer))
+
+            closed_third = acquire._persist_terminal_closeout_impl(
+                third["lane_id"], None, expected_receipt_sha256=None,
+                _published_pr={"expected_inputs": third["inputs"], "pr_number": 42, "pr_origin": "updated"},
+            )
+            foreign_target = str(self.root / "unproven-inbox.json")
+            pointer.unlink()
+            pointer.symlink_to(foreign_target)
+            fourth = invoke({**successor, "source_id": third["lane_id"], "idempotency_key": "native-fourth"})
+            self.assertEqual("ready", fourth["state"], fourth)
+            self.assertEqual("unavailable", fourth["worktree_receipt"]["adler_sidecar"]["state"])
+            self.assertEqual(foreign_target, os.readlink(pointer))
+            self.assertEqual(closed_third["receipt_sha256"], fourth["checkout_handoff"]["predecessor_receipt_sha256"])
+            acquire._persist_terminal_closeout_impl(
+                fourth["lane_id"], None, expected_receipt_sha256=None,
+                _published_pr={"expected_inputs": fourth["inputs"], "pr_number": 42, "pr_origin": "updated"},
+            )
+            # Same path, branch and HEAD do not make a newly registered Git
+            # worktree the physical predecessor.
+            self._git(self.repo, "worktree", "remove", "--force", str(target))
+            self._git(self.repo, "worktree", "add", str(target), params["branch"])
+            replacement = invoke({**successor, "source_id": fourth["lane_id"], "idempotency_key": "native-replacement"})
+            self.assertEqual("CHECKOUT_HANDOFF_DENIED", replacement["error_class"], replacement)
+            self.assertFalse(replacement["effect_observed"])
+            self.assertFalse((target / ".adler").exists())
+
+    def test_native_same_checkout_handoff_legacy_crash_recovery_and_fail_closed(self) -> None:
+        with self.native_same_checkout_fixture() as (acquire, params, prior, successor, invoke, ensure, publication):
+            target = Path(params["target_path"])
+            pointer = target / ".adler" / "inbox.json"
+            original_target = os.readlink(pointer)
+            key = prior["worktree_receipt"]["lifecycle"]["checkout_key"]
+            def checkout_snapshot():
+                with closing(checkouts._database()) as connection:
+                    return list(connection.iterdump())
+            before = checkout_snapshot()
+
+            no_handoff = invoke({**successor, "source_kind": "direct", "source_id": "test:no-handoff",
+                                 "idempotency_key": "missing-handoff"})
+            self.assertEqual("blocked", no_handoff["state"], no_handoff)
+            self.assertFalse(no_handoff["effect_observed"])
+            self.assertEqual("complete", no_handoff["compensation"]["state"])
+            self.assertEqual(before, checkout_snapshot())
+
+            # Old owner can have a late, non-overlapping lease: check its
+            # complete owner inventory, not merely the successor's path keys.
+            late_key = f"path:{self.root / 'late-predecessor-resource'}"
+            late = acquire.resources.acquire_resources(
+                prior["inputs"]["lease_owner_id"], [late_key], purpose="isolated late lease",
+                ttl_seconds=3600,
+            )
+            blocked = invoke(successor)
+            self.assertEqual("CHECKOUT_HANDOFF_DENIED", blocked["error_class"], blocked)
+            self.assertIn("live leases", blocked["error"])
+            acquire.resources.release_resources(
+                prior["inputs"]["lease_owner_id"], [late_key], expected_leases=late["leases"],
+            )
+            self.assertEqual(before, checkout_snapshot())
+
+            # A late predecessor lease between the derivation and CAS must
+            # fail before identity mutation, compensate only the new leases.
+            raced = []
+            def lease_race(parameters, runner, inspect_resource, **kwargs):
+                raced.append(acquire.resources.acquire_resources(
+                    prior["inputs"]["lease_owner_id"], [late_key], purpose="isolated CAS race",
+                    ttl_seconds=3600,
+                ))
+                return ensure(parameters, runner, inspect_resource, **kwargs)
+            race = invoke({**successor, "idempotency_key": "native-cas-race"}, lease_race)
+            self.assertEqual("blocked", race["state"], race)
+            self.assertEqual("CHECKOUT_HANDOFF_PREIMAGE_DENIED", race["worktree_receipt"]["error_class"])
+            self.assertFalse(race["effect_observed"])
+            self.assertEqual("complete", race["compensation"]["state"])
+            self.assertEqual(before, checkout_snapshot())
+            self.assertEqual(prior["inputs"]["lease_owner_id"], acquire.resources.inspect_resource(late_key)["owner_id"])
+            acquire.resources.release_resources(
+                prior["inputs"]["lease_owner_id"], [late_key], expected_leases=raced[0]["leases"],
+            )
+
+            saved_readback = publication.side_effect
+            publication.side_effect = RuntimeError("PR closed or head drifted")
+            blocked = invoke(successor)
+            self.assertEqual("CHECKOUT_HANDOFF_DENIED", blocked["error_class"], blocked)
+            self.assertEqual(before, checkout_snapshot())
+            self.assertEqual(original_target, os.readlink(pointer))
+            publication.side_effect = saved_readback
+
+            # Reconstruct the legacy publication identity from exactly one
+            # live PR and the existing observation digest.
+            prior_path = acquire._state_root() / f"{prior['lane_id']}.json"
+            legacy = acquire._read_state(prior_path)
+            legacy["terminal_closeout"].pop("published_pr")
+            prior = acquire._write_state(prior_path, legacy)
+            self._git(self.repo, "remote", "add", "origin", "https://github.com/test/repo.git")
+            real_run = acquire.operator._run
+            def legacy_pr_list(argv, **kwargs):
+                if argv[:3] == ["gh", "pr", "list"]:
+                    return {"returncode": 0, "stdout": json.dumps([{
+                        "number": 42, "headRefName": params["branch"],
+                        "headRefOid": successor["base_head"],
+                        "isCrossRepository": False, "isDraft": False,
+                    }])}
+                return real_run(argv, **kwargs)
+
+            def interrupt_before_inner(*args, **kwargs):
+                raise SystemExit("before inner ensure")
+
+            with patch.object(acquire.operator, "_run", side_effect=legacy_pr_list):
+                with self.assertRaisesRegex(SystemExit, "before inner ensure"):
+                    invoke(successor, interrupt_before_inner)
+                normalized = acquire._normalize(successor)
+                lane_id = normalized["lane_id"]
+                pending_path = acquire._state_root() / f"{lane_id}.json"
+                pending = acquire._read_state(pending_path)
+                self.assertEqual("CHECKOUT_HANDOFF_PENDING", pending["error_class"])
+                self.assertEqual(prior["receipt_sha256"], pending["checkout_handoff"]["predecessor_receipt_sha256"])
+                inner_path, _ = worktree_ensure._receipt_paths(f"work-acquire:{lane_id}")
+                self.assertFalse(inner_path.exists())
+                self.assertEqual(before, checkout_snapshot())
+
+                with patch.object(checkouts, "_reserve_checkout_lifecycle",
+                                  side_effect=SystemExit("after identity reservation")):
+                    with self.assertRaisesRegex(SystemExit, "after identity reservation"):
+                        invoke(successor)
+                self.assertEqual("intent", worktree_ensure._read_receipt(inner_path)["state"])
+                self.assertEqual(original_target, os.readlink(pointer))
+                real_write = worktree_ensure._write_receipt
+                def interrupt_before_complete(path, record):
+                    if path == inner_path and record["state"] == "complete":
+                        raise SystemExit("after sidecar effect")
+                    return real_write(path, record)
+                with patch.object(worktree_ensure, "_write_receipt", side_effect=interrupt_before_complete):
+                    with self.assertRaisesRegex(SystemExit, "after sidecar effect"):
+                        invoke(successor)
+                self.assertTrue(os.readlink(pointer).endswith(f"{lane_id}.json"))
+                result = invoke(successor)
+            self.assertEqual("ready", result["state"], result)
+            self.assertEqual("ALREADY_CORRECT", result["worktree_receipt"]["result_state"])
+            self.assertTrue(result["interrupted_ensure_recovery"]["same_lease_generations"])
+            self.assertFalse(result["interrupted_ensure_recovery"]["git_create_repeated"])
+            self.assertEqual(pending["checkout_handoff"], result["checkout_handoff"])
+            self.assertEqual(f"lane:{lane_id}", checkouts._strict_lifecycle_binding(key)["owner_id"])
+            self.assertEqual("", self._git(target, "status", "--porcelain").stdout)
+
+    def test_caller_supersession_digest_cannot_authorize_handoff(self) -> None:
+        import grabowski_work_acquire as acquire
+
+        old = self._parameters(key="old-replay-owner", owner="lane:" + "a" * 32)
+        new = self._parameters(key="new-replay-owner", owner="lane:" + "b" * 32)
+        old.update(source_kind="work_lane", source_id="a" * 32)
+        new.update(source_kind="work_lane", source_id="b" * 32)
+        def lease(owner):
+            return lambda key: {"resource_key": key, "owner_id": owner,
+                                "expires_at_unix": int(time.time()) + 3600}
+        first = self._ensure(old, inspect_lease=lease(old["lease_owner_id"]))
+        lifecycle = first["lifecycle"]
+        proof = {
+            "schema_version": 1, "expected_checkout_key": lifecycle["checkout_key"],
+            "expected_generation_id": lifecycle["identity"]["generation_id"],
+            "expected_archive_id": None, "expected_owner_id": old["lease_owner_id"],
+            "expected_head": self.head, "expected_branch": old["branch"],
+            "authorized_by_owner_id": old["lease_owner_id"],
+            "handoff_receipt_sha256": "a" * 64, "new_owner_id": new["lease_owner_id"],
+            "reason": "forged owner handoff",
+        }
+        def snapshot():
+            with closing(checkouts._database()) as connection:
+                return list(connection.iterdump())
+        before = snapshot()
+        new["identity_supersession"] = proof
+        with self.assertRaisesRegex(worktree_ensure.WorktreeEnsurePreflight, "server-verified"):
+            self._ensure(new, inspect_lease=lease(new["lease_owner_id"]))
+        proof["reason"] = acquire.SAME_CHECKOUT_HANDOFF_REASON
+        with patch.dict(os.environ, {"GRABOWSKI_WORK_LANE_ROOT": str(self.root / "lanes")}):
+            with self.assertRaisesRegex(RuntimeError, "journal is missing"):
+                self._ensure(new, inspect_lease=lease(new["lease_owner_id"]))
+        self.assertEqual(before, snapshot())
+        self.assertEqual(old["lease_owner_id"], checkouts._strict_lifecycle_binding(
+            lifecycle["checkout_key"])["owner_id"])
 
     def test_successful_replay_excludes_concurrent_identity_writer(self) -> None:
         import sqlite3

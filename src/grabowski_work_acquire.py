@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 import fcntl
 import hashlib
@@ -447,7 +447,7 @@ def _published_pr_receipt_binding(
         or inputs.get("lane_id") != record.get("lane_id")
         or inputs.get("lease_owner_id") != f"lane:{record.get('lane_id')}"
         or inputs.get("scoped_writer") is not None
-        or (inputs.get("source") or {}).get("kind") not in DIRECT_SOURCE_KINDS
+        or not _direct_controller_record(record)
         or type(pr_number) is not int
         or pr_number <= 0
         or pr_origin not in lane_closeout.PR_ORIGINS
@@ -1810,7 +1810,7 @@ def _observe_published_pr_closeout(
         or record.get("inputs_sha256") != _sha(inputs)
         or record.get("state") != "ready"
         or inputs.get("scoped_writer") is not None
-        or (inputs.get("source") or {}).get("kind") not in DIRECT_SOURCE_KINDS
+        or not _direct_controller_record(record)
     ):
         raise RuntimeError("published PR closeout requires the exact ready direct controller lane")
     lane_id = str(record["lane_id"])
@@ -4073,10 +4073,320 @@ def _compensate_acquisitions(
     )
 
 
+SAME_CHECKOUT_HANDOFF_REASON = "native terminal PR same-checkout handoff"
+
+
+def _same_checkout_predecessor(inputs: dict[str, Any]) -> dict[str, Any] | None:
+    source = inputs["source"]
+    if source["kind"] != "work_lane" or not re.fullmatch(r"[0-9a-f]{32}", source["id"]):
+        return None
+    prior = _read_state(_state_root() / f"{source['id']}.json")
+    if prior is None:
+        return None
+    bound = prior.get("inputs") or {}
+    if bound.get("target_path") != inputs["target_path"]:
+        return None  # preserve existing separate-checkout successor semantics
+    if bound.get("repo") != inputs["repo"]:
+        raise RuntimeError("same-checkout predecessor repository drifted")
+    return prior
+
+
+def _direct_controller_record(record: dict[str, Any]) -> bool:
+    inputs = record.get("inputs") or {}
+    source = inputs.get("source") or {}
+    if inputs.get("scoped_writer") is not None:
+        return False
+    if source.get("kind") in DIRECT_SOURCE_KINDS:
+        return True
+    handoff = record.get("checkout_handoff")
+    return bool(
+        source.get("kind") == "work_lane"
+        and isinstance(handoff, dict)
+        and handoff.get("schema_version") == 1
+        and handoff.get("kind") == "grabowski.same_checkout_handoff"
+        and handoff.get("successor_inputs_sha256") == _sha(inputs)
+        and handoff.get("predecessor_lane_id") == source.get("id")
+        and handoff.get("successor_lane_id") == record.get("lane_id")
+        and record.get("lifecycle_source") == {"kind": "work_lane", "id": record.get("lane_id")}
+        and handoff.get("handoff_sha256") == _sha({
+            key: value for key, value in handoff.items() if key != "handoff_sha256"
+        })
+    )
+
+
+def _handoff_publication(prior: dict[str, Any], assessment: dict[str, Any]) -> dict[str, Any]:
+    inputs = prior["inputs"]
+    repo = Path(inputs["repo"])
+    branch = inputs["branch"]
+    head = assessment["terminal_head_sha"]
+    publication = prior["terminal_closeout"].get("published_pr")
+    if publication is None:
+        # Legacy native receipts bind the PR number in the observation digest.
+        # Discover it from the exact live branch rather than asking a caller to
+        # reconstruct a digest or accepting another PR with a matching head.
+        origin = _git_runner(repo, ["config", "--get-all", "remote.origin.url"])
+        urls = str(origin.get("stdout") or "").splitlines()
+        slug = checkouts._github_repository_slug_from_remote_url(urls[0]) if len(urls) == 1 else None
+        if origin.get("returncode") != 0 or origin.get("timed_out") or origin.get("stdout_truncated") or not slug:
+            raise RuntimeError("same-checkout handoff requires exact GitHub origin")
+        listed = operator._run(
+            ["gh", "pr", "list", "--repo", slug, "--state", "open",
+             "--head", branch, "--limit", "2", "--json", "number,headRefName,headRefOid,isCrossRepository,isDraft"],
+            cwd=repo, timeout_seconds=30, max_output_bytes=65536,
+        )
+        if listed.get("returncode") != 0 or listed.get("timed_out") or listed.get("stdout_truncated"):
+            raise RuntimeError("same-checkout handoff could not discover legacy publication")
+        rows = json.loads(str(listed.get("stdout") or ""))
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+            raise RuntimeError("same-checkout handoff requires a unique open PR")
+        row = rows[0]
+        if (row.get("headRefName") != branch or row.get("headRefOid") != head
+            or row.get("isCrossRepository") is not False or row.get("isDraft") is not False):
+            raise RuntimeError("same-checkout handoff legacy PR identity drifted")
+        publication = _published_pr_receipt_binding(
+            prior, assessment, pr_number=row.get("number"),
+            pr_origin="updated" if assessment["closeout_state"] == "pr_updated" else "opened",
+        )
+    ref = f"refs/heads/{branch}"
+    remote = _git_runner(repo, ["ls-remote", "--exit-code", "--refs", "origin", ref])
+    if (remote.get("returncode") != 0 or remote.get("timed_out") or remote.get("stdout_truncated")
+        or str(remote.get("stdout") or "").split() != [head, ref]):
+        raise RuntimeError("same-checkout handoff remote branch drifted")
+    return _github_pr_exact_head(
+        repo, pr_number=publication["pr_number"], branch=branch, head=head,
+        required_state="OPEN", require_ready_same_repo=True,
+    )
+
+
+def _same_checkout_workspace_preimage(prior: dict[str, Any], inputs: dict[str, Any]) -> dict[str, Any]:
+    """Revalidate the physical checkout and actual writer liveness."""
+    repo, target = Path(inputs["repo"]), Path(inputs["target_path"])
+    top, common, checkout = checkouts._worktree_for_path(repo, target)
+    key = checkout.get("checkout_key")
+    old_lifecycle = (prior.get("worktree_receipt") or {}).get("lifecycle") or {}
+    if (
+        not key or key != old_lifecycle.get("checkout_key")
+        or old_lifecycle.get("checkout_path") != str(target)
+        or old_lifecycle.get("owner_id") != prior["inputs"]["lease_owner_id"]
+        or old_lifecycle.get("source") != {"kind": "work_lane", "id": prior["lane_id"]}
+    ):
+        raise RuntimeError("same-checkout handoff checkout identity drifted")
+    checkouts._require_clean_linked(checkout)
+    checkouts._require_expected(checkout, inputs["base_head"], inputs["branch"])
+    index_flags = checkouts._git_read(target, ["ls-files", "-v", "-z"])
+    if any(entry and (entry[0].islower() or entry[0] == "S")
+           for entry in index_flags.stdout.split("\0")):
+        raise RuntimeError("same-checkout handoff index flags obscure checkout cleanliness")
+    physical = prior["terminal_closeout"].get("checkout_physical_identity")
+    if not isinstance(physical, dict):
+        raise RuntimeError("same-checkout handoff lacks historical physical identity")
+    observed = physical_checkout.verify_physical_checkout_identity(
+        physical, allow_historical_device_remap=True,
+    )
+    if (
+        observed["root"]["path"] != str(target)
+        or observed["common_dir"]["path"] != str(common)
+        or observed["git_dir"] != physical_checkout.capture_registered_linked_worktree_git_dir(common, target)
+    ):
+        raise RuntimeError("same-checkout handoff physical identity drifted")
+    if _terminal_lane_resource_observation(prior)[2]:
+        raise RuntimeError("same-checkout predecessor still owns live leases")
+    checkouts._require_no_blockers(checkouts._linked_checkout_coordination(
+        target, top, common, branch=inputs["branch"],
+        ignored_lease_owner_ids=[inputs["lease_owner_id"]],
+    ))
+    return {"checkout_key": key, "repo_common_dir": str(common), "physical_checkout": observed}
+
+
+def _same_checkout_local_preimage(
+    prior: dict[str, Any], inputs: dict[str, Any],
+    evidence: dict[str, Any], generation: dict[str, Any] | None,
+) -> dict[str, Any]:
+    assessment = _terminal_closeout_assessment(prior)
+    bound = prior.get("inputs") or {}
+    owner = bound.get("lease_owner_id")
+    source = {"kind": "work_lane", "id": prior.get("lane_id")}
+    if (
+        not isinstance(assessment, dict)
+        or assessment.get("closeout_state") not in {"pr_opened", "pr_updated"}
+        or assessment.get("lease_release_ready") is not True
+        or prior.get("state") != "ready"
+        or not _direct_controller_record(prior)
+        or prior.get("writer_job") is not None
+        or prior.get("writer_start") is not None
+        or prior.get("inputs_sha256") != _sha(bound)
+        or owner != f"lane:{prior.get('lane_id')}"
+        or prior.get("lifecycle_source") != source
+        or inputs["source"] != source
+        or inputs.get("scoped_writer") is not None
+        or bound.get("repo") != inputs["repo"]
+        or bound.get("target_path") != inputs["target_path"]
+        or bound.get("branch") != inputs["branch"]
+        or assessment.get("terminal_head_sha") != inputs["base_head"]
+    ):
+        raise RuntimeError("same-checkout handoff requires exact terminal direct PR predecessor")
+    lifecycle = evidence.get("lifecycle") or {}
+    retention = evidence.get("retention") or {}
+    prior_identity = evidence.get("prior_identity") or {}
+    if (
+        not evidence.get("protected") or evidence.get("archive") is not None
+        or lifecycle.get("phase") != "completed_retained"
+        or not isinstance(generation, dict) or generation.get("state") != "active"
+        or not isinstance(generation.get("generation_id"), str)
+        or json.loads(generation["identity_json"]).get("owner_id") != owner
+        or any(prior_identity.get(k) != v for k, v in {
+            "owner_id": owner, "expected_head": inputs["base_head"],
+            "expected_branch": inputs["branch"], "source_kind": "work_lane",
+            "source_id": prior["lane_id"],
+        }.items())
+        or any(retention.get(k) != lifecycle.get(k) for k in (
+            "checkout_key", "repo_common_dir", "checkout_path", "owner_id",
+            "purpose", "expected_head", "expected_branch",
+        ))
+    ):
+        raise RuntimeError("same-checkout handoff retained identity or generation drifted")
+    workspace = _same_checkout_workspace_preimage(prior, inputs)
+    if (
+        lifecycle.get("checkout_key") != workspace["checkout_key"]
+        or lifecycle.get("checkout_path") != inputs["target_path"]
+        or lifecycle.get("repo_common_dir") != workspace["repo_common_dir"]
+    ):
+        raise RuntimeError("same-checkout handoff canonical lifecycle drifted")
+    return {
+        "checkout_key": workspace["checkout_key"], "generation_id": generation["generation_id"],
+        "physical_checkout": workspace["physical_checkout"], "retained_identity": prior_identity,
+    }
+
+
+def _derive_same_checkout_handoff(
+    inputs: dict[str, Any], prior: dict[str, Any], acquired: dict[str, Any],
+) -> dict[str, Any]:
+    from grabowski_checkout_identity import _load_evidence, _current_generation
+    key = checkouts._checkout_key(checkouts._git_common_dir(Path(inputs["repo"])), Path(inputs["target_path"]))
+    def observe():
+        connection = checkouts._readonly_connection(checkouts.CHECKOUT_DB)
+        if connection is None:
+            raise RuntimeError("same-checkout handoff lacks checkout identity database")
+        with closing(connection):
+            connection.execute("BEGIN")
+            return _same_checkout_local_preimage(
+                prior, inputs, _load_evidence(connection, key, checkouts._now()),
+                _current_generation(connection, key),
+            )
+    before = observe()
+    assessment = _terminal_closeout_assessment(prior)
+    publication = _handoff_publication(prior, assessment)
+    after = observe()
+    if before != after or _read_state(_state_root() / f"{prior['lane_id']}.json") != prior:
+        raise RuntimeError("same-checkout handoff preimage changed during publication readback")
+    material = {
+        "schema_version": 1, "kind": "grabowski.same_checkout_handoff",
+        "predecessor_lane_id": prior["lane_id"],
+        "predecessor_receipt_sha256": prior["receipt_sha256"],
+        "successor_lane_id": inputs["lane_id"], "successor_inputs_sha256": _sha(inputs),
+        "successor_lease_snapshot_sha256": _sha([
+            _lease_snapshot(row, owner_id=inputs["lease_owner_id"])
+            for row in sorted(acquired["leases"], key=lambda row: row["resource_key"])
+        ]),
+        "publication": publication, **after,
+    }
+    return {**material, "handoff_sha256": _sha(material)}
+
+
+def _handoff_supersession(handoff: dict[str, Any]) -> dict[str, Any]:
+    identity = handoff["retained_identity"]
+    return {
+        "schema_version": 1, "expected_checkout_key": handoff["checkout_key"],
+        "expected_generation_id": handoff["generation_id"], "expected_archive_id": None,
+        "expected_owner_id": identity["owner_id"], "expected_head": identity["expected_head"],
+        "expected_branch": identity["expected_branch"],
+        "authorized_by_owner_id": identity["owner_id"],
+        "handoff_receipt_sha256": handoff["handoff_sha256"],
+        "new_owner_id": f"lane:{handoff['successor_lane_id']}",
+        "reason": SAME_CHECKOUT_HANDOFF_REASON,
+    }
+
+
+def _same_checkout_handoff_journal(ensure_inputs: dict[str, Any]) -> dict[str, Any]:
+    """Read the exact server-written successor intent, including live leases."""
+    owner = ensure_inputs["lease_owner_id"]
+    lane_id = owner.removeprefix("lane:")
+    if owner != f"lane:{lane_id}" or not re.fullmatch(r"[0-9a-f]{32}", lane_id):
+        raise RuntimeError("same-checkout handoff successor owner is invalid")
+    record = _read_state(_state_root() / f"{lane_id}.json")
+    if not isinstance(record, dict):
+        raise RuntimeError("same-checkout handoff journal is missing")
+    handoff = record.get("checkout_handoff")
+    inputs = record.get("inputs") or {}
+    if (
+        not isinstance(handoff, dict)
+        or record.get("state") != "outcome_unknown"
+        or record.get("error_class") != "CHECKOUT_HANDOFF_PENDING"
+        or not _direct_controller_record(record)
+        or record.get("inputs_sha256") != _sha(inputs)
+        or handoff.get("successor_inputs_sha256") != _sha(inputs)
+        or ensure_inputs.get("identity_supersession") != _handoff_supersession(handoff)
+        or {k: v for k, v in ensure_inputs.items() if k not in {"repo_common_dir", "checkout_key"}}
+           != worktree_ensure._normalize_inputs(_ensure_parameters(
+                inputs, record["lifecycle_source"], handoff
+            ))
+    ):
+        raise RuntimeError("same-checkout handoff journal does not authorize identity CAS")
+    prior = _read_state(_state_root() / f"{handoff['predecessor_lane_id']}.json")
+    if prior is None or prior.get("receipt_sha256") != handoff["predecessor_receipt_sha256"]:
+        raise RuntimeError("same-checkout handoff predecessor receipt drifted")
+    snapshots = (record.get("lease_receipt") or {}).get("leases") or []
+    if (
+        not snapshots or sorted(row["resource_key"] for row in snapshots) != inputs["resource_keys"]
+        or handoff.get("successor_lease_snapshot_sha256") != _sha([
+            _lease_snapshot(row, owner_id=owner)
+            for row in sorted(snapshots, key=lambda row: row["resource_key"])
+        ])
+    ):
+        raise RuntimeError("same-checkout handoff successor lease scope or generation binding drifted")
+    for row in snapshots:
+        observed = resources.inspect_resource(row["resource_key"])
+        if (observed is None or _lease_snapshot(observed, owner_id=owner) != _lease_snapshot(row, owner_id=owner)
+            or row["expires_at_unix"] <= int(time.time()) + SUCCESSOR_HANDOFF_MIN_LEASE_REMAINING_SECONDS):
+            raise RuntimeError("same-checkout handoff successor lease generation drifted")
+    return handoff
+
+
+def _validate_same_checkout_handoff_reservation_replay(ensure_inputs: dict[str, Any]) -> None:
+    handoff = _same_checkout_handoff_journal(ensure_inputs)
+    record = _read_state(_state_root() / f"{handoff['successor_lane_id']}.json")
+    prior = _read_state(_state_root() / f"{handoff['predecessor_lane_id']}.json")
+    if prior is None or prior.get("receipt_sha256") != handoff["predecessor_receipt_sha256"]:
+        raise RuntimeError("same-checkout handoff predecessor receipt drifted")
+    workspace = _same_checkout_workspace_preimage(prior, record["inputs"])
+    if (
+        workspace["checkout_key"] != handoff["checkout_key"]
+        or workspace["physical_checkout"] != handoff["physical_checkout"]
+    ):
+        raise RuntimeError("same-checkout handoff reservation replay physical identity drifted")
+
+
+def _validate_same_checkout_handoff_cas(
+    ensure_inputs: dict[str, Any], evidence: dict[str, Any], generation: dict[str, Any] | None,
+) -> None:
+    # No predecessor lane lock: terminal receipts are read atomically under
+    # the checkout transaction which excludes other generation changes.
+    handoff = _same_checkout_handoff_journal(ensure_inputs)
+    record = _read_state(_state_root() / f"{handoff['successor_lane_id']}.json")
+    prior = _read_state(_state_root() / f"{handoff['predecessor_lane_id']}.json")
+    if prior is None or prior.get("receipt_sha256") != handoff["predecessor_receipt_sha256"]:
+        raise RuntimeError("same-checkout handoff predecessor receipt drifted")
+    current = _same_checkout_local_preimage(prior, record["inputs"], evidence, generation)
+    if any(current[key] != handoff.get(key) for key in current):
+        raise RuntimeError("same-checkout handoff CAS preimage drifted")
+
+
 def _ensure_parameters(
-    inputs: dict[str, Any], lifecycle_source: dict[str, str]
+    inputs: dict[str, Any], lifecycle_source: dict[str, str],
+    handoff: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return {
+        **({"identity_supersession": _handoff_supersession(handoff)} if handoff is not None else {}),
         "repo": inputs["repo"],
         "target_path": inputs["target_path"],
         "branch": inputs["branch"],
@@ -4143,7 +4453,7 @@ def _recover_interrupted_ensure(
     )
     if (
         (not pending_absence and (
-            existing.get("error_class") != "ResourceSchemaInventoryChanged"
+            existing.get("error_class") not in {"ResourceSchemaInventoryChanged", "CHECKOUT_HANDOFF_PENDING"}
             or existing.get("effect_observed") is not None
             or existing.get("worktree_receipt") is not None
         ))
@@ -4183,7 +4493,7 @@ def _recover_interrupted_ensure(
         for key in snapshots:
             inspect_exact(key)
         output = ensure_worktree_fn(
-            _ensure_parameters(inputs, lifecycle_source), runner, inspect_exact,
+            _ensure_parameters(inputs, lifecycle_source, existing.get("checkout_handoff")), runner, inspect_exact,
             recover_existing_only=True,
         )
         if pending_absence and (
@@ -4365,7 +4675,22 @@ def acquire_work(
         if existing is not None and existing.get("inputs_sha256") != inputs_sha256:
             raise RuntimeError("work-lane identity collision")
         if existing is not None and _terminal_closeout_assessment(existing) is not None:
-            return {**existing, "durable_receipt_path": str(receipt_path), "replayed": True}
+            # Preserve the durable receipt; do not present its historic ready
+            # state and controller authority as current execution permission.
+            return {
+                **existing, "state": "terminal", "decision": "TERMINAL_CLOSEOUT_RECORDED",
+                "authority": None, "next_action": "none",
+                "durable_receipt_path": str(receipt_path), "replayed": True,
+            }
+        predecessor = _same_checkout_predecessor(inputs)
+        if predecessor is not None:
+            lifecycle_source = {"kind": "work_lane", "id": lane_id}
+        if existing is not None and existing.get("checkout_handoff") is not None:
+            lifecycle_source = existing["lifecycle_source"]
+        elif existing is not None and existing.get("state") == "ready":
+            # Historical receipts predate lifecycle_source. Preserve their
+            # original derivation; only native handoffs rebind to a new lane.
+            lifecycle_source = existing.get("lifecycle_source") or _lifecycle_source(inputs)
         if (
             existing is not None and existing.get("state") == "blocked"
             and existing.get("error_class") == "VERIFIED_CREATE_ABSENT"
@@ -4480,6 +4805,7 @@ def acquire_work(
             "attempt_count": attempt,
             "created_at_unix": existing.get("created_at_unix", int(time.time())) if existing else int(time.time()),
             "updated_at_unix": int(time.time()),
+            **({"checkout_handoff": existing["checkout_handoff"]} if existing and existing.get("checkout_handoff") else {}),
             **(
                 {"writer_job": existing_writer_job}
                 if existing_writer_job is not None
@@ -4873,7 +5199,20 @@ def acquire_work(
                 writer_liveness=writer_liveness,
             )
 
-        ensure_parameters = _ensure_parameters(inputs, lifecycle_source)
+        handoff = base_record.get("checkout_handoff")
+        if predecessor is not None and continuation_preimage is None:
+            try:
+                handoff = _derive_same_checkout_handoff(inputs, predecessor, acquired)
+            except Exception as exc:
+                return continuation_conflict(exc, None, error_class="CHECKOUT_HANDOFF_DENIED")
+            base_record["checkout_handoff"] = handoff
+            _write_state(receipt_path, {
+                **base_record, "state": "outcome_unknown", "decision": "HARD_BLOCK",
+                "lease_receipt": acquired, **group_evidence,
+                "error_class": "CHECKOUT_HANDOFF_PENDING", "effect_observed": None,
+                "compensation": None, "next_action": "reconcile_checkout_handoff",
+            })
+        ensure_parameters = _ensure_parameters(inputs, lifecycle_source, handoff)
         try:
             if continuation_preimage is not None:
                 output = existing["worktree_receipt"]
@@ -4936,7 +5275,7 @@ def acquire_work(
                     "decision": "HARD_BLOCK",
                     "lease_receipt": acquired,
                     **group_evidence,
-                    "error_class": type(exc).__name__,
+                    "error_class": "CHECKOUT_HANDOFF_PENDING" if handoff is not None else type(exc).__name__,
                     "error": str(exc)[:2048],
                     "effect_observed": None,
                     "compensation": None,

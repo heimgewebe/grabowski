@@ -28,6 +28,10 @@ class CheckoutIdentitySupersessionRequired(CheckoutIdentityConflict):
     """Protected identity denied before the reservation transaction commits."""
 
 
+class CheckoutIdentityHandoffDenied(CheckoutIdentityConflict):
+    """Native handoff preimage rejected before the identity CAS has any effect."""
+
+
 def _checkouts() -> Any:
     # Keep the identity contract import-safe for minimal runtime and RepoGround probes.
     import grabowski_checkouts
@@ -955,13 +959,37 @@ def prepare(inputs: dict[str, Any]) -> dict[str, Any]:
             ).fetchone()
         )
         if existing_reservation is not None:
-            connection.commit()
             if existing_reservation["state"] == "aborted":
                 raise CheckoutIdentityConflict("identity reservation was previously aborted")
+            # An old reservation is historical evidence, not authority to
+            # recreate a superseded lifecycle or retention row.
+            if supersession is not None:
+                active = _current_generation(connection, checkout_key)
+                if (
+                    active is None
+                    or active["generation_id"] != existing_reservation["generation_id"]
+                    or active["state"] not in {"reserved", "active"}
+                ):
+                    raise CheckoutIdentityConflict("supersession reservation is no longer current")
+                import grabowski_work_acquire as work_acquire
+
+                if supersession["reason"] == work_acquire.SAME_CHECKOUT_HANDOFF_REASON:
+                    work_acquire._validate_same_checkout_handoff_reservation_replay(prepared_inputs)
+            connection.commit()
             return _reservation_public(existing_reservation)
 
         evidence = _load_evidence(connection, checkout_key, now)
         current = _current_generation(connection, checkout_key)
+        if supersession is not None:
+            import grabowski_work_acquire as work_acquire
+
+            if supersession["reason"] == work_acquire.SAME_CHECKOUT_HANDOFF_REASON:
+                try:
+                    work_acquire._validate_same_checkout_handoff_cas(
+                        prepared_inputs, evidence, current,
+                    )
+                except (RuntimeError, ValueError, OSError, sqlite3.Error) as exc:
+                    raise CheckoutIdentityHandoffDenied(str(exc)) from exc
         supersession_binding_generation = current
         if current is not None and current["state"] in {"reserved", "blocking"}:
             raise CheckoutIdentityConflict(
