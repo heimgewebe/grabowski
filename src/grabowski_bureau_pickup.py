@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -8,6 +9,7 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
+import subprocess
 import time
 from typing import Any, Literal
 
@@ -19,6 +21,7 @@ except ModuleNotFoundError:
 import grabowski_bureau_intake as bureau
 import grabowski_bureau_leases as bureau_leases
 import grabowski_nonconflict as nonconflict
+import grabowski_physical_checkout as physical_checkout
 import grabowski_resources as resources
 import grabowski_work_admission as work_admission
 
@@ -2389,6 +2392,166 @@ def _own_pr_convergence_pending_guard(
         })
 
 
+def _own_pr_convergence_native_ff(
+    plan: dict[str, Any], attempt: dict[str, Any],
+    intent: dict[str, Any], acquisition: dict[str, Any],
+) -> dict[str, Any]:
+    """Execute only the journaled, lease-bound own-PR convergence.
+
+    This is not a generic Git invocation. The retained isolated workspace and
+    its exact published target have already been authorized by the claim.
+    The generic merge guard remains unchanged.
+    """
+    path = Path(plan["workspace_path"])
+    before = _own_pr_convergence_observe(plan)
+    if (
+        plan["branch"] in {"main", "master"}
+        or attempt["branch"] != plan["branch"]
+        or attempt["owner_id"] != intent["lease_owner_id"]
+        or attempt["operation_id"] != f"own-pr-convergence:{intent['run_id']}"
+        or before["state"] != "preimage"
+        or before["branch_preimage"]["preimage_sha256"] != attempt["expected_preimage_sha256"]
+    ):
+        raise BureauPickupError("own-pr-convergence-native-preimage-drift")
+    _own_pr_convergence_live_leases(
+        intent, acquisition, minimum_seconds=OWN_PR_CONVERGENCE_TIMEOUT_SECONDS + 60,
+    )
+    lease = resources.acquire_branch_mutation_attempt(
+        attempt["owner_id"], str(path), attempt["branch"],
+        operation_id=attempt["operation_id"], attempt_id=attempt["attempt_id"],
+        expected_preimage_sha256=attempt["expected_preimage_sha256"],
+        ttl_seconds=OWN_PR_CONVERGENCE_TIMEOUT_SECONDS + 30,
+    )
+    original = {row["resource_key"]: row for row in acquisition["leases"]}
+    branch_key = lease["resource_key"]
+    dispatched = False
+    result: dict[str, Any] = {}
+    refusal = None
+    try:
+        if (
+            lease.get("lease_origin") != "preexisting"
+            or branch_key not in original
+            or lease.get("previous_metadata_sha256") != original[branch_key]["metadata_sha256"]
+            or lease.get("previous_expires_at_unix") != original[branch_key]["expires_at_unix"]
+        ):
+            raise BureauPickupError("own-pr-convergence-native-branch-lease-drift")
+
+        with ExitStack() as stack:
+            descriptors = []
+            for name, node in zip(
+                ("root", "git_dir", "common_dir"), plan["preimage"]["physical_identity"],
+            ):
+                node_path, device, inode = node
+                fd, metadata = physical_checkout._open_absolute_directory(
+                    Path(node_path), label=f"own-PR {name}",
+                )
+                stack.callback(os.close, fd)
+                if (metadata.st_dev, metadata.st_ino) != (device, inode):
+                    raise BureauPickupError("own-pr-convergence-native-physical-drift")
+                descriptors.append((node_path, fd, metadata))
+            root, git_dir, common_dir = (
+                f"/proc/{os.getpid()}/fd/{fd}" for _, fd, _ in descriptors
+            )
+            environment = operator._git_environment()
+            environment.update({
+                "GIT_WORK_TREE": root, "GIT_DIR": git_dir, "GIT_COMMON_DIR": common_dir,
+                "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1",
+                "GIT_ALLOW_PROTOCOL": "",
+            })
+            command = [
+                operator._trusted_git_cli_path(), "--no-replace-objects",
+                "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+                "-c", "core.editor=/dev/null", "-c", "merge.autostash=false",
+                "-c", "submodule.recurse=false", "-c", "maintenance.auto=false",
+                "-c", "gc.auto=0",
+            ]
+            deadline = time.monotonic() + OWN_PR_CONVERGENCE_TIMEOUT_SECONDS
+
+            def probe(*args: str, allowed: tuple[int, ...] = (0,)) -> bytes:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise BureauPickupError("own-pr-convergence-native-deadline")
+                completed = subprocess.run(
+                    [*command, *args], cwd=root, env=environment,
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, timeout=min(remaining, 15), check=False,
+                )
+                if completed.returncode not in allowed:
+                    raise BureauPickupError("own-pr-convergence-native-probe-failed")
+                return completed.stdout
+
+            # Do not execute configured checkout filters or an alias. The
+            # fixed fast-forward requires neither.
+            if probe("config", "--get-regexp", r"^(filter\.|alias\.merge$)", allowed=(0, 1)):
+                raise BureauPickupError("own-pr-convergence-native-helper-config")
+            if (
+                probe("symbolic-ref", "--quiet", "HEAD").strip()
+                != f"refs/heads/{plan['branch']}".encode()
+                or probe("rev-parse", "--verify", "HEAD").strip()
+                != plan["preimage"]["head"].encode()
+                or hashlib.sha256(probe("ls-files", "--stage", "-z")).hexdigest()
+                != plan["preimage"]["index_sha256"]
+                or probe("status", "--porcelain=v1", "-z", "--untracked-files=all",
+                         "--ignore-submodules=none")
+            ):
+                raise BureauPickupError("own-pr-convergence-native-bound-preimage-drift")
+            probe("merge-base", "--is-ancestor", plan["preimage"]["head"], plan["target"])
+            for node_path, _, metadata in descriptors:
+                physical_checkout._assert_absolute_directory_node(
+                    Path(node_path), metadata, label="own-PR checkout",
+                )
+            if _own_pr_convergence_observe(plan) != before:
+                raise BureauPickupError("own-pr-convergence-native-final-preimage-drift")
+            remaining_seconds = int(deadline - time.monotonic())
+            live = resources.inspect_resources(intent["required_resource_keys"])
+            expected = {**original, branch_key: lease["lease"]}
+            if set(live) != set(expected) or not all(
+                _owner_lease_matches_snapshot(expected[key], live[key])
+                and live[key]["expires_at_unix"] > int(time.time()) + remaining_seconds + 30
+                for key in expected
+            ):
+                raise BureauPickupError("own-pr-convergence-native-final-lease-drift")
+            if remaining_seconds <= 0 or intent["expires_at_unix"] <= int(time.time()):
+                raise BureauPickupError("own-pr-convergence-native-deadline")
+            # All three directories remain descriptor-bound across spawn.
+            # Unlike read-tree -u, this must reject ignored-file collisions.
+            dispatched = True
+            result = operator._run(
+                [*command, "merge", "--ff-only", "--no-autostash",
+                 "--no-overwrite-ignore", "--no-edit", "--no-stat", plan["target"]],
+                cwd=Path(root), environment=environment,
+                timeout_seconds=remaining_seconds, max_output_bytes=65536,
+            )
+    except Exception as exc:
+        if dispatched:
+            # Unknown or interrupted effects retain their exact attempt marker.
+            raise
+        refusal = getattr(exc, "code", type(exc).__name__)
+
+    if dispatched and (result.get("timed_out") is not False or result.get("returncode") is None):
+        raise BureauPickupError("own-pr-convergence-native-exit-unknown")
+    terminal = _own_pr_convergence_observe(plan)
+    postimage = terminal["branch_preimage"]["preimage_sha256"]
+    if (
+        (not dispatched or terminal["state"] == "preimage")
+        and (terminal["state"] != "preimage" or postimage != attempt["expected_preimage_sha256"])
+    ):
+        raise BureauPickupError("own-pr-convergence-native-terminal-drift")
+    cleanup = resources.complete_branch_mutation_attempt(lease)
+    receipt = {
+        **attempt, "kind": "grabowski_own_pr_convergence_native_receipt",
+        "repository": str(path), "effect_attempted": dispatched,
+        "dispatch_state": "terminal" if dispatched else "not-dispatched",
+        "lease_origin": lease["lease_origin"], "lease_cleanup": cleanup,
+        "attempt_binding_sha256": lease["attempt_binding_sha256"],
+        "postimage_sha256": postimage, "error_type": refusal,
+        "command_argv_sha256": result.get("argv_sha256"),
+        "command_returncode": result.get("returncode"),
+    }
+    receipt["receipt_sha256"] = _sha256(receipt)
+    return {**result, "branch_mutation": receipt}
+
+
 def _own_pr_convergence_effect(
     intent: dict[str, Any], acquisition: dict[str, Any], run_dir: Path,
     *, request: dict[str, Any], registry_binding: RegistryBinding,
@@ -2421,6 +2584,9 @@ def _own_pr_convergence_effect(
         ):
             raise BureauPickupError("own-pr-convergence-prior-run-drift")
         _own_pr_convergence_pr_guard(plan)
+        operator._require_operator_mutation(
+            "git_cli", path=plan["workspace_path"], repo=plan["workspace_path"],
+        )
         observed = _own_pr_convergence_observe(plan)
         if observed["state"] != "preimage":
             raise BureauPickupError("own-pr-convergence-preimage-changed")
@@ -2451,15 +2617,15 @@ def _own_pr_convergence_effect(
     terminal: dict[str, Any] | None = None
     error_type = None
     try:
-        result = operator.grabowski_git(
-            plan["workspace_path"],
-            ["merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", plan["target"]],
-            timeout_seconds=OWN_PR_CONVERGENCE_TIMEOUT_SECONDS, branch_attempt=attempt,
-        )
+        result = _own_pr_convergence_native_ff(plan, attempt, intent, acquisition)
         receipt = result.get("branch_mutation")
         if (
             isinstance(receipt, dict)
-            and receipt.get("effect_attempted") is True
+            and (receipt.get("effect_attempted") is True or (
+                receipt.get("kind") == "grabowski_own_pr_convergence_native_receipt"
+                and receipt.get("effect_attempted") is False
+                and receipt.get("dispatch_state") == "not-dispatched"
+            ))
             and receipt.get("repository") == plan["workspace_path"]
             and receipt.get("branch") == plan["branch"]
             and receipt.get("owner_id") == attempt["owner_id"]
@@ -2474,7 +2640,10 @@ def _own_pr_convergence_effect(
         ):
             terminal = _own_pr_convergence_observe(plan)
             _own_pr_convergence_live_leases(intent, acquisition, minimum_seconds=0)
-            if receipt.get("postimage_sha256") != terminal["branch_preimage"]["preimage_sha256"]:
+            if (
+                receipt.get("postimage_sha256") != terminal["branch_preimage"]["preimage_sha256"]
+                or receipt.get("effect_attempted") is False and terminal["state"] != "preimage"
+            ):
                 terminal = None
             if (terminal is not None and terminal["state"] == "preimage" and
                     terminal["branch_preimage"]["preimage_sha256"] != attempt["expected_preimage_sha256"]):
