@@ -899,6 +899,22 @@ class CodingAgentRouterTests(unittest.TestCase):
         routes = {route["id"]: route for route in self.catalog["routes"]}
         self.assertEqual(routes["claude-sonnet-5-high"]["argv_prefix"][2], "sonnet")
 
+    def test_sonnet_55_exact_review_route_is_subscription_only_and_noncritical(self) -> None:
+        route_id = "claude-sonnet-5.5-review-high"
+        route = next(r for r in self.catalog["routes"] if r["id"] == route_id)
+        self.assertEqual(["independent-review"], route["task_classes"])
+        self.assertEqual(["claude-pro"], route["quota_pools"])
+        self.assertTrue(route["review_only"])
+        self.assertNotEqual("critical", route["tier"])
+        contract = router.review_route_execution_contract(route_id)
+        self.assertEqual("claude-sonnet-5.5", contract["model"])
+        self.assertEqual(["claude", "--model", "claude-sonnet-5-5", "--effort",
+                          "high", "--permission-mode", "plan"], contract["argv_prefix"])
+        self.assertFalse(contract["paid_only"])
+        self.assertEqual("plan", contract["permission_mode"])
+        with self.assertRaisesRegex(router.CodingAgentRouterError, "enabled contrast route"):
+            router.contrast_route_execution_contract(route_id)
+
     def test_sol_and_fable_are_top_contrast_peers_without_becoming_controllers(
         self,
     ) -> None:

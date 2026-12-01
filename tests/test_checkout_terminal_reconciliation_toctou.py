@@ -128,10 +128,10 @@ class CheckoutTerminalReconciliationToctouTests(unittest.TestCase):
         inventory_calls = 0
 
         def roots_with_late_ignored_content(
-            checkout: Path,
+            checkout: Path, *, legacy_adler_target: Path | None = None,
         ) -> tuple[list[str], list[str]]:
             nonlocal inventory_calls
-            result = real_ignored_roots(checkout)
+            result = real_ignored_roots(checkout, legacy_adler_target=legacy_adler_target)
             inventory_calls += 1
             if inventory_calls == 2:
                 ignored = self.repo / "ignored-local"
