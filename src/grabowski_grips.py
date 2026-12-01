@@ -879,7 +879,7 @@ GRIP_SPECS: dict[str, GripSpec] = {
     "captain-settlement-prepare": GripSpec(
         name="captain-settlement-prepare",
         version="1.0",
-        summary="Prepare one exact PR settlement request from sealed review and live evidence without executing it.",
+        summary="Prepare one exact PR settlement from policy-validated local or sealed review and live evidence without executing it.",
         effect=READ_ONLY,
         required_parameters=("actions", "prepare_pr_settlement"),
         acceptance_ids=("settlement-request-prepared",),

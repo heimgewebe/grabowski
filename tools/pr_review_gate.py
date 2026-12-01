@@ -1540,6 +1540,7 @@ def _read_private_artifact_inside_root(
     *,
     label: str,
     max_bytes: int,
+    allow_ordinary_read_mode: bool = False,
 ) -> bytes:
     if root is None:
         raise GateInputError(f"{label} root is unavailable")
@@ -1619,7 +1620,13 @@ def _read_private_artifact_inside_root(
             if (
                 not stat.S_ISREG(before.st_mode)
                 or before.st_uid != os.getuid()
-                or stat.S_IMODE(before.st_mode) != 0o600
+                or (
+                    stat.S_IMODE(before.st_mode) != 0o600
+                    and not (
+                        allow_ordinary_read_mode
+                        and stat.S_IMODE(before.st_mode) in {0o640, 0o644}
+                    )
+                )
                 or before.st_nlink != 1
                 or file_identity(linked_before) != identity_before
             ):
@@ -1662,6 +1669,50 @@ def _read_private_artifact_inside_root(
         raise GateInputError(f"cannot read {label}: {exc}") from exc
     finally:
         os.close(descriptor)
+
+
+def load_settlement_local_self_review(
+    repo: Path, pr: int,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Read the documented local ordinary self-review and any existing audit.
+
+    Selection is server-owned and PR-bound, never an arbitrary caller path.
+    Legacy ordinary evidence may be owner-writable and group/world-readable;
+    private provider evidence keeps its unchanged 0600 requirement.
+    The caller must additionally prove that the audit directory is untracked
+    and that the checkout and live PR revision are identical.
+    """
+    if type(pr) is not int or pr <= 0:
+        raise GateInputError("settlement PR number invalid")
+    prefix = f".review-audits/pr-{pr}-self-review"
+
+    def read_record(relative: str, label: str) -> dict[str, Any]:
+        raw = _read_private_artifact_inside_root(
+            repo, relative, label=label, max_bytes=MAX_JSON_EVIDENCE_BYTES,
+            allow_ordinary_read_mode=True,
+        )
+        try:
+            value = json.loads(
+                raw, object_pairs_hook=review_provenance._unique_semantic_json_object,
+            )
+        except (ValueError, UnicodeError) as exc:
+            raise GateInputError(f"{label} JSON invalid") from exc
+        if not isinstance(value, dict):
+            raise GateInputError(f"{label} must be a JSON object")
+        return value
+
+    review = read_record(prefix + ".json", "settlement self-review")
+    failures = validate_evidence(review, label="self-review")
+    if failures:
+        raise GateInputError("settlement self-review schema invalid")
+    audit_relative = prefix + "-audit.json"
+    try:
+        (repo / audit_relative).lstat()
+    except FileNotFoundError:
+        audit = None
+    else:
+        audit = read_record(audit_relative, "settlement existing audit")
+    return review, audit
 
 
 def _retained_plain_llm_review(
