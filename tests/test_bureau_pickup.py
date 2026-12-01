@@ -686,44 +686,104 @@ class BureauPickupTests(unittest.TestCase):
                 )
             release.assert_not_called()
 
-    def test_convergence_lost_response_recovers_clean_target(self):
-        intent, acquisition, request, run_dir, prior, git, path, target, leases = (
-            self._convergence_fixture()
-        )
-
-        def lost(plan, attempt, intent, acquisition):
-            git(path, "merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", target)
-            raise RuntimeError("response lost")
-
+    def test_convergence_corrupt_foreign_marker_is_task_scoped(self):
+        fixture = self._convergence_fixture()
+        intent, _, request, run_dir, _, _, _, _, _ = fixture
+        marker = run_dir / pickup.OWN_PR_CONVERGENCE_INTENT_FILE
+        marker.write_text("{invalid")
+        marker.chmod(0o600)
         with (
-            mock.patch.object(pickup, "_coordination_status", return_value=prior),
-            mock.patch.object(pickup, "_own_pr_convergence_pr_guard"),
-            mock.patch.object(pickup, "_assert_registry_binding"),
-            mock.patch.object(pickup.resources, "inspect_resources",
-                              return_value={row["resource_key"]: row for row in leases}),
+            mock.patch.object(pickup, "_coordination_status") as status,
             mock.patch.object(pickup.resources, "release_resources") as release,
-            mock.patch.object(pickup, "_own_pr_convergence_native_ff", side_effect=lost) as effect,
         ):
-            with self.assertRaisesRegex(pickup.BureauPickupError, "effect-recovery-required"):
-                pickup._own_pr_convergence_effect(
-                    intent, acquisition, run_dir, request=request,
-                    registry_binding=self.default_registry_binding,
-                )
-            effect.assert_called_once()
+            pickup._own_pr_convergence_pending_guard(
+                {**request, "task_id": "unrelated-task"}, self.default_registry_binding,
+            )
+            with self.assertRaisesRegex(pickup.BureauPickupError, "own-pr-convergence-intent-invalid"):
+                pickup._own_pr_convergence_pending_guard(request, self.default_registry_binding)
+            status.assert_not_called()
             release.assert_not_called()
-        missing = {"status": "rejected", "code": "state-error",
-                   "detail": f"unknown run {intent['run_id']}"}
-        with (
-            mock.patch.object(pickup, "_coordination_status", return_value=missing),
-            mock.patch.object(pickup, "_own_pr_convergence_process_gone", return_value=True),
-            mock.patch.object(pickup.resources, "list_resources", return_value=leases),
-            mock.patch.object(pickup.resources, "release_resources", return_value={}) as release,
-        ):
-            pickup._own_pr_convergence_pending_guard(request, self.default_registry_binding)
-            release.assert_called_once()
-        recovery = json.loads((run_dir / pickup.OWN_PR_CONVERGENCE_RECOVERY_FILE).read_text())
-        self.assertEqual("target", recovery["outcome"])
-        self.assertEqual(target, git(path, "rev-parse", "HEAD"))
+
+    def test_convergence_lost_response_recovers_clean_target(self):
+        # A lost response after native completion (including restoration of
+        # the attempt overlay) is recoverable. An interrupted native overlay
+        # is deliberately not automatically released by the pending guard.
+        with mock.patch.object(pickup.resources, "RESOURCE_DB", self.root / "leases.sqlite3"):
+            fixture = self._convergence_fixture(real_leases=True)
+            intent, acquisition, request, run_dir, prior, git, path, target, leases = fixture
+            native = pickup._own_pr_convergence_native_ff
+
+            def lost(*args, **kwargs):
+                result = native(*args, **kwargs)
+                self.assertEqual(0, result["returncode"])
+                self.assertEqual("restored", result["branch_mutation"]["lease_cleanup"]["action"])
+                raise RuntimeError("response lost after completed native effect")
+
+            with (
+                mock.patch.object(pickup, "_coordination_status", return_value=prior),
+                mock.patch.object(pickup, "_own_pr_convergence_pr_guard"),
+                mock.patch.object(pickup, "_assert_registry_binding"),
+                mock.patch.object(pickup, "_own_pr_convergence_native_ff", side_effect=lost) as effect,
+            ):
+                with self.assertRaisesRegex(pickup.BureauPickupError, "effect-recovery-required"):
+                    pickup._own_pr_convergence_effect(
+                        intent, acquisition, run_dir, request=request,
+                        registry_binding=self.default_registry_binding,
+                    )
+                effect.assert_called_once()
+            self.assertEqual(target, git(path, "rev-parse", "HEAD"))
+            self.assertEqual({row["resource_key"]: row for row in leases},
+                             pickup.resources.inspect_resources(intent["required_resource_keys"]))
+            missing = {"status": "rejected", "code": "state-error",
+                       "detail": f"unknown run {intent['run_id']}"}
+            with (
+                mock.patch.object(pickup, "_coordination_status", return_value=missing),
+                mock.patch.object(pickup, "_own_pr_convergence_process_gone", return_value=False) as gone,
+            ):
+                with self.assertRaisesRegex(pickup.BureauPickupError, "effect-recovery-required"):
+                    pickup._own_pr_convergence_pending_guard(request, self.default_registry_binding)
+                self.assertEqual({row["resource_key"]: row for row in leases},
+                                 pickup.resources.inspect_resources(intent["required_resource_keys"]))
+                gone.return_value = True
+                pickup._own_pr_convergence_pending_guard(request, self.default_registry_binding)
+            self.assertEqual([], pickup.resources.list_resources(owner_id=intent["lease_owner_id"]))
+            recovery = json.loads((run_dir / pickup.OWN_PR_CONVERGENCE_RECOVERY_FILE).read_text())
+            self.assertEqual("target", recovery["outcome"])
+            self.assertEqual(target, git(path, "rev-parse", "HEAD"))
+
+    def test_convergence_pr_guard_rejects_identity_drift(self):
+        fixture = self._convergence_fixture()
+        plan = pickup._own_pr_convergence_plan(fixture[0])
+        observed = {
+            "state": "open",
+            "head": {"sha": plan["target"], "ref": plan["branch"],
+                     "repo": plan["repository"]},
+            "base": {"sha": plan["base_oid"], "ref": "main",
+                     "repo": plan["repository"]},
+        }
+
+        def response(value, **overrides):
+            return {"returncode": 0, "stdout_truncated": False,
+                    "stdout": json.dumps(value), **overrides}
+
+        with mock.patch.object(pickup.operator, "grabowski_github") as read:
+            read.return_value = response(observed)
+            pickup._own_pr_convergence_pr_guard(plan)
+            for section, key, value in (
+                (None, "state", "closed"), ("head", "sha", "f" * 40),
+                ("head", "ref", "foreign"), ("head", "repo", "elsewhere/example"),
+                ("base", "sha", "f" * 40), ("base", "ref", "foreign"),
+                ("base", "repo", "elsewhere/example"),
+            ):
+                with self.subTest(section=section, key=key):
+                    changed = json.loads(json.dumps(observed))
+                    (changed if section is None else changed[section])[key] = value
+                    read.return_value = response(changed)
+                    with self.assertRaisesRegex(pickup.BureauPickupError, "own-pr-convergence-pr-drift"):
+                        pickup._own_pr_convergence_pr_guard(plan)
+            read.return_value = response(observed, stdout_truncated=True)
+            with self.assertRaisesRegex(pickup.BureauPickupError, "pr-observation-failed"):
+                pickup._own_pr_convergence_pr_guard(plan)
 
     def test_mcp_tool_registration_contract(self) -> None:
         tree = ast.parse(Path(pickup.__file__).read_text(encoding="utf-8"))

@@ -2302,12 +2302,28 @@ def _own_pr_convergence_pending_guard(
         marker_path = run_dir / OWN_PR_CONVERGENCE_INTENT_FILE
         if not os.path.lexists(marker_path):
             continue
-        marker = _read_bound_json(marker_path, label="own-pr-convergence-intent")
-        if marker.get("task_id") != task_id:
-            continue
+        # Attribute the journal using the original claim/acquisition binding,
+        # not the possibly damaged effect marker. A corrupt marker of a known
+        # unrelated task must not block this pickup; ambiguous attribution
+        # still fails closed.
         intent = _read_bound_json(run_dir / "intent.json", label="intent")
         acquisition = _read_bound_json(run_dir / "acquisition.json", label="acquisition")
         _validate_acquisition(acquisition)
+        journal_task = intent.get("task_id")
+        if (
+            not isinstance(journal_task, str) or TASK_ID_RE.fullmatch(journal_task) is None
+            or intent.get("run_id") != run_id or acquisition.get("run_id") != run_id
+            or acquisition.get("task_id") != journal_task
+            or acquisition.get("owner_id") != intent.get("lease_owner_id")
+            or not SHA256_RE.fullmatch(str(intent.get("intent_sha256", "")))
+            or acquisition.get("claim_intent_sha256") != intent["intent_sha256"]
+            or acquisition.get("resource_keys") != intent.get("required_resource_keys")
+        ):
+            raise BureauPickupError("own-pr-convergence-journal-attribution-invalid",
+                                    details={"run_id": run_id})
+        if journal_task != task_id:
+            continue
+        marker = _read_bound_json(marker_path, label="own-pr-convergence-intent")
         plan = _own_pr_convergence_plan(intent)
         attempt = marker.get("branch_attempt")
         if (
