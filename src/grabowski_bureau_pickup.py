@@ -2547,13 +2547,16 @@ def _own_pr_convergence_native_ff(
                 | os.O_CLOEXEC, 0o600, dir_fd=git_fd,
             )
             lock_stat = os.fstat(lock_fd)
+            expected_lock_mode = stat.S_IMODE(lock_stat.st_mode)
             lock_published = False
             process = None
 
             def check_index_lock() -> None:
                 observed_lock = os.stat("index.lock", dir_fd=git_fd, follow_symlinks=False)
                 if (
-                    not physical_checkout._same_node(lock_stat, observed_lock)
+                    (lock_stat.st_dev, lock_stat.st_ino)
+                    != (observed_lock.st_dev, observed_lock.st_ino)
+                    or stat.S_IMODE(observed_lock.st_mode) != expected_lock_mode
                     or not stat.S_ISREG(observed_lock.st_mode)
                     or observed_lock.st_nlink != 1
                 ):
@@ -2687,7 +2690,11 @@ def _own_pr_convergence_native_ff(
                             stream.write(updated_index)
                             stream.flush()
                             os.fchmod(stream.fileno(), index_mode)
+                            # Only this successful, intentional mode change is
+                            # allowed; the initial device/inode remain fixed.
+                            expected_lock_mode = index_mode
                             os.fsync(stream.fileno())
+                        check_index_lock()
                         # Only the exact named ref can change, using the
                         # prepared old-OID CAS. Keep the index lock until the
                         # ref commit is acknowledged.

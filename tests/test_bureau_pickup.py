@@ -67,7 +67,7 @@ class BureauPickupTests(unittest.TestCase):
             patcher.stop()
         self.temp.cleanup()
 
-    def _convergence_fixture(self, *, real_leases=False):
+    def _convergence_fixture(self, *, real_leases=False, index_mode=0o644):
         # The fixture exercises real Git effects, not the runner's installed
         # filters, aliases or global defaults. Git's operator environment
         # deliberately strips inherited GIT_* variables, so isolate both
@@ -158,6 +158,8 @@ class BureauPickupTests(unittest.TestCase):
         git(repo, "add", "-f", "ignored")
         git(repo, "commit", "-am", "descendant")
         target = git(repo, "rev-parse", "HEAD")
+        index = Path(git(workspace, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+        index.chmod(index_mode)
         actual = pickup.operator._git_branch_preimage(workspace)
         physical = actual["physical_checkout"]
         intent = self.intent(keys=sorted([
@@ -284,6 +286,17 @@ class BureauPickupTests(unittest.TestCase):
         self.assertEqual("after", (path / "file").read_text())
         self.assertEqual("tracked", (path / "ignored").read_text())
         self.assertTrue(result["branch_receipt"]["effect_attempted"])
+        index = Path(git(path, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+        self.assertEqual(0o644, index.stat().st_mode & 0o777)
+
+    def test_convergence_native_private_index_mode_preserved(self):
+        fixture = self._convergence_fixture(index_mode=0o600)
+        _, _, _, _, _, git, path, target, _ = fixture
+        result = self._exercise_native_convergence(fixture)
+        self.assertEqual("target", result["outcome"])
+        self.assertEqual(target, git(path, "rev-parse", "HEAD"))
+        index = Path(git(path, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+        self.assertEqual(0o600, index.stat().st_mode & 0o777)
 
     def test_convergence_native_ignored_collision_preserves_file(self):
         fixture = self._convergence_fixture()
@@ -503,6 +516,44 @@ class BureauPickupTests(unittest.TestCase):
             active = pickup.resources.inspect_resources(intent["required_resource_keys"])
             branch_key = f"repo:{path}:branch:bureau/test"
             original = {row["resource_key"]: row for row in leases}
+            self.assertNotEqual(original[branch_key]["metadata_sha256"],
+                                active[branch_key]["metadata_sha256"])
+
+
+    def test_convergence_native_foreign_lock_mode_drift_retains_attempt(self):
+        with mock.patch.object(pickup.resources, "RESOURCE_DB", self.root / "leases.sqlite3"):
+            fixture = self._convergence_fixture(real_leases=True)
+            intent, acquisition, request, run_dir, prior, git, path, _, leases = fixture
+            old = git(path, "rev-parse", "HEAD")
+            index = Path(git(path, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+            lock = index.with_name("index.lock")
+            real_run = pickup.operator._run
+
+            def change_lock_mode(*args, **kwargs):
+                result = real_run(*args, **kwargs)
+                self.assertEqual(0, result["returncode"])
+                lock.chmod(0o644)
+                return result
+
+            with (
+                mock.patch.object(pickup, "_coordination_status", return_value=prior),
+                mock.patch.object(pickup, "_own_pr_convergence_pr_guard"),
+                mock.patch.object(pickup, "_assert_registry_binding"),
+                mock.patch.object(pickup.operator, "_run", side_effect=change_lock_mode),
+            ):
+                with self.assertRaisesRegex(pickup.BureauPickupError, "effect-recovery-required"):
+                    pickup._own_pr_convergence_effect(
+                        intent, acquisition, run_dir, request=request,
+                        registry_binding=self.default_registry_binding,
+                    )
+            self.assertEqual(old, git(path, "rev-parse", "HEAD"))
+            self.assertTrue(lock.is_file())
+            self.assertEqual(0o644, lock.stat().st_mode & 0o777)
+            result = json.loads((run_dir / pickup.OWN_PR_CONVERGENCE_RESULT_FILE).read_text())
+            self.assertEqual("unknown", result["outcome"])
+            original = {row["resource_key"]: row for row in leases}
+            active = pickup.resources.inspect_resources(intent["required_resource_keys"])
+            branch_key = f"repo:{path}:branch:bureau/test"
             self.assertNotEqual(original[branch_key]["metadata_sha256"],
                                 active[branch_key]["metadata_sha256"])
 
