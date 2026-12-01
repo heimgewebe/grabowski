@@ -24,6 +24,7 @@ import stat
 import subprocess
 import tempfile
 import sys
+import sysconfig
 import threading
 import time
 from typing import Any
@@ -4353,6 +4354,33 @@ def _safe_environment() -> dict[str, str]:
     return environment
 
 
+def _terminal_environment() -> dict[str, str]:
+    environment = _safe_environment()
+    pythonpath = environment.get("PYTHONPATH")
+    if pythonpath is None:
+        return environment
+
+    # The packaged operator exposes its own site-packages via PYTHONPATH.
+    # Do not inject these libraries into unrelated Python interpreters.
+    # Only remove the exact directory containing this installed module,
+    # and only when it is a site directory of the serving interpreter.
+    # Source checkouts and unrelated user paths keep their existing behavior.
+    module_directory = str(Path(__file__).parent)
+    if module_directory not in {
+        sysconfig.get_path("purelib"),
+        sysconfig.get_path("platlib"),
+    }:
+        return environment
+    paths = pythonpath.split(os.pathsep)
+    remaining = [path for path in paths if path != module_directory]
+    if remaining != paths:
+        if remaining:
+            environment["PYTHONPATH"] = os.pathsep.join(remaining)
+        else:
+            environment.pop("PYTHONPATH")
+    return environment
+
+
 _GITHUB_PR_VIEW_AUTH_ENV_ALLOWLIST = frozenset(
     {
         "HOME",
@@ -8164,6 +8192,7 @@ def grabowski_terminal_run(
         cwd=working_directory,
         timeout_seconds=timeout,
         max_output_bytes=output_limit,
+        environment=_terminal_environment(),
     )
     result["synchronous_contract"] = _synchronous_public_contract(
         surface="grabowski_terminal_run"
