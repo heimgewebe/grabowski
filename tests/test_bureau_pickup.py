@@ -317,14 +317,51 @@ class BureauPickupTests(unittest.TestCase):
         # No external helper should run merely because a filter is configured.
         git(path, "config", "filter.untrusted.clean", "false")
         with mock.patch.object(pickup.operator, "_run") as effect:
-            result = self._exercise_native_convergence(fixture)
+            with self.assertRaisesRegex(pickup.BureauPickupError, "helper-config"):
+                self._exercise_native_convergence(fixture)
             effect.assert_not_called()
-        self.assertEqual("preimage", result["outcome"])
-        receipt = result["branch_receipt"]
-        self.assertFalse(receipt["effect_attempted"])
-        self.assertEqual("own-pr-convergence-native-helper-config", receipt["error_type"])
+        self.assertFalse((fixture[3] / pickup.OWN_PR_CONVERGENCE_INTENT_FILE).exists())
         self.assertEqual(old, git(path, "rev-parse", "HEAD"))
         self.assertEqual("before", (path / "file").read_text())
+
+    def test_convergence_observation_refuses_filter_before_status(self):
+        fixture = self._convergence_fixture()
+        intent, _, _, _, _, git, path, _, _ = fixture
+        plan = pickup._own_pr_convergence_plan(intent)
+        git_dir = Path(git(path, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+        info = git_dir / "info"
+        info.mkdir(exist_ok=True)
+        (info / "attributes").write_text("file filter=probe\n")
+        marker = self.root / "filter-ran"
+        git(path, "config", "filter.probe.clean", f"sh -c 'printf x >> {marker}; cat'")
+        stamp = time.time_ns() + 2_000_000_000
+        os.utime(path / "file", ns=(stamp, stamp))
+        with self.assertRaisesRegex(pickup.BureauPickupError, "helper-config"):
+            pickup._own_pr_convergence_observe(plan)
+        self.assertFalse(marker.exists())
+
+    def test_convergence_native_signature_policy_refused_before_dispatch(self):
+        fixture = self._convergence_fixture()
+        _, _, _, _, _, git, path, _, _ = fixture
+        old = git(path, "rev-parse", "HEAD")
+        git(path, "config", "merge.verifySignatures", "true")
+        git(path, "config", "gpg.program", "false")
+        with mock.patch.object(pickup.operator, "_run", wraps=pickup.operator._run) as effect:
+            result = self._exercise_native_convergence(fixture)
+            self.assertEqual(0, effect.call_count)
+        self.assertEqual("preimage", result["outcome"])
+        self.assertFalse(result["branch_receipt"]["effect_attempted"])
+        self.assertEqual("own-pr-convergence-native-signature-config",
+                         result["branch_receipt"]["error_type"])
+        self.assertEqual(old, git(path, "rev-parse", "HEAD"))
+
+    def test_convergence_native_explicit_false_signature_policy(self):
+        fixture = self._convergence_fixture()
+        _, _, _, _, _, git, path, target, _ = fixture
+        git(path, "config", "merge.verifySignatures", "false")
+        result = self._exercise_native_convergence(fixture)
+        self.assertEqual("target", result["outcome"])
+        self.assertEqual(target, git(path, "rev-parse", "HEAD"))
 
     def test_convergence_native_predispatch_denial_no_marker(self):
         intent, acquisition, request, run_dir, prior, git, path, _, leases = (
@@ -635,6 +672,13 @@ class BureauPickupTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(pickup.BureauPickupError, "partial-checkout"):
                 pickup._own_pr_convergence_pending_guard(request, self.default_registry_binding)
+            # Implicit queue selection must pass the selected task through
+            # the same marker-aware gate before acquiring any new leases.
+            with self.assertRaisesRegex(pickup.BureauPickupError, "partial-checkout"):
+                pickup._own_pr_convergence_pending_guard(
+                    {**request, "task_id": None}, self.default_registry_binding,
+                    selected_task_id=intent["task_id"],
+                )
             release.assert_not_called()
 
     def test_convergence_lost_response_recovers_clean_target(self):
@@ -3249,6 +3293,29 @@ class BureauPickupTests(unittest.TestCase):
             )
         self.assertIsNone(candidate)
         status.assert_not_called()
+
+    def test_orphan_recovery_queue_selection_skips_own_pr_precommit_journal(self):
+        fixture = self.orphan_recovery_fixture(request_task_id=None)
+        run_dir = fixture["run_dir"]
+        (run_dir / "commit-result.json").unlink()
+        marker = {"task_id": fixture["intent"]["task_id"], "test": "precommit"}
+        digest = pickup._write_bound_json(run_dir / pickup.OWN_PR_CONVERGENCE_INTENT_FILE,
+                                          marker)
+        pickup._write_bound_json(run_dir / pickup.OWN_PR_CONVERGENCE_RESULT_FILE, {
+            "intent_sha256": digest, "outcome": "unknown",
+        })
+        with (
+            mock.patch.object(pickup, "_coordination_status") as status,
+            mock.patch.object(pickup.resources, "release_resources") as release,
+            mock.patch.object(pickup.resources, "acquire_resources") as acquire,
+        ):
+            candidate = pickup._journaled_orphan_recovery_candidate(
+                fixture["current_request"], fixture["current_binding"],
+            )
+        self.assertIsNone(candidate)
+        status.assert_not_called()
+        release.assert_not_called()
+        acquire.assert_not_called()
 
     def test_orphan_recovery_queue_selected_request_uses_journal_intent_task(self,
     ) -> None:

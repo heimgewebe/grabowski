@@ -2143,6 +2143,16 @@ def _own_pr_convergence_observe(
     """Reuse the existing branch-CAS preimage; also prove clean Git semantics."""
     path = Path(plan["workspace_path"])
     try:
+        # Even a status/preimage read can invoke a configured clean filter
+        # on a stat-dirty tracked file. Refuse before any such observation.
+        # The native FD-bound check remains necessary immediately before Git.
+        configured = operator._git_probe_bytes(
+            path, ["config", "--name-only", "--get-regexp", r"^(filter\.|alias\.merge$)"],
+        )
+        if configured.returncode == 0 or configured.stdout:
+            raise BureauPickupError("own-pr-convergence-native-helper-config")
+        if configured.returncode != 1:
+            raise BureauPickupError("own-pr-convergence-helper-config-observation-failed")
         actual = operator._git_branch_preimage(path)
         physical = actual["physical_checkout"]
         identities = [
@@ -2501,6 +2511,12 @@ def _own_pr_convergence_native_ff(
             # fixed fast-forward requires neither.
             if probe("config", "--get-regexp", r"^(filter\.|alias\.merge$)", allowed=(0, 1)):
                 raise BureauPickupError("own-pr-convergence-native-helper-config")
+            # Respect a configured verification policy: this special path
+            # must neither invoke a repository-selected GPG helper nor
+            # silently disable the owner's signature requirement.
+            if probe("config", "--type=bool", "--get", "merge.verifySignatures",
+                     allowed=(0, 1)).strip() not in (b"", b"false"):
+                raise BureauPickupError("own-pr-convergence-native-signature-config")
             if (
                 probe("symbolic-ref", "--quiet", "HEAD").strip()
                 != f"refs/heads/{plan['branch']}".encode()
