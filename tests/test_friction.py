@@ -72,6 +72,90 @@ class FrictionLedgerContractTests(unittest.TestCase):
 
 
 class FrictionFailureRuntimeTests(unittest.TestCase):
+    def test_platform_filter_alert_is_minimal_and_bound_to_record(self) -> None:
+        module = self._load_module()
+        import grabowski_alert_outbox as outbox
+
+        def enqueue(**fields):
+            event = json.loads(module.FRICTION_LOG.read_text().splitlines()[-1])
+            self.assertEqual(fields["correlation_key"], event["event_id"])
+            self.assertEqual(fields["deduplication_key"], event["event_id"])
+            self.assertEqual(fields["fields"], {
+                "event_id": event["event_id"],
+                "failure_class": "platform_filter",
+                "state": "reported_open",
+            })
+            self.assertEqual(fields["event_class"], "blocked_operation")
+            self.assertEqual(fields["producer"], "friction")
+            self.assertEqual(fields["subject"], "platform_filter")
+            return {"alert": {"alert_id": "a" * 32}, "dispatch_scheduled": False}
+
+        with patch.object(outbox, "enqueue_and_schedule", side_effect=enqueue) as publish:
+            result = module.record_friction_event(
+                kind="platform_filter", surface="chat_tool",
+                operation="private-operation", symptom="private-symptom",
+                notes=["private-note"],
+            )
+            self.assertEqual(result["notification"], {
+                "state": "queued", "alert_id": "a" * 32, "dispatch_scheduled": False,
+            })
+            publish.assert_called_once()
+
+    def test_platform_filter_alert_replays_one_real_isolated_receipt(self) -> None:
+        module = self._load_module()
+        import os
+        import grabowski_alert_outbox as outbox
+
+        root = module.FRICTION_LOG.parent / "isolated-alerts"
+        with patch.dict(os.environ, {"GRABOWSKI_ALERT_OUTBOX_ROOT": str(root)}), patch.object(
+            outbox, "schedule_dispatch", return_value=True
+        ):
+            result = module.record_friction_event(
+                kind="platform_filter", surface="chat_tool",
+                operation="private-operation", symptom="private-symptom",
+                notes=["private-note"],
+            )
+            event = json.loads(module.FRICTION_LOG.read_text())
+            replay = module._notify_reported_platform_filter(event)
+            self.assertEqual(replay, result["notification"])
+            queued = outbox.list_alerts(state="queued")
+            self.assertEqual(queued["queued_count"], 1)
+            self.assertEqual(queued["invalid_receipts"], [])
+            alert = queued["alerts"][0]
+            self.assertEqual(alert["alert_id"], replay["alert_id"])
+            self.assertEqual(alert["fields"]["event_id"], event["event_id"])
+            self.assertNotIn("private-", json.dumps(alert))
+            outbox.acknowledge_alert(alert["alert_id"], alert["receipt_sha256"], 200)
+            self.assertEqual(outbox.list_alerts(state="queued")["queued_count"], 0)
+            self.assertEqual(outbox.list_alerts(state="acknowledged")["acknowledged_count"], 1)
+
+    def test_alert_failure_preserves_friction_and_never_claims_delivery(self) -> None:
+        module = self._load_module()
+        import grabowski_alert_outbox as outbox
+
+        with patch.object(outbox, "enqueue_and_schedule", side_effect=RuntimeError("private")):
+            result = module.record_friction_event(
+                kind="platform_filter", surface="chat_tool",
+                operation="test", symptom="reported rejection",
+            )
+        self.assertTrue(result["recorded"])
+        self.assertEqual(result["notification"], {"state": "publication_unverified"})
+        self.assertEqual(json.loads(module.FRICTION_LOG.read_text())["event_id"], result["event_id"])
+
+    def test_resolved_and_unrelated_records_do_not_emit_platform_alert(self) -> None:
+        module = self._load_module()
+        import grabowski_alert_outbox as outbox
+
+        with patch.object(outbox, "enqueue_and_schedule") as publish:
+            for kind, resolved in [("platform_filter", True), ("unknown", False),
+                                   ("operator_bug", False)]:
+                result = module.record_friction_event(
+                    kind=kind, surface="chat_tool", operation="test",
+                    symptom="test", resolved=resolved,
+                )
+                self.assertEqual(result["notification"], {"state": "not_applicable"})
+            publish.assert_not_called()
+
     def test_denial_reports_do_not_generate_route_proposals(self) -> None:
         module = self._load_module()
         event = {

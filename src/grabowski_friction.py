@@ -154,7 +154,8 @@ FAILURE_CLASS_DECISIONS = {
     ),
     "platform_filter": (
         "Keep the denied action and dependent effects stopped; document the "
-        "observed denial and seek provider review if appropriate. Do not retry "
+        "observed denial, read the exact target state if effects are uncertain, "
+        "track investigation and prevention, and seek provider review if appropriate. Do not retry "
         "or redirect the denied action. Only independently authorized, "
         "unrelated work may continue."
     ),
@@ -2155,6 +2156,36 @@ def classify_failure_events(events: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _notify_reported_platform_filter(event: dict[str, Any]) -> dict[str, Any]:
+    """Publish a bounded notification, never an execution or provider verdict."""
+    if event["kind"] != "platform_filter" or event["resolved"]:
+        return {"state": "not_applicable"}
+    try:
+        import grabowski_alert_outbox as alert_outbox
+
+        result = alert_outbox.enqueue_and_schedule(
+            event_class="blocked_operation",
+            producer="friction",
+            subject="platform_filter",
+            correlation_key=event["event_id"],
+            deduplication_key=event["event_id"],
+            fields={
+                "event_id": event["event_id"],
+                "failure_class": "platform_filter",
+                "state": "reported_open",
+            },
+        )
+        return {
+            "state": "queued",
+            "alert_id": result["alert"]["alert_id"],
+            "dispatch_scheduled": result["dispatch_scheduled"],
+        }
+    except Exception:
+        # The primary ledger append remains authoritative. No delivery claim
+        # and no automatic retry of the denied operation follows from this.
+        return {"state": "publication_unverified"}
+
+
 def record_friction_event(
     *,
     kind: str,
@@ -2188,8 +2219,10 @@ def record_friction_event(
         "surface": event["surface"],
         "resolved": event["resolved"],
     })
+    notification = _notify_reported_platform_filter(event)
     return {
         "recorded": True,
+        "notification": notification,
         "event_id": event["event_id"],
         "path": str(FRICTION_LOG),
         "kind": event["kind"],
