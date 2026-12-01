@@ -368,6 +368,93 @@ class BureauPickupTests(unittest.TestCase):
         self.assertEqual("target", result["outcome"])
         self.assertEqual(target, git(path, "rev-parse", "HEAD"))
 
+    def _assert_private_context_policy_refused(self, config, reason):
+        fixture = self._convergence_fixture()
+        _, _, _, _, _, git, path, _, _ = fixture
+        old = git(path, "rev-parse", "HEAD")
+        conf = self.root / "conditional-config"
+        conf.write_text(config)
+        git(path, "config", "includeIf.gitdir:**/own-pr-ff-*.path", str(conf))
+        with mock.patch.object(pickup.operator, "_run", wraps=pickup.operator._run) as effect:
+            result = self._exercise_native_convergence(fixture)
+            self.assertEqual(0, effect.call_count)
+        self.assertEqual("preimage", result["outcome"])
+        self.assertFalse(result["branch_receipt"]["effect_attempted"])
+        self.assertEqual("own-pr-convergence-native-" + reason,
+                         result["branch_receipt"]["error_type"])
+        self.assertEqual(old, git(path, "rev-parse", "HEAD"))
+
+    def test_convergence_native_private_signature_before_dispatch(self):
+        self._assert_private_context_policy_refused(
+            "[merge]\nverifySignatures = true\n", "signature-config",
+        )
+
+    def test_convergence_native_private_filter_before_dispatch(self):
+        self._assert_private_context_policy_refused(
+            '[filter "private"]\nclean = false\n', "helper-config",
+        )
+
+    def _assert_prepared_index_preserved_after_ref_commit(self, failure):
+        with mock.patch.object(pickup.resources, "RESOURCE_DB", self.root / "leases.sqlite3"):
+            fixture = self._convergence_fixture(real_leases=True)
+            intent, acquisition, request, run_dir, prior, git, path, target, leases = fixture
+            index = Path(git(path, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+            lock = index.with_name("index.lock")
+            old_index = hashlib.sha256(index.read_bytes()).hexdigest()
+            real_replace = os.replace
+            real_run = subprocess.run
+            prepared = []
+
+            def fail_publish(src, dst, *args, **kwargs):
+                if (failure == "publish" and src == "index.lock" and dst == "index"
+                        and kwargs.get("src_dir_fd") is not None):
+                    prepared.append(hashlib.sha256(lock.read_bytes()).hexdigest())
+                    raise OSError("synthetic index publication failure")
+                return real_replace(src, dst, *args, **kwargs)
+
+            def fail_readback(argv, *args, **kwargs):
+                if (failure == "readback"
+                        and list(argv)[-3:] == ["rev-parse", "--verify", "refs/heads/bureau/test"]):
+                    prepared.append(hashlib.sha256(lock.read_bytes()).hexdigest())
+                    raise subprocess.TimeoutExpired(argv, timeout=1)
+                return real_run(argv, *args, **kwargs)
+
+            with (
+                mock.patch.object(pickup, "_coordination_status", return_value=prior),
+                mock.patch.object(pickup, "_own_pr_convergence_pr_guard"),
+                mock.patch.object(pickup, "_assert_registry_binding"),
+                mock.patch.object(pickup.os, "replace", side_effect=fail_publish),
+                mock.patch.object(pickup.subprocess, "run", side_effect=fail_readback),
+            ):
+                with self.assertRaisesRegex(pickup.BureauPickupError, "effect-recovery-required"):
+                    pickup._own_pr_convergence_effect(
+                        intent, acquisition, run_dir, request=request,
+                        registry_binding=self.default_registry_binding,
+                    )
+            self.assertEqual(target, git(path, "rev-parse", "HEAD"))
+            self.assertEqual(1, len(prepared))
+            self.assertNotEqual(old_index, prepared[0])
+            self.assertEqual(old_index, hashlib.sha256(index.read_bytes()).hexdigest())
+            self.assertTrue(lock.exists())
+            self.assertEqual(prepared[0], hashlib.sha256(lock.read_bytes()).hexdigest())
+            evidence = json.loads((run_dir / "own-pr-convergence-prepared-index.json").read_text())
+            self.assertEqual(prepared[0], evidence["prepared_index_sha256"])
+            self.assertEqual(target, evidence["target"])
+            self.assertEqual(lock.stat().st_ino, evidence["inode"])
+            self.assertEqual("unknown", json.loads(
+                (run_dir / pickup.OWN_PR_CONVERGENCE_RESULT_FILE).read_text())["outcome"])
+            active = pickup.resources.inspect_resources(intent["required_resource_keys"])
+            branch_key = f"repo:{path}:branch:bureau/test"
+            original = {row["resource_key"]: row for row in leases}
+            self.assertNotEqual(original[branch_key]["metadata_sha256"],
+                                active[branch_key]["metadata_sha256"])
+
+    def test_convergence_native_preserves_prepared_index_after_ref_commit(self):
+        self._assert_prepared_index_preserved_after_ref_commit("publish")
+
+    def test_convergence_native_preserves_prepared_index_after_readback_timeout(self):
+        self._assert_prepared_index_preserved_after_ref_commit("readback")
+
     def test_convergence_native_predispatch_denial_no_marker(self):
         intent, acquisition, request, run_dir, prior, git, path, _, leases = (
             self._convergence_fixture()

@@ -2523,16 +2523,17 @@ def _own_pr_convergence_native_ff(
                     raise BureauPickupError("own-pr-convergence-native-probe-failed")
                 return completed.stdout
 
-            # Do not execute configured checkout filters or an alias. The
-            # fixed fast-forward requires neither.
-            if probe("config", "--get-regexp", r"^(filter\.|alias\.merge$)", allowed=(0, 1)):
-                raise BureauPickupError("own-pr-convergence-native-helper-config")
-            # Respect a configured verification policy: this special path
-            # must neither invoke a repository-selected GPG helper nor
-            # silently disable the owner's signature requirement.
-            if probe("config", "--type=bool", "--get", "merge.verifySignatures",
-                     allowed=(0, 1)).strip() not in (b"", b"false"):
-                raise BureauPickupError("own-pr-convergence-native-signature-config")
+            def check_helper_policy(env: dict[str, str]) -> None:
+                # The fixed fast-forward requires neither external filters
+                # nor an alias. Preserve the owner's signature requirement.
+                if probe("config", "--get-regexp", r"^(filter\.|alias\.merge$)",
+                         allowed=(0, 1), env=env):
+                    raise BureauPickupError("own-pr-convergence-native-helper-config")
+                if probe("config", "--type=bool", "--get", "merge.verifySignatures",
+                         allowed=(0, 1), env=env).strip() not in (b"", b"false"):
+                    raise BureauPickupError("own-pr-convergence-native-signature-config")
+
+            check_helper_policy(environment)
             if (
                 probe("symbolic-ref", "--quiet", "HEAD").strip()
                 != f"refs/heads/{plan['branch']}".encode()
@@ -2581,6 +2582,7 @@ def _own_pr_convergence_native_ff(
             lock_stat = os.fstat(lock_fd)
             expected_lock_mode = stat.S_IMODE(lock_stat.st_mode)
             lock_published = False
+            ref_commit_started = False
             process = None
 
             def check_index_lock() -> None:
@@ -2679,6 +2681,10 @@ def _own_pr_convergence_native_ff(
                     private_environment = {
                         **environment, "GIT_DIR": private, "GIT_INDEX_FILE": str(private_dir / "index"),
                     }
+                    # includeIf.gitdir may select different effective policy
+                    # in this detached Gitdir. Inspect the actual dispatch
+                    # environment before running any helper-capable command.
+                    check_helper_policy(private_environment)
                     remaining_seconds = int(deadline - time.monotonic())
                     live = resources.inspect_resources(intent["required_resource_keys"])
                     if (
@@ -2727,9 +2733,28 @@ def _own_pr_convergence_native_ff(
                             expected_lock_mode = index_mode
                             os.fsync(stream.fileno())
                         check_index_lock()
-                        # Only the exact named ref can change, using the
-                        # prepared old-OID CAS. Keep the index lock until the
-                        # ref commit is acknowledged.
+                        # Persist the prepared target index's identity before
+                        # dispatching the ref commit. If its result becomes
+                        # uncertain, retain these exact bytes for reconciliation.
+                        os.fsync(git_fd)
+                        _write_bound_json(
+                            _run_directory(intent["run_id"]) / "own-pr-convergence-prepared-index.json",
+                            {
+                                "schema_version": SCHEMA_VERSION,
+                                "owner_id": attempt["owner_id"], "operation_id": attempt["operation_id"],
+                                "git_dir": plan["preimage"]["physical_identity"][1],
+                                "device": lock_stat.st_dev, "inode": lock_stat.st_ino,
+                                "mode": expected_lock_mode,
+                                "original_index_sha256": hashlib.sha256(original_index).hexdigest(),
+                                "prepared_index_sha256": hashlib.sha256(updated_index).hexdigest(),
+                                "prepared_index_bytes": len(updated_index),
+                                "ref": ref, "old": old, "target": target,
+                            },
+                        )
+                        check_index_lock()
+                        # A failed write or acknowledgement does not establish
+                        # that the ref commit did not happen.
+                        ref_commit_started = True
                         transaction("commit", ack="commit")
                         process.stdin.close()
                         if process.wait(timeout=max(1, deadline - time.monotonic())) != 0:
@@ -2767,7 +2792,10 @@ def _own_pr_convergence_native_ff(
                     try:
                         if not lock_published:
                             check_index_lock()
-                            os.unlink("index.lock", dir_fd=git_fd)
+                            if not ref_commit_started:
+                                os.unlink("index.lock", dir_fd=git_fd)
+                            # After commit dispatch, never discard the prepared
+                            # index on an uncertain or acknowledged ref effect.
                     except BaseException:
                         cleanup_uncertain = True
                         raise
