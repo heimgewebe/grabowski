@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager, nullcontext
+import fcntl
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -2286,8 +2287,54 @@ def _own_pr_convergence_process_gone(identity: dict[str, Any]) -> bool:
         return False
 
 
+@contextmanager
+def _own_pr_convergence_attempt_lock(run_dir: Path):
+    """Exclusive attempt lifetime, not lifetime of the long-lived MCP server.
+
+    Lock the already private, descriptor-validated run directory. There is
+    no independently replaceable sidecar lock or global coordination mutex.
+    Recovery holds the same lock through readback and lease compensation.
+    """
+    path, fd = _open_run_directory(run_dir.name, create=False)
+    try:
+        if path != run_dir:
+            raise BureauPickupError("own-pr-convergence-attempt-directory-drift")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise BureauPickupError(
+                "own-pr-convergence-effect-recovery-required",
+                details={"run_id": run_dir.name, "attempt_in_flight": True,
+                         "lease_retained": True},
+            ) from exc
+        except OSError as exc:
+            raise BureauPickupError("own-pr-convergence-attempt-lock-unavailable") from exc
+        _assert_private_directory_binding(fd, path, label="pickup-run")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _own_pr_convergence_attempt_identity(run_dir: Path, fd: int) -> dict[str, Any]:
+    _assert_private_directory_binding(fd, run_dir, label="pickup-run")
+    metadata = os.fstat(fd)
+    return {"schema_version": 1, "device": metadata.st_dev, "inode": metadata.st_ino}
+
+
+def _own_pr_convergence_resources_overlap(left: list[str], right: list[str]) -> bool:
+    # Scoped branch keys retain exact identity; nested filesystem write
+    # scopes also conflict. Broad repository admission remains independently
+    # enforced by the existing resource/work-admission contract.
+    if set(left).intersection(right):
+        return True
+    left_paths = [Path(key.removeprefix("path:")) for key in left if key.startswith("path:")]
+    right_paths = [Path(key.removeprefix("path:")) for key in right if key.startswith("path:")]
+    return any(_paths_overlap(a, b) for a in left_paths for b in right_paths)
+
+
 def _own_pr_convergence_pending_guard(
-    request: dict[str, Any], registry_binding: RegistryBinding, *, selected_task_id: str | None = None,
+    request: dict[str, Any], registry_binding: RegistryBinding, *,
+    selected_task_id: str | None = None, selected_resource_keys: list[str] | None = None,
 ) -> None:
     """Settle only exact terminal/clean preclaim effects in the existing journal.
 
@@ -2321,114 +2368,129 @@ def _own_pr_convergence_pending_guard(
         ):
             raise BureauPickupError("own-pr-convergence-journal-attribution-invalid",
                                     details={"run_id": run_id})
-        if journal_task != task_id:
-            continue
-        marker = _read_bound_json(marker_path, label="own-pr-convergence-intent")
-        plan = _own_pr_convergence_plan(intent)
-        attempt = marker.get("branch_attempt")
-        if (
-            plan is None or any(marker.get(key) != value for key, value in plan.items())
-            or plan["run_id"] != run_id or plan["task_id"] != task_id
-            or marker.get("acquisition_sha256") != acquisition["acquisition_sha256"]
-            or not isinstance(attempt, dict)
-            or attempt.get("owner_id") != intent["lease_owner_id"]
-            or attempt.get("operation_id") != f"own-pr-convergence:{run_id}"
+        foreign_task = journal_task != task_id
+        if foreign_task and (
+            selected_resource_keys is None
+            or not _own_pr_convergence_resources_overlap(
+                intent["required_resource_keys"], selected_resource_keys,
+            )
         ):
-            raise BureauPickupError("own-pr-convergence-journal-binding-invalid",
-                                    details={"run_id": run_id})
-        stored_request = _read_bound_json(run_dir / "request.json", label="request")
-        if stored_request.get("coordination_root") != request["coordination_root"]:
-            raise BureauPickupError("own-pr-convergence-journal-root-drift",
-                                    details={"run_id": run_id})
-        coordination = _bound_bureau_call(
-            registry_binding,
-            lambda: _coordination_status(
-                run_id, registry_root=request["registry_root"],
-                coordination_root=request["coordination_root"],
-            ),
-        )
-        if coordination.get("status") == "coordinated":
-            if coordination.get("claim_intent_sha256") != intent["intent_sha256"]:
-                raise BureauPickupError("own-pr-convergence-run-binding-drift")
-            # A committed run owns normal terminal/live lease settlement.
             continue
-        if not _definitive_missing_run(coordination, expected_run_id=run_id):
-            raise BureauPickupError("own-pr-convergence-run-readback-unknown",
-                                    details={"run_id": run_id})
-        marker_sha256 = _sha256(marker)
-        terminal = None
-        result_path = run_dir / OWN_PR_CONVERGENCE_RESULT_FILE
-        recovery_path = run_dir / OWN_PR_CONVERGENCE_RECOVERY_FILE
-        for path, label in ((result_path, "own-pr-convergence-result"),
-                            (recovery_path, "own-pr-convergence-recovery")):
-            if not os.path.lexists(path):
+        with _own_pr_convergence_attempt_lock(run_dir) as attempt_fd:
+            marker = _read_bound_json(marker_path, label="own-pr-convergence-intent")
+            plan = _own_pr_convergence_plan(intent)
+            attempt = marker.get("branch_attempt")
+            if (
+                plan is None or any(marker.get(key) != value for key, value in plan.items())
+                or plan["run_id"] != run_id or plan["task_id"] != journal_task
+                or marker.get("acquisition_sha256") != acquisition["acquisition_sha256"]
+                or not isinstance(attempt, dict)
+                or attempt.get("owner_id") != intent["lease_owner_id"]
+                or attempt.get("operation_id") != f"own-pr-convergence:{run_id}"
+            ):
+                raise BureauPickupError("own-pr-convergence-journal-binding-invalid",
+                                        details={"run_id": run_id})
+            stored_request = _read_bound_json(run_dir / "request.json", label="request")
+            if stored_request.get("coordination_root") != request["coordination_root"]:
+                raise BureauPickupError("own-pr-convergence-journal-root-drift",
+                                        details={"run_id": run_id})
+            coordination = _bound_bureau_call(
+                registry_binding,
+                lambda: _coordination_status(
+                    run_id, registry_root=request["registry_root"],
+                    coordination_root=request["coordination_root"],
+                ),
+            )
+            if coordination.get("status") == "coordinated":
+                if coordination.get("claim_intent_sha256") != intent["intent_sha256"]:
+                    raise BureauPickupError("own-pr-convergence-run-binding-drift")
+                # A committed run owns normal terminal/live lease settlement.
                 continue
-            value = _read_bound_json(path, label=label)
-            if value.get("intent_sha256") != marker_sha256:
-                raise BureauPickupError("own-pr-convergence-result-binding-drift")
-            if value.get("outcome") in {"target", "preimage"}:
-                terminal = value["terminal_readback"]
-                if not isinstance(terminal, dict) or terminal.get("state") != value["outcome"]:
-                    raise BureauPickupError("own-pr-convergence-terminal-readback-invalid")
-                break
-        keys = intent["required_resource_keys"]
-        original = {item["resource_key"]: item for item in acquisition["leases"]}
-        rows = resources.list_resources(
-            owner_id=intent["lease_owner_id"], include_expired=True, limit=len(keys) + 1,
-        )
-        exact_rows = sorted(original) == keys and sorted(
-            item["resource_key"] for item in rows
-        ) == keys and all(
-            _owner_lease_matches_snapshot(original[item["resource_key"]], item) for item in rows
-        )
-        if terminal is not None and not rows:
-            continue
-        if not exact_rows:
-            raise BureauPickupError("own-pr-convergence-recovery-lease-drift",
-                                    details={"run_id": run_id, "lease_retained": True})
-        if not _own_pr_convergence_process_gone(marker.get("process_identity", {})):
-            raise BureauPickupError("own-pr-convergence-effect-recovery-required",
-                                    details={"run_id": run_id, "lease_retained": True})
-        # Exact lease snapshots exclude an in-flight branch-attempt overlay.
-        # A dead controller also excludes a concurrent later claim-commit.
-        # With that proof the branch can
-        # be re-observed, but partial/dirty state must never be repaired blindly.
-        try:
-            observed = _own_pr_convergence_observe(plan)
-        except BureauPickupError as exc:
-            raise BureauPickupError("own-pr-convergence-partial-checkout-recovery-required",
-                                    details={"run_id": run_id, "lease_retained": True}) from exc
-        if (
-            terminal is not None and observed != terminal
-            or observed["state"] == "preimage"
-            and observed["branch_preimage"]["preimage_sha256"] != attempt["expected_preimage_sha256"]
-        ):
-            raise BureauPickupError("own-pr-convergence-recovery-postimage-drift",
-                                    details={"run_id": run_id})
-        if terminal is None:
-            _write_bound_json(recovery_path, {
-                "schema_version": SCHEMA_VERSION, "intent_sha256": marker_sha256,
-                "outcome": observed["state"], "terminal_readback": observed,
-                "does_not_establish": ["Git effect attribution"],
+            if not _definitive_missing_run(coordination, expected_run_id=run_id):
+                raise BureauPickupError("own-pr-convergence-run-readback-unknown",
+                                        details={"run_id": run_id})
+            if "attempt_lock" in marker and marker["attempt_lock"] != _own_pr_convergence_attempt_identity(run_dir, attempt_fd):
+                raise BureauPickupError("own-pr-convergence-attempt-directory-drift")
+            marker_sha256 = _sha256(marker)
+            terminal = None
+            result_path = run_dir / OWN_PR_CONVERGENCE_RESULT_FILE
+            recovery_path = run_dir / OWN_PR_CONVERGENCE_RECOVERY_FILE
+            for path, label in ((result_path, "own-pr-convergence-result"),
+                                (recovery_path, "own-pr-convergence-recovery")):
+                if not os.path.lexists(path):
+                    continue
+                value = _read_bound_json(path, label=label)
+                if value.get("intent_sha256") != marker_sha256:
+                    raise BureauPickupError("own-pr-convergence-result-binding-drift")
+                if value.get("outcome") in {"target", "preimage"}:
+                    terminal = value["terminal_readback"]
+                    if not isinstance(terminal, dict) or terminal.get("state") != value["outcome"]:
+                        raise BureauPickupError("own-pr-convergence-terminal-readback-invalid")
+                    break
+            keys = intent["required_resource_keys"]
+            original = {item["resource_key"]: item for item in acquisition["leases"]}
+            rows = resources.list_resources(
+                owner_id=intent["lease_owner_id"], include_expired=True, limit=len(keys) + 1,
+            )
+            exact_rows = sorted(original) == keys and sorted(
+                item["resource_key"] for item in rows
+            ) == keys and all(
+                _owner_lease_matches_snapshot(original[item["resource_key"]], item) for item in rows
+            )
+            if terminal is not None and not rows:
+                continue
+            if foreign_task:
+                # A different task cannot settle another task's uncertain
+                # attempt merely because its TTL leases have expired.
+                raise BureauPickupError("own-pr-convergence-overlapping-journal-recovery-required",
+                                        details={"run_id": run_id, "lease_retained": True})
+            if not exact_rows:
+                raise BureauPickupError("own-pr-convergence-recovery-lease-drift",
+                                        details={"run_id": run_id, "lease_retained": True})
+            if "attempt_lock" not in marker and not _own_pr_convergence_process_gone(marker.get("process_identity", {})):
+                # Historical markers predate the attempt-lock contract.
+                raise BureauPickupError("own-pr-convergence-effect-recovery-required",
+                                        details={"run_id": run_id, "lease_retained": True})
+            # Exact lease snapshots exclude an in-flight branch-attempt overlay.
+            # The held attempt lock (or legacy dead-controller proof) excludes a
+            # concurrent later claim-commit. Partial/dirty state is never repaired blindly.
+            try:
+                observed = _own_pr_convergence_observe(plan)
+            except BureauPickupError as exc:
+                raise BureauPickupError("own-pr-convergence-partial-checkout-recovery-required",
+                                        details={"run_id": run_id, "lease_retained": True}) from exc
+            if (
+                terminal is not None and observed != terminal
+                or observed["state"] == "preimage"
+                and observed["branch_preimage"]["preimage_sha256"] != attempt["expected_preimage_sha256"]
+            ):
+                raise BureauPickupError("own-pr-convergence-recovery-postimage-drift",
+                                        details={"run_id": run_id})
+            if terminal is None:
+                _write_bound_json(recovery_path, {
+                    "schema_version": SCHEMA_VERSION, "intent_sha256": marker_sha256,
+                    "outcome": observed["state"], "terminal_readback": observed,
+                    "does_not_establish": ["Git effect attribution"],
+                })
+            # Re-read absence before snapshot release. Do not invent a run,
+            # effect result, or generic compensation from missing-run status alone.
+            fresh = _bound_bureau_call(
+                registry_binding,
+                lambda: _coordination_status(
+                    run_id, registry_root=request["registry_root"],
+                    coordination_root=request["coordination_root"],
+                ),
+            )
+            if not _definitive_missing_run(fresh, expected_run_id=run_id):
+                raise BureauPickupError("own-pr-convergence-recovery-run-drift")
+            _assert_private_directory_binding(attempt_fd, run_dir, label="pickup-run")
+            released = resources.release_resources(
+                intent["lease_owner_id"], keys,
+                expected_leases=[_lease_snapshot(item) for item in rows],
+            )
+            _write_bound_json(run_dir / "compensation.json", {
+                "required": True, "status": "released", "result": released,
             })
-        # Re-read absence before snapshot release. Do not invent a run,
-        # effect result, or generic compensation from missing-run status alone.
-        fresh = _bound_bureau_call(
-            registry_binding,
-            lambda: _coordination_status(
-                run_id, registry_root=request["registry_root"],
-                coordination_root=request["coordination_root"],
-            ),
-        )
-        if not _definitive_missing_run(fresh, expected_run_id=run_id):
-            raise BureauPickupError("own-pr-convergence-recovery-run-drift")
-        released = resources.release_resources(
-            intent["lease_owner_id"], keys,
-            expected_leases=[_lease_snapshot(item) for item in rows],
-        )
-        _write_bound_json(run_dir / "compensation.json", {
-            "required": True, "status": "released", "result": released,
-        })
 
 
 def _own_pr_convergence_native_ff(
@@ -2455,12 +2517,18 @@ def _own_pr_convergence_native_ff(
     _own_pr_convergence_live_leases(
         intent, acquisition, minimum_seconds=OWN_PR_CONVERGENCE_TIMEOUT_SECONDS + 60,
     )
-    lease = resources.acquire_branch_mutation_attempt(
-        attempt["owner_id"], str(path), attempt["branch"],
-        operation_id=attempt["operation_id"], attempt_id=attempt["attempt_id"],
-        expected_preimage_sha256=attempt["expected_preimage_sha256"],
-        ttl_seconds=OWN_PR_CONVERGENCE_TIMEOUT_SECONDS + 30,
-    )
+    try:
+        lease = resources.acquire_branch_mutation_attempt(
+            attempt["owner_id"], str(path), attempt["branch"],
+            operation_id=attempt["operation_id"], attempt_id=attempt["attempt_id"],
+            expected_preimage_sha256=attempt["expected_preimage_sha256"],
+            ttl_seconds=OWN_PR_CONVERGENCE_TIMEOUT_SECONDS + 30,
+        )
+    except Exception as exc:
+        # This invocation has not dispatched Git, but acquisition may itself
+        # have committed an overlay before its response was lost. The caller
+        # may compensate only after an exact original-lease/preimage readback.
+        raise BureauPickupError("own-pr-convergence-native-acquire-failed") from exc
     original = {row["resource_key"]: row for row in acquisition["leases"]}
     branch_key = lease["resource_key"]
     dispatched = False
@@ -2834,10 +2902,14 @@ def _own_pr_convergence_native_ff(
 def _own_pr_convergence_effect(
     intent: dict[str, Any], acquisition: dict[str, Any], run_dir: Path,
     *, request: dict[str, Any], registry_binding: RegistryBinding,
+    attempt_lock_fd: int | None,
 ) -> None:
     plan = _own_pr_convergence_plan(intent)
     if plan is None:
         return
+    if attempt_lock_fd is None:
+        raise BureauPickupError("own-pr-convergence-attempt-lock-missing")
+    attempt_lock = _own_pr_convergence_attempt_identity(run_dir, attempt_lock_fd)
     marker_path = run_dir / OWN_PR_CONVERGENCE_INTENT_FILE
     if os.path.lexists(marker_path):
         raise BureauPickupError("own-pr-convergence-existing-attempt-requires-readback",
@@ -2890,6 +2962,7 @@ def _own_pr_convergence_effect(
     }
     marker = {**plan, "acquisition_sha256": acquisition["acquisition_sha256"],
               "branch_attempt": attempt, "process_identity": process_identity,
+              "attempt_lock": attempt_lock,
               "dispatch_nonce": os.urandom(16).hex()}
     marker_sha256 = _write_bound_json(marker_path, marker)
     result: dict[str, Any] | None = None
@@ -2930,8 +3003,21 @@ def _own_pr_convergence_effect(
         # A terminal branch attempt with exact clean target readback is
         # sufficient even if its command response was an error. Never replay.
     except Exception as exc:
-        error_type = type(exc).__name__
+        error_type = getattr(exc, "code", type(exc).__name__)
         terminal = None
+        if error_type == "own-pr-convergence-native-acquire-failed":
+            try:
+                observed = _own_pr_convergence_observe(plan)
+                _own_pr_convergence_live_leases(intent, acquisition, minimum_seconds=0)
+                if (
+                    observed["state"] == "preimage"
+                    and observed["branch_preimage"]["preimage_sha256"]
+                    == attempt["expected_preimage_sha256"]
+                ):
+                    terminal = observed
+            except Exception:
+                # No exact no-effect proof: retain the journal and leases.
+                pass
     receipt = result.get("branch_mutation") if isinstance(result, dict) else None
     outcome = terminal["state"] if terminal is not None else "unknown"
     _write_bound_json(run_dir / OWN_PR_CONVERGENCE_RESULT_FILE, {
@@ -7510,10 +7596,10 @@ def grabowski_bureau_pickup_execute(
             )
     if not existing:
         _own_pr_convergence_plan(intent)  # Reject unknown contracts before lease effects.
-        if normalized["task_id"] is None:
-            _own_pr_convergence_pending_guard(
-                normalized, registry_binding, selected_task_id=intent["task_id"],
-            )
+        _own_pr_convergence_pending_guard(
+            normalized, registry_binding, selected_task_id=intent["task_id"],
+            selected_resource_keys=intent["required_resource_keys"],
+        )
     acquisition_groups = (
         None if existing else _preflight_acquisition_groups(intent, normalized)
     )
@@ -7745,131 +7831,137 @@ def grabowski_bureau_pickup_execute(
             task_id=intent["task_id"],
         )
         return result
-    _write_bound_json(
-        run_dir / "registry-binding.json", registry_binding["identity"]
-    )
-    _write_bound_json(
-        run_dir / "request.json",
-        {
-            **normalized,
-            "registry_binding_sha256": registry_binding["identity"][
-                "binding_sha256"
-            ],
-        },
-    )
-    _write_bound_json(run_dir / "intent-result.json", intent_payload)
-    _write_bound_json(run_dir / "intent.json", intent)
-    acquisition = _acquire_groups(
-        intent,
-        normalized,
-        run_dir,
-        groups=acquisition_groups,
-        registry_binding=registry_binding,
-    )
-    _own_pr_convergence_effect(
-        intent, acquisition, run_dir, request=normalized, registry_binding=registry_binding,
-    )
-    try:
-        commit = _bound_bureau_call(
-            registry_binding, lambda: _commit_claim(intent, normalized, run_dir)
+    # Hold the attempt lock through journal publication, native effect, claim
+    # commit, readback and compensation. Ordinary claims need no such lock.
+    lock = (_own_pr_convergence_attempt_lock(run_dir)
+            if _own_pr_convergence_plan(intent) is not None else nullcontext(None))
+    with lock as attempt_fd:
+        _write_bound_json(
+            run_dir / "registry-binding.json", registry_binding["identity"]
         )
-    except Exception as exc:
-        commit = {
-            "schema_version": SCHEMA_VERSION,
-            "kind": "grabowski_bureau_pickup_commit_exception",
-            "status": "unknown",
-            "effect_started": True,
-            "ambiguity": True,
-            "error_type": type(exc).__name__,
-            "required_readback": [
-                f"bureau_run:{intent['run_id']}",
-                f"grabowski_leases:{intent['lease_owner_id']}",
-            ],
-        }
-    _write_bound_json(run_dir / "commit-result.json", commit)
-    successful_commit = commit.get("status") in {
-        "claimed",
-        "existing-assignment",
-        "existing-terminal",
-    }
-    if successful_commit:
-        recovered = _recover_after_commit(
-            intent,
-            acquisition,
-            run_dir,
-            registry_root=normalized["registry_root"],
-            coordination_root=normalized["coordination_root"],
-            registry_binding=registry_binding,
-        )
-    elif (
-        commit.get("effect_started") is False
-        and commit.get("ambiguity") is not True
-    ) or commit.get("status") == "explicit-registry-root-required":
-        recovered = {
-            "status": "commit-not-applied",
-            "commit": commit,
-            "compensation": _compensate_acquisitions(
-                intent["lease_owner_id"], acquisition["groups"], run_dir
-            ),
-        }
-    else:
-        recovered = _recover_after_commit(
-            intent,
-            acquisition,
-            run_dir,
-            registry_root=normalized["registry_root"],
-            coordination_root=normalized["coordination_root"],
-            registry_binding=registry_binding,
-        )
-    result_status = (
-        commit["status"]
-        if successful_commit and recovered["status"] == "recovered"
-        else recovered["status"]
-    )
-    result = {
-        "schema_version": SCHEMA_VERSION,
-        "kind": "grabowski_bureau_pickup",
-        "status": result_status,
-        "request_sha256": request_sha256,
-        "registry_binding_sha256": registry_binding["identity"]["binding_sha256"],
-        "registry_binding_kind": registry_binding["identity"]["kind"],
-        "registry_binding_source": "request-bound",
-        "run_id": intent["run_id"],
-        "task_id": intent["task_id"],
-        "commit": commit,
-        "recovery": recovered,
-        "journal": str(run_dir),
-    }
-    if recovered["status"] == "recovered":
-        result.update(
+        _write_bound_json(
+            run_dir / "request.json",
             {
-                "lease_owner_id": intent["lease_owner_id"],
-                "resource_keys": intent["required_resource_keys"],
-                "claim_intent_sha256": intent["intent_sha256"],
-                "acquisition_sha256": acquisition["acquisition_sha256"],
-                "run_readback_sha256": recovered["coordination_sha256"],
-                "does_not_establish": [
-                    "task completion",
-                    "merge readiness",
-                    "deployment authority",
-                    "automatic lease release",
+                **normalized,
+                "registry_binding_sha256": registry_binding["identity"][
+                    "binding_sha256"
+                ],
+            },
+        )
+        _write_bound_json(run_dir / "intent-result.json", intent_payload)
+        _write_bound_json(run_dir / "intent.json", intent)
+        acquisition = _acquire_groups(
+            intent,
+            normalized,
+            run_dir,
+            groups=acquisition_groups,
+            registry_binding=registry_binding,
+        )
+        _own_pr_convergence_effect(
+            intent, acquisition, run_dir, request=normalized, registry_binding=registry_binding,
+            attempt_lock_fd=attempt_fd,
+        )
+        try:
+            commit = _bound_bureau_call(
+                registry_binding, lambda: _commit_claim(intent, normalized, run_dir)
+            )
+        except Exception as exc:
+            commit = {
+                "schema_version": SCHEMA_VERSION,
+                "kind": "grabowski_bureau_pickup_commit_exception",
+                "status": "unknown",
+                "effect_started": True,
+                "ambiguity": True,
+                "error_type": type(exc).__name__,
+                "required_readback": [
+                    f"bureau_run:{intent['run_id']}",
+                    f"grabowski_leases:{intent['lease_owner_id']}",
                 ],
             }
+        _write_bound_json(run_dir / "commit-result.json", commit)
+        successful_commit = commit.get("status") in {
+            "claimed",
+            "existing-assignment",
+            "existing-terminal",
+        }
+        if successful_commit:
+            recovered = _recover_after_commit(
+                intent,
+                acquisition,
+                run_dir,
+                registry_root=normalized["registry_root"],
+                coordination_root=normalized["coordination_root"],
+                registry_binding=registry_binding,
+            )
+        elif (
+            commit.get("effect_started") is False
+            and commit.get("ambiguity") is not True
+        ) or commit.get("status") == "explicit-registry-root-required":
+            recovered = {
+                "status": "commit-not-applied",
+                "commit": commit,
+                "compensation": _compensate_acquisitions(
+                    intent["lease_owner_id"], acquisition["groups"], run_dir
+                ),
+            }
+        else:
+            recovered = _recover_after_commit(
+                intent,
+                acquisition,
+                run_dir,
+                registry_root=normalized["registry_root"],
+                coordination_root=normalized["coordination_root"],
+                registry_binding=registry_binding,
+            )
+        result_status = (
+            commit["status"]
+            if successful_commit and recovered["status"] == "recovered"
+            else recovered["status"]
         )
-    bureau._audit(
-        "bureau-pickup-execute",
-        result,
-        run_id=intent["run_id"],
-        task_id=intent["task_id"],
-    )
-    if recovered["status"] == "recovered":
-        return result
-    code = (
-        "claim-commit-not-applied"
-        if recovered["status"] == "commit-not-applied"
-        else "claim-commit-recovery-required"
-    )
-    raise BureauPickupError(code, details={"result": result})
+        result = {
+            "schema_version": SCHEMA_VERSION,
+            "kind": "grabowski_bureau_pickup",
+            "status": result_status,
+            "request_sha256": request_sha256,
+            "registry_binding_sha256": registry_binding["identity"]["binding_sha256"],
+            "registry_binding_kind": registry_binding["identity"]["kind"],
+            "registry_binding_source": "request-bound",
+            "run_id": intent["run_id"],
+            "task_id": intent["task_id"],
+            "commit": commit,
+            "recovery": recovered,
+            "journal": str(run_dir),
+        }
+        if recovered["status"] == "recovered":
+            result.update(
+                {
+                    "lease_owner_id": intent["lease_owner_id"],
+                    "resource_keys": intent["required_resource_keys"],
+                    "claim_intent_sha256": intent["intent_sha256"],
+                    "acquisition_sha256": acquisition["acquisition_sha256"],
+                    "run_readback_sha256": recovered["coordination_sha256"],
+                    "does_not_establish": [
+                        "task completion",
+                        "merge readiness",
+                        "deployment authority",
+                        "automatic lease release",
+                    ],
+                }
+            )
+        bureau._audit(
+            "bureau-pickup-execute",
+            result,
+            run_id=intent["run_id"],
+            task_id=intent["task_id"],
+        )
+        if recovered["status"] == "recovered":
+            return result
+        code = (
+            "claim-commit-not-applied"
+            if recovered["status"] == "commit-not-applied"
+            else "claim-commit-recovery-required"
+        )
+        raise BureauPickupError(code, details={"result": result})
 
 
 def _install_bureau_pickup_mcp_error_boundary() -> None:
