@@ -344,7 +344,7 @@ globalThis.fetch = async () => ({
         return execution, json.loads(lines[-1])
 
     def _run_browser_semantic_node(
-        self, scenario: str
+        self, scenario: str, *, observation_filter: dict[str, str] | None = None
     ) -> tuple[subprocess.CompletedProcess[str], dict[str, object]]:
         node = shutil.which("node")
         if node is None:
@@ -360,6 +360,7 @@ globalThis.fetch = async () => ({
         preload_path.write_text(
             r"""
 const scenario = process.env.GRABOWSKI_TEST_SCENARIO;
+const largeSelectionScenario = scenario === 'read-large-selection' || scenario === 'scroll-large-selection';
 let frameTreeCalls = 0;
 let historyCalls = 0;
 let describeCalls = 0;
@@ -772,6 +773,21 @@ class FakeWebSocket {
         return;
       }
       case 'Accessibility.getFullAXTree':
+        if (largeSelectionScenario) {
+          const ax = (id, role, name, extra = {}) => ({
+            backendDOMNodeId: id, ignored: false, role: {value: role},
+            name: {value: name}, ...extra,
+          });
+          reply({nodes: [
+            ...Array.from({length: 100}, (_, i) => ax(i + 1, 'heading', 'Heading ' + i)),
+            ...Array.from({length: 100}, (_, i) => ax(i + 101, 'link', 'Unrelated ' + i)),
+            ax(301, 'searchbox', 'Quellen durchsuchen', {value: {value: 'credential-value-must-not-leak'}}),
+            ax(302, 'link', 'Titan in Benin'),
+            ax(303, 'link', 'Titan hidden', {ignored: true}),
+            ax(304, 'link', 'Other', {value: {value: 'Titan secret-value'}}),
+          ]});
+          return;
+        }
         reply({nodes: [{
           backendDOMNodeId: 101,
           ignored: false,
@@ -780,6 +796,11 @@ class FakeWebSocket {
         }]});
         return;
       case 'Accessibility.getPartialAXTree':
+        if (largeSelectionScenario) {
+          reply({nodes: [{backendDOMNodeId: 301, ignored: false,
+            role: {value: 'searchbox'}, name: {value: 'Quellen durchsuchen'}}]});
+          return;
+        }
         reply({nodes: [{
           backendDOMNodeId: 101,
           ignored: false,
@@ -791,6 +812,10 @@ class FakeWebSocket {
         reply({object: {objectId: 'link-object'}});
         return;
       case 'Runtime.callFunctionOn':
+        if (largeSelectionScenario) {
+          reply({result: {value: true}});
+          return;
+        }
         if (readNameFallbackScenario || readSensitiveDescendantFallbackScenario || readSensitiveRootFallbackScenario || readRoleTokenDescendantFallbackScenario || readLongRoleTokenFallbackScenario || readMeterRoleFallbackScenario || readHiddenDescendantFallbackScenario || readCssHiddenFallbackScenario || readInheritedContentEditableFallbackScenario || readContentEditableFalseBoundaryScenario || readInheritedValueRoleFallbackScenario || readInheritedValueTagFallbackScenario || readAncestorOpacityFallbackScenario || readAncestorFilterOpacityFallbackScenario || readUrlFilterFallbackScenario || readAncestorAriaHiddenFallbackScenario || readAncestorInertFallbackScenario || readTextHeavyPageFallbackScenario || readLongUnrelatedTextFallbackScenario || readTransformZeroFallbackScenario || readTransformZeroDescendantFallbackScenario || readOffCanvasFallbackScenario || readClipPathFallbackScenario || readMaskImageFallbackScenario || readPaintContainmentFallbackScenario || readBackfaceHiddenFallbackScenario || readEmbeddingOpacityFallbackScenario || readOverflowClippedFallbackScenario || readOverflowContainedFallbackScenario || readTransparentColorFallbackScenario || readTransparentFillFallbackScenario || readSvgTextFallbackScenario || readVisibilityOverrideFallbackScenario || readDesignModeFallbackScenario || readChildDesignModeFallbackScenario || readValueRoleFallbackScenario || scrollFallbackRevalidationFailureScenario) {
           fail();
           return;
@@ -827,6 +852,12 @@ class FakeWebSocket {
           return;
         }
         describeCalls += 1;
+        if (largeSelectionScenario) {
+          reply({node: {backendNodeId: request.params.backendNodeId,
+            nodeType: 1, localName: 'a', nodeName: 'A',
+            attributes: ['href', '/research/titan/']}});
+          return;
+        }
         if (readNameFallbackScenario) {
           reply({node: {
             backendNodeId: 101,
@@ -1185,6 +1216,15 @@ globalThis.fetch = async () => ({
                 "elements": [expected_element],
             },
         }
+        if observation_filter is not None:
+            request["observation_filter"] = observation_filter
+            request["expected_state"]["observation_filter"] = observation_filter
+        if scenario == "scroll-large-selection":
+            expected_element = {
+                "backend_node_id": "301", "role": "textbox",
+                "name": "Quellen durchsuchen", "navigation_target_sha256": None,
+            }
+            request["expected_state"]["elements"] = [expected_element]
         if activate or scroll:
             request["expected_element"] = expected_element
         elif not read_only:
@@ -4886,6 +4926,98 @@ globalThis.fetch = async () => ({
         self.assertIsNone(outcome["post_action_snapshot_id"])
         self.assertEqual(outcome["observation"]["snapshot_id"], observation["snapshot_id"])
         self.assertEqual(run.call_count, 2)
+
+    def test_selected_ax_observation_reaches_late_searchbox_and_link(self) -> None:
+        execution, unfiltered = self._run_browser_semantic_node("read-large-selection")
+        self.assertEqual(execution.returncode, 0)
+        self.assertEqual(len(unfiltered["state"]["elements"]), 80)
+        self.assertTrue(all(x["role"] == "heading" for x in unfiltered["state"]["elements"]))
+        for selection, expected_role, expected_name, expected_id in (
+            ({"role": "textbox"}, "textbox", "Quellen durchsuchen", "301"),
+            ({"role": "link", "name_contains": "titan"}, "link", "Titan in Benin", "302"),
+        ):
+            with self.subTest(selection=selection):
+                execution, payload = self._run_browser_semantic_node(
+                    "read-large-selection", observation_filter=selection
+                )
+                self.assertEqual(execution.returncode, 0, execution.stderr)
+                state = payload["state"]
+                self.assertEqual(state["observation_filter"], selection)
+                self.assertEqual(len(state["elements"]), 1)
+                row = state["elements"][0]
+                self.assertEqual((row["role"], row["name"], row["backend_node_id"]),
+                                 (expected_role, expected_name, expected_id))
+                self.assertNotIn("credential-value-must-not-leak", json.dumps(state))
+                self.assertNotIn("secret-value", json.dumps(state))
+                self.assertNotIn("Titan hidden", json.dumps(state))
+        execution, payload = self._run_browser_semantic_node(
+            "scroll-large-selection", observation_filter={"role": "textbox"}
+        )
+        self.assertEqual(execution.returncode, 0, execution.stderr)
+        self.assertTrue(payload["ok"])
+
+    def test_observation_filter_validation_and_snapshot_scope(self) -> None:
+        for bad in ({}, {"selector": "#password"}, {"role": "password"},
+                    {"name_contains": ""}, {"name_contains": "x" * 161},
+                    {"name_contains": "x" + chr(0) + "y"}, {"role": 10}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                workers._normalize_browser_observation_filter(bad)
+        self.assertEqual(
+            workers._normalize_browser_observation_filter({"name_contains": "  Titan   in Benin "}),
+            {"name_contains": "Titan in Benin"},
+        )
+        state = workers._bounded_browser_state(self._semantic_state_payload()["state"])
+        key = b"k" * 32
+        selected = {**state, "observation_filter": {"role": "button"}}
+        self.assertNotEqual(
+            workers._browser_snapshot_id("worker", state, key),
+            workers._browser_snapshot_id("worker", selected, key),
+        )
+
+    def test_scoped_handle_requires_same_filter_and_adapter_readback(self) -> None:
+        worker = self._running_browser(port=9782)
+        selection = {"role": "textbox", "name_contains": "Quellen"}
+        payload = self._semantic_state_payload(elements=[{
+            "backend_node_id": "301", "role": "textbox", "name": "Quellen durchsuchen",
+            "value": "credential-value-must-not-leak",
+        }])
+        scoped = {**payload, "state": {**payload["state"], "observation_filter": selection}}
+        with patch.object(workers, "_observe", return_value=self._running_observation()), patch.object(
+            workers, "_run_node_browser_semantic", return_value=scoped
+        ) as transport:
+            observed = workers.browser_semantic_observe(
+                worker["worker_id"], observation_filter=selection
+            )
+            self.assertEqual(transport.call_args.args[1]["observation_filter"], selection)
+        self.assertNotIn("observation_filter", observed)
+        self.assertNotIn("credential-value-must-not-leak", json.dumps(observed))
+        with patch.object(workers, "_observe", return_value=self._running_observation()), patch.object(
+            workers, "_run_node_browser_semantic", return_value=payload
+        ) as transport:
+            wrong = workers.browser_semantic_act(
+                worker["worker_id"], observed["snapshot_id"], "fill_text",
+                element_id=observed["elements"][0]["element_id"], text_value="Titan"
+            )
+            self.assertFalse(wrong["ok"])
+            self.assertEqual(wrong["result_code"], "stale_snapshot")
+            transport.assert_called_once()
+        with patch.object(workers, "_observe", return_value=self._running_observation()), patch.object(
+            workers, "_run_node_browser_semantic", return_value=payload
+        ):
+            with self.assertRaises(workers._BrowserSemanticError):
+                workers.browser_semantic_observe(worker["worker_id"], observation_filter=selection)
+        with patch.object(workers, "_observe", return_value=self._running_observation()), patch.object(
+            workers, "_run_node_browser_semantic", side_effect=[scoped, scoped]
+        ) as transport:
+            outcome = workers.browser_semantic_act(
+                worker["worker_id"], observed["snapshot_id"], "fill_text",
+                element_id=observed["elements"][0]["element_id"], text_value="Titan",
+                observation_filter=selection,
+            )
+            self.assertTrue(outcome["ok"])
+            self.assertEqual(transport.call_count, 2)
+            for call in transport.call_args_list:
+                self.assertEqual(call.args[1]["observation_filter"], selection)
 
     def test_browser_semantic_node_uses_bounded_dom_name_fallback_for_empty_ax_name(self) -> None:
         execution, receipt = self._run_browser_semantic_node("read-name-fallback")

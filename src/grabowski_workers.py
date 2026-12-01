@@ -2752,6 +2752,13 @@ BROWSER_ELEMENT_ID_PREFIX = "beid1_"
 BROWSER_MAX_ELEMENTS = 80
 BROWSER_ELEMENT_ROLE_MAX = 64
 BROWSER_ELEMENT_NAME_MAX = 160
+# The public slice remains bounded; selected observations may inspect more
+# existing AX candidates but never expose arbitrary page values or selectors.
+BROWSER_OBSERVATION_ROLES = frozenset({
+    "button", "link", "textbox", "checkbox", "radio", "combobox", "listbox",
+    "option", "slider", "spinbutton", "switch", "tab", "menuitem", "treeitem",
+    "heading",
+})
 BROWSER_SEMANTIC_RESULT_CODES = {
     "ok",
     "transport",
@@ -3891,8 +3898,17 @@ async function readButtonInteractionState(backendNodeId, properties) {
   return state;
 }
 
+function semanticRole(node) {
+  const role = boundedText(node.role && node.role.value, 64);
+  // Native input[type=search] has the AX role searchbox. Treat it as the
+  // already supported text-input contract, including immediate revalidation.
+  return role === 'searchbox' ? 'textbox' : role;
+}
+
 async function readElements() {
   const tree = await call('Accessibility.getFullAXTree');
+  const selection = request.observation_filter || null;
+  let inspected = 0;
   const elements = [];
   const seen = new Set();
   let baseUrl = null;
@@ -3905,16 +3921,30 @@ async function readElements() {
     if (elements.length >= 80) break;
     if (!node || node.ignored === true || !Number.isInteger(node.backendDOMNodeId)) continue;
     if (node.backendDOMNodeId <= 0 || seen.has(node.backendDOMNodeId)) continue;
-    const role = boundedText(node.role && node.role.value, 64);
+    const role = semanticRole(node);
     if (!semanticRoles.has(role)) continue;
     seen.add(node.backendDOMNodeId);
+    if (selection && selection.role && selection.role !== role) continue;
+    let naming = null;
+    if (selection) {
+      // Do not match raw DOM attributes, value fields or unbounded AX text.
+      // Use exactly the name that the ordinary semantic observation may emit.
+      // A limit failure is explicit, never a successful empty result.
+      if (++inspected > 8192) throw new Error('protocol');
+      naming = await readSemanticElementName(
+        node.backendDOMNodeId, role, node.name && node.name.value,
+        observedSnapshotProvider
+      );
+      if (selection.name_contains && (!naming.ok ||
+          !naming.name.toLowerCase().includes(selection.name_contains.toLowerCase()))) continue;
+    }
     let navigationTargetSha256 = null;
     if (role === 'link') {
       if (baseUrl === null) baseUrl = await readDocumentBaseUrl();
       const binding = await readLinkNavigationBinding(node.backendDOMNodeId, baseUrl);
       navigationTargetSha256 = binding ? binding.sha256 : null;
     }
-    const naming = await readSemanticElementName(
+    if (naming === null) naming = await readSemanticElementName(
       node.backendDOMNodeId,
       role,
       node.name && node.name.value,
@@ -3981,6 +4011,7 @@ async function readState() {
     loader_id: identity.loader_id,
     navigation_entry_id: identity.navigation_entry_id,
     elements: await readElements(),
+    ...(request.observation_filter ? {observation_filter: request.observation_filter} : {}),
   };
 }
 
@@ -4006,7 +4037,9 @@ function sameState(left, right) {
   ]) {
     if (left[key] !== right[key]) return false;
   }
-  return sameElements(left.elements, right.elements);
+  return JSON.stringify(left.observation_filter || null) ===
+    JSON.stringify(right.observation_filter || null) &&
+    sameElements(left.elements, right.elements);
 }
 
 async function verifyElementImmediately(expected) {
@@ -4026,7 +4059,7 @@ async function verifyElementImmediately(expected) {
   const nodes = Array.isArray(partial.nodes) ? partial.nodes : [];
   const node = nodes.find((item) => item && item.backendDOMNodeId === backendNodeId);
   if (!node || node.ignored === true) throw new Error('stale-snapshot');
-  const role = boundedText(node.role && node.role.value, 64);
+  const role = semanticRole(node);
   const naming = await readSemanticElementName(
     backendNodeId,
     role,
@@ -4602,8 +4635,36 @@ def _bounded_browser_elements(raw: Any) -> list[dict[str, Any]]:
     return bounded
 
 
+def _normalize_browser_observation_filter(
+    value: dict[str, str] | None,
+) -> dict[str, str] | None:
+    """Select only existing bounded semantic roles and public names."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or not value or set(value) - {"role", "name_contains"}:
+        raise ValueError("observation_filter requires role and/or name_contains")
+    result: dict[str, str] = {}
+    if "role" in value:
+        role = value["role"]
+        if not isinstance(role, str) or role not in BROWSER_OBSERVATION_ROLES:
+            raise ValueError("observation_filter role is unsupported")
+        result["role"] = role
+    if "name_contains" in value:
+        name = value["name_contains"]
+        if (
+            not isinstance(name, str) or not name.strip()
+            or len(name.encode("utf-8")) > 640
+            or len(name) > BROWSER_ELEMENT_NAME_MAX
+            or any(ord(char) < 32 or ord(char) == 127 for char in name)
+        ):
+            raise ValueError("observation_filter name_contains is invalid")
+        result["name_contains"] = " ".join(name.split())
+    return result
+
+
 def _bounded_browser_state(raw: dict[str, Any]) -> dict[str, Any]:
     """Trim CDP-sourced readback to the private bounded material we hash."""
+    selection = _normalize_browser_observation_filter(raw.get("observation_filter"))
     return {
         "origin": str(raw.get("origin") or "")[:512],
         "ready_state": str(raw.get("ready_state") or "")[:32],
@@ -4612,6 +4673,7 @@ def _bounded_browser_state(raw: dict[str, Any]) -> dict[str, Any]:
         "loader_id": str(raw.get("loader_id") or "")[:128],
         "navigation_entry_id": str(raw.get("navigation_entry_id") or "")[:128],
         "elements": _bounded_browser_elements(raw.get("elements")),
+        **({"observation_filter": selection} if selection is not None else {}),
     }
 
 
@@ -4786,9 +4848,13 @@ class CDPAdapter:
 class ChromeCDPAdapter(CDPAdapter):
     """Chrome-family CDP implementation of the private semantic adapter."""
 
-    def __init__(self, record: dict[str, Any], *, timeout_seconds: int) -> None:
+    def __init__(
+        self, record: dict[str, Any], *, timeout_seconds: int,
+        observation_filter: dict[str, str] | None = None,
+    ) -> None:
         self._record = record
         self._timeout_seconds = timeout_seconds
+        self._observation_filter = _normalize_browser_observation_filter(observation_filter)
 
     def _run(self, request: dict[str, Any]) -> dict[str, Any]:
         return _run_node_browser_semantic(
@@ -4797,6 +4863,8 @@ class ChromeCDPAdapter(CDPAdapter):
                 "schema_version": 1,
                 "port": self._record["port"],
                 "timeout_ms": self._timeout_seconds * 1000,
+                **({"observation_filter": self._observation_filter}
+                   if self._observation_filter is not None else {}),
                 **request,
             },
             timeout_seconds=self._timeout_seconds,
@@ -4806,7 +4874,22 @@ class ChromeCDPAdapter(CDPAdapter):
         payload = self._run({"op": "read_state"})
         if payload["ok"] is not True or not isinstance(payload.get("state"), dict):
             raise _BrowserSemanticError(payload.get("result_code") or "protocol")
-        return _bounded_browser_state(payload["state"])
+        return self._selected_state(payload["state"])
+
+    def _selected_state(self, raw: dict[str, Any]) -> dict[str, Any]:
+        state = _bounded_browser_state(raw)
+        if state.get("observation_filter") != self._observation_filter:
+            raise _BrowserSemanticError("protocol")
+        if self._observation_filter is not None:
+            role = self._observation_filter.get("role")
+            name = self._observation_filter.get("name_contains")
+            if any(
+                (role is not None and row["role"] != role)
+                or (name is not None and name.lower() not in row["name"].lower())
+                for row in state["elements"]
+            ):
+                raise _BrowserSemanticError("protocol")
+        return state
 
     def perform_local_ui_effect(
         self,
@@ -4828,7 +4911,7 @@ class ChromeCDPAdapter(CDPAdapter):
         )
         if payload["ok"] is not True or not isinstance(payload.get("state"), dict):
             raise _BrowserSemanticError(payload.get("result_code") or "protocol")
-        return _bounded_browser_state(payload["state"])
+        return self._selected_state(payload["state"])
 
     def navigate(
         self,
@@ -4850,7 +4933,7 @@ class ChromeCDPAdapter(CDPAdapter):
             "same-document",
         }:
             raise _BrowserSemanticError("navigation-uncorrelated")
-        state = _bounded_browser_state(payload["state"])
+        state = self._selected_state(payload["state"])
         if state == expected_state:
             raise _BrowserSemanticError("navigation-uncorrelated")
         return state
@@ -4875,7 +4958,7 @@ class ChromeCDPAdapter(CDPAdapter):
             "same-document",
         }:
             raise _BrowserSemanticError("navigation-uncorrelated")
-        state = _bounded_browser_state(payload["state"])
+        state = self._selected_state(payload["state"])
         if state == expected_state:
             raise _BrowserSemanticError("navigation-uncorrelated")
         return state
@@ -4899,7 +4982,7 @@ class ChromeCDPAdapter(CDPAdapter):
         )
         if payload["ok"] is not True or not isinstance(payload.get("state"), dict):
             raise _BrowserSemanticError(payload.get("result_code") or "protocol")
-        return _bounded_browser_state(payload["state"])
+        return self._selected_state(payload["state"])
 
 
 class ChromeWebDriverBidiAdapter(CDPAdapter):
@@ -5046,13 +5129,19 @@ class ChromeWebDriverBidiAdapter(CDPAdapter):
 
 
 def _browser_semantic_adapter(
-    record: dict[str, Any], *, timeout_seconds: int
+    record: dict[str, Any], *, timeout_seconds: int,
+    observation_filter: dict[str, str] | None = None,
 ) -> CDPAdapter:
     adapter = _browser_record_adapter(record)
     adapter_id = adapter.get("adapter_id")
     if adapter_id in _BROWSER_CDP_ADAPTER_IDS:
-        return ChromeCDPAdapter(record, timeout_seconds=timeout_seconds)
+        return ChromeCDPAdapter(
+            record, timeout_seconds=timeout_seconds,
+            **({"observation_filter": observation_filter} if observation_filter else {}),
+        )
     if adapter_id == BROWSER_BIDI_ADAPTER_ID:
+        if observation_filter is not None:
+            raise _BrowserSemanticError("unsupported-op")
         return ChromeWebDriverBidiAdapter(record, timeout_seconds=timeout_seconds)
     raise RuntimeError("browser worker has no implemented semantic adapter")
 
@@ -5126,6 +5215,8 @@ def _browser_snapshot_id(
         "loader_id": state["loader_id"],
         "navigation_entry_id": state["navigation_entry_id"],
         "elements": state["elements"],
+        **({"observation_filter": state["observation_filter"]}
+           if "observation_filter" in state else {}),
     }
     return _browser_mac(BROWSER_SNAPSHOT_ID_PREFIX, handle_key, payload)
 
@@ -5394,14 +5485,19 @@ def _validate_browser_semantic_timeout(timeout_seconds: int) -> int:
 
 
 def browser_semantic_observe(
-    worker_id: str, *, timeout_seconds: int = 10
+    worker_id: str, *, timeout_seconds: int = 10,
+    observation_filter: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Produce a fresh BrowserObservation with snapshot-bound opaque elements."""
     identifier = _validate_worker_id(worker_id)
     timeout_seconds = _validate_browser_semantic_timeout(timeout_seconds)
     record = _browser_semantic_preflight(identifier)
     handle_key = _browser_semantic_handle_key(record)
-    adapter = _browser_semantic_adapter(record, timeout_seconds=timeout_seconds)
+    selection = _normalize_browser_observation_filter(observation_filter)
+    adapter = _browser_semantic_adapter(
+        record, timeout_seconds=timeout_seconds,
+        **({"observation_filter": selection} if selection else {}),
+    )
     state = adapter.observe_state()
     return _browser_observation(identifier, state, handle_key)
 
@@ -5415,6 +5511,7 @@ def browser_semantic_act(
     navigation_target: str | None = None,
     text_value: str | None = None,
     timeout_seconds: int = 10,
+    observation_filter: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Execute a state-bound BrowserAction and return an authoritative outcome.
 
@@ -5437,10 +5534,14 @@ def browser_semantic_act(
     )
     record = _browser_semantic_preflight(identifier)
     handle_key = _browser_semantic_handle_key(record)
-    adapter = _browser_semantic_adapter(record, timeout_seconds=timeout_seconds)
+    selection = _normalize_browser_observation_filter(observation_filter)
     action = _browser_action(identifier, snapshot_id, intent, handle_key)
 
     try:
+        adapter = _browser_semantic_adapter(
+            record, timeout_seconds=timeout_seconds,
+            **({"observation_filter": selection} if selection else {}),
+        )
         fresh_state = adapter.observe_state()
     except _BrowserSemanticError as exc:
         return _browser_outcome(
@@ -5871,6 +5972,7 @@ def browser_semantic_gateway(
     navigation_target: str | None = None,
     text_value: str | None = None,
     timeout_seconds: int = 10,
+    observation_filter: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Dispatch one bounded semantic operation with content-free audit records."""
     identifier = _validate_worker_id(worker_id)
@@ -5879,6 +5981,7 @@ def browser_semantic_gateway(
     timeout_seconds = _validate_browser_semantic_timeout(timeout_seconds)
     operator._require_operator_capability("browser_worker")
 
+    selection = _normalize_browser_observation_filter(observation_filter)
     if operation == "observe":
         if any(
             value is not None
@@ -5889,7 +5992,8 @@ def browser_semantic_gateway(
             )
         try:
             observation = browser_semantic_observe(
-                identifier, timeout_seconds=timeout_seconds
+                identifier, timeout_seconds=timeout_seconds,
+                **({"observation_filter": selection} if selection else {}),
             )
         except _BrowserSemanticFreshWorkerRequired:
             result = _browser_semantic_public_result(
@@ -6062,6 +6166,7 @@ def browser_semantic_gateway(
             navigation_target=navigation_target,
             text_value=text_value,
             timeout_seconds=timeout_seconds,
+            **({"observation_filter": selection} if selection else {}),
         )
     except _BrowserSemanticFreshWorkerRequired:
         result = _browser_semantic_public_result(
@@ -6993,6 +7098,7 @@ def grabowski_browser_worker_semantic(
     navigation_target: str | None = None,
     text_value: str | None = None,
     timeout_seconds: int = 10,
+    observation_filter: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Observe or act through semantic snapshot and element handles only.
 
@@ -7002,6 +7108,9 @@ def grabowski_browser_worker_semantic(
     into the outcome or audit. Origins, titles, selectors, browser backend
     identifiers and protocol method names stay private. Effect class and
     retry/readback authority come from the server-owned semantic catalog.
+    Optional CDP observation_filter selects by role and/or bounded name_contains;
+    pass the same filter on act to revalidate the scoped snapshot. It never
+    accepts raw selectors, DOM values or protocol requests.
     """
     operator._require_operator_capability("browser_worker")
     return browser_semantic_gateway(
@@ -7013,6 +7122,7 @@ def grabowski_browser_worker_semantic(
         navigation_target=navigation_target,
         text_value=text_value,
         timeout_seconds=timeout_seconds,
+        observation_filter=observation_filter,
     )
 
 
