@@ -75,7 +75,12 @@ class BureauPickupTests(unittest.TestCase):
         isolated_config = {
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
         }
-        original_git_environment = pickup.operator._git_environment
+        # The core module may be a forwarding shim. Patch the function's
+        # defining module, not a shadow attribute on the shim: nested Git
+        # probes resolve their globals in the implementation module.
+        import importlib
+        git_owner = importlib.import_module(pickup.operator._git_probe_bytes.__module__)
+        original_git_environment = git_owner._git_environment
         # The production effect deliberately reduces uncertain exceptions to
         # an error type in its recovery journal. Keep the underlying cause
         # visible in disposable regression failures without changing that
@@ -127,7 +132,7 @@ class BureauPickupTests(unittest.TestCase):
             ),
             mock.patch.dict(os.environ, isolated_config),
             mock.patch.object(
-                pickup.operator, "_git_environment",
+                git_owner, "_git_environment",
                 side_effect=lambda: {**original_git_environment(), **isolated_config},
             ),
         )
