@@ -7,9 +7,11 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import sqlite3
 import stat
 import subprocess
+import tempfile
 import time
 from typing import Any, Literal
 
@@ -2135,7 +2137,9 @@ def _own_pr_convergence_live_leases(
     return [_lease_snapshot(live[key]) for key in keys]
 
 
-def _own_pr_convergence_observe(plan: dict[str, Any]) -> dict[str, Any]:
+def _own_pr_convergence_observe(
+    plan: dict[str, Any], *, index_lock_identity: tuple[int, int] | None = None,
+) -> dict[str, Any]:
     """Reuse the existing branch-CAS preimage; also prove clean Git semantics."""
     path = Path(plan["workspace_path"])
     try:
@@ -2158,12 +2162,21 @@ def _own_pr_convergence_observe(plan: dict[str, Any]) -> dict[str, Any]:
         flags = read("ls-files", "-v", "-z").split(b"\0")
         stages = read("ls-files", "--stage", "-z")
         index = (git_dir / "index").lstat()
+        index_lock = git_dir / "index.lock"
+        if index_lock_identity is None:
+            index_lock_valid = not os.path.lexists(index_lock)
+        else:
+            lock = index_lock.lstat()
+            index_lock_valid = (
+                stat.S_ISREG(lock.st_mode) and lock.st_nlink == 1
+                and (lock.st_dev, lock.st_ino) == index_lock_identity
+            )
         if (
             actual["repository"] != str(path)
             or actual["branch"] != plan["branch"]
             or identities != plan["preimage"]["physical_identity"]
             or actual["operation_refs"] or status
-            or os.path.lexists(git_dir / "index.lock")
+            or not index_lock_valid
             or os.path.lexists(git_dir / "MERGE_AUTOSTASH")
             or not stat.S_ISREG(index.st_mode) or index.st_nlink != 1
             or read("rev-parse", "--is-shallow-repository").strip() != b"false"
@@ -2425,6 +2438,7 @@ def _own_pr_convergence_native_ff(
     original = {row["resource_key"]: row for row in acquisition["leases"]}
     branch_key = lease["resource_key"]
     dispatched = False
+    cleanup_uncertain = False
     result: dict[str, Any] = {}
     refusal = None
     try:
@@ -2456,6 +2470,7 @@ def _own_pr_convergence_native_ff(
             environment.update({
                 "GIT_WORK_TREE": root, "GIT_DIR": git_dir, "GIT_COMMON_DIR": common_dir,
                 "GIT_NO_REPLACE_OBJECTS": "1", "GIT_NO_LAZY_FETCH": "1",
+                "GIT_GRAFT_FILE": "/dev/null",
                 "GIT_ALLOW_PROTOCOL": "",
             })
             command = [
@@ -2463,16 +2478,18 @@ def _own_pr_convergence_native_ff(
                 "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
                 "-c", "core.editor=/dev/null", "-c", "merge.autostash=false",
                 "-c", "submodule.recurse=false", "-c", "maintenance.auto=false",
-                "-c", "gc.auto=0",
+                "-c", "gc.auto=0", "-c", "core.splitIndex=false",
             ]
             deadline = time.monotonic() + OWN_PR_CONVERGENCE_TIMEOUT_SECONDS
 
-            def probe(*args: str, allowed: tuple[int, ...] = (0,)) -> bytes:
+            def probe(
+                *args: str, allowed: tuple[int, ...] = (0,), env: dict[str, str] | None = None,
+            ) -> bytes:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise BureauPickupError("own-pr-convergence-native-deadline")
                 completed = subprocess.run(
-                    [*command, *args], cwd=root, env=environment,
+                    [*command, *args], cwd=root, env=environment if env is None else env,
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE, timeout=min(remaining, 15), check=False,
                 )
@@ -2513,17 +2530,212 @@ def _own_pr_convergence_native_ff(
                 raise BureauPickupError("own-pr-convergence-native-final-lease-drift")
             if remaining_seconds <= 0 or intent["expires_at_unix"] <= int(time.time()):
                 raise BureauPickupError("own-pr-convergence-native-deadline")
-            # All three directories remain descriptor-bound across spawn.
-            # Unlike read-tree -u, this must reject ignored-file collisions.
-            dispatched = True
-            result = operator._run(
-                [*command, "merge", "--ff-only", "--no-autostash",
-                 "--no-overwrite-ignore", "--no-edit", "--no-stat", plan["target"]],
-                cwd=Path(root), environment=environment,
-                timeout_seconds=remaining_seconds, max_output_bytes=65536,
+            # Keep the actual index locked while the detached merge computes
+            # its new index. A prepared Git ref transaction locks the named
+            # branch and its attached HEAD. Neither operation can dereference
+            # a caller-retargeted HEAD to mutate a different branch.
+            git_fd = descriptors[1][1]
+            ref = f"refs/heads/{plan['branch']}"
+            old, target = plan["preimage"]["head"], plan["target"]
+            probe("check-ref-format", ref)
+            if probe("rev-parse", "--shared-index-path").strip():
+                raise BureauPickupError("own-pr-convergence-native-split-index")
+            if os.path.lexists(Path(git_dir) / "config.worktree"):
+                raise BureauPickupError("own-pr-convergence-native-worktree-config")
+            lock_fd = os.open(
+                "index.lock", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                | os.O_CLOEXEC, 0o600, dir_fd=git_fd,
             )
+            lock_stat = os.fstat(lock_fd)
+            lock_published = False
+            process = None
+
+            def check_index_lock() -> None:
+                observed_lock = os.stat("index.lock", dir_fd=git_fd, follow_symlinks=False)
+                if (
+                    not physical_checkout._same_node(lock_stat, observed_lock)
+                    or not stat.S_ISREG(observed_lock.st_mode)
+                    or observed_lock.st_nlink != 1
+                ):
+                    raise BureauPickupError("own-pr-convergence-native-index-lock-drift")
+
+            def read_index() -> tuple[bytes, int]:
+                fd = os.open("index", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                             dir_fd=git_fd)
+                with os.fdopen(fd, "rb") as stream:
+                    observed_index = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(observed_index.st_mode) or observed_index.st_nlink != 1:
+                        raise BureauPickupError("own-pr-convergence-native-index-identity")
+                    data = stream.read(128 * 1024 * 1024 + 1)
+                    if len(data) > 128 * 1024 * 1024:
+                        raise BureauPickupError("own-pr-convergence-native-index-bound")
+                    return data, stat.S_IMODE(observed_index.st_mode)
+
+            try:
+                original_index, index_mode = read_index()
+                # Persist ownership evidence before dispatch; an interrupted
+                # operation is never authorized to delete a foreign lock.
+                _write_bound_json(
+                    _run_directory(intent["run_id"]) / "own-pr-convergence-index-lock.json",
+                    {
+                        "schema_version": SCHEMA_VERSION,
+                        "owner_id": attempt["owner_id"], "operation_id": attempt["operation_id"],
+                        "git_dir": plan["preimage"]["physical_identity"][1],
+                        "device": lock_stat.st_dev, "inode": lock_stat.st_ino,
+                        "original_index_sha256": hashlib.sha256(original_index).hexdigest(),
+                    },
+                )
+                process = subprocess.Popen(
+                    [*command, "update-ref", "--stdin"], cwd=root, env=environment,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    bufsize=0, start_new_session=True,
+                )
+                assert process.stdin is not None and process.stdout is not None
+
+                def transaction(line: str, *, ack: str | None = None) -> None:
+                    payload = (line + "\n").encode()
+                    if process.stdin.write(payload) != len(payload):
+                        raise BureauPickupError("own-pr-convergence-native-ref-write")
+                    if ack is None:
+                        return
+                    response = bytearray()
+                    while len(response) < 64 and not response.endswith(b"\n"):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0 or not select.select(
+                            [process.stdout], [], [], remaining,
+                        )[0]:
+                            raise BureauPickupError("own-pr-convergence-native-ref-timeout")
+                        byte = os.read(process.stdout.fileno(), 1)
+                        if not byte:
+                            break
+                        response.extend(byte)
+                    if bytes(response) != (ack + ": ok\n").encode():
+                        raise BureauPickupError("own-pr-convergence-native-ref-rejected")
+
+                transaction("start", ack="start")
+                transaction("option no-deref")
+                transaction(f"update {ref} {target} {old}")
+                transaction("prepare", ack="prepare")
+                # Git's files-ref backend locks HEAD as a side effect of
+                # updating its referent. Require that lock and recheck the
+                # full preimage after both native locks are held.
+                head_lock = os.stat("HEAD.lock", dir_fd=git_fd, follow_symlinks=False)
+                if not stat.S_ISREG(head_lock.st_mode) or head_lock.st_nlink != 1:
+                    raise BureauPickupError("own-pr-convergence-native-head-lock")
+                # A symbolic branch ref is not the direct ref authorized by
+                # the pickup. no-deref prevents retargeting even if it races
+                # the preflight; reject it instead of replacing that symref.
+                probe("symbolic-ref", "--quiet", ref, allowed=(1,))
+                if (
+                    probe("symbolic-ref", "--quiet", "HEAD").strip() != ref.encode()
+                    or probe("rev-parse", "--verify", "HEAD").strip() != old.encode()
+                    or _own_pr_convergence_observe(
+                        plan, index_lock_identity=(lock_stat.st_dev, lock_stat.st_ino),
+                    ) != before
+                    or read_index()[0] != original_index
+                ):
+                    raise BureauPickupError("own-pr-convergence-native-locked-preimage-drift")
+                check_index_lock()
+
+                with tempfile.TemporaryDirectory(prefix="own-pr-ff-", dir=git_dir) as private:
+                    private_dir = Path(private)
+                    (private_dir / "HEAD").write_text(old + "\n")
+                    (private_dir / "index").write_bytes(original_index)
+                    private_environment = {
+                        **environment, "GIT_DIR": private, "GIT_INDEX_FILE": str(private_dir / "index"),
+                    }
+                    remaining_seconds = int(deadline - time.monotonic())
+                    live = resources.inspect_resources(intent["required_resource_keys"])
+                    if (
+                        remaining_seconds <= 0
+                        or intent["expires_at_unix"] <= int(time.time())
+                        or set(live) != set(expected)
+                        or not all(
+                            _owner_lease_matches_snapshot(expected[key], live[key])
+                            and live[key]["expires_at_unix"] > int(time.time()) + remaining_seconds + 30
+                            for key in expected
+                        )
+                    ):
+                        raise BureauPickupError("own-pr-convergence-native-locked-lease-drift")
+                    dispatched = True
+                    result = operator._run(
+                        [*command, "merge", "--ff-only", "--no-autostash",
+                         "--no-overwrite-ignore", "--no-edit", "--no-stat", target],
+                        cwd=Path(root), environment=private_environment,
+                        timeout_seconds=remaining_seconds, max_output_bytes=65536,
+                    )
+                    if result.get("timed_out") is not False or result.get("returncode") is None:
+                        raise BureauPickupError("own-pr-convergence-native-exit-unknown")
+                    if result["returncode"] == 0:
+                        if (
+                            probe("rev-parse", "--verify", "HEAD", env=private_environment).strip()
+                            != target.encode()
+                            or probe("status", "--porcelain=v1", "-z", "--untracked-files=all",
+                                     "--ignore-submodules=none", env=private_environment)
+                        ):
+                            raise BureauPickupError("own-pr-convergence-native-private-postimage")
+                        probe("diff", "--cached", "--quiet", "--no-ext-diff",
+                              "--no-textconv", target, "--", env=private_environment)
+                        with (private_dir / "index").open("rb") as stream:
+                            updated_index = stream.read(128 * 1024 * 1024 + 1)
+                        if len(updated_index) > 128 * 1024 * 1024:
+                            raise BureauPickupError("own-pr-convergence-native-index-bound")
+                        check_index_lock()
+                        if read_index()[0] != original_index:
+                            raise BureauPickupError("own-pr-convergence-native-index-drift")
+                        with os.fdopen(os.dup(lock_fd), "wb") as stream:
+                            stream.write(updated_index)
+                            stream.flush()
+                            os.fchmod(stream.fileno(), index_mode)
+                            os.fsync(stream.fileno())
+                        # Only the exact named ref can change, using the
+                        # prepared old-OID CAS. Keep the index lock until the
+                        # ref commit is acknowledged.
+                        transaction("commit", ack="commit")
+                        process.stdin.close()
+                        if process.wait(timeout=max(1, deadline - time.monotonic())) != 0:
+                            raise BureauPickupError("own-pr-convergence-native-ref-exit")
+                        if (
+                            probe("symbolic-ref", "--quiet", "HEAD").strip() != ref.encode()
+                            or probe("rev-parse", "--verify", ref).strip() != target.encode()
+                        ):
+                            raise BureauPickupError("own-pr-convergence-native-ref-postimage")
+                        check_index_lock()
+                        os.replace("index.lock", "index", src_dir_fd=git_fd, dst_dir_fd=git_fd)
+                        lock_published = True
+                        os.fsync(git_fd)
+                    else:
+                        transaction("abort", ack="abort")
+            finally:
+                try:
+                    if process is not None:
+                        # EOF aborts any uncommitted prepared transaction.
+                        if process.stdin is not None and not process.stdin.closed:
+                            process.stdin.close()
+                        try:
+                            process.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            cleanup_uncertain = True
+                            process.kill()
+                            process.wait(timeout=2)
+                            raise BureauPickupError("own-pr-convergence-native-ref-cleanup-unknown")
+                        if process.stdout is not None:
+                            process.stdout.close()
+                except BaseException:
+                    cleanup_uncertain = True
+                    raise
+                finally:
+                    try:
+                        if not lock_published:
+                            check_index_lock()
+                            os.unlink("index.lock", dir_fd=git_fd)
+                    except BaseException:
+                        cleanup_uncertain = True
+                        raise
+                    finally:
+                        os.close(lock_fd)
     except Exception as exc:
-        if dispatched:
+        if dispatched or cleanup_uncertain:
             # Unknown or interrupted effects retain their exact attempt marker.
             raise
         refusal = getattr(exc, "code", type(exc).__name__)

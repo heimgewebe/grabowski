@@ -322,6 +322,107 @@ class BureauPickupTests(unittest.TestCase):
             self.assertEqual("unknown", result["outcome"])
 
 
+
+    def test_convergence_native_same_checkout_head_race_cannot_retarget(self):
+        with mock.patch.object(pickup.resources, "RESOURCE_DB", self.root / "leases.sqlite3"):
+            fixture = self._convergence_fixture(real_leases=True)
+            intent, acquisition, request, run_dir, prior, git, path, target, leases = fixture
+            old = git(path, "rev-parse", "HEAD")
+            git(path, "branch", "foreign", old)
+            real_run = pickup.operator._run
+
+            def race(*args, **kwargs):
+                # These are real competing Git commands during the effect,
+                # not mocks of the native ref or index transaction.
+                for argv in (
+                    ["symbolic-ref", "HEAD", "refs/heads/foreign"],
+                    ["symbolic-ref", "refs/heads/bureau/test", "refs/heads/foreign"],
+                    ["switch", "foreign"],
+                    ["update-ref", "refs/heads/bureau/test", target, old],
+                ):
+                    attempted = subprocess.run(
+                        ["git", "-C", str(path), *argv], capture_output=True, check=False,
+                    )
+                    self.assertNotEqual(0, attempted.returncode, argv)
+                self.assertEqual("refs/heads/bureau/test", git(path, "symbolic-ref", "HEAD"))
+                return real_run(*args, **kwargs)
+
+            with (
+                mock.patch.object(pickup, "_coordination_status", return_value=prior),
+                mock.patch.object(pickup, "_own_pr_convergence_pr_guard"),
+                mock.patch.object(pickup, "_assert_registry_binding"),
+                mock.patch.object(pickup.operator, "_run", side_effect=race) as effect,
+            ):
+                pickup._own_pr_convergence_effect(
+                    intent, acquisition, run_dir, request=request,
+                    registry_binding=self.default_registry_binding,
+                )
+                effect.assert_called_once()
+            self.assertEqual(old, git(path, "rev-parse", "foreign"))
+            self.assertEqual(target, git(path, "rev-parse", "refs/heads/bureau/test"))
+            self.assertEqual("refs/heads/bureau/test", git(path, "symbolic-ref", "HEAD"))
+            self.assertEqual("", git(path, "status", "--porcelain=v1"))
+            self.assertEqual("after", (path / "file").read_text())
+            self.assertEqual("tracked", (path / "ignored").read_text())
+            self.assertEqual(
+                {row["resource_key"]: row for row in leases},
+                pickup.resources.inspect_resources(intent["required_resource_keys"]),
+            )
+
+
+    def test_convergence_native_aborted_ref_transaction_keeps_partial_effect(self):
+        with mock.patch.object(pickup.resources, "RESOURCE_DB", self.root / "leases.sqlite3"):
+            fixture = self._convergence_fixture(real_leases=True)
+            intent, acquisition, request, run_dir, prior, git, path, target, leases = fixture
+            old = git(path, "rev-parse", "HEAD")
+            git(path, "branch", "foreign", old)
+            real_popen = subprocess.Popen
+            real_run = pickup.operator._run
+            transactions = []
+
+            def observe_popen(argv, *args, **kwargs):
+                child = real_popen(argv, *args, **kwargs)
+                if list(argv)[-2:] == ["update-ref", "--stdin"]:
+                    transactions.append(child)
+                return child
+
+            def abort_after_merge(*args, **kwargs):
+                result = real_run(*args, **kwargs)
+                self.assertEqual(0, result["returncode"])
+                self.assertEqual(1, len(transactions))
+                transaction = transactions[0]
+                transaction.stdin.write(b"abort\n")
+                self.assertEqual(b"abort: ok\n", transaction.stdout.readline())
+                transaction.stdin.close()
+                self.assertEqual(0, transaction.wait(timeout=5))
+                return result
+
+            with (
+                mock.patch.object(pickup, "_coordination_status", return_value=prior),
+                mock.patch.object(pickup, "_own_pr_convergence_pr_guard"),
+                mock.patch.object(pickup, "_assert_registry_binding"),
+                mock.patch.object(pickup.subprocess, "Popen", side_effect=observe_popen),
+                mock.patch.object(pickup.operator, "_run", side_effect=abort_after_merge),
+            ):
+                with self.assertRaisesRegex(pickup.BureauPickupError, "effect-recovery-required"):
+                    pickup._own_pr_convergence_effect(
+                        intent, acquisition, run_dir, request=request,
+                        registry_binding=self.default_registry_binding,
+                    )
+            self.assertEqual(old, git(path, "rev-parse", "refs/heads/bureau/test"))
+            self.assertEqual(old, git(path, "rev-parse", "foreign"))
+            self.assertEqual("after", (path / "file").read_text())
+            self.assertNotEqual("", git(path, "status", "--porcelain=v1"))
+            self.assertEqual(
+                "unknown",
+                json.loads((run_dir / pickup.OWN_PR_CONVERGENCE_RESULT_FILE).read_text())["outcome"],
+            )
+            active = pickup.resources.inspect_resources(intent["required_resource_keys"])
+            branch_key = f"repo:{path}:branch:bureau/test"
+            original = {row["resource_key"]: row for row in leases}
+            self.assertNotEqual(original[branch_key]["metadata_sha256"],
+                                active[branch_key]["metadata_sha256"])
+
     def test_convergence_native_replaced_path_never_retargets_effect(self):
         with mock.patch.object(pickup.resources, "RESOURCE_DB", self.root / "leases.sqlite3"):
             fixture = self._convergence_fixture(real_leases=True)
