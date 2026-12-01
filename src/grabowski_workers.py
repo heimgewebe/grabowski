@@ -3935,8 +3935,11 @@ async function readElements() {
         node.backendDOMNodeId, role, node.name && node.name.value,
         observedSnapshotProvider
       );
-      if (selection.name_contains && (!naming.ok ||
-          !naming.name.toLowerCase().includes(selection.name_contains.toLowerCase()))) continue;
+      if (selection.name_contains) {
+        // Failed inspection cannot certify that this candidate does not match.
+        if (!naming.ok) throw new Error('protocol');
+        if (!naming.name.toLowerCase().includes(selection.name_contains.toLowerCase())) continue;
+      }
     }
     let navigationTargetSha256 = null;
     if (role === 'link') {

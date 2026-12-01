@@ -365,7 +365,8 @@ let frameTreeCalls = 0;
 let historyCalls = 0;
 let describeCalls = 0;
 const activateScenario = scenario.startsWith('activate-');
-const readNameFallbackScenario = scenario === 'read-name-fallback';
+const readNameFailureScenario = scenario === 'read-name-lookup-failure' || scenario === 'read-name-snapshot-failure';
+const readNameFallbackScenario = scenario === 'read-name-fallback' || readNameFailureScenario;
 const readSensitiveDescendantFallbackScenario = scenario === 'read-sensitive-descendant-fallback';
 const readSensitiveRootFallbackScenario = scenario === 'read-sensitive-root-fallback';
 const readRoleTokenDescendantFallbackScenario = scenario === 'read-role-token-descendant-fallback';
@@ -838,6 +839,10 @@ class FakeWebSocket {
           fail();
           return;
         }
+        if (scenario === 'read-name-snapshot-failure') {
+          fail();
+          return;
+        }
         const snapshot = fallbackSnapshot();
         if (!snapshot) {
           fail();
@@ -859,6 +864,10 @@ class FakeWebSocket {
           return;
         }
         if (readNameFallbackScenario) {
+          if (scenario === 'read-name-lookup-failure') {
+            fail();
+            return;
+          }
           reply({node: {
             backendNodeId: 101,
             nodeType: 1,
@@ -4955,6 +4964,23 @@ globalThis.fetch = async () => ({
         )
         self.assertEqual(execution.returncode, 0, execution.stderr)
         self.assertTrue(payload["ok"])
+
+    def test_selected_ax_name_lookup_failure_is_not_an_empty_match(self) -> None:
+        selection = {"role": "button", "name_contains": "onboarding"}
+        for scenario in ("read-name-lookup-failure", "read-name-snapshot-failure"):
+            with self.subTest(scenario=scenario):
+                execution, payload = self._run_browser_semantic_node(
+                    scenario, observation_filter=selection
+                )
+                self.assertNotEqual(execution.returncode, 0)
+                self.assertFalse(payload["ok"])
+                self.assertEqual(payload["result_code"], "protocol")
+                self.assertIsNone(payload["state"])
+        execution, payload = self._run_browser_semantic_node(
+            "read-name-fallback", observation_filter={"role": "button", "name_contains": "absent"}
+        )
+        self.assertEqual(execution.returncode, 0, execution.stderr)
+        self.assertEqual(payload["state"]["elements"], [])
 
     def test_observation_filter_validation_and_snapshot_scope(self) -> None:
         for bad in ({}, {"selector": "#password"}, {"role": "password"},
