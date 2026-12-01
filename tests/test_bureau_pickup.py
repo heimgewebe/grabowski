@@ -68,6 +68,24 @@ class BureauPickupTests(unittest.TestCase):
         self.temp.cleanup()
 
     def _convergence_fixture(self, *, real_leases=False):
+        # The fixture exercises real Git effects, not the runner's installed
+        # filters, aliases or global defaults. Git's operator environment
+        # deliberately strips inherited GIT_* variables, so isolate both
+        # the fixture CLI and the native effect environment explicitly.
+        isolated_config = {
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+        }
+        original_git_environment = pickup.operator._git_environment
+        patches = (
+            mock.patch.dict(os.environ, isolated_config),
+            mock.patch.object(
+                pickup.operator, "_git_environment",
+                side_effect=lambda: {**original_git_environment(), **isolated_config},
+            ),
+        )
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
         repo = self.root / "source"
         repo.mkdir()
         workspace = self.root / "retained"
@@ -226,8 +244,25 @@ class BureauPickupTests(unittest.TestCase):
         (path / "ignored").write_text("preserve")
         result = self._exercise_native_convergence(fixture)
         self.assertEqual("preimage", result["outcome"])
+        self.assertTrue(result["branch_receipt"]["effect_attempted"])
         self.assertEqual(old, git(path, "rev-parse", "HEAD"))
         self.assertEqual("preserve", (path / "ignored").read_text())
+        self.assertEqual("before", (path / "file").read_text())
+
+    def test_convergence_native_configured_filter_refused_before_dispatch(self):
+        fixture = self._convergence_fixture()
+        _, _, _, _, _, git, path, _, _ = fixture
+        old = git(path, "rev-parse", "HEAD")
+        # No external helper should run merely because a filter is configured.
+        git(path, "config", "filter.untrusted.clean", "false")
+        with mock.patch.object(pickup.operator, "_run") as effect:
+            result = self._exercise_native_convergence(fixture)
+            effect.assert_not_called()
+        self.assertEqual("preimage", result["outcome"])
+        receipt = result["branch_receipt"]
+        self.assertFalse(receipt["effect_attempted"])
+        self.assertEqual("own-pr-convergence-native-helper-config", receipt["error_type"])
+        self.assertEqual(old, git(path, "rev-parse", "HEAD"))
         self.assertEqual("before", (path / "file").read_text())
 
     def test_convergence_native_predispatch_denial_no_marker(self):
