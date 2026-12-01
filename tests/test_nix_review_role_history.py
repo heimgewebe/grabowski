@@ -275,6 +275,46 @@ class NixInstalledSystemGenerationTests(unittest.TestCase):
             self.assertTrue(reviews._historical_nix_deployed_generation_contains(self.package))
             runner.assert_called_once()  # one immutable installed-generation snapshot
 
+    def test_large_generation_history_keeps_recent_and_older_review_origins(self):
+        older_system = self.system
+        newer_system = self.store / ("d" * 32 + "-nixos-system-heim-pc-26.05.next")
+        newer_system.mkdir()
+        recent_package = self.store / ("e" * 32 + "-grabowski-operator-deadbeef")
+        recent_package.mkdir()
+        # More than both historical global caps: the valid root profile
+        # directory can retain generations without disabling all reviews.
+        for n in range(1, 521):
+            link = self.profiles / f"system-{n}-link"
+            if link != self.link:
+                link.symlink_to(newer_system)
+
+        def closure(argv, **kwargs):
+            targets = argv[3:]
+            self.assertLessEqual(len(targets), 16)
+            paths = [str(recent_package)] if str(newer_system) in targets else []
+            if str(older_system) in targets:
+                paths.append(str(self.package))
+            return mock.Mock(returncode=0, stdout="\n".join(paths), stderr="")
+
+        with mock.patch.object(reviews.subprocess, "run", side_effect=closure) as runner:
+            self.assertTrue(reviews._historical_nix_deployed_generation_contains(recent_package))
+            runner.assert_called_once()
+            self.assertTrue(reviews._historical_nix_deployed_generation_contains(self.package))
+            self.assertGreater(runner.call_count, 1)
+            self.assertFalse(reviews._historical_nix_deployed_generation_contains(
+                self.store / ("f" * 32 + "-grabowski-operator-deadbeef")
+            ))
+
+    def test_large_generation_history_rejects_untrusted_link_before_any_query(self):
+        for n in range(26, 160):
+            (self.profiles / f"system-{n}-link").symlink_to(self.system)
+        outside = Path(self.temp.name) / "untrusted-system"
+        outside.mkdir()
+        (self.profiles / "system-1-link").symlink_to(outside)
+        with mock.patch.object(reviews.subprocess, "run") as runner:
+            self.assertFalse(reviews._historical_nix_deployed_generation_contains(self.package))
+            runner.assert_not_called()
+
     def test_noninstalled_nix_store_output_cannot_attest_review_origin(self):
         response = mock.Mock(returncode=0, stdout=f"{self.system}\n", stderr="")
         with mock.patch.object(reviews.subprocess, "run", return_value=response):
