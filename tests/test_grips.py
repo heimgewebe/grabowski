@@ -2820,6 +2820,147 @@ class GripFoundationTests(unittest.TestCase):
         self.assertEqual("completed_retained", result["output"]["capacity_effect"]["to_phase"])
         self.assertTrue(result["output"]["capacity_effect"]["active_binding_released"])
 
+    def _legacy_retention_grip_receipt(self):
+        import grabowski_checkouts as checkouts
+
+        key, lane = "a" * 64, "b" * 32
+        owner = "lane:" + lane
+        before = {
+            "checkout_key": key, "owner_id": owner,
+            "repo_path": "/repo", "repo_common_dir": "/repo/.git",
+            "checkout_path": "/worktree", "purpose": "review",
+            "expected_head": "1" * 40, "expected_branch": "topic",
+            "retention_until_unix": 50, "created_at_unix": 10,
+            "updated_at_unix": 10, "terminal_at_unix": None,
+            "archived_at_unix": None, "phase": "active",
+            "artifact_class": "review-worktree",
+            "source": {"kind": "thread_focus", "id": "focus"},
+        }
+        after = dict(before, phase="completed_retained",
+                     updated_at_unix=101, terminal_at_unix=101)
+        fields = ("checkout_key", "owner_id", "repo_path", "repo_common_dir",
+                  "checkout_path", "purpose", "expected_head", "expected_branch",
+                  "retention_until_unix")
+        retention = {k: before[k] for k in fields}
+        retention.update(created_at_unix=101, updated_at_unix=101)
+        recovery = {
+            "kind": "interrupted_exact_review_retention", "lane_id": lane,
+            "lane_receipt_sha256": "e" * 64, "assessment_sha256": "f" * 64,
+        }
+        evidence = {
+            "kind": "thread_focus", "source_id": "focus",
+            "terminal_state": "completed_without_current_obligation",
+            "completion_basis": "terminal_work_lanes",
+            "work_lanes": [{
+                "lane_id": lane, "terminal_state": "no_change_proven",
+                "terminal_head_sha": before["expected_head"],
+                "assessment_sha256": recovery["assessment_sha256"],
+                "terminal_closeout_audit_record_sha256": "d" * 64,
+            }],
+        }
+        evidence["evidence_sha256"] = checkouts._sha256_json(evidence)
+        return {
+            "checkout_key": key, "owner_id": owner,
+            "preview_sha256": "c" * 64, "preview_created_at_unix": 100,
+            "reconciliation_mode": "present_retained", "checkout_preserved": True,
+            "binding_before": before, "binding_after": after,
+            "binding_before_sha256": checkouts._sha256_json(before),
+            "binding_after_sha256": checkouts._sha256_json(after),
+            "retention_before": None, "retention_sha256": checkouts._sha256_json(None),
+            "retention_before_sha256": checkouts._sha256_json(None),
+            "retention_after": retention,
+            "retention_after_sha256": checkouts._sha256_json(retention),
+            "legacy_retention_recovery": recovery,
+            "source_evidence": evidence, "source_evidence_sha256": evidence["evidence_sha256"],
+            "applied_at_unix": 101, "branch_head_rebind": None,
+            "identity_catchup": None, "receipt_sha256": "9" * 64,
+            "effects": ["lifecycle_phase_transition", "active_capacity_release",
+                        "legacy_missing_retention_recovered"],
+        }
+
+    def _run_legacy_retention_grip_receipt(self, terminal_receipt, status="applied"):
+        params = {
+            "checkout_key": "a" * 64, "owner_id": "lane:" + "b" * 32,
+            "expected_preview_sha256": "c" * 64, "preview_created_at_unix": 100,
+            "confirmation": "reconcile-terminal-missing-checkout",
+        }
+        with patch("grabowski_checkouts.grabowski_checkout_binding_terminal_apply",
+                   return_value={"schema_version": 1,
+                                 "kind": "checkout_terminal_reconciliation_result",
+                                 "status": status, "receipt": terminal_receipt}):
+            return grips.grip_run("checkout-binding-terminal-apply", params,
+                                  allow_mutation=True)
+
+    def test_checkout_terminal_grip_accepts_exact_legacy_retention_and_replay(self):
+        for status in ("applied", "already_applied"):
+            with self.subTest(status=status):
+                result = self._run_legacy_retention_grip_receipt(
+                    self._legacy_retention_grip_receipt(), status)
+                self.assertEqual("passed", result["status"])
+                self.assertTrue(result["output"]["capacity_effect"]["active_binding_released"])
+
+    def test_checkout_terminal_grip_accepts_real_legacy_retention_cas(self):
+        from test_checkout_terminal_reconciliation import (
+            CheckoutTerminalReconciliationTests,
+            checkouts, reconciliation, sources, work_acquire,
+        )
+
+        fixture = CheckoutTerminalReconciliationTests()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        binding, lane_root, record, evidence = fixture._legacy_missing_retention_fixture()
+        key = binding["checkout_key"]
+        with (
+            patch.object(work_acquire, "_state_root", return_value=lane_root),
+            patch.object(sources, "source_terminal_evidence", return_value=evidence),
+            patch.object(checkouts, "_remote_secured_observation",
+                         return_value=fixture._remote_secured()),
+        ):
+            preview = reconciliation.preview(key)
+            self.assertTrue(preview["safe_to_apply"], preview["blockers"])
+            params = {
+                "checkout_key": key, "owner_id": binding["owner_id"],
+                "expected_preview_sha256": preview["preview_sha256"],
+                "preview_created_at_unix": preview["preview_created_at_unix"],
+                "confirmation": reconciliation.CONFIRMATION,
+            }
+            first = grips.grip_run("checkout-binding-terminal-apply", params,
+                                   allow_mutation=True)
+            self.assertEqual("passed", first["status"], first)
+            replay = grips.grip_run("checkout-binding-terminal-apply", params,
+                                    allow_mutation=True)
+            self.assertEqual("passed", replay["status"], replay)
+        self.assertEqual("applied", first["output"]["status"])
+        self.assertEqual("already_applied", replay["output"]["status"])
+        self.assertEqual(first["output"]["receipt"], replay["output"]["receipt"])
+        self.assertEqual("completed_retained",
+                         checkouts._lifecycle_bindings([key])[key]["phase"])
+        self.assertEqual(binding["owner_id"], checkouts._retention_records([key])[key]["owner_id"])
+        self.assertTrue(fixture.checkout.is_dir())
+        self.assertEqual({}, checkouts._latest_archives([key]))
+
+    def test_checkout_terminal_grip_rejects_unbound_legacy_retention(self):
+        variants = {
+            "missing proof": lambda r: r.pop("legacy_retention_recovery"),
+            "wrong owner lane": lambda r: r["legacy_retention_recovery"].update(lane_id="0"*32),
+            "wrong proof digest": lambda r: r["legacy_retention_recovery"].update(lane_receipt_sha256="bad"),
+            "non-null preimage": lambda r: r.update(retention_before={}),
+            "wrong preimage digest": lambda r: r.update(retention_before_sha256="0"*64),
+            "wrong retention identity": lambda r: r["retention_after"].update(expected_head="0"*40),
+            "wrong deadline": lambda r: r["retention_after"].update(retention_until_unix=999),
+            "wrong recovery timestamp": lambda r: r["retention_after"].update(created_at_unix=1),
+            "wrong source": lambda r: r["source_evidence"].update(source_id="other"),
+            "wrong assessment": lambda r: r["source_evidence"]["work_lanes"][0].update(assessment_sha256="0"*64),
+            "unadmitted rebind": lambda r: r.update(branch_head_rebind={"relation": "descendant"}),
+            "missing effect": lambda r: r["effects"].pop(),
+        }
+        for name, mutate in variants.items():
+            with self.subTest(name=name):
+                receipt = self._legacy_retention_grip_receipt()
+                mutate(receipt)
+                result = self._run_legacy_retention_grip_receipt(receipt)
+                self.assertEqual("failed", result["status"])
+
     def test_checkout_binding_terminal_apply_recovers_applied_runtime_error_by_readback(self) -> None:
         checkout_key = "a" * 64
         expected_preview = "c" * 64

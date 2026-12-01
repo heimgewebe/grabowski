@@ -671,6 +671,122 @@ def _audit_digest(value: Any, *, length: int = 64) -> str | None:
     return None
 
 
+def _audit_effect_timing(
+    records: list[dict[str, Any]],
+    *,
+    as_of_unix: int,
+    top_limit: int,
+    scan_truncated: bool,
+) -> dict[str, Any]:
+    """Pair receipt endpoints in the existing verified suffix, without exporting IDs."""
+    start = as_of_unix - 86_400
+    admissions: dict[str, list[tuple[str, str, int]]] = {}
+    completions: dict[str, list[tuple[str, int]]] = {}
+    invalid_keys: set[str] = set()
+    counts: Counter[str] = Counter()
+    invalid_timestamps = malformed = 0
+
+    for record in records:
+        operation = record.get("operation")
+        if operation not in ("effect-admission", "effect-completion"):
+            continue
+        key = _audit_digest(record.get("admission_sha256"))
+        timestamp = record.get("timestamp_unix")
+        if type(timestamp) is not int:
+            invalid_timestamps += 1
+            if key is not None:
+                invalid_keys.add(key)
+            continue
+        if not start <= timestamp <= as_of_unix:
+            continue
+        counts[operation] += 1
+        request = record.get("request_id")
+        if key is None or not isinstance(request, str) or not 1 <= len(request) <= 256:
+            malformed += 1
+            if key is not None:
+                invalid_keys.add(key)
+            continue
+        if operation == "effect-admission":
+            tool = record.get("tool")
+            admitted = record.get("admitted_at_unix")
+            if (
+                not isinstance(tool, str)
+                or AUDIT_PROJECTION_LABEL_RE.fullmatch(tool) is None
+                or type(admitted) is not int
+                or admitted != timestamp
+            ):
+                malformed += 1
+                invalid_keys.add(key)
+                continue
+            admissions.setdefault(key, []).append((request, tool, admitted))
+        else:
+            completed = record.get("completed_at_unix")
+            if type(completed) is not int or completed != timestamp:
+                malformed += 1
+                invalid_keys.add(key)
+                continue
+            completions.setdefault(key, []).append((request, completed))
+
+    groups: dict[str, list[int]] = {}
+    ambiguous = 0
+    for key in admissions.keys() & completions.keys():
+        a = admissions[key]
+        c = completions[key]
+        if (
+            key in invalid_keys
+            or len(a) != 1
+            or len(c) != 1
+            or a[0][0] != c[0][0]
+            or c[0][1] < a[0][2]
+        ):
+            ambiguous += 1
+            continue
+        groups.setdefault(a[0][1], []).append(c[0][1] - a[0][2])
+
+    def summary(values: list[int]) -> dict[str, Any]:
+        ordered = sorted(values)
+        n = len(ordered)
+        return {
+            "count": n,
+            "p50_seconds": (ordered[(n - 1) // 2] + ordered[n // 2]) / 2 if n else None,
+            "p95_seconds": ordered[(95 * n + 99) // 100 - 1] if n else None,
+            "max_seconds": ordered[-1] if n else None,
+            "sum_effect_seconds": sum(ordered),
+        }
+
+    all_values = [value for values in groups.values() for value in values]
+    by_tool = [{"tool": tool, **summary(values)} for tool, values in groups.items()]
+    return {
+        "window": "24h",
+        "start_unix": start,
+        "end_unix": as_of_unix,
+        "time_resolution_seconds": 1,
+        "coverage_complete": not scan_truncated,
+        "admission_records": counts["effect-admission"],
+        "completion_records": counts["effect-completion"],
+        "unpaired_admission_keys": len(admissions.keys() - completions.keys()),
+        "unpaired_completion_keys": len(completions.keys() - admissions.keys()),
+        "ambiguous_pair_keys": ambiguous,
+        "malformed_records_in_window": malformed,
+        "invalid_timestamp_records_in_scan": invalid_timestamps,
+        "all": summary(all_values),
+        "top_by_sum": sorted(
+            by_tool, key=lambda row: (-row["sum_effect_seconds"], row["tool"])
+        )[:top_limit],
+        "top_by_p95_min20": sorted(
+            (row for row in by_tool if row["count"] >= 20),
+            key=lambda row: (-row["p95_seconds"], row["tool"]),
+        )[:top_limit],
+        "does_not_establish": [
+            "full_mcp_end_to_end_latency",
+            "non_overlapping_wall_time",
+            "cause_of_delay",
+            "task_success_rate",
+            "unpaired_records_are_failures",
+        ],
+    }
+
+
 def _audit_contract_schema_identity(
     value: Any,
     *,
@@ -1839,6 +1955,7 @@ def grabowski_audit_projection(
 
     complete_signals is an explicit slower, read-only operation. It does not
     change the bounded trend summaries or claim full all-time coverage.
+    Request fields=["effect_timing"] for bounded 24h admission/completion durations.
     """
     selected_view = consumer_surface.normalize_view(view)
     if (
@@ -2099,6 +2216,13 @@ def grabowski_audit_projection(
         warnings,
         signal_projection,
     )
+    if fields is not None and "effect_timing" in consumer_surface.normalize_fields(fields):
+        payload["effect_timing"] = _audit_effect_timing(
+            records,
+            as_of_unix=as_of_unix,
+            top_limit=top_limit,
+            scan_truncated=scan_truncated,
+        )
     payload["projection_sha256"] = hashlib.sha256(
         consumer_surface.canonical_json_bytes(payload)
     ).hexdigest()

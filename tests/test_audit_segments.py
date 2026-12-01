@@ -901,6 +901,75 @@ class AuditSegmentLifecycleTests(unittest.TestCase):
                 self.assertEqual(reader.call_count, 1)
                 self.assertEqual(reader.call_args.args[0], audit)
 
+    def test_concurrent_cold_readers_verify_each_archived_segment_once(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        from collections import Counter
+
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory) / "state"
+            state.mkdir(mode=0o700)
+            audit, patches = self._patches(state)
+            with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6]:
+                for index in range(25):
+                    grabowski_mcp._append_audit(
+                        {"operation": "concurrent-cache-test", "index": index,
+                         "payload": "k" * 120}
+                    )
+                grabowski_mcp.AUDIT_SEGMENT_VERIFICATION_CACHE.clear()
+                first_read = threading.Event()
+                contender_arrived = threading.Event()
+                counts_lock = threading.Lock()
+                reads = Counter()
+                original_get = grabowski_mcp._segment_cache_get
+                original_read = grabowski_mcp._read_audit_file
+
+                class ObservedRLock:
+                    def __init__(self):
+                        self.lock = threading.RLock()
+
+                    def __enter__(self):
+                        if not self.lock.acquire(blocking=False):
+                            contender_arrived.set()
+                            self.lock.acquire()
+                        return self
+
+                    def __exit__(self, *_args):
+                        self.lock.release()
+
+                def get(key):
+                    cached = original_get(key)
+                    # On the old path the contender observes a cache miss
+                    # without waiting for the first reader to publish it.
+                    if cached is None and first_read.is_set():
+                        contender_arrived.set()
+                    return cached
+
+                def read(path):
+                    with counts_lock:
+                        reads[path] += 1
+                        first = not first_read.is_set()
+                        if first:
+                            first_read.set()
+                    if first and not contender_arrived.wait(10):
+                        raise AssertionError("second reader did not contend")
+                    return original_read(path)
+
+                with patch.object(grabowski_mcp, "AUDIT_SEGMENT_CACHE_LOCK", ObservedRLock()), \
+                     patch.object(grabowski_mcp, "_segment_cache_get", new=get), \
+                     patch.object(grabowski_mcp, "_read_audit_file", new=read), \
+                     ThreadPoolExecutor(max_workers=2) as executor:
+                    first = executor.submit(grabowski_mcp._verify_audit_log, audit)
+                    self.assertTrue(first_read.wait(10))
+                    second = executor.submit(grabowski_mcp._verify_audit_log, audit)
+                    results = [first.result(timeout=20), second.result(timeout=20)]
+                self.assertTrue(all(result["valid"] for result in results), results)
+                self.assertGreater(results[0]["archived_segment_count"], 0)
+                self.assertEqual(len(reads), results[0]["archived_segment_count"])
+                self.assertTrue(all(count == 1 for count in reads.values()), reads)
+                self.assertEqual(results[0]["last_record_sha256"],
+                                 results[1]["last_record_sha256"])
+
     def test_append_rejects_invalid_predecessor_status_return(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory) / "state"

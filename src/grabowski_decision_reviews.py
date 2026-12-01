@@ -1457,9 +1457,7 @@ def _historical_nix_deployed_generation_contains(package: Path) -> bool:
             or stat.S_IMODE(profile_stat.st_mode) & 0o022
         ):
             return False
-        entries = list(profiles.iterdir())
-        if len(entries) > 512:
-            return False
+        entries = profiles.iterdir()
         generations: list[tuple[str, str]] = []
         for link in entries:
             if not _NIX_SYSTEM_PROFILE_NAME.fullmatch(link.name):
@@ -1478,7 +1476,7 @@ def _historical_nix_deployed_generation_contains(package: Path) -> bool:
             ):
                 return False
             generations.append((str(link), str(target)))
-        if not generations or len(generations) > 128:
+        if not generations:
             return False
         runner_lstat = program.lstat()
         runner = program.resolve(strict=True)
@@ -1499,9 +1497,21 @@ def _historical_nix_deployed_generation_contains(package: Path) -> bool:
         # nix-store is a multi-call Nix wrapper. Preserve its verified argv[0]
         # basename; executing the resolved bin/nix parses a different CLI.
         # The resolved immutable binary remains part of the cache identity.
-        return str(package) in _nix_installed_generation_requisites(
-            str(program), str(runner), tuple(sorted(generations))
+        # Bound each closure query, not the number of retained root-installed
+        # generations. Newest first avoids rescanning old closures for recent
+        # reviewers; older installations remain eligible. All profile links
+        # above are validated before any positive result can be returned.
+        generations.sort(
+            key=lambda generation: int(Path(generation[0]).name.split("-")[1]),
+            reverse=True,
         )
+        for start in range(0, len(generations), 16):
+            batch = tuple(generations[start:start + 16])
+            if str(package) in _nix_installed_generation_requisites(
+                str(program), str(runner), batch,
+            ):
+                return True
+        return False
     except (OSError, ValueError, RuntimeError, UnicodeError, subprocess.SubprocessError):
         return False
 

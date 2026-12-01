@@ -6682,6 +6682,79 @@ def _run_checkout_binding_terminal_apply(
             raise GripActionError("present checkout terminal apply must preserve checkout")
     else:
         raise GripActionError("checkout terminal apply reconciliation mode is invalid")
+    recovery = terminal_receipt.get("legacy_retention_recovery")
+    recovery_effect = "legacy_missing_retention_recovered"
+    if isinstance(effects, list) and recovery_effect in effects:
+        retention_after = terminal_receipt.get("retention_after")
+        source = binding_before.get("source")
+        evidence = terminal_receipt.get("source_evidence")
+        lanes = evidence.get("work_lanes") if isinstance(evidence, dict) else None
+        lane = lanes[0] if isinstance(lanes, list) and len(lanes) == 1 else None
+        applied_at = terminal_receipt.get("applied_at_unix")
+        until = binding_before.get("retention_until_unix")
+        fields = (
+            "checkout_key", "repo_common_dir", "repo_path", "checkout_path",
+            "owner_id", "purpose", "retention_until_unix", "expected_head",
+            "expected_branch",
+        )
+        null_digest = grabowski_checkouts._sha256_json(None)
+        if (
+            reconciliation_mode != "present_retained"
+            or binding_before.get("phase") != "active"
+            or binding_before.get("checkout_key") != checkout_key
+            or binding_before.get("owner_id") != owner_id
+            or not isinstance(source, dict)
+            or source.get("kind") != "thread_focus"
+            or not isinstance(source.get("id"), str)
+            or not isinstance(recovery, dict)
+            or recovery.get("kind") != "interrupted_exact_review_retention"
+            or not isinstance(recovery.get("lane_id"), str)
+            or re.fullmatch(r"[0-9a-f]{32}", recovery["lane_id"]) is None
+            or owner_id != "lane:" + recovery["lane_id"]
+            or not _is_sha256_hex(recovery.get("lane_receipt_sha256"))
+            or not _is_sha256_hex(recovery.get("assessment_sha256"))
+            or "retention_before" not in terminal_receipt
+            or terminal_receipt["retention_before"] is not None
+            or terminal_receipt.get("retention_before_sha256") != null_digest
+            or terminal_receipt.get("retention_sha256") != null_digest
+            or not isinstance(retention_after, dict)
+            or any(k not in binding_before or k not in retention_after
+                   or retention_after[k] != binding_before[k]
+                   or binding_after.get(k) != binding_before[k] for k in fields)
+            or binding_after.get("source") != source
+            or binding_after.get("artifact_class") != binding_before.get("artifact_class")
+            or type(applied_at) is not int
+            or type(until) is not int
+            or not 0 < until <= applied_at
+            or retention_after.get("created_at_unix") != applied_at
+            or retention_after.get("updated_at_unix") != applied_at
+            or terminal_receipt.get("retention_after_sha256")
+            != grabowski_checkouts._sha256_json(retention_after)
+            or terminal_receipt.get("binding_before_sha256")
+            != grabowski_checkouts._sha256_json(binding_before)
+            or terminal_receipt.get("binding_after_sha256")
+            != grabowski_checkouts._sha256_json(binding_after)
+            or not isinstance(evidence, dict)
+            or evidence.get("evidence_sha256") != source_evidence_sha256
+            or evidence.get("kind") != "thread_focus"
+            or evidence.get("source_id") != source["id"]
+            or evidence.get("terminal_state") != "completed_without_current_obligation"
+            or evidence.get("completion_basis") != "terminal_work_lanes"
+            or not isinstance(lane, dict)
+            or lane.get("lane_id") != recovery["lane_id"]
+            or lane.get("terminal_state") != "no_change_proven"
+            or lane.get("terminal_head_sha") != binding_before.get("expected_head")
+            or lane.get("assessment_sha256") != recovery["assessment_sha256"]
+            or not _is_sha256_hex(lane.get("terminal_closeout_audit_record_sha256"))
+            or terminal_receipt.get("branch_head_rebind") is not None
+            or terminal_receipt.get("identity_catchup") is not None
+        ):
+            raise GripActionError("checkout terminal legacy retention recovery receipt is inconsistent")
+        allowed_effects = (
+            ["lifecycle_phase_transition", "active_capacity_release", recovery_effect],
+        )
+    elif recovery is not None:
+        raise GripActionError("checkout terminal legacy retention recovery claim lacks its bounded effect")
     snapshot = terminal_receipt.get("review_evidence_snapshot")
     if snapshot is not None:
         import grabowski_checkout_terminal_reconciliation as reconciliation
