@@ -76,7 +76,55 @@ class BureauPickupTests(unittest.TestCase):
             "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
         }
         original_git_environment = pickup.operator._git_environment
+        # The production effect deliberately reduces uncertain exceptions to
+        # an error type in its recovery journal. Keep the underlying cause
+        # visible in disposable regression failures without changing that
+        # production contract or exposing it on successful test runs.
+        diagnostics = []
+
+        def trace(fn):
+            def invoke(*args, **kwargs):
+                try:
+                    result = fn(*args, **kwargs)
+                except Exception as exc:
+                    diagnostics.append(
+                        f"{fn.__name__}: {type(exc).__name__}: {exc}"
+                    )
+                    raise
+                if fn.__name__ == "_own_pr_convergence_native_ff":
+                    receipt = result.get("branch_mutation", {})
+                    diagnostics.append(
+                        f"native: returncode={result.get('returncode')!r}, "
+                        f"error={receipt.get('error_type')!r}, "
+                        f"cleanup={receipt.get('lease_cleanup', {}).get('action')!r}"
+                    )
+                return result
+            return invoke
+
+        original_effect = pickup._own_pr_convergence_effect
+
+        def effect_with_diagnostics(*args, **kwargs):
+            diagnostics.clear()
+            try:
+                return original_effect(*args, **kwargs)
+            except pickup.BureauPickupError as exc:
+                if exc.code == "own-pr-convergence-effect-recovery-required" and diagnostics:
+                    exc.args = (f"{exc}; fixture diagnostics: {'; '.join(diagnostics[-8:])}",)
+                raise
+
         patches = (
+            mock.patch.object(
+                pickup, "_own_pr_convergence_native_ff",
+                side_effect=trace(pickup._own_pr_convergence_native_ff),
+            ),
+            mock.patch.object(
+                pickup, "_own_pr_convergence_observe",
+                side_effect=trace(pickup._own_pr_convergence_observe),
+            ),
+            mock.patch.object(
+                pickup, "_own_pr_convergence_effect",
+                side_effect=effect_with_diagnostics,
+            ),
             mock.patch.dict(os.environ, isolated_config),
             mock.patch.object(
                 pickup.operator, "_git_environment",
