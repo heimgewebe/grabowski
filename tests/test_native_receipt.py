@@ -47,10 +47,14 @@ class NativeReceiptTests(unittest.TestCase):
         self.link.symlink_to(self.closure)
         self.operator = Mock(HOME=self.home)
         self.operator.grabowski_github.return_value = {"returncode": 0, "stdout": REV + "\n"}
-        self.operator.grabowski_git.side_effect = lambda repo, args: {
-            "returncode": 0, "stdout": REV + "\n" if args[0] == "rev-parse"
-            else "## main...origin/main\n",
-        }
+        self.status = {"returncode": 0, "stdout": "## main...origin/main\n",
+                       "branch_preimage": {"head_state": "present", "branch": "main",
+                                           "head": REV, "operation_refs": {}}}
+        status_mock = patch.object(native, "_checkout_status", return_value=self.status)
+        self.checkout_status = status_mock.start()
+        self.addCleanup(status_mock.stop)
+        self.operator.grabowski_git.return_value = {"returncode": 0,
+            "stdout": "## main...origin/main\n?? .review-audits/\n"}
         self.producer = {"identity_sha256": IDENTITY,
                          "closure": {"gc_root": str(self.link),
                                      "system_closure": str(self.closure)}}
@@ -62,6 +66,32 @@ class NativeReceiptTests(unittest.TestCase):
 
     def publish(self, value=None):
         return native._publish(self.receipts, raw(self.receipt if value is None else value))
+
+    def test_exact_status_not_shadow(self):
+        self.assertTrue(native._checkout_matches(self.operator, self.repo, REV))
+        self.operator.grabowski_git.assert_not_called()
+
+    def test_dirty_and_operation_refs_and_wrong_branch_fail_closed(self):
+        import copy
+        baseline = copy.deepcopy(self.status)
+        variants = [
+            {"stdout": "## main...origin/main\n M tracked\n"},
+            {"stdout": "## main...origin/main [behind 1]\n"},
+            {"branch_preimage": None},
+            {"branch_preimage": {**baseline["branch_preimage"], "operation_refs": {"MERGE_HEAD": OTHER}}},
+            {"branch_preimage": {**baseline["branch_preimage"], "branch": "other"}},
+            {"branch_preimage": {**baseline["branch_preimage"], "head": OTHER}},
+            {"branch_preimage": {**baseline["branch_preimage"], "head_state": "unborn"}},
+        ]
+        for update in variants:
+            self.checkout_status.return_value = {**baseline, **update}
+            with self.subTest(update=update):
+                self.assertFalse(native._checkout_matches(self.operator, self.repo, REV))
+
+    def test_status_read_failure_fails_closed(self):
+        self.checkout_status.return_value = {"returncode": 1, "stdout": ""}
+        with self.assertRaises(RuntimeError):
+            native._checkout_matches(self.operator, self.repo, REV)
 
     def test_existing_receipt_reused_without_task_lookup_or_start(self):
         path = self.publish()
@@ -80,8 +110,7 @@ class NativeReceiptTests(unittest.TestCase):
         start.assert_not_called()
 
     def test_source_drift_blocks_build(self):
-        self.operator.grabowski_git.side_effect = None
-        self.operator.grabowski_git.return_value = {"returncode": 0, "stdout": OTHER + "\n"}
+        self.status["branch_preimage"]["head"] = OTHER
         with (
             patch.object(native, "_sync_checkout", return_value={"status": "blocked"}) as sync,
             patch.object(native.tasks, "grabowski_task_start") as start,

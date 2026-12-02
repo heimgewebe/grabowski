@@ -72,12 +72,21 @@ def _protected_revision(operator: Any) -> str:
     return revision
 
 
+def _checkout_status(repo: Path) -> dict[str, Any]:
+    import grabowski_read_surface as read_surface
+    return read_surface.grabowski_git_status(str(repo), include_branch_preimage=True)
+
+
 def _checkout_matches(operator: Any, repo: Path, revision: str) -> bool:
-    head = _command_output(operator.grabowski_git(str(repo), ["rev-parse", "HEAD"])).strip()
-    status = _command_output(operator.grabowski_git(
-        str(repo), ["status", "--short", "--branch", "--untracked-files=normal"]
-    )).splitlines()
-    return head == revision and status in (["## main"], ["## main...origin/main"])
+    status = _checkout_status(repo)
+    lines = _command_output(status).splitlines()
+    preimage = status.get("branch_preimage")
+    return (isinstance(preimage, dict)
+            and preimage.get("head_state") == "present"
+            and preimage.get("branch") == "main"
+            and preimage.get("head") == revision
+            and preimage.get("operation_refs") == {}
+            and lines in (["## main"], ["## main...origin/main"]))
 
 
 def _sync_checkout(repo: Path, revision: str, *, project_producer: bool = False) -> dict[str, Any]:
