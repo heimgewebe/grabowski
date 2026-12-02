@@ -29,7 +29,7 @@ _ACTIVE = frozenset({"launching", "running"})
 
 
 class ReceiptInventoryError(RuntimeError):
-    """An unreadable receipt cannot safely be classified by revision."""
+    """Native receipt inventory cannot be safely reconciled automatically."""
 
 
 def plan(parameters: dict[str, str] | None) -> dict[str, Any]:
@@ -93,20 +93,25 @@ def _sync_checkout(repo: Path, revision: str, *, project_producer: bool = False)
     # The canonical protected-branch grip owns the lock, ref CAS, nonconflict,
     # fast-forward and unknown-outcome fences. Do not implement Git writes here.
     import grabowski_mcp as base
-    import grabowski_read_surface as read_surface
 
-    status = read_surface.grabowski_git_status(str(repo), include_branch_preimage=True)
+    status = _checkout_status(repo)
     lines = _command_output(status).splitlines()
-    preimage = status["branch_preimage"]
-    if (len(lines) != 1 or preimage.get("branch") != "main"
+    preimage = status.get("branch_preimage")
+    if (not isinstance(preimage, dict)
+            or preimage.get("head_state") != "present"
+            or len(lines) != 1 or preimage.get("branch") != "main"
             or preimage.get("operation_refs") != {}
-            or not _REV.fullmatch(preimage.get("head") or "")):
+            or not isinstance(preimage.get("head"), str)
+            or not _REV.fullmatch(preimage["head"])):
         return {"status": "blocked", "reason": "canonical checkout not clean main"}
+    physical = preimage.get("physical_checkout")
+    identity = physical.get("physical_identity_sha256") if isinstance(physical, dict) else None
+    if not isinstance(identity, str) or not _SHA.fullmatch(identity):
+        return {"status": "blocked", "reason": "canonical checkout identity unavailable"}
     parameters = {
         "repo": str(repo), "target_branch": "main",
         "expected_local_head": preimage["head"], "expected_remote_head": revision,
-        "expected_physical_identity_sha256":
-            preimage["physical_checkout"]["physical_identity_sha256"],
+        "expected_physical_identity_sha256": identity,
         "confirmation": "apply-protected-post-merge-sync",
     }
     if project_producer:
@@ -192,10 +197,12 @@ def _validated(repo: Path, path: Path, revision: str) -> tuple[dict[str, Any], s
 
 
 def _existing(repo: Path, receipts: Path, revision: str) -> tuple[Path, dict[str, Any], str] | None:
+    if receipts.is_symlink():
+        raise ReceiptInventoryError("native receipts directory is not canonical")
     if not receipts.exists():
         return None
-    if receipts.is_symlink() or not receipts.is_dir():
-        raise ValueError("native receipts directory is not canonical")
+    if not receipts.is_dir():
+        raise ReceiptInventoryError("native receipts directory is not canonical")
     candidates = []
     for path in sorted(receipts.glob("day2-*.json")):
         try:
@@ -204,12 +211,17 @@ def _existing(repo: Path, receipts: Path, revision: str) -> tuple[Path, dict[str
             raise ReceiptInventoryError("unreadable canonical receipt: " + path.name) from exc
         if receipt.get("source_revision") != revision:
             continue
-        checked, digest = _validated(repo, path, revision)
+        try:
+            checked, digest = _validated(repo, path, revision)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise ReceiptInventoryError(
+                "invalid current native receipt: " + path.name + ": " + str(exc)
+            ) from exc
         candidates.append((path, checked, digest))
     if not candidates:
         return None
     if len({item[1]["system_closure"] for item in candidates}) != 1:
-        raise RuntimeError("conflicting canonical receipts for protected revision")
+        raise ReceiptInventoryError("conflicting canonical receipts for protected revision")
     return candidates[0]
 
 
@@ -533,5 +545,7 @@ def run(operator: Any, parameters: dict[str, str] | None) -> dict[str, Any]:
         target, receipt, digest, reused = _finalize(operator, repo, receipts, revision, task)
     except resources.ResourceConflict:
         return _result("finalization_busy", revision)
+    except ReceiptInventoryError as exc:
+        return _result("receipt_inventory_reconciliation_required", revision, reason=str(exc))
     return _result("receipt_ready", revision, reused=reused, receipt_path=str(target),
                    receipt_sha256=digest, system_closure=receipt["system_closure"])

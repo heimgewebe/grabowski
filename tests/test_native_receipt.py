@@ -93,6 +93,52 @@ class NativeReceiptTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             native._checkout_matches(self.operator, self.repo, REV)
 
+    def test_sync_malformed_preimage_never_dispatches_grip(self):
+        import grabowski_mcp as base
+        baseline = self.status["branch_preimage"]
+        variants = [None, {}, {**baseline, "head": 123},
+                    {**baseline, "physical_checkout": None},
+                    {**baseline, "physical_checkout": {"physical_identity_sha256": "bad"}}]
+        with patch.object(base, "grip_run") as grip:
+            for preimage in variants:
+                self.checkout_status.return_value = {**self.status, "branch_preimage": preimage}
+                with self.subTest(preimage=preimage):
+                    self.assertEqual("blocked", native._sync_checkout(self.repo, REV)["status"])
+            grip.assert_not_called()
+
+    def test_sync_valid_preimage_preserves_cas_and_projection(self):
+        import grabowski_mcp as base
+        self.status["branch_preimage"]["physical_checkout"] = {"physical_identity_sha256": "a" * 64}
+        with patch.object(base, "grip_run", return_value={"status": "passed"}) as grip:
+            self.assertEqual("passed", native._sync_checkout(self.repo, REV, project_producer=True)["status"])
+        grip.assert_called_once_with("post-merge-sync-apply", {
+            "repo": str(self.repo), "target_branch": "main",
+            "expected_local_head": REV, "expected_remote_head": REV,
+            "expected_physical_identity_sha256": "a" * 64,
+            "confirmation": "apply-protected-post-merge-sync",
+            "lifecycle": "heim-pc-operator-entry",
+        }, allow_mutation=True)
+
+    def test_finalization_inventory_conflict_is_structured_no_relaunch(self):
+        task = {"task_id": TASK_ID, "state": "completed"}
+        with (
+            patch.object(native, "_matching_task", return_value=task),
+            patch.object(native, "_finalize", side_effect=native.ReceiptInventoryError("conflict")),
+            patch.object(native.tasks, "grabowski_task_start") as start,
+        ):
+            result = native.run(self.operator, None)
+        self.assertEqual("receipt_inventory_reconciliation_required", result["status"])
+        self.assertEqual("conflict", result["reason"])
+        start.assert_not_called()
+
+    def test_receipt_directory_symlink_is_not_absent_inventory(self):
+        self.receipts.rmdir()
+        self.receipts.symlink_to(self.home / "missing-receipts")
+        with patch.object(native.tasks, "grabowski_task_start") as start:
+            result = native.run(self.operator, None)
+        self.assertEqual("receipt_inventory_reconciliation_required", result["status"])
+        start.assert_not_called()
+
     def test_existing_receipt_reused_without_task_lookup_or_start(self):
         path = self.publish()
         with (
@@ -124,8 +170,10 @@ class NativeReceiptTests(unittest.TestCase):
         path = self.publish()
         path.write_bytes(raw(self.receipt) + b" ")
         with patch.object(native.tasks, "grabowski_task_start") as start:
-            with self.assertRaisesRegex(ValueError, "identity"):
-                native.run(self.operator, None)
+            result = native.run(self.operator, None)
+        self.assertEqual("receipt_inventory_reconciliation_required", result["status"])
+        self.assertIn("identity", result["reason"])
+        self.assertTrue(path.exists())
         start.assert_not_called()
         path.unlink()
         self.publish()
@@ -134,8 +182,9 @@ class NativeReceiptTests(unittest.TestCase):
             patch.object(native, "_compiler", return_value=raw(self.receipt)),
             patch.object(native.tasks, "grabowski_task_start") as start,
         ):
-            with self.assertRaisesRegex(RuntimeError, "GC root"):
-                native.run(self.operator, None)
+            result = native.run(self.operator, None)
+        self.assertEqual("receipt_inventory_reconciliation_required", result["status"])
+        self.assertIn("GC root", result["reason"])
         start.assert_not_called()
 
     def test_pending_task_resumes_without_new_start(self):
