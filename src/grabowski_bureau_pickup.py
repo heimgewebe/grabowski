@@ -2087,6 +2087,7 @@ def _own_pr_convergence_plan(intent: dict[str, Any]) -> dict[str, Any] | None:
         or target == old_head or target != continuation.get("head_oid")
         or target != workspace.get("baseline_commit")
         or not all(isinstance(value, str) and value for value in (repo, path, branch))
+        or branch in {"main", "master"}
         or not isinstance(slug, str) or re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", slug) is None
         or isinstance(pr, bool) or not isinstance(pr, int) or pr < 1
         or RUN_ID_RE.fullmatch(str(continuation.get("previous_run_id"))) is None
@@ -2504,20 +2505,20 @@ def _own_pr_convergence_native_ff(
     The generic merge guard remains unchanged.
     """
     path = Path(plan["workspace_path"])
-    before = _own_pr_convergence_observe(plan)
-    if (
-        plan["branch"] in {"main", "master"}
-        or attempt["branch"] != plan["branch"]
-        or attempt["owner_id"] != intent["lease_owner_id"]
-        or attempt["operation_id"] != f"own-pr-convergence:{intent['run_id']}"
-        or before["state"] != "preimage"
-        or before["branch_preimage"]["preimage_sha256"] != attempt["expected_preimage_sha256"]
-    ):
-        raise BureauPickupError("own-pr-convergence-native-preimage-drift")
-    _own_pr_convergence_live_leases(
-        intent, acquisition, minimum_seconds=OWN_PR_CONVERGENCE_TIMEOUT_SECONDS + 60,
-    )
     try:
+        before = _own_pr_convergence_observe(plan)
+        if (
+            plan["branch"] in {"main", "master"}
+            or attempt["branch"] != plan["branch"]
+            or attempt["owner_id"] != intent["lease_owner_id"]
+            or attempt["operation_id"] != f"own-pr-convergence:{intent['run_id']}"
+            or before["state"] != "preimage"
+            or before["branch_preimage"]["preimage_sha256"] != attempt["expected_preimage_sha256"]
+        ):
+            raise BureauPickupError("own-pr-convergence-native-preimage-drift")
+        _own_pr_convergence_live_leases(
+            intent, acquisition, minimum_seconds=OWN_PR_CONVERGENCE_TIMEOUT_SECONDS + 60,
+        )
         lease = resources.acquire_branch_mutation_attempt(
             attempt["owner_id"], str(path), attempt["branch"],
             operation_id=attempt["operation_id"], attempt_id=attempt["attempt_id"],
@@ -2528,7 +2529,8 @@ def _own_pr_convergence_native_ff(
         # This invocation has not dispatched Git, but acquisition may itself
         # have committed an overlay before its response was lost. The caller
         # may compensate only after an exact original-lease/preimage readback.
-        raise BureauPickupError("own-pr-convergence-native-acquire-failed") from exc
+        raise BureauPickupError("own-pr-convergence-native-predispatch-failed",
+                                details={"cause_code": getattr(exc, "code", type(exc).__name__)}) from exc
     original = {row["resource_key"]: row for row in acquisition["leases"]}
     branch_key = lease["resource_key"]
     dispatched = False
@@ -3005,7 +3007,7 @@ def _own_pr_convergence_effect(
     except Exception as exc:
         error_type = getattr(exc, "code", type(exc).__name__)
         terminal = None
-        if error_type == "own-pr-convergence-native-acquire-failed":
+        if error_type == "own-pr-convergence-native-predispatch-failed":
             try:
                 observed = _own_pr_convergence_observe(plan)
                 _own_pr_convergence_live_leases(intent, acquisition, minimum_seconds=0)
