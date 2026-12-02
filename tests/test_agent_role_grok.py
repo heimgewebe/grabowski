@@ -1103,6 +1103,25 @@ class GrokReviewRoleTests(unittest.TestCase):
         self.assertEqual(role.CLAUDE_REVIEW_SCHEMA, semantic_schema)
         self.assertIn("review_batch_id", semantic_schema["properties"])
 
+    def test_claude_decision_bound_review_uses_narrow_schema_for_custom_prompt(self) -> None:
+        route = (
+            "/opt/grabowski-external/claude", "--model", "claude-opus-5-5",
+            "--effort", "high", "--permission-mode", "plan",
+            "Review exact diff for the previous regression and preserve every finding.",
+        )
+        actual, stdin = role._claude_json_review_command(
+            route, expected_head="a" * 40, expected_base_head="b" * 40,
+            review_diff=b"diff --git a/a b/a\n", decision_bound=True,
+        )
+        schema = json.loads(actual[actual.index("--json-schema") + 1])
+        self.assertEqual({"verdict", "findings"}, set(schema["properties"]))
+        self.assertEqual({"verdict", "findings"}, set(schema["required"]))
+        self.assertFalse(schema["additionalProperties"])
+        self.assertIn(route[-1].encode(), stdin)
+        self.assertIn("--tools=", actual)
+        self.assertEqual("mcp__*", actual[actual.index("--disallowedTools") + 1])
+        self.assertNotIn(route[-1], actual)
+
     def test_claude_review_preserves_invalid_structured_output_denial(self) -> None:
         """Permission-denied StructuredOutput cannot masquerade as a PASS."""
         denied = {
@@ -1877,7 +1896,7 @@ class GrokReviewRoleTests(unittest.TestCase):
                 mock.patch.object(
                     role, "_review_sandbox_argv",
                     return_value=(["sandbox"], role.CLAUDE_REVIEW_JSON_CONTRACT, prompt),
-                ),
+                ) as sandbox,
                 mock.patch.object(role, "runtime_sandbox_argv", return_value=["runtime"]),
                 mock.patch.object(
                     role, "run_bounded_capture", return_value=completed
@@ -1895,6 +1914,7 @@ class GrokReviewRoleTests(unittest.TestCase):
                     "Review only the exact frozen Git diff",
                 ]), 0)
             committed.assert_called_once_with(ROOT, base, head)
+            self.assertIs(sandbox.call_args.kwargs["decision_bound"], True)
             self.assertEqual(prompt, execute.call_args.kwargs["stdin_content"])
             receipt = json.loads(output.read_text(encoding="utf-8"))
             self.assertEqual("PASS", receipt["verdict"])
