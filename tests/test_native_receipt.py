@@ -383,16 +383,41 @@ class NativeReceiptTests(unittest.TestCase):
             return {"leases": snapshots}
         with (
             patch.object(native.resources, "acquire_resources", side_effect=acquire),
-            patch.object(native.resources, "inspect_resources", return_value={}),
+            patch.object(native.resources, "inspect_resources",
+                         side_effect=lambda keys: {snapshots[0]["resource_key"]: snapshots[0]}),
             patch.object(native.resources, "release_resources",
-                         side_effect=lambda *args, **kwargs: {"snapshot_guarded": True,
-                                                              "released": snapshots}) as release,
+                         return_value={"snapshot_guarded": True, "released": []}) as release,
             patch.object(native, "_finalize_owned") as owned,
         ):
-            with self.assertRaisesRegex(RuntimeError, "resource ownership changed"):
+            with self.assertRaisesRegex(RuntimeError, "resource ownership changed") as failure:
                 native._finalize(self.operator, self.repo, self.receipts, REV, task)
         owned.assert_not_called()
-        self.assertEqual(snapshots, release.call_args.kwargs["expected_leases"])
+        self.assertEqual([snapshots[0]], release.call_args.kwargs["expected_leases"])
+        self.assertIn("release was not verified", str(failure.exception.__cause__))
+
+    def test_unverified_acquisition_cleans_only_exact_observed_own_snapshot(self):
+        snapshots = []
+        def acquire(owner, keys, **kwargs):
+            snapshots.extend([
+                {"resource_key": keys[0], "owner_id": owner},
+                {"resource_key": keys[1], "owner_id": "operator:other"},
+            ])
+            return {"leases": []}
+        with (
+            patch.object(native.resources, "acquire_resources", side_effect=acquire),
+            patch.object(native.resources, "inspect_resources",
+                         side_effect=lambda keys: {x["resource_key"]: x for x in snapshots}),
+            patch.object(native.resources, "release_resources",
+                         side_effect=lambda *args, **kwargs: {"snapshot_guarded": True,
+                                                              "released": [snapshots[0]]}) as release,
+            patch.object(native, "_finalize_owned") as owned,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "acquisition was not verified"):
+                native._finalize(self.operator, self.repo, self.receipts, REV,
+                                 {"task_id": TASK_ID, "state": "completed"})
+        owned.assert_not_called()
+        self.assertEqual([snapshots[0]["resource_key"]], release.call_args.args[1])
+        self.assertEqual([snapshots[0]], release.call_args.kwargs["expected_leases"])
 
     def test_foreign_finalization_lease_does_not_rebuild_or_write(self):
         task = {"task_id": TASK_ID, "state": "completed"}

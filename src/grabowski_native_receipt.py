@@ -336,30 +336,54 @@ def _finalize(operator: Any, repo: Path, receipts: Path, revision: str,
         ttl_seconds=600,
     )
     snapshots = acquisition.get("leases")
-    if (not isinstance(snapshots, list) or len(snapshots) != len(keys)
-            or any(not isinstance(item, dict) or item.get("owner_id") != owner
-                   for item in snapshots)
-            or {item.get("resource_key") for item in snapshots} != set(keys)):
-        raise RuntimeError("native finalization lease acquisition was not verified")
+    valid = (isinstance(snapshots, list) and len(snapshots) == len(keys)
+             and all(isinstance(item, dict) and item.get("owner_id") == owner
+                     for item in snapshots)
+             and {item.get("resource_key") for item in snapshots} == set(keys))
 
     def verify_leases() -> None:
         live = resources.inspect_resources(keys)
         if live != {item["resource_key"]: item for item in snapshots}:
             raise RuntimeError("native finalization resource ownership changed")
 
+    def cleanup() -> None:
+        # A unique, server-generated owner permits exact readback after an
+        # uncertain acquisition. Never release a foreign or changed snapshot.
+        live = resources.inspect_resources(keys)
+        expected = ({item["resource_key"]: item for item in snapshots}
+                    if valid else live)
+        owned = {key: item for key, item in live.items()
+                 if key in keys and item.get("owner_id") == owner
+                 and item == expected.get(key)}
+        if owned:
+            release_keys = sorted(owned)
+            released = resources.release_resources(
+                owner, release_keys, expected_leases=[owned[key] for key in release_keys])
+            if (released.get("snapshot_guarded") is not True
+                    or {item["resource_key"] for item in released.get("released", [])} != set(release_keys)):
+                raise RuntimeError("native finalization lease release was not verified")
+        if valid and set(owned) != set(keys):
+            raise RuntimeError("native finalization lease ownership changed before cleanup")
+
     try:
+        if not valid:
+            raise RuntimeError("native finalization lease acquisition was not verified")
         verify_leases()
         _assert_source(operator, repo, revision)
         existing = _existing(repo, receipts, revision)
         if existing is not None:
             verify_leases()
-            return existing
-        return _finalize_owned(operator, repo, receipts, revision, task, verify_leases)
-    finally:
-        released = resources.release_resources(owner, keys, expected_leases=snapshots)
-        if (released.get("snapshot_guarded") is not True
-                or {item["resource_key"] for item in released.get("released", [])} != set(keys)):
-            raise RuntimeError("native finalization lease release was not verified")
+            result = existing
+        else:
+            result = _finalize_owned(operator, repo, receipts, revision, task, verify_leases)
+    except Exception as original:
+        try:
+            cleanup()
+        except Exception as release_error:
+            raise original from release_error
+        raise
+    cleanup()
+    return result
 
 
 def _finalize_owned(operator: Any, repo: Path, receipts: Path, revision: str,
