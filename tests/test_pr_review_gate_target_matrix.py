@@ -91,6 +91,70 @@ class PrReviewGateTargetMatrixTests(unittest.TestCase):
             self.assertEqual(result, ("Detect docs updates", "Core Guard Tests"))
             self.assertEqual(read_catalog.call_count, 2)
 
+    def test_familiengewebe_bootstrap_uses_all_three_real_checks(self) -> None:
+        expected = ("test (3.11)", "test (3.13)", "postgres")
+        with tempfile.TemporaryDirectory() as raw:
+            repo = Path(raw)
+            for head in (None, '{"schema_version":1,"required_checks":["test (3.11)"]}'):
+                with self.subTest(head=head), mock.patch.object(
+                    pr_review_gate, "_required_check_catalog_text_at_revision",
+                    side_effect=[head, None],
+                ), mock.patch.object(
+                    pr_review_gate, "_workflow_text_at_revision",
+                    side_effect=AssertionError("must not use a weaker fallback"),
+                ):
+                    self.assertEqual(
+                        pr_review_gate.expected_check_names_for_repo(
+                            repo, repo_name="heimgewebe/familiengewebe",
+                            head_sha="a" * 40, base_sha="b" * 40,
+                        ),
+                        expected,
+                    )
+            with mock.patch.object(
+                pr_review_gate, "_required_check_catalog_text_at_revision",
+                side_effect=[None, '{"schema_version":1,"required_checks":["new-base-check"]}'],
+            ):
+                self.assertEqual(
+                    pr_review_gate.expected_check_names_for_repo(
+                        repo, repo_name="heimgewebe/familiengewebe",
+                        head_sha="a" * 40, base_sha="b" * 40,
+                    ),
+                    ("new-base-check",),
+                )
+
+    def test_familiengewebe_bootstrap_missing_or_non_green_check_blocks(self) -> None:
+        names = pr_review_gate.BOOTSTRAP_EXPECTED_CHECK_NAMES_BY_REPO["heimgewebe/familiengewebe"]
+        state = {
+            "repoName": "heimgewebe/familiengewebe",
+            "pr_diff_bypass": True,
+            "pr_diff_bypass_reason": "isolated required-check evaluator fixture",
+            "pr": {
+                "number": 1, "state": "OPEN", "isDraft": False,
+                "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE",
+                "headRefOid": "a" * 40, "baseRefOid": "b" * 40,
+                "changedFiles": 1, "additions": 1, "deletions": 0,
+                "files": [{"path": "docs/plan.md"}],
+                "reviews": [], "latestReviews": [], "comments": [],
+            },
+            "checks": [],
+            "reviewComments": [],
+        }
+        for target in names:
+            for outcome in ("missing", "failure", "pending", "skipping", "renamed"):
+                with self.subTest(target=target, outcome=outcome):
+                    checks = [{"name": name, "bucket": "pass"} for name in names if name != target]
+                    if outcome == "renamed":
+                        checks.append({"name": target + "-renamed", "bucket": "pass"})
+                    elif outcome != "missing":
+                        checks.append({"name": target, "bucket": outcome})
+                    state["checks"] = checks
+                    result = pr_review_gate.evaluate_review_gate(state, expected_check_names=names)
+                    self.assertEqual(result["verdict"], "BLOCK")
+                    self.assertIn("expected check(s) missing or non-green: " + target, result["failures"])
+        state["checks"] = [{"name": name, "bucket": "pass"} for name in names]
+        result = pr_review_gate.evaluate_review_gate(state, expected_check_names=names)
+        self.assertFalse(any(f.startswith("expected check(s) missing or non-green") for f in result["failures"]))
+
     def test_kleinanzeiger_bootstrap_uses_all_six_real_customer_ci_checks(self) -> None:
         # Renamed from mark-api; source/Wheel/Windows jobs are universal on
         # real PR #219 and subsequent stacked customer PRs #220–#225.
