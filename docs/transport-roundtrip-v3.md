@@ -20,6 +20,31 @@ Damit benötigt der normale Owner-Pfad genau **einen** Agentenaufruf. Die Reques
 
 Der langlebige Replay-Filter trennt identische Bodies innerhalb eines stabilen Connector-Scopes zusätzlich nach der bereits signierten MCP-Session. Für **neu unter diesem Vertrag konsumierte** Requests werden gleiche legitime `tools/call`-Bodies in späteren, von der Plattform neu erzeugten MCP-Sessions deshalb nicht dauerhaft miteinander verklebt. Innerhalb derselben Session bleibt der Body auch über Capability-Tokenrotation hinweg einmalig. Historische v1-Body-Bits aus der Zeit vor der sessiongebundenen Replay-Identität bleiben dagegen bewusst fail-closed und werden im monotonen Filter nicht nachträglich gelöscht; ein bereits vor dem Upgrade markierter Body kann daher weiterhin sessionübergreifend blockieren. Eine sichere Auflösung dieses Altzustands benötigt eine explizite, belegte Session-/Intent-Terminalisierung und ist nicht Teil dieses Vertragswechsels. `mcp-session-id` ist weiterhin **keine Autorität**: Ausführungsautorität entsteht ausschließlich aus eingeschriebener Connector-Capability, gültiger Signatur, Runtimebindung und Frische. Fehlt eine Session-ID, bleibt aus Kompatibilitäts- und Fail-closed-Gründen die historische Body-weite Replay-Identität erhalten.
 
+### Exakter Request-Schutz für fachlich idempotente Task- und Intake-Aufrufe
+
+Für `grabowski_task_start` und `grabowski_bureau_candidate_record` wird die historische
+Body-Quarantäne nicht geöffnet oder verändert. Der neue exakte Zustand im privaten
+Geschwisterverzeichnis `transport-one-call-exact-v2` verwendet dieselbe
+prozessübergreifende Sperre wie der bisherige Pfad. Er bindet Connector-Scope,
+authentifizierte Runtime-Generation und Request-ID, persistiert vor dem Effekt,
+und hält den Eintrag bis einschließlich der signierten Gültigkeitsgrenze
+(90 Sekunden ab Ausstellungszeit; bis zu 30 Sekunden zukünftige Ausstellungszeit).
+Ein persistiertes Zeitmaximum verhindert Wiederzulassung nach Ablauf und
+Uhr-Rücksprung. Beschädigter oder fehlender Zustand in einem initialisierten
+Verzeichnis sperrt; die erste vollständige Datei und ihr Verzeichnis werden
+atomar veröffentlicht.
+
+Die alte Runtime und ihr Replay-Zustand werden nicht umgeschrieben. Ein
+signiertes Paket kann die revisionsgebundene Runtime-Grenze nicht überschreiten;
+eine Rückkehr zur selben neuen Generation verwendet weiterhin deren persistierten
+exakten Zustand. Task-Start verwendet normalisierte Ausführungsidentitäten; Candidate-Record und
+-Close verwenden dauerhafte Idempotenzschlüssel und transaktionale CAS-Prüfung.
+Nicht klassifizierte Mutationen behalten den
+bestehenden Legacy-Schutz; die vollständige Außerbetriebnahme des Bloomfilters
+setzt die Domain-Inventur und nachgewiesene sichere Reconciliation voraus.
+Vor einer produktiven Freigabe müssen Migration, Rückfall, tatsächlicher
+Connector-Request und fachliche Antwortverlust-Recovery verifiziert sein.
+
 ### Domain-Reentry für intrinsisch idempotente Post-Merge-Synchronisation
 
 Der Durable-Replay-Filter bleibt für mutierende Werkzeuge grundsätzlich fail-closed. Eine eng begrenzte Ausnahme gilt ausschließlich für `grip_run(name="post-merge-sync-apply", profile="operator", allow_mutation=true)`: Wenn der aktuelle Aufruf eine gültige signierte Connector-Capability, MAC, Frische und Runtimebindung besitzt, aber wegen bereits vorhandener Replay-Evidenz als `TransportAssertionReplay` klassifiziert wird, darf der Operator denselben exakt gebundenen Grip bis zu seiner eigenen Reconciliation eintreten lassen. Das erzeugt **keine** allgemeine Retry-Autorität und behauptet keinen neuen Transport-Einmalverbrauch.

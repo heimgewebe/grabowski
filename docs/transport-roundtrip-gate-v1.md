@@ -39,8 +39,11 @@ itself reconcile repetition safely.
 - Read-only tools never enter the mutation replay path.
 - grabowski_task_start validates connector capability, request MAC, freshness,
   runtime binding and the exact raw argument digest. The exact signed request id
-  is consumed once in the bounded durable replay filter, but body identity and
-  MCP session are not quarantine keys. A newly signed logical retry therefore
+  is consumed once in an exact, private, atomically replaced replay state,
+  keyed by stable connector scope, authenticated runtime generation and request
+  ID. Body identity and MCP session are not quarantine keys. Entries expire
+  only after the signed assertion's inclusive freshness window; persisted
+  time high-water prevents a wall-clock rollback from reviving a pruned packet. A newly signed logical retry therefore
   reaches task semantics. Its replay policy is domain_delegated.
 - The durable task layer is authoritative for repeated task starts. Task
   mutations are serialized, the task row is committed before _launch() can
@@ -59,8 +62,14 @@ itself reconcile repetition safely.
   task retry/reconcile contract; cancelled work is not reused. After the
   completed-work window expires, an identical unbound execution may start a
   new unit.
+- grabowski_bureau_candidate_record uses the same exact, expiring transport
+  contract. Both record and close require domain-validated idempotency keys;
+  the Live Register rejects changed input for an existing key and serializes
+  candidate mutation/CAS. A fresh signed logical retry can therefore reach
+  the Bureau domain despite historical body quarantine. The old opaque
+  transport path is not a substitute for this domain decision.
 - Other mutating tools remain on durable_transport_replay by default. Their
-  exact request id and stable body identity stay fail-closed until a narrower
+  legacy durable request id and stable body identity stay fail-closed until a narrower
   domain-specific idempotency/readback path proves re-entry safe.
 - Existing intrinsic domain replay recovery remains valid for the small set of
   mutations whose post-state preflight proves that a repeated effect is safe.
