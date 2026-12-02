@@ -33,6 +33,12 @@ class NativeReceiptTests(unittest.TestCase):
         self.home = Path(self.tmp.name)
         self.repo = self.home / "repos/heim-pc"
         self.repo.mkdir(parents=True)
+        self.installed = self.home / ".local/lib/heim-pc/managed-build"
+        for relative in ("scripts/managed_build.py", "scripts/storage_inventory.py", "config/managed-build.v1.json"):
+            for root in (self.repo, self.installed):
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"fixture producer")
         self.receipts = self.home / ".local/state/heim-pc/managed-builds/native-nix/receipts"
         self.receipts.mkdir(parents=True)
         self.closure = self.home / "realized-closure"
@@ -161,6 +167,51 @@ class NativeReceiptTests(unittest.TestCase):
                 self.assertEqual("origin_evidence_reconciliation_required", result["status"])
                 start.assert_not_called()
                 path.unlink()
+
+    def test_stale_producer_uses_existing_projection_and_blocks_failed_sync(self):
+        (self.installed / "scripts/managed_build.py").write_bytes(b"stale")
+        with (
+            patch.object(native, "_matching_task", return_value=None),
+            patch.object(native, "_sync_checkout", return_value={"status": "blocked"}) as sync,
+            patch.object(native, "_producer_plan") as plan,
+            patch.object(native.tasks, "grabowski_task_start") as start,
+        ):
+            result = native.run(self.operator, None)
+        self.assertEqual("producer_sync_required", result["status"])
+        sync.assert_called_once_with(self.repo, REV, project_producer=True)
+        plan.assert_not_called()
+        start.assert_not_called()
+
+    def test_successful_projection_requires_exact_readback(self):
+        target = self.installed / "scripts/managed_build.py"
+        target.write_bytes(b"stale")
+        with (
+            patch.object(native, "_matching_task", return_value=None),
+            patch.object(native, "_sync_checkout", return_value={"status": "passed"}),
+            patch.object(native.tasks, "grabowski_task_start") as start,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "remains inconsistent"):
+                native.run(self.operator, None)
+        start.assert_not_called()
+
+    def test_fresh_projection_allows_normal_build(self):
+        target = self.installed / "scripts/managed_build.py"
+        target.write_bytes(b"stale")
+        def sync(*args, **kwargs):
+            target.write_bytes((self.repo / "scripts/managed_build.py").read_bytes())
+            return {"status": "passed"}
+        task = {"task_id": TASK_ID, "state": "running"}
+        with (
+            patch.object(native, "_matching_task", return_value=None),
+            patch.object(native, "_sync_checkout", side_effect=sync) as project,
+            patch.object(native, "_producer_plan", return_value=self.plan_value()),
+            patch.object(native.tasks, "grabowski_task_start", return_value={"task": task}) as start,
+            patch.object(native.tasks, "grabowski_task_status", return_value=task),
+        ):
+            result = native.run(self.operator, None)
+        self.assertEqual("pending", result["status"])
+        project.assert_called_once_with(self.repo, REV, project_producer=True)
+        start.assert_called_once()
 
     def test_budget_blocked_no_build(self):
         with (

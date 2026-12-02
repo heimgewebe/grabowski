@@ -72,7 +72,7 @@ def _checkout_matches(operator: Any, repo: Path, revision: str) -> bool:
     return head == revision and status in (["## main"], ["## main...origin/main"])
 
 
-def _sync_checkout(repo: Path, revision: str) -> dict[str, Any]:
+def _sync_checkout(repo: Path, revision: str, *, project_producer: bool = False) -> dict[str, Any]:
     # The canonical protected-branch grip owns the lock, ref CAS, nonconflict,
     # fast-forward and unknown-outcome fences. Do not implement Git writes here.
     import grabowski_mcp as base
@@ -85,13 +85,16 @@ def _sync_checkout(repo: Path, revision: str) -> dict[str, Any]:
             or preimage.get("operation_refs") != {}
             or not _REV.fullmatch(preimage.get("head") or "")):
         return {"status": "blocked", "reason": "canonical checkout not clean main"}
-    return base.grip_run("post-merge-sync-apply", {
+    parameters = {
         "repo": str(repo), "target_branch": "main",
         "expected_local_head": preimage["head"], "expected_remote_head": revision,
         "expected_physical_identity_sha256":
             preimage["physical_checkout"]["physical_identity_sha256"],
         "confirmation": "apply-protected-post-merge-sync",
-    }, allow_mutation=True)
+    }
+    if project_producer:
+        parameters["lifecycle"] = "heim-pc-operator-entry"
+    return base.grip_run("post-merge-sync-apply", parameters, allow_mutation=True)
 
 
 def _assert_source(operator: Any, repo: Path, revision: str) -> None:
@@ -190,6 +193,23 @@ def _task_command(home: Path, revision: str) -> tuple[list[str], list[str]]:
             "--repo", str(repo), "--revision", revision, "--ref", "refs/heads/main"]
     keys = sorted("path:" + str(path) for path in (producer_root, repo, state))
     return argv, keys
+
+
+def _producer_matches(home: Path, repo: Path) -> bool:
+    # These are the three existing install_operator_entry managed-build targets.
+    # An unchanged operator-entry contract alone cannot prove producer freshness.
+    installed = home / ".local/lib/heim-pc/managed-build"
+    for relative in ("scripts/managed_build.py", "scripts/storage_inventory.py",
+                     "config/managed-build.v1.json"):
+        source, target = repo / relative, installed / relative
+        try:
+            if source.resolve(strict=True) != source or target.resolve(strict=True) != target:
+                return False
+            if _read(source) != _read(target):
+                return False
+        except (OSError, ValueError, RuntimeError):
+            return False
+    return True
 
 
 def _producer_plan(repo: Path, receipts: Path, argv: list[str], revision: str) -> dict[str, Any]:
@@ -350,6 +370,13 @@ def run(operator: Any, parameters: dict[str, str] | None) -> dict[str, Any]:
     task = _matching_task(argv, keys)
     if task is None:
         _assert_source(operator, repo, revision)
+        if not _producer_matches(home, repo):
+            sync = _sync_checkout(repo, revision, project_producer=True)
+            if sync.get("status") != "passed":
+                return _result("producer_sync_required", revision, sync=sync)
+            _assert_source(operator, repo, revision)
+            if not _producer_matches(home, repo):
+                raise RuntimeError("installed native producer remains inconsistent after projection")
         producer_plan = _producer_plan(repo, receipts, argv, revision)
         # Re-read owner state after planning; another regular start may now exist.
         task = _matching_task(argv, keys)
@@ -362,6 +389,8 @@ def run(operator: Any, parameters: dict[str, str] | None) -> dict[str, Any]:
             if producer_plan["blocked"]:
                 return _result("build_budget_blocked", revision)
             _assert_source(operator, repo, revision)
+            if not _producer_matches(home, repo):
+                raise RuntimeError("installed native producer changed before build admission")
             launch = tasks.grabowski_task_start(
                 host="heim-pc", argv=argv, cwd=str(repo), runtime_seconds=5700,
                 resource_keys=keys, resume_policy="never",
