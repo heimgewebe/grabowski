@@ -523,6 +523,50 @@ class BureauPickupTests(unittest.TestCase):
             self.assertEqual(target, git(path, "rev-parse", "HEAD"))
             self.assertEqual(original, pickup.resources.inspect_resources(intent["required_resource_keys"]))
 
+    def test_convergence_predispatch_foreign_index_lock_restores_overlay(self):
+        with mock.patch.object(pickup.resources, "RESOURCE_DB", self.root / "leases.sqlite3"):
+            fixture = self._convergence_fixture(real_leases=True)
+            intent, acquisition, request, run_dir, prior, git, path, _, leases = fixture
+            old = git(path, "rev-parse", "HEAD")
+            original = {row["resource_key"]: row for row in leases}
+            lock = Path(git(path, "rev-parse", "--path-format=absolute", "--git-path", "index.lock"))
+            acquire = pickup.resources.acquire_branch_mutation_attempt
+
+            def acquire_then_lock(*args, **kwargs):
+                lease = acquire(*args, **kwargs)
+                lock.write_bytes(b"foreign lock")
+                return lease
+
+            with (
+                mock.patch.object(pickup, "_coordination_status", return_value=prior),
+                mock.patch.object(pickup, "_own_pr_convergence_pr_guard"),
+                mock.patch.object(pickup, "_assert_registry_binding"),
+                mock.patch.object(pickup.resources, "acquire_branch_mutation_attempt",
+                                  side_effect=acquire_then_lock),
+                mock.patch.object(pickup.operator, "_run") as dispatch,
+            ):
+                with self.assertRaisesRegex(pickup.BureauPickupError, "effect-recovery-required"):
+                    pickup._own_pr_convergence_effect(
+                        intent, acquisition, run_dir, request=request,
+                        registry_binding=self.default_registry_binding,
+                    )
+                dispatch.assert_not_called()
+            self.assertEqual(b"foreign lock", lock.read_bytes())
+            self.assertEqual(old, git(path, "rev-parse", "HEAD"))
+            self.assertEqual("before", (path / "file").read_text())
+            self.assertEqual(original, pickup.resources.inspect_resources(intent["required_resource_keys"]))
+            result = json.loads((run_dir / pickup.OWN_PR_CONVERGENCE_RESULT_FILE).read_text())
+            self.assertEqual("unknown", result["outcome"])
+            self.assertEqual("own-pr-convergence-native-predispatch-failed", result["error_type"])
+            # The foreign lock remains untouched; only its owner removes it.
+            lock.unlink()
+            missing = {"status": "rejected", "code": "state-error",
+                       "detail": f"unknown run {intent['run_id']}"}
+            with mock.patch.object(pickup, "_coordination_status", return_value=missing):
+                pickup._own_pr_convergence_pending_guard(request, self.default_registry_binding)
+            self.assertEqual([], pickup.resources.list_resources(owner_id=intent["lease_owner_id"]))
+            self.assertEqual(old, git(path, "rev-parse", "HEAD"))
+
     def test_convergence_native_interruption_retains_real_attempt_overlay(self):
         with mock.patch.object(pickup.resources, "RESOURCE_DB", self.root / "leases.sqlite3"):
             fixture = self._convergence_fixture(real_leases=True)

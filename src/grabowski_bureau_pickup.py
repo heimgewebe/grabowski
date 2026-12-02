@@ -2879,14 +2879,27 @@ def _own_pr_convergence_native_ff(
 
     if dispatched and (result.get("timed_out") is not False or result.get("returncode") is None):
         raise BureauPickupError("own-pr-convergence-native-exit-unknown")
-    terminal = _own_pr_convergence_observe(plan)
-    postimage = terminal["branch_preimage"]["preimage_sha256"]
-    if (
-        (not dispatched or terminal["state"] == "preimage")
-        and (terminal["state"] != "preimage" or postimage != attempt["expected_preimage_sha256"])
-    ):
-        raise BureauPickupError("own-pr-convergence-native-terminal-drift")
-    cleanup = resources.complete_branch_mutation_attempt(lease)
+    # A proven predispatch refusal must restore the exact attempt overlay
+    # even if a foreign lock or checkout drift prevents terminal observation.
+    # Retain the original leases and journal until the ordinary pending guard
+    # can establish the clean preimage; never settle an uncertain Git effect.
+    if not dispatched:
+        cleanup = resources.complete_branch_mutation_attempt(lease)
+    try:
+        terminal = _own_pr_convergence_observe(plan)
+        postimage = terminal["branch_preimage"]["preimage_sha256"]
+        if (
+            (not dispatched or terminal["state"] == "preimage")
+            and (terminal["state"] != "preimage" or postimage != attempt["expected_preimage_sha256"])
+        ):
+            raise BureauPickupError("own-pr-convergence-native-terminal-drift")
+    except Exception as exc:
+        if not dispatched and cleanup.get("action") == "restored":
+            raise BureauPickupError("own-pr-convergence-native-predispatch-failed",
+                                    details={"cause_code": getattr(exc, "code", type(exc).__name__)}) from exc
+        raise
+    if dispatched:
+        cleanup = resources.complete_branch_mutation_attempt(lease)
     receipt = {
         **attempt, "kind": "grabowski_own_pr_convergence_native_receipt",
         "repository": str(path), "effect_attempted": dispatched,
