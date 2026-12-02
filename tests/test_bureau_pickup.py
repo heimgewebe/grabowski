@@ -567,6 +567,61 @@ class BureauPickupTests(unittest.TestCase):
             self.assertEqual([], pickup.resources.list_resources(owner_id=intent["lease_owner_id"]))
             self.assertEqual(old, git(path, "rev-parse", "HEAD"))
 
+    def test_convergence_terminal_overlay_recovery_after_cleanup_failure(self):
+        with mock.patch.object(pickup.resources, "RESOURCE_DB", self.root / "leases.sqlite3"):
+            fixture = self._convergence_fixture(real_leases=True)
+            intent, acquisition, request, run_dir, prior, git, path, target, _ = fixture
+            with (
+                mock.patch.object(pickup, "_coordination_status", return_value=prior),
+                mock.patch.object(pickup, "_own_pr_convergence_pr_guard"),
+                mock.patch.object(pickup, "_assert_registry_binding"),
+                mock.patch.object(pickup.resources, "complete_branch_mutation_attempt",
+                                  side_effect=RuntimeError("controller failed before cleanup")),
+            ):
+                with self.assertRaisesRegex(pickup.BureauPickupError, "effect-recovery-required"):
+                    pickup._own_pr_convergence_effect(
+                        intent, acquisition, run_dir, request=request,
+                        registry_binding=self.default_registry_binding,
+                    )
+            self.assertEqual(target, git(path, "rev-parse", "HEAD"))
+            self.assertEqual("", git(path, "status", "--porcelain"))
+            missing = {"status": "rejected", "code": "state-error",
+                       "detail": f"unknown run {intent['run_id']}"}
+            active = pickup.resources.list_resources(owner_id=intent["lease_owner_id"])
+            future = max(row["expires_at_unix"] for row in active) + 1
+            with (
+                mock.patch.object(pickup.resources.time, "time", return_value=future),
+                mock.patch.object(pickup, "_coordination_status", return_value=missing),
+                mock.patch.object(pickup.resources, "complete_branch_mutation_attempt",
+                                  wraps=pickup.resources.complete_branch_mutation_attempt) as complete,
+                mock.patch.object(pickup.operator, "_run") as dispatch,
+            ):
+                self.assertEqual([], pickup.resources.list_resources(owner_id=intent["lease_owner_id"]))
+                # Do not settle a drifted target or a foreign task's attempt.
+                with self.assertRaisesRegex(pickup.BureauPickupError, "overlapping-journal"):
+                    pickup._own_pr_convergence_pending_guard(
+                        {**request, "task_id": "unrelated-task"}, self.default_registry_binding,
+                        selected_resource_keys=[f"path:{path}"],
+                    )
+                (path / "file").write_text("unverified local change")
+                with self.assertRaises(pickup.BureauPickupError):
+                    pickup._own_pr_convergence_pending_guard(request, self.default_registry_binding)
+                complete.assert_not_called()
+                (path / "file").write_text("after")
+                pickup._own_pr_convergence_pending_guard(request, self.default_registry_binding)
+                complete.assert_called_once()
+                dispatch.assert_not_called()
+                # A settled recovery is replay-safe.
+                pickup._own_pr_convergence_pending_guard(request, self.default_registry_binding)
+                complete.assert_called_once()
+            self.assertEqual([], pickup.resources.list_resources(
+                owner_id=intent["lease_owner_id"], include_expired=True,
+            ))
+            self.assertEqual(target, git(path, "rev-parse", "HEAD"))
+            self.assertEqual("", git(path, "status", "--porcelain"))
+            recovery = json.loads((run_dir / pickup.OWN_PR_CONVERGENCE_RECOVERY_FILE).read_text())
+            self.assertEqual("target", recovery["outcome"])
+
     def test_convergence_native_interruption_retains_real_attempt_overlay(self):
         with mock.patch.object(pickup.resources, "RESOURCE_DB", self.root / "leases.sqlite3"):
             fixture = self._convergence_fixture(real_leases=True)

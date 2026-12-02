@@ -2056,6 +2056,7 @@ OWN_PR_CONVERGENCE_TIMEOUT_SECONDS = 120
 OWN_PR_CONVERGENCE_INTENT_FILE = "own-pr-convergence-intent.json"
 OWN_PR_CONVERGENCE_RESULT_FILE = "own-pr-convergence-result.json"
 OWN_PR_CONVERGENCE_RECOVERY_FILE = "own-pr-convergence-recovery.json"
+OWN_PR_CONVERGENCE_TERMINAL_FILE = "own-pr-convergence-native-terminal.json"
 
 
 def _own_pr_convergence_plan(intent: dict[str, Any]) -> dict[str, Any] | None:
@@ -2471,8 +2472,75 @@ def _own_pr_convergence_pending_guard(
                 raise BureauPickupError("own-pr-convergence-overlapping-journal-recovery-required",
                                         details={"run_id": run_id, "lease_retained": True})
             if not exact_rows:
-                raise BureauPickupError("own-pr-convergence-recovery-lease-drift",
-                                        details={"run_id": run_id, "lease_retained": True})
+                # A completed native effect can lose its cleanup response before
+                # restoring the overlay. Only a terminal record written by the
+                # native controller after exact clean readback authorizes repair.
+                native_path = run_dir / OWN_PR_CONVERGENCE_TERMINAL_FILE
+                if "attempt_lock" not in marker or not os.path.lexists(native_path):
+                    raise BureauPickupError("own-pr-convergence-recovery-lease-drift",
+                                            details={"run_id": run_id, "lease_retained": True})
+                native = _read_bound_json(native_path, label="own-pr-convergence-native-terminal")
+                lease = native.get("attempt_lease")
+                branch_key = f"repo:{plan['workspace_path']}:branch:{plan['branch']}"
+                previous = original.get(branch_key)
+                binding = resources._branch_mutation_attempt_binding(
+                    operation_id=attempt["operation_id"], attempt_id=attempt["attempt_id"],
+                    expected_preimage_sha256=attempt["expected_preimage_sha256"],
+                )
+                if (
+                    native.get("schema_version") != SCHEMA_VERSION
+                    or native.get("intent_sha256") != marker_sha256
+                    or not isinstance(lease, dict) or previous is None
+                    or any(lease.get(key) != value for key, value in {
+                        "owner_id": intent["lease_owner_id"], "resource_key": branch_key,
+                        "repository": plan["workspace_path"], "branch": plan["branch"],
+                        "lease_origin": "preexisting",
+                        "operation_id": attempt["operation_id"], "attempt_id": attempt["attempt_id"],
+                        "expected_preimage_sha256": attempt["expected_preimage_sha256"],
+                        "attempt_binding_sha256": binding["binding_sha256"],
+                        "previous_metadata_sha256": previous["metadata_sha256"],
+                        "previous_expires_at_unix": previous["expires_at_unix"],
+                    }.items())
+                    or not isinstance(lease.get("lease"), dict)
+                    or sorted(original) != keys
+                    or sorted(item["resource_key"] for item in rows) != keys
+                    or not all(_owner_lease_matches_snapshot(
+                        lease["lease"] if item["resource_key"] == branch_key
+                        else original[item["resource_key"]], item,
+                    ) for item in rows)
+                ):
+                    raise BureauPickupError("own-pr-convergence-terminal-overlay-drift")
+                native_terminal = native.get("terminal_readback")
+                if (
+                    not isinstance(native_terminal, dict)
+                    or native_terminal.get("state") not in {"target", "preimage"}
+                    or terminal is not None and terminal != native_terminal
+                    or _own_pr_convergence_observe(plan) != native_terminal
+                    or native_terminal["state"] == "preimage"
+                    and native_terminal["branch_preimage"]["preimage_sha256"]
+                    != attempt["expected_preimage_sha256"]
+                ):
+                    raise BureauPickupError("own-pr-convergence-recovery-postimage-drift")
+                fresh = _bound_bureau_call(
+                    registry_binding,
+                    lambda: _coordination_status(
+                        run_id, registry_root=request["registry_root"],
+                        coordination_root=request["coordination_root"],
+                    ),
+                )
+                if not _definitive_missing_run(fresh, expected_run_id=run_id):
+                    raise BureauPickupError("own-pr-convergence-recovery-run-drift")
+                _assert_private_directory_binding(attempt_fd, run_dir, label="pickup-run")
+                cleanup = resources.complete_branch_mutation_attempt(lease)
+                if cleanup.get("action") != "restored":
+                    raise BureauPickupError("own-pr-convergence-terminal-overlay-cleanup-invalid")
+                rows = resources.list_resources(
+                    owner_id=intent["lease_owner_id"], include_expired=True, limit=len(keys) + 1,
+                )
+                if sorted(item["resource_key"] for item in rows) != keys or not all(
+                    _owner_lease_matches_snapshot(original[item["resource_key"]], item) for item in rows
+                ):
+                    raise BureauPickupError("own-pr-convergence-recovery-lease-drift")
             if "attempt_lock" not in marker and not _own_pr_convergence_process_gone(marker.get("process_identity", {})):
                 # Historical markers predate the attempt-lock contract.
                 raise BureauPickupError("own-pr-convergence-effect-recovery-required",
@@ -2924,6 +2992,17 @@ def _own_pr_convergence_native_ff(
                                     details={"cause_code": getattr(exc, "code", type(exc).__name__)}) from exc
         raise
     if dispatched:
+        # Journal the terminal native observation before the cleanup CAS.
+        # A lost cleanup response must not erase the only recovery authority.
+        run_dir = _run_directory(intent["run_id"])
+        marker = _read_bound_json(run_dir / OWN_PR_CONVERGENCE_INTENT_FILE,
+                                  label="own-pr-convergence-intent")
+        if marker.get("branch_attempt") != attempt:
+            raise BureauPickupError("own-pr-convergence-terminal-attempt-drift")
+        _write_bound_json(run_dir / OWN_PR_CONVERGENCE_TERMINAL_FILE, {
+            "schema_version": SCHEMA_VERSION, "intent_sha256": _sha256(marker),
+            "attempt_lease": lease, "terminal_readback": terminal,
+        })
         cleanup = resources.complete_branch_mutation_attempt(lease)
     receipt = {
         **attempt, "kind": "grabowski_own_pr_convergence_native_receipt",
