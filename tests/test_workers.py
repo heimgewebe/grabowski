@@ -360,7 +360,15 @@ globalThis.fetch = async () => ({
         preload_path.write_text(
             r"""
 const scenario = process.env.GRABOWSKI_TEST_SCENARIO;
-const largeSelectionScenario = scenario === 'read-large-selection' || scenario === 'scroll-large-selection';
+const enterSelectionScenario = scenario === 'enter-selection-readback';
+const largeSelectionScenario = scenario === 'read-large-selection' || scenario === 'scroll-large-selection' || enterSelectionScenario;
+let entered = false;
+let enterDown = 0;
+let enterUp = 0;
+let resultReads = 0;
+if (enterSelectionScenario) {
+  process.on('exit', () => console.error(JSON.stringify({enterDown, enterUp, resultReads})));
+}
 let frameTreeCalls = 0;
 let historyCalls = 0;
 let describeCalls = 0;
@@ -779,6 +787,14 @@ class FakeWebSocket {
             backendDOMNodeId: id, ignored: false, role: {value: role},
             name: {value: name}, ...extra,
           });
+          if (enterSelectionScenario) {
+            if (entered) resultReads += 1;
+            reply({nodes: [
+              ax(301, 'searchbox', 'Quellen durchsuchen'),
+              ...(entered ? [ax(302, 'link', 'Quellen Ergebnis')] : []),
+            ]});
+            return;
+          }
           reply({nodes: [
             ...Array.from({length: 100}, (_, i) => ax(i + 1, 'heading', 'Heading ' + i)),
             ...Array.from({length: 100}, (_, i) => ax(i + 101, 'link', 'Unrelated ' + i)),
@@ -1142,6 +1158,18 @@ class FakeWebSocket {
         }});
         return;
       }
+      case 'Input.dispatchKeyEvent': {
+        if (!enterSelectionScenario) { reply(); return; }
+        const p = request.params;
+        if (p.key !== 'Enter' || p.code !== 'Enter' ||
+            p.windowsVirtualKeyCode !== 13 || p.nativeVirtualKeyCode !== 13) {
+          fail(); return;
+        }
+        if (p.type === 'keyDown') enterDown += 1;
+        else if (p.type === 'keyUp') { enterUp += 1; entered = true; }
+        else { fail(); return; }
+        reply(); return;
+      }
       case 'Page.navigate': {
         if (['stale-before-navigate', 'activate-target-drift', 'activate-backslash-target'].includes(scenario)) {
           throw new Error('Page.navigate must not run after stale revalidation');
@@ -1228,13 +1256,16 @@ globalThis.fetch = async () => ({
         if observation_filter is not None:
             request["observation_filter"] = observation_filter
             request["expected_state"]["observation_filter"] = observation_filter
-        if scenario == "scroll-large-selection":
+        if scenario in ("scroll-large-selection", "enter-selection-readback"):
             expected_element = {
                 "backend_node_id": "301", "role": "textbox",
                 "name": "Quellen durchsuchen", "navigation_target_sha256": None,
             }
             request["expected_state"]["elements"] = [expected_element]
-        if activate or scroll:
+        if scenario == "enter-selection-readback":
+            request["op"] = "press_enter"
+            request["expected_element"] = expected_element
+        elif activate or scroll:
             request["expected_element"] = expected_element
         elif not read_only:
             request["navigation_target"] = (
@@ -4964,6 +4995,83 @@ globalThis.fetch = async () => ({
         )
         self.assertEqual(execution.returncode, 0, execution.stderr)
         self.assertTrue(payload["ok"])
+
+    def test_selected_enter_readback_requires_visible_effect_in_scope(self) -> None:
+        # Enter changes only a result link, not the selected textbox or page identity.
+        # A dispatch ACK is not sufficient to certify an observed effect.
+        for selection, observed in (
+            ({"role": "textbox"}, False),
+            (None, True),
+            ({"name_contains": "Quellen"}, True),
+        ):
+            with self.subTest(selection=selection):
+                execution, payload = self._run_browser_semantic_node(
+                    "enter-selection-readback", observation_filter=selection
+                )
+                counts = json.loads(execution.stderr.strip().splitlines()[-1])
+                self.assertEqual(counts["enterDown"], 1)
+                self.assertEqual(counts["enterUp"], 1)
+                self.assertGreaterEqual(counts["resultReads"], 1)
+                self.assertEqual(payload["ok"], observed)
+                if observed:
+                    self.assertEqual(execution.returncode, 0)
+                    self.assertEqual(payload["result_code"], "ok")
+                    self.assertEqual(
+                        [(row["role"], row["name"]) for row in payload["state"]["elements"]],
+                        [("textbox", "Quellen durchsuchen"), ("link", "Quellen Ergebnis")],
+                    )
+                else:
+                    self.assertNotEqual(execution.returncode, 0)
+                    self.assertEqual(payload["result_code"], "navigation-uncorrelated")
+                    self.assertIsNone(payload["state"])
+
+    def test_selected_enter_unknown_allows_fresh_readback_not_retry(self) -> None:
+        worker = self._running_browser(port=9783)
+        worker_id = worker["worker_id"]
+        target = {"role": "textbox"}
+        result_filter = {"role": "link", "name_contains": "Quellen"}
+        before = self._semantic_state_payload(elements=[{
+            "backend_node_id": "301", "role": "textbox", "name": "Quellen durchsuchen",
+        }])
+        before["state"]["observation_filter"] = target
+        unknown = {
+            "schema_version": 1, "ok": False,
+            "result_code": "navigation-uncorrelated", "state": None,
+        }
+        after = self._semantic_state_payload(elements=[self._semantic_link(
+            name="Quellen Ergebnis", target="https://example.invalid/research",
+            backend_node_id="302",
+        )])
+        after["state"]["observation_filter"] = result_filter
+        with patch.object(workers, "_observe", return_value=self._running_observation()), patch.object(
+            workers, "_run_node_browser_semantic", side_effect=[before, before, unknown, after]
+        ) as transport, patch.object(workers.operator, "_require_operator_capability"), patch.object(
+            workers.operator, "_require_operator_mutation"
+        ), patch.object(workers.base, "_append_audit_with_digest", return_value="a" * 64):
+            first = workers.browser_semantic_observe(worker_id, observation_filter=target)
+            outcome = workers.grabowski_browser_worker_semantic(
+                worker_id, "act", snapshot_id=first["snapshot_id"], action_kind="press_enter",
+                element_id=first["elements"][0]["element_id"], observation_filter=target,
+            )
+            fresh = workers.browser_semantic_observe(worker_id, observation_filter=result_filter)
+        self.assertEqual(
+            [call.args[1]["op"] for call in transport.call_args_list],
+            ["read_state", "read_state", "press_enter", "read_state"],
+        )
+        self.assertEqual(
+            [call.args[1].get("observation_filter") for call in transport.call_args_list],
+            [target, target, target, result_filter],
+        )
+        self.assertFalse(outcome["ok"])
+        self.assertEqual(outcome["result_code"], "outcome_unknown")
+        self.assertEqual(outcome["effect_state"], "unknown")
+        self.assertIsNone(outcome["post_action_snapshot_id"])
+        self.assertFalse(outcome["retry_readback"]["retry_authorized"])
+        self.assertTrue(outcome["retry_readback"]["authoritative_readback_required"])
+        self.assertFalse(outcome["retry_readback"]["readback_grants_retry_authority"])
+        self.assertEqual(fresh["elements"][0]["role"], "link")
+        self.assertEqual(fresh["elements"][0]["name"], "Quellen Ergebnis")
+        self.assertNotEqual(first["snapshot_id"], fresh["snapshot_id"])
 
     def test_selected_ax_name_lookup_failure_is_not_an_empty_match(self) -> None:
         selection = {"role": "button", "name_contains": "onboarding"}

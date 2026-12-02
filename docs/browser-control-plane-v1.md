@@ -392,3 +392,15 @@ raw selector or filter text is added to the public result or audit. A
 selected WebDriver-BiDi observation is explicitly unsupported until that
 adapter has an equivalent independently tested implementation; there is
 no silent fallback to a different or unfiltered scope.
+
+An action can change an element outside the selected slice without changing
+that slice's snapshot. For example, `press_enter` on a textbox can produce
+search results while the textbox-only projection remains identical. Such an
+uncorrelated outcome stays `outcome_unknown`, not a successful dispatch ACK.
+Perform a fresh read-only observation with the appropriate result filter
+(e.g. `{"role":"link","name_contains":"Titan"}`) before forming a new
+explicit intent. Do not repeat Enter merely because the previous action is
+uncorrelated; the new observation does not grant retry authority or
+retroactively certify the earlier action. The Node and gateway regression
+tests cover this distinction, including the exactly-once dispatch and
+independent result snapshot.
