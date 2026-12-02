@@ -247,6 +247,56 @@ class DeployRuntimeTests(unittest.TestCase):
             ["/release/.venv/bin/python", "-m", "grabowski_mcp"],
         )
 
+    def test_settlement_review_gate_imports_from_managed_runtime_payload(self) -> None:
+        contract_path = ROOT / "config" / "runtime-entrypoint.json"
+        contract = deploy_runtime.load_contract(contract_path)
+        sources = {item.module: item.source for item in contract.supporting_sources}
+        review_modules = (
+            "pr_review_gate", "review_evidence_schemas",
+            "plain_llm_review_contract", "external_review_plain",
+            "grabowski_self_review_execution", "grabowski_pr_diff",
+        )
+        for name in review_modules:
+            self.assertIn(name, sources)
+        snapshot = deploy_runtime.Snapshot(
+            repo_head="a" * 40,
+            dirty=False,
+            contract=contract,
+            contract_bytes=contract_path.read_bytes(),
+            runtime_input_bytes=b"",
+            runtime_lock_bytes=b"",
+            source_bytes=(ROOT / contract.source).read_bytes(),
+            supporting_source_bytes={
+                name: (ROOT / sources[name]).read_bytes()
+                for name in review_modules
+            },
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            release = Path(directory)
+            installed_root = release / "site-packages"
+            with patch.object(deploy_runtime, "site_packages_path", return_value=installed_root):
+                installed = deploy_runtime.install_runtime_sources(
+                    snapshot, release, Path(sys.executable),
+                )
+            self.assertTrue(set(review_modules).issubset(installed))
+            # -I -S prevents the repository, PYTHONPATH, and an existing Nix
+            # installation from supplying accidentally omitted gate modules.
+            code = (
+                "import importlib, pathlib, sys; "
+                "root = pathlib.Path(sys.argv[1]).resolve(); "
+                "sys.path.insert(0, str(root)); "
+                "modules = [importlib.import_module(n) for n in sys.argv[2:]]; "
+                "assert all(pathlib.Path(m.__file__).resolve().parent == root for m in modules); "
+                "gate = modules[0]; "
+                "assert callable(gate.load_settlement_local_self_review); "
+                "assert callable(gate.evaluate_review_gate)"
+            )
+            subprocess.run(
+                [sys.executable, "-I", "-S", "-c", code,
+                 str(installed_root), *review_modules],
+                cwd=release, check=True, capture_output=True, timeout=30,
+            )
+
     def test_browser_operator_default_survives_deployment_manifest_roundtrip(self) -> None:
         raw = json.loads(
             (ROOT / "config" / "runtime-entrypoint.json").read_text(encoding="utf-8")
