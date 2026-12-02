@@ -34,6 +34,7 @@ PARAMETER = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}\Z")
 PLACEHOLDER = re.compile(r"\$\{([A-Za-z][A-Za-z0-9_]{0,63})\}\Z")
 PHASES = {"preflight": 0, "action": 1, "postflight": 2, "rollback": 3}
 FLEET_MUTATION_OPERATION = "fleet-registry-mutate"
+NATIVE_BUILD_RECEIPT_OPERATION = "native-nix-build-receipt"
 BACKUP_NTFS_CHECK_OPERATION = "backup-ntfs-check"
 BACKUP_NTFS_CLEAR_DIRTY_OPERATION = "backup-ntfs-clear-dirty"
 BACKUP_SMART_READ_OPERATION = "backup-smart-read"
@@ -95,6 +96,7 @@ BACKUP_STORAGE_TYPED_OPERATIONS = {
 RESERVED_TYPED_OPERATIONS = frozenset(
     {
         FLEET_MUTATION_OPERATION,
+        NATIVE_BUILD_RECEIPT_OPERATION,
         BLOCKADE_AUTHORITY_HARDEN_OPERATION,
         ROOTBROKER_AUTHORITY_REFRESH_OPERATION,
         PLATFORM_CONNECTOR_CAPTURE_OPERATION,
@@ -1685,6 +1687,11 @@ def grabowski_operation_list() -> dict[str, Any]:
         operations[name] = {"description": operation["description"],
                             "parameters": sorted(operation["parameters"]),
                             "step_count": len(operation["steps"])}
+    operations[NATIVE_BUILD_RECEIPT_OPERATION] = {
+        "description": "Converge non-authorizing native Heim-PC build evidence for protected main.",
+        "parameters": [], "step_count": 1, "typed_builtin": True,
+        "effect": "unprivileged_build_and_receipt",
+    }
     operations[FLEET_MUTATION_OPERATION] = {
         "description": "Atomically mutate one validated Fleet host with CAS, receipt and readback.",
         "parameters": [
@@ -1759,6 +1766,9 @@ def grabowski_operation_plan(operation: str,
     if operation in MAULWURF_RECOVERY_TYPED_OPERATIONS:
         return _maulwurf_recovery_operation_plan(operation, parameters)
     operator._require_operator_capability("terminal_execute")
+    if operation == NATIVE_BUILD_RECEIPT_OPERATION:
+        import grabowski_native_receipt as native_receipt
+        return native_receipt.plan(parameters)
     if operation == FLEET_MUTATION_OPERATION:
         return fleet_mutation.plan_registry_mutation(parameters)["public"]
     if operation == BLOCKADE_AUTHORITY_HARDEN_OPERATION:
@@ -1776,6 +1786,9 @@ def grabowski_operation_plan(operation: str,
 def grabowski_operation_run(operation: str,
                              parameters: dict[str, str] | None = None) -> dict[str, Any]:
     """Run preflight, action and postflight, then rollback after a failure."""
+    if operation == NATIVE_BUILD_RECEIPT_OPERATION:
+        import grabowski_native_receipt as native_receipt
+        return native_receipt.run(operator, parameters)
     if operation == FLEET_MUTATION_OPERATION:
         return _run_fleet_registry_mutation(parameters)
     if operation == BLOCKADE_AUTHORITY_HARDEN_OPERATION:
