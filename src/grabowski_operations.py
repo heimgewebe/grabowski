@@ -1687,10 +1687,13 @@ def grabowski_operation_list() -> dict[str, Any]:
         operations[name] = {"description": operation["description"],
                             "parameters": sorted(operation["parameters"]),
                             "step_count": len(operation["steps"])}
+    import grabowski_native_receipt as native_receipt
+    native_plan = native_receipt.plan(None)
     operations[NATIVE_BUILD_RECEIPT_OPERATION] = {
-        "description": "Converge non-authorizing native Heim-PC build evidence for protected main.",
-        "parameters": [], "step_count": 1, "typed_builtin": True,
-        "effect": "unprivileged_build_and_receipt",
+        "description": native_plan["description"],
+        "parameters": native_plan["parameter_names"],
+        "step_count": len(native_plan["steps"]), "typed_builtin": True,
+        "effect": native_plan["effect"],
     }
     operations[FLEET_MUTATION_OPERATION] = {
         "description": "Atomically mutate one validated Fleet host with CAS, receipt and readback.",

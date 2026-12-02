@@ -14,8 +14,10 @@ import stat
 import subprocess
 import sys
 import tempfile
-from typing import Any
+from typing import Any, Callable
+import uuid
 
+import grabowski_resources as resources
 import grabowski_tasks as tasks
 
 OPERATION = "native-nix-build-receipt"
@@ -26,13 +28,19 @@ _MAX_JSON = 256 * 1024
 _ACTIVE = frozenset({"launching", "running"})
 
 
+class ReceiptInventoryError(RuntimeError):
+    """An unreadable receipt cannot safely be classified by revision."""
+
+
 def plan(parameters: dict[str, str] | None) -> dict[str, Any]:
     if parameters not in (None, {}):
         raise ValueError("native build receipt operation takes no parameters")
     return {
         "name": OPERATION, "description": DESCRIPTION, "parameter_names": [],
         "effect": "unprivileged_build_and_receipt", "activation_authorized": False,
-        "steps": ["observe protected main", "reuse valid receipt or converge exact task",
+        "steps": ["observe protected main", "protected checkout sync if needed",
+                  "reuse valid receipt or converge exact task",
+                  "operator-entry producer projection if needed for a new build",
                   "compile and validate non-authorizing receipt"],
     }
 
@@ -126,10 +134,18 @@ def _read(path: Path) -> bytes:
         os.close(fd)
 
 
+def _subprocess_environment(repo: Path) -> dict[str, str]:
+    # The producer itself pins Nix/Git to the active immutable system tools.
+    # Do not expose server credentials or Python injection variables to source scripts.
+    return {"HOME": str(repo.parent.parent),
+            "PATH": os.environ.get("PATH", "/run/current-system/sw/bin"),
+            "LANG": "C", "LC_ALL": "C"}
+
+
 def _compiler(repo: Path, *arguments: str) -> bytes:
     outcome = subprocess.run(
         [sys.executable, "-I", str(repo / "scripts/managed_nix.py"), *arguments],
-        cwd=repo, capture_output=True, timeout=30, check=False,
+        cwd=repo, env=_subprocess_environment(repo), capture_output=True, timeout=30, check=False,
     )
     if outcome.returncode != 0:
         raise RuntimeError("existing managed_nix compiler rejected build evidence")
@@ -173,7 +189,10 @@ def _existing(repo: Path, receipts: Path, revision: str) -> tuple[Path, dict[str
         raise ValueError("native receipts directory is not canonical")
     candidates = []
     for path in sorted(receipts.glob("day2-*.json")):
-        receipt = _json_bytes(_read(path))
+        try:
+            receipt = _json_bytes(_read(path))
+        except (OSError, ValueError) as exc:
+            raise ReceiptInventoryError("unreadable canonical receipt: " + path.name) from exc
         if receipt.get("source_revision") != revision:
             continue
         checked, digest = _validated(repo, path, revision)
@@ -216,8 +235,11 @@ def _producer_plan(repo: Path, receipts: Path, argv: list[str], revision: str) -
     # The existing producer owns the checkout-dependent identity. A prior
     # producer receipt with no origin task must not be "recovered" by relaunching
     # a readback task whose leases cannot cover the original build timestamps.
-    outcome = subprocess.run([sys.executable, *argv[1:], "--dry-run"], cwd=repo,
-                             capture_output=True, timeout=30, check=False)
+    # -I would remove the script directory needed by the producer sibling import.
+    # Ignore environment Python settings and user site while retaining that directory.
+    outcome = subprocess.run([argv[0], "-E", "-s", "-B", *argv[1:], "--dry-run"], cwd=repo,
+                             env=_subprocess_environment(repo), capture_output=True,
+                             timeout=30, check=False)
     if outcome.returncode not in (0, 3):
         raise RuntimeError("native producer dry-run failed")
     value = _json_bytes(outcome.stdout)
@@ -257,13 +279,12 @@ def _lifecycle_bytes(task: dict[str, Any]) -> bytes:
     digest = task.get("lifecycle_receipt_sha256")
     if not re.fullmatch(r"[0-9a-f]{24}", task_id) or not isinstance(digest, str) or not _SHA.fullmatch(digest):
         raise ValueError("terminal task has no bound lifecycle receipt")
-    matches = []
-    for name in (task_id + ".json", task_id + ".lifecycle.json"):
+    for name in (task_id + ".lifecycle.json", task_id + ".json"):
         path = tasks.TASK_OUTCOMES_DIR / name
         try:
             raw = _read(path)
             lifecycle = _json_bytes(raw)
-        except FileNotFoundError:
+        except (FileNotFoundError, ValueError):
             continue
         if lifecycle.get("receipt_sha256") == digest:
             if (lifecycle.get("kind") != "grabowski_task_lifecycle_receipt"
@@ -272,10 +293,8 @@ def _lifecycle_bytes(task: dict[str, Any]) -> bytes:
                     or tasks._sha256_json({k: v for k, v in lifecycle.items()
                                             if k != "receipt_sha256"}) != digest):
                 raise ValueError("terminal lifecycle receipt identity is inconsistent")
-            matches.append(raw)
-    if not matches:
-        raise RuntimeError("bound terminal lifecycle receipt is missing")
-    return matches[0]
+            return raw
+    raise RuntimeError("bound terminal lifecycle receipt is missing")
 
 
 def _publish(receipts: Path, raw: bytes) -> Path:
@@ -304,6 +323,47 @@ def _publish(receipts: Path, raw: bytes) -> Path:
 
 def _finalize(operator: Any, repo: Path, receipts: Path, revision: str,
               task: dict[str, Any]) -> tuple[Path, dict[str, Any], str]:
+    # The origin task's historical leases are evidence, not live write authority.
+    # Take fresh short leases for the compiler source and shared native state.
+    paths = (repo, receipts.parent)
+    for path in paths:
+        operator._require_operator_mutation(
+            "resource_lease", path=str(path), repo=str(repo), host="heim-pc")
+    keys = sorted("path:" + str(path) for path in paths)
+    owner = "operator:native-receipt-finalize-" + uuid.uuid4().hex
+    acquisition = resources.acquire_resources(
+        owner, keys, purpose="native Day2 receipt compilation and publication",
+        ttl_seconds=600,
+    )
+    snapshots = acquisition.get("leases")
+    if (not isinstance(snapshots, list) or len(snapshots) != len(keys)
+            or any(not isinstance(item, dict) or item.get("owner_id") != owner
+                   for item in snapshots)
+            or {item.get("resource_key") for item in snapshots} != set(keys)):
+        raise RuntimeError("native finalization lease acquisition was not verified")
+
+    def verify_leases() -> None:
+        live = resources.inspect_resources(keys)
+        if live != {item["resource_key"]: item for item in snapshots}:
+            raise RuntimeError("native finalization resource ownership changed")
+
+    try:
+        verify_leases()
+        _assert_source(operator, repo, revision)
+        existing = _existing(repo, receipts, revision)
+        if existing is not None:
+            verify_leases()
+            return existing
+        return _finalize_owned(operator, repo, receipts, revision, task, verify_leases)
+    finally:
+        released = resources.release_resources(owner, keys, expected_leases=snapshots)
+        if (released.get("snapshot_guarded") is not True
+                or {item["resource_key"] for item in released.get("released", [])} != set(keys)):
+            raise RuntimeError("native finalization lease release was not verified")
+
+
+def _finalize_owned(operator: Any, repo: Path, receipts: Path, revision: str,
+                    task: dict[str, Any], verify_leases: Callable[[], None]) -> tuple[Path, dict[str, Any], str]:
     lifecycle = _lifecycle_bytes(task)
     output = tasks.grabowski_task_logs(task["task_id"], max_lines=2000)
     if output.get("output_source") != "private-task-files-v1":
@@ -322,6 +382,7 @@ def _finalize(operator: Any, repo: Path, receipts: Path, revision: str,
     _assert_source(operator, repo, revision)
     if receipts.is_symlink() or not receipts.is_dir():
         raise ValueError("native receipts directory is not canonical")
+    verify_leases()
     with tempfile.TemporaryDirectory(prefix=".day2-input-", dir=receipts) as scratch:
         observed = Path(scratch) / "output.json"
         observed.write_bytes(raw)
@@ -341,9 +402,13 @@ def _finalize(operator: Any, repo: Path, receipts: Path, revision: str,
         if _json_bytes(_compiler(repo, "validate-build-receipt", str(compiled_path))) != value:
             raise ValueError("compiled receipt validation did not reproduce evidence")
         _assert_source(operator, repo, revision)
+        verify_leases()
+        operator._require_operator_mutation(
+            "terminal_execute", path=str(receipts), repo=str(repo), host="heim-pc")
         target = _publish(receipts, compiled)
     value, digest = _validated(repo, target, revision)
     _assert_source(operator, repo, revision)
+    verify_leases()
     return target, value, digest
 
 
@@ -360,7 +425,10 @@ def run(operator: Any, parameters: dict[str, str] | None) -> dict[str, Any]:
         if sync.get("status") != "passed":
             return _result("checkout_sync_required", revision, sync=sync)
         _assert_source(operator, repo, revision)
-    existing = _existing(repo, receipts, revision)
+    try:
+        existing = _existing(repo, receipts, revision)
+    except ReceiptInventoryError as exc:
+        return _result("receipt_inventory_reconciliation_required", revision, reason=str(exc))
     if existing is not None:
         path, receipt, digest = existing
         _assert_source(operator, repo, revision)
@@ -371,6 +439,11 @@ def run(operator: Any, parameters: dict[str, str] | None) -> dict[str, Any]:
     if task is None:
         _assert_source(operator, repo, revision)
         if not _producer_matches(home, repo):
+            # The mutating operation admits this fixed projection explicitly;
+            # the existing grip additionally gates every exact installer target.
+            operator._require_operator_mutation(
+                "terminal_execute", path=str(home / ".local/lib/heim-pc/managed-build"),
+                repo=str(repo), host="heim-pc")
             sync = _sync_checkout(repo, revision, project_producer=True)
             if sync.get("status") != "passed":
                 return _result("producer_sync_required", revision, sync=sync)
@@ -391,11 +464,18 @@ def run(operator: Any, parameters: dict[str, str] | None) -> dict[str, Any]:
             _assert_source(operator, repo, revision)
             if not _producer_matches(home, repo):
                 raise RuntimeError("installed native producer changed before build admission")
-            launch = tasks.grabowski_task_start(
-                host="heim-pc", argv=argv, cwd=str(repo), runtime_seconds=5700,
-                resource_keys=keys, resume_policy="never",
-            )
-            task = launch["task"]
+            try:
+                launch = tasks.grabowski_task_start(
+                    host="heim-pc", argv=argv, cwd=str(repo), runtime_seconds=5700,
+                    resource_keys=keys, resume_policy="never",
+                )
+                task = launch["task"]
+            except resources.ResourceConflict:
+                # The task owner serializes starts and deduplicates exact identities.
+                # A conflicting start is observed, never relaunched blindly.
+                task = _matching_task(argv, keys)
+                if task is None:
+                    return _result("build_resources_busy", revision)
     if task["state"] in _ACTIVE:
         task = tasks.grabowski_task_status(task["task_id"])
     if task["state"] in _ACTIVE:
@@ -403,6 +483,9 @@ def run(operator: Any, parameters: dict[str, str] | None) -> dict[str, Any]:
     if task["state"] != "completed":
         return _result("task_requires_reconciliation", revision, task_id=task["task_id"],
                        task_state=task["state"])
-    target, receipt, digest = _finalize(operator, repo, receipts, revision, task)
+    try:
+        target, receipt, digest = _finalize(operator, repo, receipts, revision, task)
+    except resources.ResourceConflict:
+        return _result("finalization_busy", revision)
     return _result("receipt_ready", revision, reused=False, receipt_path=str(target),
                    receipt_sha256=digest, system_closure=receipt["system_closure"])

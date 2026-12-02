@@ -213,6 +213,42 @@ class NativeReceiptTests(unittest.TestCase):
         project.assert_called_once_with(self.repo, REV, project_producer=True)
         start.assert_called_once()
 
+    def test_projection_denial_stops_before_sync(self):
+        (self.installed / "scripts/managed_build.py").write_bytes(b"stale")
+        def gate(capability, **kwargs):
+            if kwargs.get("path") == str(self.installed):
+                raise PermissionError("producer path blocked")
+        self.operator._require_operator_mutation.side_effect = gate
+        with (
+            patch.object(native, "_matching_task", return_value=None),
+            patch.object(native, "_sync_checkout") as sync,
+            patch.object(native.tasks, "grabowski_task_start") as start,
+        ):
+            with self.assertRaises(PermissionError):
+                native.run(self.operator, None)
+        sync.assert_not_called()
+        start.assert_not_called()
+
+    def test_corrupt_unclassified_inventory_stops_without_new_build(self):
+        (self.receipts / "day2-corrupt.json").write_bytes(b"invalid")
+        with patch.object(native.tasks, "grabowski_task_start") as start:
+            result = native.run(self.operator, None)
+        self.assertEqual("receipt_inventory_reconciliation_required", result["status"])
+        start.assert_not_called()
+
+    def test_start_conflict_reads_existing_task_once(self):
+        task = {"task_id": TASK_ID, "state": "running"}
+        conflict = native.resources.ResourceConflict("path:" + str(self.repo), "operator:other", 9999999999)
+        with (
+            patch.object(native, "_matching_task", side_effect=[None, None, task]),
+            patch.object(native, "_producer_plan", return_value=self.plan_value()),
+            patch.object(native.tasks, "grabowski_task_start", side_effect=conflict) as start,
+            patch.object(native.tasks, "grabowski_task_status", return_value=task),
+        ):
+            result = native.run(self.operator, None)
+        self.assertEqual("pending", result["status"])
+        start.assert_called_once()
+
     def test_budget_blocked_no_build(self):
         with (
             patch.object(native, "_matching_task", return_value=None),
@@ -269,8 +305,8 @@ class NativeReceiptTests(unittest.TestCase):
             patch.object(native.tasks, "grabowski_task_logs", return_value=logs),
             patch.object(native, "_compiler", return_value=raw(self.receipt)) as compiler,
         ):
-            path, checked, digest = native._finalize(
-                self.operator, self.repo, self.receipts, REV, task)
+            path, checked, digest = native._finalize_owned(
+                self.operator, self.repo, self.receipts, REV, task, lambda: None)
             again = native._publish(self.receipts, raw(self.receipt))
         self.assertEqual(path, again)
         self.assertEqual(checked, self.receipt)
@@ -296,14 +332,14 @@ class NativeReceiptTests(unittest.TestCase):
                 patch.object(native, "_compiler") as compiler,
             ):
                 with self.assertRaises((ValueError, RuntimeError)):
-                    native._finalize(self.operator, self.repo, self.receipts, REV, task)
+                    native._finalize_owned(self.operator, self.repo, self.receipts, REV, task, lambda: None)
                 compiler.assert_not_called()
         self.assertEqual([], list(self.receipts.glob("day2-*.json")))
 
     def test_bound_lifecycle_selects_v2_not_legacy_primary(self):
         legacy = self.receipts / (TASK_ID + ".json")
         lifecycle_path = self.receipts / (TASK_ID + ".lifecycle.json")
-        legacy.write_bytes(b"{}")
+        legacy.write_bytes(b"not-json legacy receipt")
         lifecycle = {"kind": "grabowski_task_lifecycle_receipt", "task_id": TASK_ID, "attempt": 1}
         digest = native.tasks._sha256_json(lifecycle)
         lifecycle_path.write_bytes(raw({**lifecycle, "receipt_sha256": digest}))
@@ -313,6 +349,66 @@ class NativeReceiptTests(unittest.TestCase):
             lifecycle_path.write_bytes(raw({**lifecycle, "attempt": 2, "receipt_sha256": digest}))
             with self.assertRaisesRegex(ValueError, "identity"):
                 native._lifecycle_bytes(task)
+
+    def test_finalization_holds_exact_live_leases_and_releases_snapshots(self):
+        task = {"task_id": TASK_ID, "state": "completed"}
+        snapshots = []
+        def acquire(owner, keys, **kwargs):
+            snapshots.extend({"resource_key": key, "owner_id": owner,
+                              "metadata_sha256": "a" * 64} for key in keys)
+            return {"leases": snapshots}
+        def finish(operator, repo, receipts, revision, task, verify):
+            verify()
+            return self.receipts / "day2-test.json", self.receipt, "e" * 64
+        with (
+            patch.object(native.resources, "acquire_resources", side_effect=acquire) as admission,
+            patch.object(native.resources, "inspect_resources",
+                         side_effect=lambda keys: {x["resource_key"]: x for x in snapshots}),
+            patch.object(native.resources, "release_resources",
+                         side_effect=lambda *args, **kwargs: {"snapshot_guarded": True,
+                                                              "released": snapshots}) as release,
+            patch.object(native, "_finalize_owned", side_effect=finish) as owned,
+        ):
+            native._finalize(self.operator, self.repo, self.receipts, REV, task)
+        owner, keys = admission.call_args.args
+        self.assertEqual(sorted(["path:" + str(self.repo), "path:" + str(self.receipts.parent)]), keys)
+        owned.assert_called_once()
+        release.assert_called_once_with(owner, keys, expected_leases=snapshots)
+
+    def test_lost_finalization_lease_blocks_compiler_and_snapshot_releases_only(self):
+        task = {"task_id": TASK_ID, "state": "completed"}
+        snapshots = []
+        def acquire(owner, keys, **kwargs):
+            snapshots.extend({"resource_key": key, "owner_id": owner} for key in keys)
+            return {"leases": snapshots}
+        with (
+            patch.object(native.resources, "acquire_resources", side_effect=acquire),
+            patch.object(native.resources, "inspect_resources", return_value={}),
+            patch.object(native.resources, "release_resources",
+                         side_effect=lambda *args, **kwargs: {"snapshot_guarded": True,
+                                                              "released": snapshots}) as release,
+            patch.object(native, "_finalize_owned") as owned,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "resource ownership changed"):
+                native._finalize(self.operator, self.repo, self.receipts, REV, task)
+        owned.assert_not_called()
+        self.assertEqual(snapshots, release.call_args.kwargs["expected_leases"])
+
+    def test_foreign_finalization_lease_does_not_rebuild_or_write(self):
+        task = {"task_id": TASK_ID, "state": "completed"}
+        conflict = native.resources.ResourceConflict("path:" + str(self.receipts.parent), "operator:other", 9999999999)
+        with (
+            patch.object(native, "_matching_task", return_value=task),
+            patch.object(native.resources, "acquire_resources", side_effect=conflict),
+            patch.object(native.resources, "release_resources") as release,
+            patch.object(native, "_finalize_owned") as owned,
+            patch.object(native.tasks, "grabowski_task_start") as start,
+        ):
+            result = native.run(self.operator, None)
+        self.assertEqual("finalization_busy", result["status"])
+        owned.assert_not_called()
+        release.assert_not_called()
+        start.assert_not_called()
 
     def test_existing_operation_surface_reserves_name_and_no_caller_parameters(self):
         with patch.object(operations.operator, "_require_operator_capability"):
