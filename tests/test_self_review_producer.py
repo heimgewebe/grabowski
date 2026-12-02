@@ -295,6 +295,125 @@ class ServerReviewProducerTests(unittest.TestCase):
         self.assertNotIn("signer", stdout.getvalue())
         self.assertEqual(str(self.repo), str(planner.call_args.kwargs["repo"]))
 
+
+    def test_prepare_firstparty_reuses_exact_request_and_preserves_real_clean_checkout(self):
+        from tools import pr_review_gate as gate
+
+        # Only the remote observation and managed-repository admission are
+        # fixture seams. Actual Git cleanliness and raw diff, private plan
+        # publication, exact replay and CLI gate template use real code.
+        diff = subprocess.check_output(
+            ["git", "-C", str(self.repo), "diff", self.base, self.head, "--"],
+        )
+        canonical = gate.canonicalize_github_pr_diff_identity(diff)
+        state = {
+            "repoName": "heimgewebe/grabowski", "headRepoName": "heimgewebe/grabowski",
+            "pr_diff_sha256": gate.github_pr_diff_identity_sha256(diff),
+            "pr_diff_text": canonical.decode("utf-8"),
+            "pr": {
+                "number": 1649, "state": "OPEN", "baseRefName": "main",
+                "headRefOid": self.head, "baseRefOid": self.base,
+                "pullFilesEvidenceComplete": True, "changedFiles": 1,
+                "files": [{"path": "src/example.py"}],
+                "additions": 1, "deletions": 1,
+                "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE",
+                "isDraft": False,
+            },
+            "checks": [],
+        }
+        request = "c" * 32
+        args = ["prepare-firstparty", "--repo", str(self.repo),
+                "--pr", "1649", "--request-id", request]
+        with (
+            mock.patch.dict(sys.modules, {"pr_review_gate": gate}),
+            mock.patch.object(gate, "load_pr_state", return_value=state),
+            mock.patch.object(gate, "expected_check_names_for_repo", return_value=()),
+            mock.patch.object(producer, "_managed_repository_identity",
+                              return_value=(self.repo, "heimgewebe/grabowski")),
+            mock.patch.object(producer, "_require_live_pr") as live,
+            mock.patch.object(producer, "RECEIPTS", self.receipts),
+            mock.patch.object(gate.review_provenance, "RECEIPT_ROOT", self.receipts),
+        ):
+            # Reproduce PR290 sequence: prepare a template, then plan in the
+            # same Git worktree. The template is never an untracked source file.
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                self.assertEqual(2, gate.main([
+                    "--repo", str(self.repo), "--pr", "1649", "--managed-artifacts",
+                    "--write-self-review-template", "template.json", "--json",
+                ]))
+            result = json.loads(stdout.getvalue())
+            self.assertEqual("evaluated", result["execution_status"])
+            self.assertTrue(Path(result["self_review_template"]["path"]).is_file())
+
+            def run():
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(0, producer.main(args))
+                return json.loads(output.getvalue())
+
+            first = run()
+            batch = first["review_batch_id"]
+            plan = producer._load_plan(batch)
+            path = self.receipts / "plans" / (batch + ".json")
+            before = path.stat()
+            self.assertEqual(first, run())
+            self.assertEqual(before.st_ino, path.stat().st_ino)
+            self.assertEqual(plan, producer._load_plan(batch))
+            self.assertEqual(live.call_count, 4)
+            self.assertEqual(b"", subprocess.check_output([
+                "git", "-C", str(self.repo), "status", "--porcelain",
+            ]))
+            (self.repo / "genuine-source-change.txt").write_text("dirty", encoding="utf-8")
+            with self.assertRaisesRegex(execute.ReviewExecutionRejected, "not clean"):
+                producer.prepare_first_party_pr(repo=self.repo, pr=1649, request_id=request)
+            (self.repo / "genuine-source-change.txt").unlink()
+            # Same request ID cannot silently mint another batch on diff drift.
+            state["pr_diff_text"] = "diff --git a/x b/x\n"
+            state["pr_diff_sha256"] = hashlib.sha256(state["pr_diff_text"].encode()).hexdigest()
+            with self.assertRaisesRegex(execute.ReviewExecutionRejected, "identity drift"):
+                producer.prepare_first_party_pr(repo=self.repo, pr=1649, request_id=request)
+            self.assertEqual(plan, producer._load_plan(batch))
+            self.assertEqual(1, len(list((self.receipts / "plans").glob("*.json"))))
+
+            # A pre-plan failure must bind the request as well. No new plan
+            # or changed PR diff may be silently substituted on recovery.
+            other = "d" * 32
+            state["pr_diff_text"] = canonical.decode("utf-8")
+            state["pr_diff_sha256"] = gate.github_pr_diff_identity_sha256(diff)
+            (self.repo / "dirty.txt").write_text("dirty", encoding="utf-8")
+            with self.assertRaisesRegex(execute.ReviewExecutionRejected, "not clean"):
+                producer.prepare_first_party_pr(repo=self.repo, pr=1649, request_id=other)
+            (self.repo / "dirty.txt").unlink()
+            state["pr_diff_text"] = "diff --git a/x b/x\n"
+            state["pr_diff_sha256"] = hashlib.sha256(state["pr_diff_text"].encode()).hexdigest()
+            with self.assertRaisesRegex(execute.ReviewExecutionRejected, "identity drift"):
+                producer.prepare_first_party_pr(repo=self.repo, pr=1649, request_id=other)
+            self.assertEqual(1, len(list((self.receipts / "plans").glob("*.json"))))
+            # The original intent, once its exact identity is restored,
+            # can finish without touching the old batch or source checkout.
+            state["pr_diff_text"] = canonical.decode("utf-8")
+            state["pr_diff_sha256"] = gate.github_pr_diff_identity_sha256(diff)
+            recovered = producer.prepare_first_party_pr(repo=self.repo, pr=1649, request_id=other)
+            self.assertEqual(recovered["review_batch_id"], producer._preparation_batch_id(other))
+            self.assertEqual(2, len(list((self.receipts / "plans").glob("*.json"))))
+
+    def test_replayable_plan_refuses_partial_or_symlink_record(self):
+        with mock.patch.object(producer, "RECEIPTS", self.receipts):
+            path = self.receipts / "plans" / (self.binding["review_batch_id"] + ".json")
+            path.parent.mkdir(mode=0o700)
+            path.write_bytes(b"partial")
+            path.chmod(0o600)
+            with self.assertRaisesRegex(execute.ReviewExecutionRejected, "identity drift"):
+                producer._store_plan(self.plan, replay_exact=True)
+            self.assertEqual(b"partial", path.read_bytes())
+            path.unlink()
+            path.symlink_to(self.repo / "src/example.py")
+            with self.assertRaisesRegex(execute.ReviewExecutionRejected, "not a regular file"):
+                producer._store_plan(self.plan, replay_exact=True)
+            self.assertTrue(path.is_symlink())
+
+
     def test_first_party_cli_routes_postmerge_release_through_existing_plan(self):
         release = {
             "serving_release_id": "test-release-r3",

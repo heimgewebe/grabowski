@@ -4,6 +4,8 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -1196,7 +1198,8 @@ class PrReviewGateEvidenceHardeningTests(unittest.TestCase):
             stdout = io.StringIO()
             with mock.patch.object(pr_review_gate, "load_pr_state", return_value=state), contextlib.redirect_stdout(stdout):
                 rc = pr_review_gate.main(["--pr", "58", "--write-self-review-template", str(template_path), "--json"])
-            self.assertEqual(rc, 2)
+            self.assertEqual(rc, 3)
+            self.assertEqual(json.loads(stdout.getvalue())["execution_status"], "input_error")
             result = json.loads(stdout.getvalue())
             self.assertIn("self-review template already exists", result["failures"][0])
             self.assertEqual(template_path.read_text(encoding="utf-8"), "existing")
@@ -1211,10 +1214,85 @@ class PrReviewGateEvidenceHardeningTests(unittest.TestCase):
             stdout = io.StringIO()
             with mock.patch.object(pr_review_gate, "load_pr_state", return_value=state), contextlib.redirect_stdout(stdout):
                 rc = pr_review_gate.main(["--pr", "58", "--write-self-review-template", str(template_path), "--json"])
-            self.assertEqual(rc, 2)
+            self.assertEqual(rc, 3)
+            self.assertEqual(json.loads(stdout.getvalue())["execution_status"], "input_error")
             result = json.loads(stdout.getvalue())
             self.assertIn("cannot write self-review template without current PR diff SHA-256", result["failures"][0])
             self.assertFalse(template_path.exists())
+
+
+    def test_managed_artifacts_are_revision_bound_private_and_create_only(self) -> None:
+        state = self._state()
+        state["pr_diff_sha256"] = "0" * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            checkout = root / "checkout"
+            checkout.mkdir()
+            subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+            receipts = root / "receipts"
+            args = ["--repo", str(checkout), "--pr", "58", "--managed-artifacts",
+                    "--write-self-review-template", "template.json", "--json"]
+            stdout = io.StringIO()
+            with (mock.patch.object(pr_review_gate.review_provenance, "RECEIPT_ROOT", receipts),
+                  mock.patch.object(pr_review_gate, "load_pr_state", return_value=state),
+                  mock.patch.object(pr_review_gate, "expected_check_names_for_repo",
+                                    return_value=pr_review_gate.DEFAULT_EXPECTED_CHECK_NAMES),
+                  contextlib.redirect_stdout(stdout)):
+                self.assertEqual(pr_review_gate.main(args), 2)
+                result = json.loads(stdout.getvalue())
+                self.assertEqual(result["execution_status"], "evaluated")
+                self.assertEqual(result["verdict"], "BLOCK")
+                path = Path(result["self_review_template"]["path"])
+                self.assertTrue(path.is_relative_to(receipts))
+                self.assertFalse(path.is_relative_to(checkout))
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+                original = path.read_bytes()
+                self.assertEqual(subprocess.check_output(
+                    ["git", "-C", str(checkout), "status", "--porcelain"],
+                ), b"")
+                stdout.seek(0)
+                stdout.truncate()
+                self.assertEqual(pr_review_gate.main(args), 3)
+                self.assertEqual(json.loads(stdout.getvalue())["execution_status"], "input_error")
+                self.assertEqual(path.read_bytes(), original)
+                # Same filename in another live identity cannot reuse prior evidence.
+                state["pr"]["headRefOid"] = "c" * 40
+                other = pr_review_gate._managed_artifact_directory(checkout, state)
+                self.assertNotEqual(other, path.parent)
+                self.assertFalse((other / "template.json").exists())
+
+    def test_managed_artifacts_deny_escape_and_unsafe_existing_paths(self) -> None:
+        state = self._state()
+        state["pr_diff_sha256"] = "0" * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            checkout = root / "checkout"
+            checkout.mkdir()
+            with mock.patch.object(pr_review_gate.review_provenance, "RECEIPT_ROOT",
+                                   root / "receipts"):
+                directory = pr_review_gate._managed_artifact_directory(checkout, state)
+                (directory / "link.json").symlink_to(root / "elsewhere.json")
+                os.mkfifo(directory / "fifo.json", 0o600)
+                for name in ("../escape", "/tmp/file.json", "sub/file.json", "link.json", "fifo.json"):
+                    with self.subTest(name=name), self.assertRaises(pr_review_gate.GateInputError):
+                        pr_review_gate._managed_artifact_path(directory, name, label="self-review")
+            with mock.patch.object(pr_review_gate.review_provenance, "RECEIPT_ROOT",
+                                   checkout / "receipts"):
+                with self.assertRaisesRegex(pr_review_gate.GateInputError, "outside the checkout"):
+                    pr_review_gate._managed_artifact_directory(checkout, state)
+
+    def test_unexpected_gate_execution_failure_is_not_evaluated_block(self) -> None:
+        stdout = io.StringIO()
+        with (mock.patch.object(pr_review_gate, "load_pr_state",
+                               side_effect=RuntimeError("SYNTHETIC_PRIVATE_ERROR")),
+              contextlib.redirect_stdout(stdout)):
+            self.assertEqual(pr_review_gate.main(["--pr", "58", "--json"]), 3)
+        result = json.loads(stdout.getvalue())
+        self.assertEqual(result["verdict"], "BLOCK")
+        self.assertEqual(result["execution_status"], "execution_error")
+        self.assertNotIn("SYNTHETIC_PRIVATE_ERROR", stdout.getvalue())
+
 
     def test_legacy_claude_evidence_repo_mismatch_warns(self) -> None:
         result = pr_review_gate.evaluate_review_gate(

@@ -203,8 +203,36 @@ invented review PASS. The first-party path supports managed heimgewebe Git
 checkouts (including other repositories such as heim-pc), with a verified
 remote/common Git directory and exact base/head/source binding.
 
-Its operational sequence is `plan-firstparty --repo ... --pr ... --base ...
---head ... --diff ...` in the installed producer, five authenticated MCP
+For ordinary PRs, use the installed producer's native preparation command:
+
+```bash
+python3 -I -B -m grabowski_self_review_producer prepare-firstparty \
+  --repo <EXACT_MANAGED_CHECKOUT> --pr <PR_NUMBER> --request-id <32-HEX-ID>
+```
+
+The stable request ID identifies one logical preparation, not a review verdict.
+It must be generated once by the caller and retained for that operation. The
+producer observes the canonical live same-repository PR identity and complete
+file list, verifies the canonical diff bytes, binds the request in its existing
+private receipt storage, and verifies the clean managed checkout and local
+source identity. It rechecks the live PR before creating the plan. A bounded
+reentry with the same request ID accepts only byte-identical complete prior
+intent and plan records; it never replaces a partial, different or unsafe
+record. A failure before plan publication does not permit silently changing the
+bound base, head or diff. An already prepared batch is returned, not duplicated.
+A new request is a new review, not a way to evade an earlier failed task.
+
+Use the task runner's `verify-then-retry` policy for this preparation when
+there is an explicit recovery decision: observe the prior terminal execution
+and same request identity first; only retry once for a verified recoverable
+preparation interruption or completed-but-unreported preparation. No generic
+automatic replay after unknown effects, active execution/lease, drift or
+permanent validation error. Atomic exact-record readback is the native
+recovery mechanism. The earlier `plan-firstparty --repo ... --pr ... --base ...
+--head ... --diff ...` path remains create-only and the post-merge release path
+retains its own exact binding; do not change their old task policies.
+
+The next steps remain five authenticated MCP
 `session_start / source_read / axis_submit` flows, then
 `seal-firstparty --batch-id ...`. The `--diff` digest is the canonical
 GitHub PR diff identity; the separately attested local Git diff and its

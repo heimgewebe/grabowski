@@ -716,10 +716,19 @@ def plan_review(
     }
 
 
+def _preparation_batch_id(request_id: str) -> str:
+    if not isinstance(request_id, str) or provenance.ID.fullmatch(request_id) is None:
+        raise provenance.ReviewExecutionRejected("invalid replayable PR preparation request ID")
+    return provenance._digest({
+        "kind": "first_party_pr_preparation_v1", "request_id": request_id,
+    })[:32]
+
+
 def plan_first_party_review(
     *, repo: Path, pr: int, base_sha: str, head_sha: str,
     diff_sha256: str, purpose: str = "pull_request",
     release_binding: dict[str, Any] | None = None,
+    request_id: str | None = None,
 ) -> dict[str, Any]:
     """Freeze a source-only plan for the authenticated first-party reviewer."""
     if purpose not in {"pull_request", "post_merge_release"} or (
@@ -729,10 +738,13 @@ def plan_first_party_review(
             "first-party direct review purpose and release binding do not match"
         )
     real, repo_slug = _managed_repository_identity(repo)
+    if request_id is not None and purpose != "pull_request":
+        raise provenance.ReviewExecutionRejected("replayable preparation is PR-only")
+    batch = secrets.token_hex(16) if request_id is None else _preparation_batch_id(request_id)
     candidate = {
         "repo": repo_slug, "pr": pr, "base_sha": base_sha,
         "head_sha": head_sha, "diff_sha256": diff_sha256,
-        "review_batch_id": secrets.token_hex(16), "review_purpose": purpose,
+        "review_batch_id": batch, "review_purpose": purpose,
         **({"release_binding": release_binding} if purpose == "post_merge_release" else {}),
     }
     binding = _binding(candidate)
@@ -1349,7 +1361,30 @@ def _require_live_pr(binding: dict[str, Any]) -> None:
         raise provenance.ReviewExecutionRejected("live PR revision/base drift")
 
 
-def _store_plan(plan: dict[str, Any]) -> Path:
+def _store_exact_preparation(fd: int, name: str, raw: bytes) -> None:
+    """Create-only complete publication, or revalidate an identical prior effect."""
+    try:
+        os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        temporary = ".prepare-" + secrets.token_hex(16)
+        _create_only(fd, temporary, raw)
+        try:
+            try:
+                os.link(temporary, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+            except FileExistsError:
+                # A concurrent publisher may have won; only exact readback is accepted.
+                pass
+        finally:
+            os.unlink(temporary, dir_fd=fd)
+    observed = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    if not stat.S_ISREG(observed.st_mode):
+        raise provenance.ReviewExecutionRejected("stored preparation is not a regular file")
+    if provenance._private_read(fd, name, limit=MAX_PLAN_BYTES) != raw:
+        raise provenance.ReviewExecutionRejected("preparation request identity drift; do not retry")
+    os.fsync(fd)
+
+
+def _store_plan(plan: dict[str, Any], *, replay_exact: bool = False) -> Path:
     identifier = plan["binding"]["review_batch_id"]
     raw = provenance._canonical(plan)
     if len(raw) > MAX_PLAN_BYTES:
@@ -1357,11 +1392,31 @@ def _store_plan(plan: dict[str, Any]) -> Path:
     root = RECEIPTS / "plans"
     fd = _ensure_private_root(root)
     try:
-        _create_only(fd, identifier + ".json", raw)
-        os.fsync(fd)
+        name = identifier + ".json"
+        if replay_exact:
+            _store_exact_preparation(fd, name, raw)
+        else:
+            _create_only(fd, name, raw)
+            os.fsync(fd)
     finally:
         os.close(fd)
     return root / (identifier + ".json")
+
+
+def _bind_preparation_request(binding: dict[str, Any], repo: Path) -> None:
+    """Freeze remote identity before local preparation can fail or be interrupted."""
+    root = RECEIPTS / "preparation-requests"
+    raw = provenance._canonical({
+        "schema_version": 1, "kind": "first_party_pr_preparation_intent",
+        "binding": binding, "worktree": str(repo),
+    })
+    if len(raw) > MAX_PLAN_BYTES:
+        raise provenance.ReviewExecutionRejected("preparation request exceeds record budget")
+    fd = _ensure_private_root(root)
+    try:
+        _store_exact_preparation(fd, binding["review_batch_id"] + ".json", raw)
+    finally:
+        os.close(fd)
 
 
 def _load_plan(identifier: str) -> dict[str, Any]:
@@ -1383,6 +1438,55 @@ def _load_plan(identifier: str) -> dict[str, Any]:
     ):
         raise provenance.ReviewExecutionRejected("stored review plan identity changed")
     return plan
+
+
+def prepare_first_party_pr(*, repo: Path, pr: int, request_id: str) -> dict[str, Any]:
+    """Resolve the live binding once; immutable replay cannot mint review PASS."""
+    batch = _preparation_batch_id(request_id)
+    # Use the installed gate's canonical PR-diff observation, not candidate code.
+    try:
+        import pr_review_gate as gate
+    except ModuleNotFoundError as exc:
+        if exc.name != "pr_review_gate":
+            raise
+        from tools import pr_review_gate as gate
+    real, slug = _managed_repository_identity(repo)
+    state = gate.load_pr_state(real, pr)
+    item = state.get("pr") or {}
+    if (
+        item.get("number") != pr or item.get("state") != "OPEN"
+        or item.get("baseRefName") != "main"
+        or gate._canonical_repo_slug(state.get("repoName")) != slug.lower()
+        or gate._canonical_repo_slug(state.get("headRepoName")) != slug.lower()
+        or item.get("pullFilesEvidenceComplete") is not True
+    ):
+        raise provenance.ReviewExecutionRejected("live PR preparation identity incomplete")
+    gate._bound_pr_diff_bytes_from_state(state)
+    binding = _binding({
+        "repo": slug, "pr": pr, "base_sha": item.get("baseRefOid"),
+        "head_sha": item.get("headRefOid"), "diff_sha256": state["pr_diff_sha256"],
+        "review_batch_id": batch, "review_purpose": "pull_request",
+    })
+    _require_live_pr(binding)
+    _bind_preparation_request(binding, real)
+    plan = plan_first_party_review(
+        repo=real, pr=pr, base_sha=item.get("baseRefOid"),
+        head_sha=item.get("headRefOid"), diff_sha256=state["pr_diff_sha256"],
+        request_id=request_id,
+    )
+    if plan["binding"] != binding or plan["worktree"] != str(real):
+        raise provenance.ReviewExecutionRejected("preparation source identity drift")
+    _require_live_pr(plan["binding"])
+    _store_plan(plan, replay_exact=True)
+    return {
+        "status": "first_party_planned_not_executed",
+        "review_batch_id": plan["binding"]["review_batch_id"],
+        "repo": plan["binding"]["repo"],
+        "does_not_establish": [
+            "source_inspection", "semantic_review", "review_pass",
+            "technical_tests", "Captain_authorization",
+        ],
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1413,6 +1517,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     for name in ("serving-release-id", "serving-tree", "target-tree"):
         first_party.add_argument("--" + name)
+    prepare = commands.add_parser("prepare-firstparty", help="Observe exact PR and prepare an immutable replayable plan")
+    prepare.add_argument("--repo", required=True)
+    prepare.add_argument("--pr", type=int, required=True)
+    prepare.add_argument("--request-id", required=True)
     existing = commands.add_parser("seal", help="Sign real completed task executions only")
     existing.add_argument("--batch-id", required=True)
     existing.add_argument("--task-ids-json", required=True)
@@ -1484,6 +1592,10 @@ def main(argv: list[str] | None = None) -> int:
                 "technical_tests", "Captain_authorization",
             ],
         }
+    elif args.operation == "prepare-firstparty":
+        public_result = prepare_first_party_pr(
+            repo=Path(args.repo), pr=args.pr, request_id=args.request_id,
+        )
     elif args.operation == "seal":
         plan = _load_plan(args.batch_id)
         _require_live_pr(plan["binding"])
