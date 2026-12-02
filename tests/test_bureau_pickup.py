@@ -4941,6 +4941,339 @@ class BureauPickupTests(unittest.TestCase):
         self.assertEqual(["/tmp/repository"], scope["paths"])
         self.assertEqual(["write"], scope["effects"])
 
+    def read_scope_fixture(self, *, mode="read", isolation="none"):
+        repository = self.root / "read-repository"
+        repository.mkdir()
+
+        def git(*args):
+            env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1",
+                   "GIT_CONFIG_GLOBAL": os.devnull}
+            return subprocess.check_output(
+                ["git", "-C", str(repository), *args],
+                stderr=subprocess.STDOUT, env=env,
+            ).decode().strip()
+
+        git("init", "-b", "main")
+        git("config", "user.name", "Test")
+        git("config", "user.email", "test@example.invalid")
+        git("commit", "--allow-empty", "-m", "initial")
+        head = git("rev-parse", "HEAD")
+        key = f"repo:{repository}"
+        intent = self.intent([key])
+        resource = {
+            "id": "repo.read-repository", "type": "git-repository",
+            "path": str(repository), "grabowski_key": key,
+        }
+        directory = self.registry_root / "registry" / "resources"
+        directory.mkdir(parents=True)
+        (directory / "repo.json").write_text(json.dumps(resource))
+        task = {
+            "id": intent["task_id"], "state": "ready", "schema_version": 1,
+            "claims": [{"resource": resource["id"], "mode": mode,
+                        "isolation": isolation}],
+        }
+        intent["task_sha256"] = pickup._task_spec_revision_sha256(task)
+        self.coordination_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with sqlite3.connect(self.coordination_root / "bureau.sqlite3") as connection:
+            connection.executescript(
+                """
+                CREATE TABLE task_specs(
+                    task_id TEXT PRIMARY KEY, current_revision INTEGER,
+                    spec_sha256 TEXT
+                );
+                CREATE TABLE task_spec_revisions(
+                    task_id TEXT, revision INTEGER, parent_revision INTEGER,
+                    spec_sha256 TEXT, spec_json TEXT
+                );
+                """
+            )
+            digest = pickup._sha256(task)
+            connection.execute(
+                "INSERT INTO task_specs VALUES(?,?,?)",
+                (task["id"], 1, digest),
+            )
+            connection.execute(
+                "INSERT INTO task_spec_revisions VALUES(?,?,?,?,?)",
+                (task["id"], 1, None, digest, json.dumps(task)),
+            )
+        return intent, key, head, resource, directory, git
+
+    def test_no_workspace_read_scope_pickup_freezes_server_derived_manifest(self):
+        intent, key, head, _, _, git = self.read_scope_fixture()
+        request = self.request(create_workspace=False)
+        lease = self.lease(key, intent["lease_owner_id"])
+        existing = {
+            "status": "existing-assignment",
+            "envelope": {"claim_intent": intent},
+        }
+        with (
+            mock.patch.object(
+                pickup.bureau, "_invoke_bureau",
+                side_effect=[
+                    {"status": "claim-intent", "intent": intent},
+                    {"status": "claimed", "run": {"run_id": intent["run_id"]}},
+                    self.coordinated_status(intent),
+                    existing, self.coordinated_status(intent),
+                ],
+            ),
+            mock.patch.object(
+                pickup.resources, "acquire_resources",
+                return_value={"owner_id": intent["lease_owner_id"], "leases": [lease]},
+            ) as acquire,
+        ):
+            claimed = pickup.grabowski_bureau_pickup_execute(request)
+            run_dir = pickup.STATE_ROOT / "runs" / intent["run_id"]
+            acquisition = pickup._read_bound_json(
+                run_dir / "acquisition.json", label="acquisition"
+            )
+            pickup._validate_acquisition(acquisition)
+            scope = acquisition["derived_repository_scopes"][key]
+            self.assertEqual(["read"], scope["effects"])
+            self.assertEqual(head, scope["head"])
+            self.assertEqual(head, scope["base_head"])
+            self.assertEqual("main", scope["branch"])
+            self.assertEqual(key.removeprefix("repo:"), scope["worktree"])
+            self.assertEqual(scope, acquire.call_args.kwargs["metadata"]["scope_manifest"])
+            # No caller manifest was synthesized into the request identity.
+            stored = pickup._read_bound_json(run_dir / "request.json", label="request")
+            self.assertEqual({}, stored["repository_scope_manifests"])
+            git("commit", "--allow-empty", "-m", "new head")
+            with mock.patch.object(
+                pickup, "_derive_read_repository_scopes",
+                side_effect=AssertionError("replay must not derive a new scope"),
+            ):
+                replay = pickup.grabowski_bureau_pickup_execute(request)
+                groups = pickup._acquisition_groups(
+                    intent, pickup._normalize_request(request),
+                    derived_repository_scopes=acquisition["derived_repository_scopes"],
+                )
+            self.assertEqual(scope, groups[0]["metadata"]["scope_manifest"])
+            self.assertEqual("claimed", claimed["status"])
+            self.assertEqual("existing-assignment", replay["status"])
+            acquire.assert_called_once()
+
+    def test_read_scope_internal_acquire_fallback_is_consistent(self):
+        intent, key, head, _, _, _ = self.read_scope_fixture()
+        request = pickup._normalize_request(self.request(create_workspace=False))
+        with mock.patch.object(
+            pickup.resources, "acquire_resources",
+            return_value={"owner_id": intent["lease_owner_id"],
+                          "leases": [self.lease(key, intent["lease_owner_id"])]},
+        ) as acquire:
+            result = pickup._acquire_groups(
+                intent, request, pickup._run_directory(intent["run_id"])
+            )
+        scope = result["derived_repository_scopes"][key]
+        self.assertEqual(["read"], scope["effects"])
+        self.assertEqual(head, scope["head"])
+        self.assertEqual(scope, acquire.call_args.kwargs["metadata"]["scope_manifest"])
+
+    def test_read_scope_mixed_explicit_and_implicit_with_default_workspace_request(self):
+        intent, key, _, _, _, _ = self.read_scope_fixture()
+        request = pickup._normalize_request(self.request())
+        scope = pickup._derive_read_repository_scopes(intent, request)[key]
+        other = str(self.root / "explicit-repository")
+        explicit_key = f"repo:{other}"
+        explicit = {**scope, "repository": other, "worktree": other,
+                    "paths": [other], "effects": ["write"]}
+        intent["required_resource_keys"] = sorted([key, explicit_key])
+        request = pickup._normalize_request(self.request(
+            repository_scope_manifests={explicit_key: explicit}
+        ))
+        groups = pickup._preflight_acquisition_groups(intent, request)
+        by_key = {group["name"]: group for group in groups}
+        self.assertEqual(scope, by_key[key]["metadata"]["scope_manifest"])
+        self.assertTrue(by_key[key]["derived_repository_scope"])
+        self.assertEqual(explicit, by_key[explicit_key]["metadata"]["scope_manifest"])
+        self.assertNotIn("derived_repository_scope", by_key[explicit_key])
+        for bad in ({explicit_key: explicit}, {"repo:/tmp/not-required": scope}):
+            with self.subTest(keys=list(bad)):
+                with self.assertRaisesRegex(
+                    pickup.BureauPickupError, "derived-read-repository-scope-binding-invalid"
+                ):
+                    pickup._acquisition_groups(
+                        intent, request, derived_repository_scopes=bad
+                    )
+
+    def test_read_scope_write_rejection_through_execute_preserves_error_and_no_effect(self):
+        intent, _, _, _, _, _ = self.read_scope_fixture(mode="write")
+        with (
+            mock.patch.object(
+                pickup.bureau, "_invoke_bureau",
+                return_value={"status": "claim-intent", "intent": intent},
+            ),
+            mock.patch.object(pickup.resources, "acquire_resources") as acquire,
+            self.assertRaisesRegex(
+                pickup.BureauPickupError, "repository-scope-required"
+            ) as raised,
+        ):
+            pickup.grabowski_bureau_pickup_execute(self.request(create_workspace=False))
+        self.assertEqual(
+            "unambiguous-read-claim-required", raised.exception.details["reason"]
+        )
+        self.assertFalse(raised.exception.details["effect_started"])
+        self.assertFalse((pickup.STATE_ROOT / "runs" / intent["run_id"] / "request.json").exists())
+        acquire.assert_not_called()
+
+    def test_read_scope_branch_only_drift_and_live_orphan_resume(self):
+        intent, key, head, _, _, git = self.read_scope_fixture()
+        request = pickup._normalize_request(self.request(create_workspace=False))
+        scope = pickup._derive_read_repository_scopes(intent, request)[key]
+        git("checkout", "-b", "other")
+        self.assertEqual(head, git("rev-parse", "HEAD"))
+        with self.assertRaisesRegex(
+            pickup.BureauPickupError, "read-repository-scope-identity-drift"
+        ):
+            pickup._verify_derived_read_scope_identities({key: scope})
+        lease = {
+            **self.lease(key, intent["lease_owner_id"]),
+            "purpose": f"Bureau coordinated pickup {intent['run_id']} group {key}",
+        }
+        acquisition = {"leases": [lease], "derived_repository_scopes": {key: scope}}
+        with (
+            mock.patch.object(pickup.resources, "inspect_resource", return_value=lease),
+            mock.patch.object(pickup.resources, "rebind_same_owner_resources") as rebind,
+        ):
+            pickup._reacquire_orphaned_assignment_leases(
+                intent, request, acquisition, pickup._run_directory(intent["run_id"])
+            )
+        rebind.assert_not_called()
+
+    def test_read_scope_task_revision_drift_between_preflight_and_acquire(self):
+        intent, _, _, _, _, _ = self.read_scope_fixture()
+        request = pickup._normalize_request(self.request(create_workspace=False))
+        groups = pickup._preflight_acquisition_groups(intent, request)
+        with sqlite3.connect(self.coordination_root / "bureau.sqlite3") as connection:
+            raw = connection.execute(
+                "SELECT spec_json FROM task_spec_revisions WHERE task_id=?", (intent["task_id"],)
+            ).fetchone()[0]
+            changed = json.loads(raw)
+            changed["claims"][0]["mode"] = "write"
+            digest = pickup._sha256(changed)
+            connection.execute(
+                "UPDATE task_spec_revisions SET spec_json=?, spec_sha256=? WHERE task_id=?",
+                (json.dumps(changed), digest, intent["task_id"]),
+            )
+            connection.execute(
+                "UPDATE task_specs SET spec_sha256=? WHERE task_id=?",
+                (digest, intent["task_id"]),
+            )
+        with (
+            mock.patch.object(pickup.resources, "acquire_resources") as acquire,
+            self.assertRaisesRegex(pickup.BureauPickupError, "lease-acquisition-failed"),
+        ):
+            pickup._acquire_groups(
+                intent, request, pickup._run_directory(intent["run_id"]), groups=groups
+            )
+        acquire.assert_not_called()
+
+    def test_read_scope_rejects_write_claim_without_workspace(self):
+        intent, _, _, _, _, _ = self.read_scope_fixture(mode="write")
+        for create_workspace in (False, True):
+            with self.subTest(create_workspace=create_workspace):
+                with self.assertRaisesRegex(
+                    pickup.BureauPickupError, "repository-scope-required"
+                ) as raised:
+                    pickup._preflight_acquisition_groups(
+                        intent, pickup._normalize_request(
+                            self.request(create_workspace=create_workspace)
+                        ),
+                    )
+                self.assertEqual(
+                    "unambiguous-read-claim-required", raised.exception.details["reason"]
+                )
+                self.assertFalse(raised.exception.details["effect_started"])
+
+    def test_read_scope_rejects_ambiguous_resource_mapping(self):
+        intent, _, _, resource, directory, _ = self.read_scope_fixture()
+        (directory / "alias.json").write_text(
+            json.dumps({**resource, "id": "repo.alias"})
+        )
+        with self.assertRaisesRegex(pickup.BureauPickupError, "repository-scope-required") as raised:
+            pickup._preflight_acquisition_groups(
+                intent, pickup._normalize_request(self.request(create_workspace=False))
+            )
+        self.assertEqual("read-claim-resource-ambiguous", raised.exception.details["reason"])
+        self.assertFalse(raised.exception.details["effect_started"])
+
+    def test_read_scope_rejects_task_digest_drift_and_expiry(self):
+        intent, _, _, _, _, _ = self.read_scope_fixture()
+        request = pickup._normalize_request(self.request(create_workspace=False))
+        with self.assertRaisesRegex(pickup.BureauPickupError, "read-repository-scope-task-drift"):
+            pickup._preflight_acquisition_groups({**intent, "task_sha256": "f" * 64}, request)
+        with self.assertRaisesRegex(pickup.BureauPickupError, "claim-intent-expired"):
+            pickup._preflight_acquisition_groups({**intent, "expires_at_unix": 0}, request)
+
+    def test_read_scope_rejects_detached_checkout(self):
+        intent, _, head, _, _, git = self.read_scope_fixture()
+        git("checkout", "--detach", head)
+        with self.assertRaisesRegex(pickup.BureauPickupError, "read-repository-scope-identity-invalid"):
+            pickup._preflight_acquisition_groups(
+                intent, pickup._normalize_request(self.request(create_workspace=False))
+            )
+
+    def test_read_scope_rejects_git_drift_before_lease_effect(self):
+        intent, key, _, _, _, git = self.read_scope_fixture()
+        request = pickup._normalize_request(self.request(create_workspace=False))
+        groups = pickup._preflight_acquisition_groups(intent, request)
+        scope = groups[0]["metadata"]["scope_manifest"]
+        git("commit", "--allow-empty", "-m", "drift")
+        with self.assertRaisesRegex(pickup.BureauPickupError, "read-repository-scope-identity-drift"):
+            pickup._verify_derived_read_scope_identities({key: scope})
+        with (
+            mock.patch.object(pickup.resources, "acquire_resources") as acquire,
+            self.assertRaisesRegex(pickup.BureauPickupError, "lease-acquisition-failed"),
+        ):
+            pickup._acquire_groups(
+                intent, request, pickup._run_directory(intent["run_id"]), groups=groups
+            )
+        acquire.assert_not_called()
+
+    def test_read_scope_recovery_rejects_drift_before_rebind(self):
+        intent, key, _, _, _, git = self.read_scope_fixture()
+        request = pickup._normalize_request(self.request(create_workspace=False))
+        groups = pickup._preflight_acquisition_groups(intent, request)
+        scope = groups[0]["metadata"]["scope_manifest"]
+        lease = {
+            **self.lease(key, intent["lease_owner_id"]),
+            "purpose": f"Bureau coordinated pickup {intent['run_id']} group {key}",
+            "expires_at_unix": int(time.time()) - 1,
+        }
+        acquisition = {
+            "leases": [lease], "derived_repository_scopes": {key: scope},
+        }
+        git("commit", "--allow-empty", "-m", "drift after acquisition")
+        with (
+            mock.patch.object(pickup.resources, "inspect_resource", return_value=None),
+            mock.patch.object(pickup, "_persisted_resource_lease", return_value=lease),
+            mock.patch.object(pickup.resources, "rebind_same_owner_resources") as rebind,
+            self.assertRaisesRegex(pickup.BureauPickupError, "read-repository-scope-identity-drift"),
+        ):
+            pickup._reacquire_orphaned_assignment_leases(
+                intent, request, acquisition, pickup._run_directory(intent["run_id"]),
+                allow_expired_rebind=True,
+            )
+        rebind.assert_not_called()
+
+    def test_read_scope_does_not_override_foreign_lease_conflict(self):
+        intent, key, _, _, _, _ = self.read_scope_fixture()
+        request = pickup._normalize_request(self.request(create_workspace=False))
+        groups = pickup._preflight_acquisition_groups(intent, request)
+        with (
+            mock.patch.object(
+                pickup.resources, "acquire_resources",
+                side_effect=pickup.resources.ResourceConflict(
+                    key, "foreign-writer", int(time.time()) + 600
+                ),
+            ) as acquire,
+            self.assertRaisesRegex(pickup.BureauPickupError, "lease-acquisition-failed"),
+        ):
+            pickup._acquire_groups(
+                intent, request, pickup._run_directory(intent["run_id"]), groups=groups
+            )
+        self.assertEqual(["read"], acquire.call_args.kwargs["metadata"]["scope_manifest"]["effects"])
+        self.assertIsNone(acquire.call_args.kwargs["nonconflict_proof"])
+
     def test_repository_scope_preflight_leaves_no_artifact_for_corrected_replay(
         self,
     ) -> None:
