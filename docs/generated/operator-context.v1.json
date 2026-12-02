@@ -3569,6 +3569,10 @@
         "source": "src/grabowski_operations.py"
       },
       {
+        "module": "grabowski_native_receipt",
+        "source": "src/grabowski_native_receipt.py"
+      },
+      {
         "module": "grabowski_privileged",
         "source": "src/grabowski_privileged.py"
       },
@@ -3834,7 +3838,7 @@
     },
     "runtime_contract": {
       "path": "config/runtime-entrypoint.json",
-      "sha256": "ec6d5b625cf5dafee8ab8470f47caf19944b31a615b8a8213987d340d1250116"
+      "sha256": "134e10450275671a5c20abb36ee0e3038f667dba3587499c660fd986fb70a352"
     },
     "runtime_source_digest_contract": "mcp-tool-surface-v1",
     "runtime_sources": {
@@ -3921,6 +3925,7 @@
       "src/grabowski_midcutover_resume.py": "63c85c3133c83417d66454ca95eba1358626f1412a74eb3b37608fb93d86a803",
       "src/grabowski_n8n_provider.py": "6ee33f84ef9e63df05116b5fa264c7a782061c46aac14ef8c5f14183545687bd",
       "src/grabowski_n8n_runtime.py": "14d4eaf3b4a68901577a63a005e8ef045321b843af89a13e2c5590f033f3dc9f",
+      "src/grabowski_native_receipt.py": "1487c42c1ad0d1e2ac01d00b812925b7b8ce2d1d946242ab4b8422b7dff3a200",
       "src/grabowski_nonconflict.py": "ea52f020e073a6417bc699edf031db40fb201faee217803e1502529ddc4f0bf2",
       "src/grabowski_ntfy_dispatch.py": "baf5c167603f442fb2672dd108611aa448d9414c59a8a97fad27ab3bc4aea363",
       "src/grabowski_operations.py": "dbefeb9b7623d5ef8e42025b9b9afe604e0c2378fcbb7dcde45eb30ef3fff232",

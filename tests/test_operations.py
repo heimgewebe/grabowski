@@ -294,6 +294,7 @@ class BackupNtfsOperationTests(unittest.TestCase):
                         operations.ROOTBROKER_AUTHORITY_REFRESH_OPERATION,
                         operations.PLATFORM_CONNECTOR_CAPTURE_OPERATION,
                         operations.BLOCKADE_AUTHORITY_HARDEN_OPERATION,
+                        operations.NATIVE_BUILD_RECEIPT_OPERATION,
                     },
                     set(missing["operations"]),
                 )
