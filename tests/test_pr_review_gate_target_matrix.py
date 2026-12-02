@@ -292,6 +292,76 @@ class PrReviewGateTargetMatrixTests(unittest.TestCase):
             accepted_check["failures"],
         )
 
+    def test_infra_single_validate_bootstrap_is_not_overridden_by_pr(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            with mock.patch.object(
+                pr_review_gate, "_required_check_catalog_text_at_revision",
+                side_effect=['{"schema_version":1,"required_checks":["fake-green-check"]}', None],
+            ), mock.patch.object(
+                pr_review_gate, "_workflow_text_at_revision",
+                side_effect=AssertionError("Infra must not fall through to a matrix parser"),
+            ):
+                self.assertEqual(
+                    pr_review_gate.expected_check_names_for_repo(
+                        Path(raw), repo_name="heimgewebe/infra",
+                        head_sha="a" * 40, base_sha="b" * 40,
+                    ),
+                    ("validate",),
+                )
+
+    def test_infra_required_check_rejects_missing_renamed_failed_skipped_and_pending(self) -> None:
+        state = {
+            "repoName": "heimgewebe/infra",
+            "pr_diff_bypass": True,
+            "pr_diff_bypass_reason": "isolated required-check evaluator fixture",
+            "pr": {
+                "number": 13,
+                "state": "OPEN",
+                "isDraft": False,
+                "mergeStateStatus": "CLEAN",
+                "mergeable": "MERGEABLE",
+                "headRefOid": "a" * 40,
+                "baseRefOid": "b" * 40,
+                "changedFiles": 1,
+                "additions": 1,
+                "deletions": 0,
+                "files": [{"path": "docs/note.md"}],
+                "reviews": [],
+                "latestReviews": [],
+                "comments": [],
+            },
+            "checks": [],
+            "reviewComments": [],
+        }
+        invalid_cases = (
+            [],
+            [{"name": "fake-green-check", "bucket": "pass"}],
+            [{"name": "validate", "bucket": "failure"}],
+            [{"name": "validate", "bucket": "skipping"}],
+            [{"name": "validate", "bucket": "pending"}],
+            [{"name": "validate", "bucket": "pass"}, {"name": "validate", "bucket": "failure"}],
+        )
+        for checks in invalid_cases:
+            with self.subTest(checks=checks):
+                state["checks"] = checks
+                result = pr_review_gate.evaluate_review_gate(
+                    state, expected_check_names=("validate",)
+                )
+                self.assertIn(
+                    "expected check(s) missing or non-green: validate",
+                    result["failures"],
+                )
+                self.assertEqual("BLOCK", result["verdict"])
+
+        state["checks"] = [{"name": "validate", "bucket": "pass"}]
+        accepted_check = pr_review_gate.evaluate_review_gate(
+            state, expected_check_names=("validate",)
+        )
+        self.assertNotIn(
+            "expected check(s) missing or non-green: validate",
+            accepted_check["failures"],
+        )
+
     def test_mitschreiber_bootstrap_applies_when_base_has_no_catalog(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             repo = Path(raw)
@@ -303,6 +373,7 @@ class PrReviewGateTargetMatrixTests(unittest.TestCase):
     def test_direct_cutover_bootstrap_mappings_apply_when_base_has_no_catalog(self) -> None:
         cases = {
             "heimgewebe/audio": ("safety",),
+            "heimgewebe/infra": ("validate",),
             "heimgewebe/asr": ("validate (3.10)", "validate (3.12)"),
             "heimgewebe/chronik": ("repo-root", "templates"),
             "heimgewebe/hausKI": ("Detect changes",),
