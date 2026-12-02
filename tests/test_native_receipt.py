@@ -249,6 +249,35 @@ class NativeReceiptTests(unittest.TestCase):
         self.assertEqual("pending", result["status"])
         start.assert_called_once()
 
+    def test_state_write_denial_prevents_native_build_launch(self):
+        def gate(capability, **kwargs):
+            if (capability == "terminal_execute"
+                    and kwargs.get("path") == str(self.receipts.parent)):
+                raise PermissionError("native state path blocked")
+        self.operator._require_operator_mutation.side_effect = gate
+        with (
+            patch.object(native, "_matching_task", return_value=None),
+            patch.object(native, "_producer_plan", return_value=self.plan_value()),
+            patch.object(native.tasks, "grabowski_task_start") as start,
+        ):
+            with self.assertRaises(PermissionError):
+                native.run(self.operator, None)
+        start.assert_not_called()
+
+    def test_lease_denial_prevents_native_build_launch(self):
+        def gate(capability, **kwargs):
+            if capability == "resource_lease" and kwargs.get("path") == str(self.installed):
+                raise PermissionError("producer lease blocked")
+        self.operator._require_operator_mutation.side_effect = gate
+        with (
+            patch.object(native, "_matching_task", return_value=None),
+            patch.object(native, "_producer_plan", return_value=self.plan_value()),
+            patch.object(native.tasks, "grabowski_task_start") as start,
+        ):
+            with self.assertRaises(PermissionError):
+                native.run(self.operator, None)
+        start.assert_not_called()
+
     def test_budget_blocked_no_build(self):
         with (
             patch.object(native, "_matching_task", return_value=None),
@@ -274,7 +303,7 @@ class NativeReceiptTests(unittest.TestCase):
         path = self.receipts / "day2-test.json"
         with (
             patch.object(native, "_matching_task", return_value=task),
-            patch.object(native, "_finalize", return_value=(path, self.receipt, "e" * 64)) as finish,
+            patch.object(native, "_finalize", return_value=(path, self.receipt, "e" * 64, False)) as finish,
             patch.object(native.tasks, "grabowski_task_start") as start,
         ):
             result = native.run(self.operator, None)
@@ -418,6 +447,48 @@ class NativeReceiptTests(unittest.TestCase):
         owned.assert_not_called()
         self.assertEqual([snapshots[0]["resource_key"]], release.call_args.args[1])
         self.assertEqual([snapshots[0]], release.call_args.kwargs["expected_leases"])
+
+    def test_acquisition_exception_reconciles_exact_observed_own_snapshot(self):
+        snapshots = []
+        def acquire(owner, keys, **kwargs):
+            snapshots.append({"resource_key": keys[0], "owner_id": owner})
+            raise OSError("acquisition response lost")
+        with (
+            patch.object(native.resources, "acquire_resources", side_effect=acquire),
+            patch.object(native.resources, "inspect_resources",
+                         side_effect=lambda keys: {x["resource_key"]: x for x in snapshots}),
+            patch.object(native.resources, "release_resources",
+                         side_effect=lambda *args, **kwargs: {"snapshot_guarded": True,
+                                                              "released": snapshots}) as release,
+            patch.object(native, "_finalize_owned") as owned,
+        ):
+            with self.assertRaisesRegex(OSError, "acquisition response lost"):
+                native._finalize(self.operator, self.repo, self.receipts, REV,
+                                 {"task_id": TASK_ID, "state": "completed"})
+        owned.assert_not_called()
+        self.assertEqual(snapshots, release.call_args.kwargs["expected_leases"])
+
+    def test_receipt_appearing_under_finalization_lease_is_reported_as_reused(self):
+        task = {"task_id": TASK_ID, "state": "completed"}
+        snapshots = []
+        path = self.receipts / "day2-test.json"
+        def acquire(owner, keys, **kwargs):
+            snapshots.extend({"resource_key": key, "owner_id": owner} for key in keys)
+            return {"leases": snapshots}
+        with (
+            patch.object(native, "_matching_task", return_value=task),
+            patch.object(native, "_existing", side_effect=[None, (path, self.receipt, "e" * 64)]),
+            patch.object(native.resources, "acquire_resources", side_effect=acquire),
+            patch.object(native.resources, "inspect_resources",
+                         side_effect=lambda keys: {x["resource_key"]: x for x in snapshots}),
+            patch.object(native.resources, "release_resources",
+                         side_effect=lambda *args, **kwargs: {"snapshot_guarded": True,
+                                                              "released": snapshots}),
+            patch.object(native, "_finalize_owned") as owned,
+        ):
+            result = native.run(self.operator, None)
+        self.assertTrue(result["reused"])
+        owned.assert_not_called()
 
     def test_foreign_finalization_lease_does_not_rebuild_or_write(self):
         task = {"task_id": TASK_ID, "state": "completed"}

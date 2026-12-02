@@ -322,7 +322,7 @@ def _publish(receipts: Path, raw: bytes) -> Path:
 
 
 def _finalize(operator: Any, repo: Path, receipts: Path, revision: str,
-              task: dict[str, Any]) -> tuple[Path, dict[str, Any], str]:
+              task: dict[str, Any]) -> tuple[Path, dict[str, Any], str, bool]:
     # The origin task's historical leases are evidence, not live write authority.
     # Take fresh short leases for the compiler source and shared native state.
     paths = (repo, receipts.parent)
@@ -331,15 +331,8 @@ def _finalize(operator: Any, repo: Path, receipts: Path, revision: str,
             "resource_lease", path=str(path), repo=str(repo), host="heim-pc")
     keys = sorted("path:" + str(path) for path in paths)
     owner = "operator:native-receipt-finalize-" + uuid.uuid4().hex
-    acquisition = resources.acquire_resources(
-        owner, keys, purpose="native Day2 receipt compilation and publication",
-        ttl_seconds=600,
-    )
-    snapshots = acquisition.get("leases")
-    valid = (isinstance(snapshots, list) and len(snapshots) == len(keys)
-             and all(isinstance(item, dict) and item.get("owner_id") == owner
-                     for item in snapshots)
-             and {item.get("resource_key") for item in snapshots} == set(keys))
+    snapshots = None
+    valid = False
 
     def verify_leases() -> None:
         live = resources.inspect_resources(keys)
@@ -366,6 +359,15 @@ def _finalize(operator: Any, repo: Path, receipts: Path, revision: str,
             raise RuntimeError("native finalization lease ownership changed before cleanup")
 
     try:
+        acquisition = resources.acquire_resources(
+            owner, keys, purpose="native Day2 receipt compilation and publication",
+            ttl_seconds=600,
+        )
+        snapshots = acquisition.get("leases")
+        valid = (isinstance(snapshots, list) and len(snapshots) == len(keys)
+                 and all(isinstance(item, dict) and item.get("owner_id") == owner
+                         and isinstance(item.get("resource_key"), str) for item in snapshots)
+                 and {item.get("resource_key") for item in snapshots} == set(keys))
         if not valid:
             raise RuntimeError("native finalization lease acquisition was not verified")
         verify_leases()
@@ -373,10 +375,14 @@ def _finalize(operator: Any, repo: Path, receipts: Path, revision: str,
         existing = _existing(repo, receipts, revision)
         if existing is not None:
             verify_leases()
-            result = existing
+            result = (*existing, True)
         else:
-            result = _finalize_owned(operator, repo, receipts, revision, task, verify_leases)
+            result = (*_finalize_owned(operator, repo, receipts, revision, task, verify_leases), False)
     except Exception as original:
+        # A conflict during atomic acquisition has no effect; a later conflict
+        # must still clean up any acquired leases.
+        if isinstance(original, resources.ResourceConflict) and snapshots is None:
+            raise
         try:
             cleanup()
         except Exception as release_error:
@@ -488,6 +494,13 @@ def run(operator: Any, parameters: dict[str, str] | None) -> dict[str, Any]:
             _assert_source(operator, repo, revision)
             if not _producer_matches(home, repo):
                 raise RuntimeError("installed native producer changed before build admission")
+            # The generic task gate scopes the working directory. Explicitly
+            # admit this known producer's state writes and all three leases.
+            operator._require_operator_mutation(
+                "terminal_execute", path=str(receipts.parent), repo=str(repo), host="heim-pc")
+            for key in keys:
+                operator._require_operator_mutation(
+                    "resource_lease", path=key.removeprefix("path:"), repo=str(repo), host="heim-pc")
             try:
                 launch = tasks.grabowski_task_start(
                     host="heim-pc", argv=argv, cwd=str(repo), runtime_seconds=5700,
@@ -508,8 +521,8 @@ def run(operator: Any, parameters: dict[str, str] | None) -> dict[str, Any]:
         return _result("task_requires_reconciliation", revision, task_id=task["task_id"],
                        task_state=task["state"])
     try:
-        target, receipt, digest = _finalize(operator, repo, receipts, revision, task)
+        target, receipt, digest, reused = _finalize(operator, repo, receipts, revision, task)
     except resources.ResourceConflict:
         return _result("finalization_busy", revision)
-    return _result("receipt_ready", revision, reused=False, receipt_path=str(target),
+    return _result("receipt_ready", revision, reused=reused, receipt_path=str(target),
                    receipt_sha256=digest, system_closure=receipt["system_closure"])
