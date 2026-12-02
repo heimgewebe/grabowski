@@ -2323,14 +2323,39 @@ def _own_pr_convergence_attempt_identity(run_dir: Path, fd: int) -> dict[str, An
 
 
 def _own_pr_convergence_resources_overlap(left: list[str], right: list[str]) -> bool:
-    # Scoped branch keys retain exact identity; nested filesystem write
-    # scopes also conflict. Broad repository admission remains independently
-    # enforced by the existing resource/work-admission contract.
+    # An unresolved effect outlives its TTL leases. Broad repository and
+    # filesystem claims must therefore conflict here, not just at acquisition.
+    # Preserve the exact identity of independently scoped repository branches.
     if set(left).intersection(right):
         return True
-    left_paths = [Path(key.removeprefix("path:")) for key in left if key.startswith("path:")]
-    right_paths = [Path(key.removeprefix("path:")) for key in right if key.startswith("path:")]
-    return any(_paths_overlap(a, b) for a in left_paths for b in right_paths)
+
+    def scopes(keys: list[str]) -> tuple[list[Path], list[Path], list[Path]]:
+        paths, broad, scoped = [], [], []
+        for key in keys:
+            if key.startswith("path:"):
+                paths.append(Path(key.removeprefix("path:")))
+            elif key.startswith("repo:"):
+                root = resources.scoped_repository_resource_root(key)
+                if root is None:
+                    broad.append(Path(key.removeprefix("repo:")))
+                else:
+                    scoped.append(Path(root))
+        return paths, broad, scoped
+
+    left_paths, left_broad, left_scoped = scopes(left)
+    right_paths, right_broad, right_scoped = scopes(right)
+    return (
+        any(_paths_overlap(a, b) for a in left_paths for b in right_paths)
+        or any(_paths_overlap(a, b) for a in left_broad
+               for b in right_paths + right_broad + right_scoped)
+        or any(_paths_overlap(a, b) for a in right_broad
+               for b in left_paths + left_scoped)
+        # Shared Git metadata is outside a linked worktree's path lease.
+        or any(_paths_overlap(a, b / ".git") or b.is_relative_to(a)
+               for a in left_paths for b in right_scoped)
+        or any(_paths_overlap(a, b / ".git") or b.is_relative_to(a)
+               for a in right_paths for b in left_scoped)
+    )
 
 
 def _own_pr_convergence_pending_guard(

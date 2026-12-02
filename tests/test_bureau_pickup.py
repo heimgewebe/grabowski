@@ -1013,7 +1013,9 @@ class BureauPickupTests(unittest.TestCase):
             ):
                 self.assertEqual([], pickup.resources.list_resources(owner_id=intent["lease_owner_id"]))
                 for keys in ([f"path:{path}"], [f"path:{path / 'file'}"],
-                             [f"repo:{path}:branch:bureau/test"]):
+                             [f"repo:{path}:branch:bureau/test"],
+                             [f"repo:{path}"], [f"repo:{self.root / 'source'}"],
+                             [f"path:{self.root / 'source' / '.git'}"]):
                     with self.assertRaisesRegex(pickup.BureauPickupError, "overlapping-journal"):
                         pickup._own_pr_convergence_pending_guard(
                             foreign, self.default_registry_binding, selected_resource_keys=keys,
@@ -1021,6 +1023,10 @@ class BureauPickupTests(unittest.TestCase):
                 pickup._own_pr_convergence_pending_guard(
                     foreign, self.default_registry_binding,
                     selected_resource_keys=[f"path:{self.root / 'disjoint'}"],
+                )
+                pickup._own_pr_convergence_pending_guard(
+                    foreign, self.default_registry_binding,
+                    selected_resource_keys=[f"repo:{self.root / 'source'}:branch:independent"],
                 )
                 release.assert_not_called()
                 # Exact scoped acquisition itself would reclaim the expired
