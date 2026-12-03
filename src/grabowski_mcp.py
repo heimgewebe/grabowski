@@ -5021,6 +5021,28 @@ _DEPLOYMENT_IDENTITY_KEYS = (
 )
 
 
+def _platform_environment_compatible(recorded: Any, current: str) -> bool:
+    """Distinguish exact build identity from the observed Debian kernel patch drift.
+
+    A Debian stable-kernel update within the same major/minor series does not
+    by itself change the user-space Python/wheel ABI. Only this known platform
+    format is admitted: distribution release, kernel flavour, machine and
+    glibc version must match exactly. Other platform changes remain strict.
+    """
+    if not isinstance(recorded, str):
+        return False
+    if recorded == current:
+        return True
+    pattern = (
+        r"Linux-([0-9]+\.[0-9]+)\.(?:0|[1-9][0-9]*)"
+        r"(\+deb[0-9]+-[A-Za-z0-9_]+-[A-Za-z0-9_]+"
+        r"-with-glibc[0-9]+(?:\.[0-9]+)+)"
+    )
+    before = re.fullmatch(pattern, recorded)
+    after = re.fullmatch(pattern, current)
+    return bool(before and after and before.groups() == after.groups())
+
+
 def _false_deployment_metadata(base: dict[str, Any], **extra: Any) -> dict[str, Any]:
     result = {**base}
     for key in _DEPLOYMENT_IDENTITY_KEYS:
@@ -5425,7 +5447,9 @@ def _deployment_metadata_impl() -> dict[str, Any]:
         raw.get("python_version") == platform.python_version()
         and raw.get("python_implementation") == platform.python_implementation()
     )
-    platform_identity_valid = raw.get("platform") == platform.platform()
+    recorded_platform = raw.get("platform")
+    current_platform = platform.platform()
+    platform_identity_valid = recorded_platform == current_platform
 
     artifact_integrity_valid = all(
         (
@@ -5458,7 +5482,7 @@ def _deployment_metadata_impl() -> dict[str, Any]:
     environment_compatibility_valid = all(
         (
             python_runtime_identity_valid,
-            platform_identity_valid,
+            _platform_environment_compatible(recorded_platform, current_platform),
         )
     )
     provenance_valid = all(
