@@ -97,6 +97,21 @@ class TrustedOwnerTests(unittest.TestCase):
         self.assertLess(capabilities.index("file_delete"), capabilities.index("file_destroy"))
 
 
+    def test_trusted_owner_friction_record_is_defined_and_profile_gated(self) -> None:
+        self.assertIn("friction_record", TRUSTED_POLICY["capability_definitions"])
+        with patch.object(base, "_load_policy", return_value=TRUSTED_POLICY):
+            base._require_capability("friction_record")
+        denied = json.loads(json.dumps(TRUSTED_POLICY))
+        denied["forbidden_capabilities"].append("friction_record")
+        with patch.object(base, "_load_policy", return_value=denied):
+            with self.assertRaises(PermissionError):
+                base._require_capability("friction_record")
+        failover = json.loads(json.dumps(TRUSTED_POLICY))
+        failover["active_profile"] = "failover-mutate"
+        with patch.object(base, "_load_policy", return_value=failover):
+            with self.assertRaises(PermissionError):
+                base._require_capability("friction_record")
+
     def test_observe_profile_denies_sensitive_and_mutating_capabilities(self) -> None:
         base._validate_policy(OBSERVE_POLICY)
         with patch.object(base, "_load_policy", return_value=OBSERVE_POLICY):

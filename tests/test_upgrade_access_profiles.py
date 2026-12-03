@@ -133,6 +133,101 @@ class UpgradeAccessProfilesTests(unittest.TestCase):
         self.assertIn("audit_read", result["profiles"]["observe"]["capabilities"])
         self.assertIn("audit_read", result["profiles"]["maintain"]["capabilities"])
 
+    def _friction_fixture(self):
+        template = copy.deepcopy(self.template)
+        template["profiles"]["trusted-owner"]["trusted_owner"] = True
+        template["profiles"]["trusted-owner"]["capabilities"].append("friction_record")
+        template["capability_definitions"]["friction_record"] = "Bounded local friction recording."
+        policy = upgrader.upgraded(self.policy, self.template)
+        policy["trusted_owner"] = True
+        policy["forbidden_capabilities"] = ["file_destroy"]
+        policy["profiles"]["trusted-owner"]["capabilities"].append("audit_read")
+        policy["profiles"]["observe"]["description"] = "Preserve local customization"
+        return policy, template
+
+    def test_owner_friction_convergence_is_explicit_and_only_changes_one_grant(self):
+        policy, template = self._friction_fixture()
+        before = copy.deepcopy(policy)
+        self.assertNotIn("friction_record", upgrader.upgraded(
+            policy, template)["profiles"]["trusted-owner"]["capabilities"])
+        result = upgrader.converge_owner_friction_record(policy, template)
+        expected = copy.deepcopy(before)
+        expected["capability_definitions"]["friction_record"] = template["capability_definitions"]["friction_record"]
+        expected["profiles"]["trusted-owner"]["capabilities"].append("friction_record")
+        self.assertEqual(result, expected)
+        self.assertEqual(policy, before)
+        self.assertEqual(upgrader.converge_owner_friction_record(result, template), result)
+        self.assertNotIn("friction_record", result["profiles"]["failover-mutate"]["capabilities"])
+
+    def test_owner_friction_convergence_rejects_denied_or_missing_authority(self):
+        policy, template = self._friction_fixture()
+        variants = [
+            {**policy, "active_profile": "observe"},
+            {**policy, "mode": "observe"},
+            {**policy, "trusted_owner": False},
+            {**policy, "forbidden_capabilities": ["friction_record"]},
+            {**policy, "forbidden_capabilities": ["terminal_execute"]},
+            {**policy, "forbidden_capabilities": ["audit_read"]},
+            {**policy, "forbidden_capabilities": "invalid"},
+        ]
+        for key in ("terminal_execute", "audit_read"):
+            variant = copy.deepcopy(policy)
+            variant["profiles"]["trusted-owner"]["capabilities"].remove(key)
+            variants.append(variant)
+        variant = copy.deepcopy(policy)
+        variant["profiles"]["trusted-owner"]["trusted_owner"] = False
+        variants.append(variant)
+        for variant in variants:
+            with self.subTest(variant=variant):
+                before = copy.deepcopy(variant)
+                with self.assertRaises(ValueError):
+                    upgrader.converge_owner_friction_record(variant, template)
+                self.assertEqual(variant, before)
+        for change in ("grant", "definition", "owner", "forbidden"):
+            variant = copy.deepcopy(template)
+            if change == "grant":
+                variant["profiles"]["trusted-owner"]["capabilities"].remove("friction_record")
+            elif change == "definition":
+                del variant["capability_definitions"]["friction_record"]
+            elif change == "owner":
+                variant["profiles"]["trusted-owner"]["trusted_owner"] = False
+            else:
+                variant["forbidden_capabilities"] = ["friction_record"]
+            with self.assertRaises(ValueError):
+                upgrader.converge_owner_friction_record(policy, variant)
+
+    def test_owner_friction_cli_requires_both_hashes_and_preserves_other_fields(self):
+        policy, template = self._friction_fixture()
+        self._write_policy(policy)
+        before = self.policy_path.read_bytes()
+        template_path = self.root / "template.json"
+        template_path.write_text(json.dumps(template), encoding="utf-8")
+        args = (str(self.policy_path), "--converge-owner-friction-record")
+        with mock.patch.object(upgrader, "TEMPLATE", template_path):
+            dry = self._run_main(*args)
+            self.assertFalse(dry["applied"])
+            self.assertTrue(dry["owner_friction_record_converged"])
+            self.assertEqual(self.policy_path.read_bytes(), before)
+            for extra in (
+                (),
+                ("--expected-sha256", dry["before_sha256"]),
+                ("--expected-template-sha256", dry["template_sha256"]),
+            ):
+                with self.assertRaisesRegex(SystemExit, "requires --expected-sha256"):
+                    self._run_main(*args, *extra, "--apply")
+                self.assertEqual(self.policy_path.read_bytes(), before)
+            with self.assertRaisesRegex(SystemExit, "template SHA-256 precondition failed"):
+                self._run_main(*args, "--expected-sha256", dry["before_sha256"],
+                               "--expected-template-sha256", "0" * 64, "--apply")
+            self.assertEqual(self.policy_path.read_bytes(), before)
+            result = self._run_main(*args, "--expected-sha256", dry["before_sha256"],
+                                   "--expected-template-sha256", dry["template_sha256"], "--apply")
+        self.assertTrue(result["applied"])
+        self.assertEqual(result["after_sha256"], dry["after_sha256"])
+        self.assertEqual(json.loads(self.policy_path.read_bytes()),
+                         upgrader.converge_owner_friction_record(policy, template))
+        self.assertEqual(stat.S_IMODE(self.policy_path.stat().st_mode), 0o600)
+
     def test_browser_profile_root_convergence_is_explicit_and_narrow(self) -> None:
         legacy_roots = [
             "${HOME}/.mozilla/firefox",
