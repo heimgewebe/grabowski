@@ -439,6 +439,61 @@ class DeploymentMetadataTests(unittest.TestCase):
                 self.assertFalse(metadata[expected_flags[field]])
                 self.assertFalse(metadata["provenance_valid"])
 
+    def test_debian_kernel_patch_drift_keeps_environment_compatible(self) -> None:
+        built = "Linux-6.12.94+deb13-amd64-x86_64-with-glibc2.41"
+        running = "Linux-6.12.113+deb13-amd64-x86_64-with-glibc2.41"
+        with tempfile.TemporaryDirectory() as directory:
+            paths = self._release(Path(directory))
+            manifest = json.loads(paths["manifest"].read_text(encoding="utf-8"))
+            manifest["platform"] = built
+            paths["manifest"].write_text(
+                json.dumps(manifest, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            with patch.object(grabowski_mcp.platform, "platform", return_value=running):
+                metadata = self._metadata(paths)
+            self.assertFalse(metadata["platform_identity_valid"])
+            self.assertTrue(metadata["artifact_integrity_valid"])
+            self.assertTrue(metadata["runtime_binding_valid"])
+            self.assertTrue(metadata["environment_compatibility_valid"])
+            self.assertTrue(metadata["provenance_valid"])
+
+            # The narrow compatibility rule must not hide a different Python.
+            manifest["python_version"] = "0.0.0"
+            paths["manifest"].write_text(
+                json.dumps(manifest, sort_keys=True) + "\n", encoding="utf-8"
+            )
+            with patch.object(grabowski_mcp.platform, "platform", return_value=running):
+                metadata = self._metadata(paths)
+            self.assertFalse(metadata["python_runtime_identity_valid"])
+            self.assertFalse(metadata["environment_compatibility_valid"])
+            self.assertFalse(metadata["provenance_valid"])
+
+    def test_debian_patch_compatibility_rejects_other_platform_changes(self) -> None:
+        built = "Linux-6.12.94+deb13-amd64-x86_64-with-glibc2.41"
+        running = "Linux-6.12.113+deb13-amd64-x86_64-with-glibc2.41"
+        self.assertTrue(grabowski_mcp._platform_environment_compatible(built, running))
+        self.assertTrue(grabowski_mcp._platform_environment_compatible(running, running))
+        for changed in (
+            running.replace("6.12.", "6.13."),
+            running.replace("+deb13-", "+deb14-"),
+            running.replace("-amd64-", "-cloud-"),
+            running.replace("x86_64", "aarch64"),
+            running.replace("glibc2.41", "glibc2.42"),
+            running.replace("glibc", "musl"),
+            running.replace(".113+", ".0113+"),
+            running + "-extra",
+            "different-platform",
+            None,
+        ):
+            with self.subTest(changed=changed):
+                self.assertFalse(
+                    grabowski_mcp._platform_environment_compatible(changed, running)
+                )
+        self.assertFalse(grabowski_mcp._platform_environment_compatible(
+            "Linux-6.18.59-x86_64-with-glibc2.41",
+            "Linux-6.18.60-x86_64-with-glibc2.41",
+        ))
+
     def test_platform_drift_only_breaks_environment_compatibility(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             paths = self._release(Path(directory))
