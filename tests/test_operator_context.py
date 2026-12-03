@@ -284,6 +284,16 @@ Limit = Annotated[int, 5]
         drift_canonical: bool = False,
         git_main_blob: bool = False,
         tamper_installed: bool = False,
+        commonserver: bool = False,
+        commonserver_contract: bool | None = None,
+        missing_asset: bool = False,
+        missing_snapshot: bool = False,
+        bad_asset_integrity: bool = False,
+        bad_snapshot_integrity: bool = False,
+        bad_runtime_binding: bool = False,
+        wrong_source: bool = False,
+        unbound_release: bool = False,
+        wrong_override: bool = False,
     ) -> dict[str, object]:
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
@@ -291,7 +301,19 @@ Limit = Annotated[int, 5]
             canonical = home / "repos/heim-pc/manifest/operator-entry.v1.json"
             installed.parent.mkdir(parents=True)
             canonical.parent.mkdir(parents=True)
-            contract = self._host_capability_contract()
+            use_commonserver_contract = commonserver if commonserver_contract is None else commonserver_contract
+            if commonserver:
+                asset = Path("config/commonserver-operator-entry.v1.json")
+                installed = home / "release" / asset
+                canonical = home / "release" / "inputs" / asset
+                installed.parent.mkdir(parents=True)
+                canonical.parent.mkdir(parents=True)
+            contract = (
+                json.loads((ROOT / "config/commonserver-operator-entry.v1.json").read_text())
+                if use_commonserver_contract else self._host_capability_contract()
+            )
+            if wrong_source:
+                contract["host"]["canonicalEntryFile"] = "${HOME}/repos/other/config/entry.json"
             encoded = json.dumps(contract, ensure_ascii=False, indent=2) + "\n"
             installed.write_text(encoded, encoding="utf-8")
             canonical.write_text(encoded, encoding="utf-8")
@@ -317,13 +339,16 @@ Limit = Annotated[int, 5]
                 )
             if tamper_installed:
                 changed_installed = json.loads(json.dumps(contract))
-                changed_installed["capabilityLocators"]["audioTranscription"]["authority"] = (
-                    "heim_pc_asr_fake_engine"
-                )
+                first_locator = next(iter(changed_installed["capabilityLocators"].values()))
+                first_locator["authority"] = "fake_engine"
                 installed.write_text(
                     json.dumps(changed_installed, ensure_ascii=False, indent=2) + "\n",
                     encoding="utf-8",
                 )
+            if missing_asset:
+                installed.unlink()
+            if missing_snapshot:
+                canonical.unlink()
             code = f"""
 import json
 import os
@@ -356,6 +381,25 @@ sys.modules['grabowski_mcp'] = types.ModuleType('grabowski_mcp')
 sys.modules['grabowski_consumer_surface'] = types.ModuleType('grabowski_consumer_surface')
 
 import grabowski_runtime_extensions as runtime
+runtime.socket.gethostname = lambda: {"commonserver" if commonserver else "heim-pc"!r}
+if {commonserver!r}:
+    if {unbound_release!r}:
+        sys.prefix = sys.base_prefix
+    else:
+        sys.prefix = str(Path.home() / "release" / ".venv")
+        runtime.__file__ = str(Path(sys.prefix) / "lib" / "grabowski_runtime_extensions.py")
+        runtime.base.DEPLOYMENT_MANIFEST = Path.home() / "release" / "deployment-manifest.json"
+    runtime.base._deployment_metadata = lambda: {{
+        "artifact_integrity_valid": True,
+        "runtime_binding_valid": {not bad_runtime_binding!r},
+        "runtime_asset_identity_by_destination": {{
+            "config/commonserver-operator-entry.v1.json": {not bad_asset_integrity!r},
+        }},
+        "runtime_asset_snapshot_identity_by_destination": {{
+            "config/commonserver-operator-entry.v1.json": {not bad_snapshot_integrity!r},
+        }},
+        "repo_head": "a" * 40,
+    }}
 
 _original_run = _subprocess.run
 def _checked_git_run(argv, *args, **kwargs):
@@ -374,9 +418,11 @@ print(json.dumps(runtime.resolve_host_capability({intent!r}), sort_keys=True))
                 {
                     "HOME": str(home),
                     "PYTHONPATH": str(ROOT / "src"),
-                    "GRABOWSKI_HOST_OPERATOR_ENTRY": str(installed),
+                    "GRABOWSKI_HOST_OPERATOR_ENTRY": str(home / "wrong-entry.json" if wrong_override else installed),
                 }
             )
+            if commonserver and not wrong_override:
+                environment.pop("GRABOWSKI_HOST_OPERATOR_ENTRY", None)
             completed = subprocess.run(
                 [sys.executable, "-c", code],
                 cwd=ROOT,
@@ -443,6 +489,51 @@ print(json.dumps(runtime.resolve_host_capability({intent!r}), sort_keys=True))
         result = self._run_host_capability_resolution(intent="nonexistent.intent")
         self.assertEqual(result["status"], "not_found")
         self.assertEqual(result["matching"]["match_count"], 0)
+        self.assertNotIn("authority", result)
+
+    def test_commonserver_host_diagnostics_resolves_bound_native_asset(self) -> None:
+        result = self._run_host_capability_resolution(intent="host.diagnostics", commonserver=True)
+        self.assertEqual(result["status"], "resolved")
+        self.assertEqual(result["authority"], "commonserver_native_diagnostics")
+        self.assertEqual(result["authority_kind"], "capability_locator_only")
+        self.assertEqual(result["resolved_locator"]["entryArgvPrefix"],
+                         ["/usr/bin/iostat", "-o", "JSON", "-dx", "1", "1"])
+        self.assertEqual(result["resolved_locator"]["diagnosticArgv"]["memory"], ["/usr/bin/free", "-b"])
+        self.assertEqual(result["contract_identity"]["canonical"]["source"],
+                         "native_release_source_snapshot")
+        self.assertEqual(result["contract_identity"]["repo_head"], "a" * 40)
+        self.assertEqual(result["contract_identity"]["canonical"]["sha256"],
+                         result["contract_identity"]["installed"]["sha256"])
+        self.assertIn("execution_authority", result["does_not_establish"])
+
+    def test_commonserver_host_diagnostics_rejects_missing_or_tampered_asset(self) -> None:
+        for arguments, expected in (
+            ({"missing_asset": True}, "installed_contract_missing"),
+            ({"missing_snapshot": True}, "canonical_contract_missing"),
+            ({"tamper_installed": True}, "installed_projection_drift"),
+            ({"drift_canonical": True}, "installed_projection_drift"),
+            ({"bad_asset_integrity": True}, "installed_projection_drift"),
+            ({"bad_snapshot_integrity": True}, "installed_projection_drift"),
+            ({"bad_runtime_binding": True}, "installed_projection_drift"),
+            ({"wrong_source": True}, "contract_invalid"),
+            ({"wrong_override": True}, "contract_path_invalid"),
+            ({"unbound_release": True}, "commonserver_release_unbound"),
+            ({"commonserver_contract": False}, "contract_invalid"),
+        ):
+            with self.subTest(arguments=arguments):
+                result = self._run_host_capability_resolution(
+                    intent="host.diagnostics", commonserver=True, **arguments)
+                self.assertEqual(result["status"], "blocked")
+                self.assertEqual(result["error"]["code"], expected)
+                self.assertNotIn("authority", result)
+        result = self._run_host_capability_resolution(
+            intent="host.diagnostics", commonserver_contract=True)
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(result["error"]["code"], "contract_invalid")
+
+    def test_commonserver_resolver_does_not_invent_transcription_capability(self) -> None:
+        result = self._run_host_capability_resolution(intent="audio.transcribe", commonserver=True)
+        self.assertEqual(result["status"], "not_found")
         self.assertNotIn("authority", result)
 
     def test_browser_operator_default_is_runtime_bound_and_generated(self) -> None:
