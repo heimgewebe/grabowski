@@ -344,7 +344,8 @@ globalThis.fetch = async () => ({
         return execution, json.loads(lines[-1])
 
     def _run_browser_semantic_node(
-        self, scenario: str, *, observation_filter: dict[str, str] | None = None
+        self, scenario: str, *, observation_filter: dict[str, str] | None = None,
+        drop_stdout_callback: bool = False
     ) -> tuple[subprocess.CompletedProcess[str], dict[str, object]]:
         node = shutil.which("node")
         if node is None:
@@ -360,6 +361,17 @@ globalThis.fetch = async () => ({
         preload_path.write_text(
             r"""
 const scenario = process.env.GRABOWSKI_TEST_SCENARIO;
+if (process.env.GRABOWSKI_TEST_DROP_STDOUT_CALLBACK === '1') {
+  // Emulate an open transport after a receipt has been written, but its
+  // stdout completion callback was lost. Keep the process alive until exit.
+  setInterval(() => {}, 1000);
+  const write = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (chunk, ...args) => {
+    if (typeof args[args.length - 1] === 'function') args.pop();
+    return write(chunk, ...args);
+  };
+}
+
 const enterSelectionScenario = scenario === 'enter-selection-readback';
 const largeSelectionScenario = scenario === 'read-large-selection' || scenario === 'scroll-large-selection' || enterSelectionScenario;
 let entered = false;
@@ -1278,7 +1290,8 @@ globalThis.fetch = async () => ({
         execution = subprocess.run(
             [node, "--import", str(preload_path), str(helper_path), str(request_path)],
             cwd=fixture_root,
-            env={**os.environ, "GRABOWSKI_TEST_SCENARIO": scenario},
+            env={**os.environ, "GRABOWSKI_TEST_SCENARIO": scenario,
+                 "GRABOWSKI_TEST_DROP_STDOUT_CALLBACK": "1" if drop_stdout_callback else "0"},
             text=True,
             capture_output=True,
             timeout=5,
@@ -5513,6 +5526,33 @@ globalThis.fetch = async () => ({
         self.assertEqual(element["role"], "link")
         self.assertRegex(element["navigation_target_sha256"], r"^[0-9a-f]{64}$")
         self.assertNotIn("private.invalid/issues", json.dumps(receipt, sort_keys=True))
+
+    def test_browser_semantic_node_exit_is_bounded_after_receipt(self) -> None:
+        for scenario, expected_status, expected_code in (
+            ("activate-correlated-new-document", 0, "ok"),
+            ("activate-target-drift", 1, "stale-snapshot"),
+        ):
+            with self.subTest(scenario=scenario):
+                try:
+                    execution, receipt = self._run_browser_semantic_node(
+                        scenario, drop_stdout_callback=True
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    output = exc.stdout or b""
+                    if isinstance(output, bytes):
+                        output = output.decode("utf-8")
+                    lines = [line for line in output.splitlines() if line.strip()]
+                    self.assertEqual(len(lines), 1)
+                    self.assertEqual(json.loads(lines[0])["result_code"], expected_code)
+                    self.fail("helper did not exit after complete receipt")
+                self.assertEqual(execution.returncode, expected_status, execution.stderr)
+                self.assertEqual(receipt["result_code"], expected_code)
+                self.assertEqual(receipt["ok"], expected_status == 0)
+                self.assertEqual(len(execution.stdout.splitlines()), 1)
+                if expected_status == 0:
+                    self.assertEqual(receipt["navigation_correlation"], "new-document")
+                else:
+                    self.assertIsNone(receipt["state"])
 
     def test_browser_semantic_node_activate_target_drift_stops_before_navigation(self) -> None:
         execution, receipt = self._run_browser_semantic_node("activate-target-drift")

@@ -2800,6 +2800,7 @@ const request = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 let ws = null;
 let nextId = 1;
 let receiptEmitted = false;
+const EXIT_FLUSH_TIMEOUT_MS = 1000;
 const pending = new Map();
 const sameDocumentNavigations = [];
 const semanticRoles = new Set([
@@ -2813,9 +2814,14 @@ function emit(payload, status = 0) {
   receiptEmitted = true;
   const line = JSON.stringify(payload) + '\n';
   process.exitCode = status;
-  process.stdout.write(line, () => {
+  const finish = () => {
     try { if (ws) ws.close(); } catch {}
     process.exit(status);
+  };
+  const forcedExit = setTimeout(finish, EXIT_FLUSH_TIMEOUT_MS);
+  process.stdout.write(line, () => {
+    clearTimeout(forcedExit);
+    finish();
   });
 }
 
