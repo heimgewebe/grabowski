@@ -1,0 +1,551 @@
+"""Converge native Heim-PC *build* evidence through existing task ownership.
+
+No activation, privilege, producer authentication or approval is established.
+No new durable state: tasks own execution and the Heim-PC compiler owns receipts.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+from typing import Any, Callable
+import uuid
+
+import grabowski_resources as resources
+import grabowski_tasks as tasks
+
+OPERATION = "native-nix-build-receipt"
+DESCRIPTION = "Converge non-authorizing native Heim-PC build evidence for protected main."
+_REV = re.compile(r"[0-9a-f]{40}\Z")
+_SHA = re.compile(r"[0-9a-f]{64}\Z")
+_MAX_JSON = 256 * 1024
+_ACTIVE = frozenset({"launching", "running"})
+
+
+class ReceiptInventoryError(RuntimeError):
+    """Native receipt inventory cannot be safely reconciled automatically."""
+
+
+def plan(parameters: dict[str, str] | None) -> dict[str, Any]:
+    if parameters not in (None, {}):
+        raise ValueError("native build receipt operation takes no parameters")
+    return {
+        "name": OPERATION, "description": DESCRIPTION, "parameter_names": [],
+        "effect": "unprivileged_build_and_receipt", "activation_authorized": False,
+        "steps": ["observe protected main", "protected checkout sync if needed",
+                  "reuse valid receipt or converge exact task",
+                  "operator-entry producer projection if needed for a new build",
+                  "compile and validate non-authorizing receipt"],
+    }
+
+
+def _result(status: str, revision: str, **fields: Any) -> dict[str, Any]:
+    return {"operation": OPERATION, "status": status, "source_revision": revision,
+            "success": status == "receipt_ready", "activation_authorized": False,
+            "does_not_establish": ["producer_authenticity", "independent_provenance",
+                                   "activation_authority", "production_rollout"],
+            **fields}
+
+
+def _command_output(result: dict[str, Any]) -> str:
+    if (result.get("returncode") != 0 or result.get("timed_out")
+            or result.get("stdout_truncated")):
+        raise RuntimeError("native build evidence observation failed or was truncated")
+    output = result.get("stdout")
+    if not isinstance(output, str):
+        raise RuntimeError("native build evidence observation has no text output")
+    return output
+
+
+def _protected_revision(operator: Any) -> str:
+    revision = _command_output(operator.grabowski_github(
+        ["api", "repos/heimgewebe/heim-pc/branches/main", "--jq", ".commit.sha"]
+    )).strip()
+    if not _REV.fullmatch(revision):
+        raise RuntimeError("protected main observation is invalid")
+    return revision
+
+
+def _checkout_status(repo: Path) -> dict[str, Any]:
+    import grabowski_read_surface as read_surface
+    return read_surface.grabowski_git_status(str(repo), include_branch_preimage=True)
+
+
+def _checkout_matches(operator: Any, repo: Path, revision: str) -> bool:
+    status = _checkout_status(repo)
+    lines = _command_output(status).splitlines()
+    preimage = status.get("branch_preimage")
+    return (isinstance(preimage, dict)
+            and preimage.get("head_state") == "present"
+            and preimage.get("branch") == "main"
+            and preimage.get("head") == revision
+            and preimage.get("operation_refs") == {}
+            and lines in (["## main"], ["## main...origin/main"]))
+
+
+def _sync_checkout(repo: Path, revision: str, *, project_producer: bool = False) -> dict[str, Any]:
+    # The canonical protected-branch grip owns the lock, ref CAS, nonconflict,
+    # fast-forward and unknown-outcome fences. Do not implement Git writes here.
+    import grabowski_mcp as base
+
+    status = _checkout_status(repo)
+    lines = _command_output(status).splitlines()
+    preimage = status.get("branch_preimage")
+    if (not isinstance(preimage, dict)
+            or preimage.get("head_state") != "present"
+            or len(lines) != 1 or preimage.get("branch") != "main"
+            or preimage.get("operation_refs") != {}
+            or not isinstance(preimage.get("head"), str)
+            or not _REV.fullmatch(preimage["head"])):
+        return {"status": "blocked", "reason": "canonical checkout not clean main"}
+    physical = preimage.get("physical_checkout")
+    identity = physical.get("physical_identity_sha256") if isinstance(physical, dict) else None
+    if not isinstance(identity, str) or not _SHA.fullmatch(identity):
+        return {"status": "blocked", "reason": "canonical checkout identity unavailable"}
+    parameters = {
+        "repo": str(repo), "target_branch": "main",
+        "expected_local_head": preimage["head"], "expected_remote_head": revision,
+        "expected_physical_identity_sha256": identity,
+        "confirmation": "apply-protected-post-merge-sync",
+    }
+    if project_producer:
+        parameters["lifecycle"] = "heim-pc-operator-entry"
+    return base.grip_run("post-merge-sync-apply", parameters, allow_mutation=True)
+
+
+def _assert_source(operator: Any, repo: Path, revision: str) -> None:
+    if _protected_revision(operator) != revision or not _checkout_matches(operator, repo, revision):
+        raise RuntimeError("protected source changed during receipt convergence")
+
+
+def _json_bytes(raw: bytes) -> dict[str, Any]:
+    if len(raw) > _MAX_JSON:
+        raise ValueError("native receipt JSON exceeds bounded size")
+    value = json.loads(raw)
+    if not isinstance(value, dict):
+        raise ValueError("native receipt JSON must be an object")
+    return value
+
+
+def _read(path: Path) -> bytes:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_JSON:
+            raise ValueError("native receipt is not a bounded regular file")
+        with os.fdopen(fd, "rb", closefd=False) as handle:
+            raw = handle.read(_MAX_JSON + 1)
+        if len(raw) > _MAX_JSON:
+            raise ValueError("native receipt exceeds bounded size")
+        return raw
+    finally:
+        os.close(fd)
+
+
+def _subprocess_environment(repo: Path) -> dict[str, str]:
+    # The producer itself pins Nix/Git to the active immutable system tools.
+    # Do not expose server credentials or Python injection variables to source scripts.
+    return {"HOME": str(repo.parent.parent),
+            "PATH": os.environ.get("PATH", "/run/current-system/sw/bin"),
+            "LANG": "C", "LC_ALL": "C"}
+
+
+def _compiler(repo: Path, *arguments: str) -> bytes:
+    outcome = subprocess.run(
+        [sys.executable, "-I", str(repo / "scripts/managed_nix.py"), *arguments],
+        cwd=repo, env=_subprocess_environment(repo), capture_output=True, timeout=30, check=False,
+    )
+    if outcome.returncode != 0:
+        raise RuntimeError("existing managed_nix compiler rejected build evidence")
+    _json_bytes(outcome.stdout)
+    return outcome.stdout
+
+
+def _root_matches(receipt: dict[str, Any]) -> bool:
+    native = receipt["native_evidence"]["native_receipt"]
+    closure = native["closure"]
+    try:
+        return (Path(closure["gc_root"]).resolve(strict=True)
+                == Path(receipt["system_closure"])
+                == Path(closure["system_closure"]))
+    except (OSError, RuntimeError):
+        return False
+
+
+def _validated(repo: Path, path: Path, revision: str) -> tuple[dict[str, Any], str]:
+    raw = _read(path)
+    digest = hashlib.sha256(raw).hexdigest()
+    receipt = _json_bytes(raw)
+    if (path.name != "day2-" + digest + ".json"
+            or receipt.get("source_revision") != revision
+            or receipt.get("profile") != "native-nix"
+            or receipt.get("activation_authorized") is not False):
+        raise ValueError("canonical native receipt identity is inconsistent")
+    if _json_bytes(_compiler(repo, "validate-build-receipt", str(path))) != receipt:
+        raise ValueError("canonical native receipt changed during validation")
+    if _read(path) != raw:
+        raise ValueError("canonical native receipt changed during readback")
+    if not _root_matches(receipt):
+        raise RuntimeError("canonical native receipt GC root is no longer realized")
+    return receipt, digest
+
+
+def _existing(repo: Path, receipts: Path, revision: str) -> tuple[Path, dict[str, Any], str] | None:
+    if receipts.is_symlink():
+        raise ReceiptInventoryError("native receipts directory is not canonical")
+    if not receipts.exists():
+        return None
+    if not receipts.is_dir():
+        raise ReceiptInventoryError("native receipts directory is not canonical")
+    candidates = []
+    for path in sorted(receipts.glob("day2-*.json")):
+        try:
+            receipt = _json_bytes(_read(path))
+        except (OSError, ValueError) as exc:
+            raise ReceiptInventoryError("unreadable canonical receipt: " + path.name) from exc
+        if receipt.get("source_revision") != revision:
+            continue
+        try:
+            checked, digest = _validated(repo, path, revision)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise ReceiptInventoryError(
+                "invalid current native receipt: " + path.name + ": " + str(exc)
+            ) from exc
+        candidates.append((path, checked, digest))
+    if not candidates:
+        return None
+    if len({item[1]["system_closure"] for item in candidates}) != 1:
+        raise ReceiptInventoryError("conflicting canonical receipts for protected revision")
+    return candidates[0]
+
+
+def _task_command(home: Path, revision: str) -> tuple[list[str], list[str]]:
+    producer_root = home / ".local/lib/heim-pc/managed-build"
+    repo = home / "repos/heim-pc"
+    state = home / ".local/state/heim-pc/managed-builds/native-nix"
+    argv = ["python3", str(producer_root / "scripts/managed_build.py"), "native-nix",
+            "--repo", str(repo), "--revision", revision, "--ref", "refs/heads/main"]
+    keys = sorted("path:" + str(path) for path in (producer_root, repo, state))
+    return argv, keys
+
+
+def _producer_matches(home: Path, repo: Path) -> bool:
+    # These are the three existing install_operator_entry managed-build targets.
+    # An unchanged operator-entry contract alone cannot prove producer freshness.
+    installed = home / ".local/lib/heim-pc/managed-build"
+    for relative in ("scripts/managed_build.py", "scripts/storage_inventory.py",
+                     "config/managed-build.v1.json"):
+        source, target = repo / relative, installed / relative
+        try:
+            if source.resolve(strict=True) != source or target.resolve(strict=True) != target:
+                return False
+            if _read(source) != _read(target):
+                return False
+        except (OSError, ValueError, RuntimeError):
+            return False
+    return True
+
+
+def _producer_plan(repo: Path, receipts: Path, argv: list[str], revision: str) -> dict[str, Any]:
+    # The existing producer owns the checkout-dependent identity. A prior
+    # producer receipt with no origin task must not be "recovered" by relaunching
+    # a readback task whose leases cannot cover the original build timestamps.
+    # -I would remove the script directory needed by the producer sibling import.
+    # Ignore environment Python settings and user site while retaining that directory.
+    outcome = subprocess.run([argv[0], "-E", "-s", "-B", *argv[1:], "--dry-run"], cwd=repo,
+                             env=_subprocess_environment(repo), capture_output=True,
+                             timeout=30, check=False)
+    if outcome.returncode not in (0, 3):
+        raise RuntimeError("native producer dry-run failed")
+    value = _json_bytes(outcome.stdout)
+    identity = value.get("identity_sha256")
+    if (value.get("kind") != "heim_pc.native_nix_build_plan"
+            or value.get("source_revision") != revision
+            or value.get("repository_root") != str(repo)
+            or not isinstance(identity, str) or not _SHA.fullmatch(identity)
+            or value.get("receipt") != str(receipts / (identity + ".json"))
+            or value.get("active_fence") != str(receipts.parent / "active.json")
+            or type(value.get("blocked")) is not bool
+            or value["blocked"] != (outcome.returncode == 3)):
+        raise ValueError("native producer dry-run identity is inconsistent")
+    return value
+
+
+def _matching_task(argv: list[str], keys: list[str]) -> dict[str, Any] | None:
+    # Query the existing task owner's coherent snapshot; no alternate task store.
+    digest = tasks._sha256_json(argv)
+    with tasks._task_readonly_snapshot() as connection:
+        rows = connection.execute(
+            "SELECT * FROM tasks WHERE host=? AND argv_sha256=? "
+            "ORDER BY created_at_unix DESC, rowid DESC", ("heim-pc", digest),
+        ).fetchall()
+    for row in rows:
+        record = dict(row)
+        if (json.loads(record["argv_json"]) == argv
+                and tasks._record_resource_keys(record) == keys
+                and tasks._execution_backend(record) == "systemd-user"
+                and tasks._systemd_scope(record) == "user"):
+            return tasks._public(record)
+    return None
+
+
+def _lifecycle_bytes(task: dict[str, Any]) -> bytes:
+    task_id = task["task_id"]
+    digest = task.get("lifecycle_receipt_sha256")
+    if not re.fullmatch(r"[0-9a-f]{24}", task_id) or not isinstance(digest, str) or not _SHA.fullmatch(digest):
+        raise ValueError("terminal task has no bound lifecycle receipt")
+    for name in (task_id + ".lifecycle.json", task_id + ".json"):
+        path = tasks.TASK_OUTCOMES_DIR / name
+        try:
+            raw = _read(path)
+            lifecycle = _json_bytes(raw)
+        except (FileNotFoundError, ValueError):
+            continue
+        if lifecycle.get("receipt_sha256") == digest:
+            if (lifecycle.get("kind") != "grabowski_task_lifecycle_receipt"
+                    or lifecycle.get("task_id") != task_id
+                    or lifecycle.get("attempt") != task["attempt"]
+                    or tasks._sha256_json({k: v for k, v in lifecycle.items()
+                                            if k != "receipt_sha256"}) != digest):
+                raise ValueError("terminal lifecycle receipt identity is inconsistent")
+            return raw
+    raise RuntimeError("bound terminal lifecycle receipt is missing")
+
+
+def _publish(receipts: Path, raw: bytes) -> Path:
+    digest = hashlib.sha256(raw).hexdigest()
+    target = receipts / ("day2-" + digest + ".json")
+    fd, temporary = tempfile.mkstemp(prefix=".day2-", dir=receipts)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(temporary, target)
+        except FileExistsError:
+            if _read(target) != raw:
+                raise RuntimeError("conflicting content-addressed native receipt")
+        dirfd = os.open(receipts, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            os.fsync(dirfd)
+        finally:
+            os.close(dirfd)
+        return target
+    finally:
+        os.unlink(temporary)
+
+
+def _finalize(operator: Any, repo: Path, receipts: Path, revision: str,
+              task: dict[str, Any]) -> tuple[Path, dict[str, Any], str, bool]:
+    # The origin task's historical leases are evidence, not live write authority.
+    # Take fresh short leases for the compiler source and shared native state.
+    paths = (repo, receipts.parent)
+    for path in paths:
+        operator._require_operator_mutation(
+            "resource_lease", path=str(path), repo=str(repo), host="heim-pc")
+    keys = sorted("path:" + str(path) for path in paths)
+    owner = "operator:native-receipt-finalize-" + uuid.uuid4().hex
+    snapshots = None
+    valid = False
+
+    def verify_leases() -> None:
+        live = resources.inspect_resources(keys)
+        if live != {item["resource_key"]: item for item in snapshots}:
+            raise RuntimeError("native finalization resource ownership changed")
+
+    def cleanup() -> None:
+        # A unique, server-generated owner permits exact readback after an
+        # uncertain acquisition. Never release a foreign or changed snapshot.
+        live = resources.inspect_resources(keys)
+        expected = ({item["resource_key"]: item for item in snapshots}
+                    if valid else live)
+        owned = {key: item for key, item in live.items()
+                 if key in keys and item.get("owner_id") == owner
+                 and item == expected.get(key)}
+        if owned:
+            release_keys = sorted(owned)
+            released = resources.release_resources(
+                owner, release_keys, expected_leases=[owned[key] for key in release_keys])
+            if (released.get("snapshot_guarded") is not True
+                    or {item["resource_key"] for item in released.get("released", [])} != set(release_keys)):
+                raise RuntimeError("native finalization lease release was not verified")
+        if valid and set(owned) != set(keys):
+            raise RuntimeError("native finalization lease ownership changed before cleanup")
+
+    try:
+        acquisition = resources.acquire_resources(
+            owner, keys, purpose="native Day2 receipt compilation and publication",
+            ttl_seconds=600,
+        )
+        snapshots = acquisition.get("leases")
+        valid = (isinstance(snapshots, list) and len(snapshots) == len(keys)
+                 and all(isinstance(item, dict) and item.get("owner_id") == owner
+                         and isinstance(item.get("resource_key"), str) for item in snapshots)
+                 and {item.get("resource_key") for item in snapshots} == set(keys))
+        if not valid:
+            raise RuntimeError("native finalization lease acquisition was not verified")
+        verify_leases()
+        _assert_source(operator, repo, revision)
+        existing = _existing(repo, receipts, revision)
+        if existing is not None:
+            verify_leases()
+            result = (*existing, True)
+        else:
+            result = (*_finalize_owned(operator, repo, receipts, revision, task, verify_leases), False)
+    except Exception as original:
+        # A conflict during atomic acquisition has no effect; a later conflict
+        # must still clean up any acquired leases.
+        if isinstance(original, resources.ResourceConflict) and snapshots is None:
+            raise
+        try:
+            cleanup()
+        except Exception as release_error:
+            raise original from release_error
+        raise
+    cleanup()
+    return result
+
+
+def _finalize_owned(operator: Any, repo: Path, receipts: Path, revision: str,
+                    task: dict[str, Any], verify_leases: Callable[[], None]) -> tuple[Path, dict[str, Any], str]:
+    lifecycle = _lifecycle_bytes(task)
+    output = tasks.grabowski_task_logs(task["task_id"], max_lines=2000)
+    if output.get("output_source") != "private-task-files-v1":
+        raise RuntimeError("native build requires the complete private task output")
+    raw = _command_output(output["result"]).encode("utf-8")
+    managed = _json_bytes(raw)
+    identity = managed.get("identity_sha256")
+    if not isinstance(identity, str) or not _SHA.fullmatch(identity):
+        raise ValueError("native producer output has no valid identity")
+    native = receipts / (identity + ".json")
+    native_raw = _read(native)
+    if _json_bytes(native_raw) != managed:
+        raise ValueError("native producer receipt differs from actual task output")
+    operator._require_operator_mutation(
+        "terminal_execute", path=str(receipts), repo=str(repo), host="heim-pc")
+    _assert_source(operator, repo, revision)
+    if receipts.is_symlink() or not receipts.is_dir():
+        raise ValueError("native receipts directory is not canonical")
+    verify_leases()
+    with tempfile.TemporaryDirectory(prefix=".day2-input-", dir=receipts) as scratch:
+        observed = Path(scratch) / "output.json"
+        observed.write_bytes(raw)
+        native_snapshot = Path(scratch) / "native.json"
+        native_snapshot.write_bytes(native_raw)
+        lifecycle_snapshot = Path(scratch) / "lifecycle.json"
+        lifecycle_snapshot.write_bytes(lifecycle)
+        compiled = _compiler(repo, "compile-native-build-receipt", str(native_snapshot),
+                             str(lifecycle_snapshot), str(observed))
+        value = _json_bytes(compiled)
+        if (value.get("source_revision") != revision
+                or value.get("activation_authorized") is not False
+                or not _root_matches(value)):
+            raise ValueError("compiled native receipt is not current non-authorizing evidence")
+        compiled_path = Path(scratch) / "compiled.json"
+        compiled_path.write_bytes(compiled)
+        if _json_bytes(_compiler(repo, "validate-build-receipt", str(compiled_path))) != value:
+            raise ValueError("compiled receipt validation did not reproduce evidence")
+        _assert_source(operator, repo, revision)
+        verify_leases()
+        operator._require_operator_mutation(
+            "terminal_execute", path=str(receipts), repo=str(repo), host="heim-pc")
+        target = _publish(receipts, compiled)
+    value, digest = _validated(repo, target, revision)
+    _assert_source(operator, repo, revision)
+    verify_leases()
+    return target, value, digest
+
+
+def run(operator: Any, parameters: dict[str, str] | None) -> dict[str, Any]:
+    plan(parameters)
+    home = operator.HOME
+    repo = home / "repos/heim-pc"
+    receipts = home / ".local/state/heim-pc/managed-builds/native-nix/receipts"
+    operator._require_operator_mutation(
+        "terminal_execute", path=str(repo), repo=str(repo), host="heim-pc")
+    revision = _protected_revision(operator)
+    if not _checkout_matches(operator, repo, revision):
+        sync = _sync_checkout(repo, revision)
+        if sync.get("status") != "passed":
+            return _result("checkout_sync_required", revision, sync=sync)
+        _assert_source(operator, repo, revision)
+    try:
+        existing = _existing(repo, receipts, revision)
+    except ReceiptInventoryError as exc:
+        return _result("receipt_inventory_reconciliation_required", revision, reason=str(exc))
+    if existing is not None:
+        path, receipt, digest = existing
+        _assert_source(operator, repo, revision)
+        return _result("receipt_ready", revision, reused=True, receipt_path=str(path),
+                       receipt_sha256=digest, system_closure=receipt["system_closure"])
+    argv, keys = _task_command(home, revision)
+    task = _matching_task(argv, keys)
+    if task is None:
+        _assert_source(operator, repo, revision)
+        if not _producer_matches(home, repo):
+            # The mutating operation admits this fixed projection explicitly;
+            # the existing grip additionally gates every exact installer target.
+            operator._require_operator_mutation(
+                "terminal_execute", path=str(home / ".local/lib/heim-pc/managed-build"),
+                repo=str(repo), host="heim-pc")
+            sync = _sync_checkout(repo, revision, project_producer=True)
+            if sync.get("status") != "passed":
+                return _result("producer_sync_required", revision, sync=sync)
+            _assert_source(operator, repo, revision)
+            if not _producer_matches(home, repo):
+                raise RuntimeError("installed native producer remains inconsistent after projection")
+        producer_plan = _producer_plan(repo, receipts, argv, revision)
+        # Re-read owner state after planning; another regular start may now exist.
+        task = _matching_task(argv, keys)
+        if task is None:
+            prior = Path(producer_plan["receipt"])
+            fence = Path(producer_plan["active_fence"])
+            if prior.exists() or prior.is_symlink() or fence.exists() or fence.is_symlink():
+                return _result("origin_evidence_reconciliation_required", revision,
+                               native_identity=producer_plan["identity_sha256"])
+            if producer_plan["blocked"]:
+                return _result("build_budget_blocked", revision)
+            _assert_source(operator, repo, revision)
+            if not _producer_matches(home, repo):
+                raise RuntimeError("installed native producer changed before build admission")
+            # The generic task gate scopes the working directory. Explicitly
+            # admit this known producer's state writes and all three leases.
+            operator._require_operator_mutation(
+                "terminal_execute", path=str(receipts.parent), repo=str(repo), host="heim-pc")
+            for key in keys:
+                operator._require_operator_mutation(
+                    "resource_lease", path=key.removeprefix("path:"), repo=str(repo), host="heim-pc")
+            try:
+                launch = tasks.grabowski_task_start(
+                    host="heim-pc", argv=argv, cwd=str(repo), runtime_seconds=5700,
+                    resource_keys=keys, resume_policy="never",
+                )
+                task = launch["task"]
+            except resources.ResourceConflict:
+                # The task owner serializes starts and deduplicates exact identities.
+                # A conflicting start is observed, never relaunched blindly.
+                task = _matching_task(argv, keys)
+                if task is None:
+                    return _result("build_resources_busy", revision)
+    if task["state"] in _ACTIVE:
+        task = tasks.grabowski_task_status(task["task_id"])
+    if task["state"] in _ACTIVE:
+        return _result("pending", revision, task_id=task["task_id"])
+    if task["state"] != "completed":
+        return _result("task_requires_reconciliation", revision, task_id=task["task_id"],
+                       task_state=task["state"])
+    try:
+        target, receipt, digest, reused = _finalize(operator, repo, receipts, revision, task)
+    except resources.ResourceConflict:
+        return _result("finalization_busy", revision)
+    except ReceiptInventoryError as exc:
+        return _result("receipt_inventory_reconciliation_required", revision, reason=str(exc))
+    return _result("receipt_ready", revision, reused=reused, receipt_path=str(target),
+                   receipt_sha256=digest, system_closure=receipt["system_closure"])

@@ -1671,6 +1671,161 @@ def _intent_repository_scope_manifest(
     }
 
 
+def _read_repository_scope_identity(repository: str) -> tuple[str, str]:
+    """Read an attached checkout, without trusting a parent repo or Git overrides."""
+    path = Path(repository)
+    if os.path.realpath(repository) != repository:
+        raise BureauPickupError("read-repository-scope-identity-invalid")
+    lines = bureau._git_identity_lines(path, "rev-parse", "--show-toplevel", "HEAD")
+    ref = bureau._git_identity_lines(path, "symbolic-ref", "--quiet", "HEAD")
+    if (
+        lines is None or len(lines) != 2 or lines[0] != repository
+        or re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", lines[1]) is None
+        or ref is None or len(ref) != 1 or not ref[0].startswith("refs/heads/")
+        or bureau._git_identity_lines(path, "rev-parse", ref[0]) != [lines[1]]
+    ):
+        raise BureauPickupError("read-repository-scope-identity-invalid")
+    return lines[1], ref[0].removeprefix("refs/heads/")
+
+
+def _missing_read_scope_keys(
+    intent: dict[str, Any], request: dict[str, Any]
+) -> list[str]:
+    if intent.get("workspace") is not None:
+        return []
+    return [
+        key for key in intent["required_resource_keys"]
+        if key.startswith("repo:")
+        and resources.scoped_repository_resource_root(key) is None
+        and key not in request["repository_scope_manifests"]
+    ]
+
+
+def _derive_read_repository_scopes(
+    intent: dict[str, Any], request: dict[str, Any]
+) -> dict[str, dict[str, Any]]:
+    """Resolve missing no-workspace read scopes from the exact selected TaskSpec.
+
+    An absent workspace is not evidence of read authority. Resolve the same
+    logical resource mapping used by Bureau and verify the spec digest against
+    the intent. Explicit manifests and workspace-backed scopes stay unchanged.
+    """
+    missing = _missing_read_scope_keys(intent, request)
+    if not missing:
+        return {}
+    if intent["expires_at_unix"] <= int(time.time()):
+        raise BureauPickupError("claim-intent-expired")
+    root = Path(request["registry_root"])
+    task_id = intent["task_id"]
+    task_path = root / "registry" / "tasks" / f"{task_id}.json"
+    try:
+        legacy_task = (
+            _registry_json(task_path, label="read-scope-task")
+            if os.path.lexists(task_path) else None
+        )
+        task, _authority = _authoritative_task_spec_for_recovery(
+            legacy_task, task_id=task_id,
+            coordination_root=request["coordination_root"],
+        )
+    except BureauPickupError as exc:
+        raise BureauPickupError(
+            "repository-scope-required",
+            details={"reason": "authoritative-task-spec-unavailable", "cause_code": exc.code},
+        ) from exc
+    if (
+        task.get("id") != task_id
+        or _task_spec_revision_sha256(task) != intent.get("task_sha256")
+        or task.get("state") in TERMINAL_BUREAU_TASK_STATES
+    ):
+        raise BureauPickupError("read-repository-scope-task-drift")
+
+    claims = task.get("claims")
+    if not isinstance(claims, list) or not all(isinstance(c, dict) for c in claims):
+        raise BureauPickupError("read-repository-scope-claims-invalid")
+    # A malformed resource document makes the identity mapping uncertain.
+    # Fail closed rather than treating an incomplete registry as unique.
+    entries = [
+        _registry_json(path, label="read-scope-resource")
+        for path in sorted((root / "registry" / "resources").glob("*.json"))
+    ]
+    derived = {}
+    for key in missing:
+        repository = key.removeprefix("repo:")
+        matches = [entry for entry in entries if entry.get("grabowski_key") == key]
+        if (
+            len(matches) != 1
+            or matches[0].get("type") != "git-repository"
+            or matches[0].get("path") != repository
+            or not isinstance(matches[0].get("id"), str)
+            or sum(entry.get("id") == matches[0]["id"] for entry in entries) != 1
+        ):
+            raise BureauPickupError(
+                "repository-scope-required",
+                details={"resource_key": key, "reason": "read-claim-resource-ambiguous"},
+            )
+        relevant = [c for c in claims if c.get("resource") == matches[0]["id"]]
+        if (
+            len(relevant) != 1 or relevant[0].get("mode") != "read"
+            or relevant[0].get("isolation") != "none"
+        ):
+            raise BureauPickupError(
+                "repository-scope-required",
+                details={"resource_key": key, "reason": "unambiguous-read-claim-required"},
+            )
+        head, branch = _read_repository_scope_identity(repository)
+        derived[key] = nonconflict.normalize_scope_manifest({
+            "schema_version": 1,
+            "repository": repository,
+            "task_id": task_id,
+            "base_head": head,
+            "head": head,
+            "branch": branch,
+            "worktree": repository,
+            "effects": ["read"],
+            "paths": [repository],
+            "components": [],
+            "runtime_resources": [],
+            "processes": [],
+            "deployments": [],
+            "migrations": [],
+            "generated_artifacts": [],
+            "shared_gates": [],
+        })
+    return derived
+
+
+def _validate_derived_read_scope(
+    intent: dict[str, Any], key: str, scope: dict[str, Any]
+) -> dict[str, Any]:
+    normalized = nonconflict.normalize_scope_manifest(scope)
+    repository = key.removeprefix("repo:")
+    if (
+        intent.get("workspace") is not None
+        or normalized["repository"] != repository
+        or normalized["worktree"] != repository
+        or normalized["task_id"] != intent["task_id"]
+        or normalized["head"] != normalized["base_head"]
+        or normalized["effects"] != ["read"]
+        or normalized["paths"] != [repository]
+        or any(normalized[axis] for axis in (
+            "components", "runtime_resources", "processes", "deployments",
+            "migrations", "generated_artifacts", "shared_gates",
+        ))
+    ):
+        raise BureauPickupError("derived-read-repository-scope-invalid")
+    return normalized
+
+
+def _verify_derived_read_scope_identities(
+    scopes: dict[str, dict[str, Any]]
+) -> None:
+    for scope in scopes.values():
+        if _read_repository_scope_identity(scope["repository"]) != (
+            scope["head"], scope["branch"],
+        ):
+            raise BureauPickupError("read-repository-scope-identity-drift")
+
+
 def _bounded_work_admission_evidence(assessment: Any) -> dict[str, Any]:
     if not isinstance(assessment, dict):
         return {"assessment_present": False}
@@ -1726,9 +1881,18 @@ def _bounded_work_admission_evidence(assessment: Any) -> dict[str, Any]:
 
 
 def _acquisition_groups(
-    intent: dict[str, Any], request: dict[str, Any]
+    intent: dict[str, Any], request: dict[str, Any],
+    *, derived_repository_scopes: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     keys = list(intent["required_resource_keys"])
+    derived = derived_repository_scopes or {}
+    if not isinstance(derived, dict) or any(
+        key not in keys or not key.startswith("repo:")
+        or resources.scoped_repository_resource_root(key) is not None
+        or key in request["repository_scope_manifests"]
+        for key in derived
+    ):
+        raise BureauPickupError("derived-read-repository-scope-binding-invalid")
     bureau_keys = bureau_leases.bureau_resource_keys(keys)
     remaining = [key for key in keys if key not in bureau_keys]
     repo_keys = [key for key in remaining if key.startswith("repo:")]
@@ -1766,6 +1930,8 @@ def _acquisition_groups(
             )
             continue
         scope = request["repository_scope_manifests"].get(key)
+        if key in derived:
+            scope = _validate_derived_read_scope(intent, key, derived[key])
         if scope is None:
             if not request["create_workspace"]:
                 raise BureauPickupError(
@@ -1782,6 +1948,7 @@ def _acquisition_groups(
                 "metadata": metadata,
                 "nonconflict_proof": request["nonconflict_proofs"].get(key),
                 "ttl_seconds": request["lease_ttl_seconds"],
+                **({"derived_repository_scope": True} if key in derived else {}),
             }
         )
     if other_keys:
@@ -1802,7 +1969,10 @@ def _preflight_acquisition_groups(
 ) -> list[dict[str, Any]]:
     """Build and validate the effect-free lease plan before journaling intent."""
     try:
-        groups = _acquisition_groups(intent, request)
+        derived = _derive_read_repository_scopes(intent, request)
+        groups = _acquisition_groups(
+            intent, request, derived_repository_scopes=derived
+        )
         for group in groups:
             metadata = group["metadata"]
             scope = metadata.get("scope_manifest")
@@ -1942,14 +2112,33 @@ def _acquire_groups(
     acquired: list[dict[str, Any]] = []
     owner_id = intent["lease_owner_id"]
     if groups is None:
-        groups = _acquisition_groups(intent, request)
-    commit_precondition = _pickup_lease_commit_precondition(
+        groups = _acquisition_groups(
+            intent, request,
+            derived_repository_scopes=_derive_read_repository_scopes(intent, request),
+        )
+    derived = {
+        group["name"]: group["metadata"]["scope_manifest"]
+        for group in groups if group.get("derived_repository_scope") is True
+    }
+    authority_precondition = _pickup_lease_commit_precondition(
         intent,
         request,
         allow_unknown_run=True,
         registry_binding=registry_binding,
     )
+
+    def commit_precondition() -> None:
+        authority_precondition()
+        if derived:
+            if intent["expires_at_unix"] <= int(time.time()):
+                raise BureauPickupError("claim-intent-expired")
+            _verify_derived_read_scope_identities(derived)
+
     try:
+        if derived:
+            observed = _derive_read_repository_scopes(intent, request)
+            if observed != derived:
+                raise BureauPickupError("read-repository-scope-identity-drift")
         for index, group in enumerate(groups, start=1):
             result = resources.acquire_resources(
                 owner_id,
@@ -2010,6 +2199,10 @@ def _acquire_groups(
         "leases": flattened,
         "groups": acquired,
     }
+    if derived:
+        # Keep the original scope on the existing digest-bound acquisition
+        # receipt. Replays must not derive a different HEAD from today's Git.
+        result["derived_repository_scopes"] = derived
     result["acquisition_sha256"] = _sha256(result)
     _write_bound_json(run_dir / "acquisition.json", result)
     return result
@@ -3875,6 +4068,17 @@ def _authoritative_task_spec_for_recovery(
     }
 
 
+def _task_spec_revision_sha256(task: dict[str, Any]) -> str:
+    revision = json.loads(json.dumps(task))
+    revision.pop("state", None)
+    metadata = revision.get("metadata")
+    if isinstance(metadata, dict):
+        metadata.pop("verification", None)
+        if not metadata:
+            revision.pop("metadata", None)
+    return _sha256(revision)
+
+
 def _current_registry_revision_proof(
     current_binding: RegistryBinding,
     intent: dict[str, Any],
@@ -3898,14 +4102,7 @@ def _current_registry_revision_proof(
     task, task_authority = _authoritative_task_spec_for_recovery(
         registry_task, task_id=task_id, coordination_root=coordination_root
     )
-    revision = json.loads(json.dumps(task))
-    revision.pop("state", None)
-    metadata = revision.get("metadata")
-    if isinstance(metadata, dict):
-        metadata.pop("verification", None)
-        if not metadata:
-            revision.pop("metadata", None)
-    task_sha256 = _sha256(revision)
+    task_sha256 = _task_spec_revision_sha256(task)
     initiative_id = task.get("initiative")
     if (
         not isinstance(initiative_id, str)
@@ -4559,7 +4756,10 @@ def _reacquire_orphaned_assignment_leases(
     allow_expired_rebind: bool = False,
 ) -> dict[str, Any]:
     original_by_key = _orphan_recovery_original_leases(intent, acquisition)
-    groups = _acquisition_groups(intent, request)
+    groups = _acquisition_groups(
+        intent, request,
+        derived_repository_scopes=acquisition.get("derived_repository_scopes"),
+    )
     expected_metadata_by_key = {
         key: group["metadata"]
         for group in groups
@@ -4647,9 +4847,21 @@ def _reacquire_orphaned_assignment_leases(
     # ownership validation. Recovery installs internal guards here; normalized
     # external requests cannot supply these callable values.
     pre_effect_guard = request.get("_orphan_recovery_pre_effect_guard")
+    if pre_effect_guard is not None and not callable(pre_effect_guard):
+        raise BureauPickupError("orphan-recovery-run-guard-invalid")
+    derived = acquisition.get("derived_repository_scopes") or {}
+    # A still-live original lease can be resumed with its frozen identity.
+    # An expired lease is a new effect: never silently rebind a stale Git scope.
+    if derived and any(plan["expired"] for plan in plans):
+        authority_guard = pre_effect_guard
+
+        def verify_recovery_scope() -> None:
+            if authority_guard is not None:
+                authority_guard()
+            _verify_derived_read_scope_identities(derived)
+
+        pre_effect_guard = verify_recovery_scope
     if pre_effect_guard is not None:
-        if not callable(pre_effect_guard):
-            raise BureauPickupError("orphan-recovery-run-guard-invalid")
         pre_effect_guard()
 
     if not allow_expired_rebind:
@@ -6482,7 +6694,10 @@ def _validate_existing_assignment_lease_repair_receipt(
         receipt["lease_generation_sha256"],
         intent,
     )
-    groups = _acquisition_groups(intent, request)
+    groups = _acquisition_groups(
+        intent, request,
+        derived_repository_scopes=acquisition.get("derived_repository_scopes"),
+    )
     groups_by_name = {group["name"]: group for group in groups}
     if len(groups_by_name) != len(groups):
         raise BureauPickupError(
@@ -7175,12 +7390,19 @@ def _repair_existing_assignment_lease_binding(
     repair_request = _existing_assignment_repair_effective_request(
         request, repair_binding
     )
-    lease_commit_precondition = _pickup_lease_commit_precondition(
+    authority_precondition = _pickup_lease_commit_precondition(
         intent,
         repair_request,
         allow_unknown_run=False,
         registry_binding=repair_binding,
     )
+
+    def lease_commit_precondition() -> None:
+        authority_precondition()
+        _verify_derived_read_scope_identities(
+            acquisition.get("derived_repository_scopes") or {}
+        )
+
     operator._require_operator_mutation(
         "bureau_mutation", path=repair_request["registry_root"]
     )
@@ -7215,7 +7437,10 @@ def _repair_existing_assignment_lease_binding(
     }
     if sorted(original_by_key) != intent["required_resource_keys"]:
         raise BureauPickupError("existing-assignment-lease-journal-incomplete")
-    groups = _acquisition_groups(intent, request)
+    groups = _acquisition_groups(
+        intent, request,
+        derived_repository_scopes=acquisition.get("derived_repository_scopes"),
+    )
     if not groups:
         return False
 
@@ -7719,9 +7944,15 @@ def grabowski_bureau_pickup_execute(
             normalized, registry_binding, selected_task_id=intent["task_id"],
             selected_resource_keys=intent["required_resource_keys"],
         )
-    acquisition_groups = (
-        None if existing else _preflight_acquisition_groups(intent, normalized)
-    )
+    if existing:
+        acquisition_groups = None
+    elif _missing_read_scope_keys(intent, normalized):
+        acquisition_groups = _bound_bureau_call(
+            registry_binding,
+            lambda: _preflight_acquisition_groups(intent, normalized),
+        )
+    else:
+        acquisition_groups = _preflight_acquisition_groups(intent, normalized)
     run_dir = _run_directory(intent["run_id"])
     if existing:
         stored_request_payload = _read_bound_json(
