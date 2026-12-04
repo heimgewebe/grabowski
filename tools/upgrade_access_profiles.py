@@ -258,6 +258,73 @@ def upgraded(
     return result
 
 
+def converge_owner_friction_record(
+    policy: dict[str, Any], template: dict[str, Any]
+) -> dict[str, Any]:
+    """Explicit, single-capability correction of an existing owner profile.
+
+    Preserve custom profiles and all other policy fields. Never activate a
+    different profile or remove an explicit denial. The caller must use the
+    reviewed, hash-bound apply path; ordinary upgrades do not add this grant.
+    """
+    capability = "friction_record"
+    if (
+        policy.get("version") != 2
+        or policy.get("mode") != "trusted-owner"
+        or policy.get("active_profile") != "trusted-owner"
+        or policy.get("trusted_owner") is not True
+    ):
+        raise ValueError("friction convergence requires active trusted-owner policy")
+    forbidden = policy.get("forbidden_capabilities")
+    if (
+        not isinstance(forbidden, list)
+        or not all(isinstance(item, str) for item in forbidden)
+        or set(forbidden) & {capability, "terminal_execute", "audit_read"}
+    ):
+        raise ValueError("friction capability forbidden or denial policy invalid")
+    profiles = policy.get("profiles")
+    owner = profiles.get("trusted-owner") if isinstance(profiles, dict) else None
+    caps = owner.get("capabilities") if isinstance(owner, dict) else None
+    if (
+        not isinstance(owner, dict)
+        or owner.get("trusted_owner") is not True
+        or not isinstance(caps, list)
+        or not all(isinstance(item, str) for item in caps)
+        or len(caps) != len(set(caps))
+        or not {"terminal_execute", "audit_read"}.issubset(caps)
+    ):
+        raise ValueError("friction convergence requires existing owner authority")
+    template_profiles = template.get("profiles")
+    template_owner = (
+        template_profiles.get("trusted-owner")
+        if isinstance(template_profiles, dict) else None
+    )
+    template_caps = (
+        template_owner.get("capabilities") if isinstance(template_owner, dict) else None
+    )
+    definitions = template.get("capability_definitions")
+    description = definitions.get(capability) if isinstance(definitions, dict) else None
+    if (
+        not isinstance(template_owner, dict)
+        or template_owner.get("trusted_owner") is not True
+        or not isinstance(template_caps, list)
+        or capability not in template_caps
+        or capability in template.get("forbidden_capabilities", [])
+        or not isinstance(description, str)
+        or not description
+    ):
+        raise ValueError("template must explicitly define and grant owner friction capability")
+    local_definitions = policy.get("capability_definitions")
+    if not isinstance(local_definitions, dict):
+        raise ValueError("policy capability definitions are invalid")
+    result = copy.deepcopy(policy)
+    result["capability_definitions"].setdefault(capability, description)
+    result_caps = result["profiles"]["trusted-owner"]["capabilities"]
+    if capability not in result_caps:
+        result_caps.append(capability)
+    return result
+
+
 def _atomic_replace(
     path: Path,
     payload: bytes,
@@ -330,13 +397,19 @@ def main() -> int:
     parser.add_argument("policy", type=Path)
     parser.add_argument("--expected-sha256")
     parser.add_argument("--expected-template-sha256")
-    parser.add_argument(
+    convergence = parser.add_mutually_exclusive_group()
+    convergence.add_argument(
         "--converge-browser-profile-roots",
         action="store_true",
         help=(
             "replace only top-level and trusted-owner browser_profile_roots "
             "with the matching trusted-owner template roots"
         ),
+    )
+    convergence.add_argument(
+        "--converge-owner-friction-record",
+        action="store_true",
+        help="explicitly correct only the existing trusted-owner friction grant",
     )
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
@@ -368,21 +441,25 @@ def main() -> int:
                     "--expected-template-sha256 from the reviewed dry-run"
                 )
         template = _load_json_object(template_bytes, label="template")
-        baseline = upgraded(policy, template)
-        if args.converge_browser_profile_roots and baseline != policy:
-            raise SystemExit(
-                "browser profile root convergence requires the access-profile "
-                "baseline to be current; run/review the normal profile upgrade separately"
+        if args.converge_owner_friction_record:
+            if args.apply and (not args.expected_sha256 or not args.expected_template_sha256):
+                raise SystemExit(
+                    "owner friction convergence apply requires --expected-sha256 "
+                    "and --expected-template-sha256 from the reviewed dry-run"
+                )
+            result = converge_owner_friction_record(policy, template)
+        else:
+            baseline = upgraded(policy, template)
+            if args.converge_browser_profile_roots and baseline != policy:
+                raise SystemExit(
+                    "browser profile root convergence requires the access-profile "
+                    "baseline to be current; run/review the normal profile upgrade separately"
+                )
+            result = (
+                upgraded(policy, template, converge_browser_profile_roots=True)
+                if args.converge_browser_profile_roots
+                else baseline
             )
-        result = (
-            upgraded(
-                policy,
-                template,
-                converge_browser_profile_roots=True,
-            )
-            if args.converge_browser_profile_roots
-            else baseline
-        )
         encoded = (
             json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
         ).encode("utf-8")
@@ -412,6 +489,7 @@ def main() -> int:
                 policy.get("browser_profile_roots")
                 != result.get("browser_profile_roots")
             ),
+            "owner_friction_record_converged": bool(args.converge_owner_friction_record),
             "does_not_establish": [
                 "client_tool_snapshot_refresh",
                 "new_action_authority",

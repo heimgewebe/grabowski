@@ -21,6 +21,7 @@ import grabowski_resources as resources
 import grabowski_tasks as tasks
 
 OPERATION = "native-nix-build-receipt"
+PREFLIGHT_OPERATION = "native-nix-day2-preflight"
 DESCRIPTION = "Converge non-authorizing native Heim-PC build evidence for protected main."
 _REV = re.compile(r"[0-9a-f]{40}\Z")
 _SHA = re.compile(r"[0-9a-f]{64}\Z")
@@ -549,3 +550,100 @@ def run(operator: Any, parameters: dict[str, str] | None) -> dict[str, Any]:
         return _result("receipt_inventory_reconciliation_required", revision, reason=str(exc))
     return _result("receipt_ready", revision, reused=reused, receipt_path=str(target),
                    receipt_sha256=digest, system_closure=receipt["system_closure"])
+
+
+def preflight_plan(parameters: dict[str, str] | None) -> dict[str, Any]:
+    """Describe the observation-only prerequisite; never authorize activation."""
+    if parameters not in (None, {}):
+        raise ValueError("native Day2 preflight takes no parameters")
+    return {
+        "name": PREFLIGHT_OPERATION,
+        "description": "Verify existing protected-main Day2 build evidence without activation.",
+        "parameter_names": [],
+        "effect": "read_only",
+        "activation_authorized": False,
+        "steps": ["observe exact protected-main checkout",
+                  "reuse existing canonical build receipt",
+                  "verify independent hosted build provenance",
+                  "recheck source and receipt; report missing activation authority"],
+    }
+
+
+def _verify_preflight_provenance(repo: Path, path: Path) -> dict[str, Any]:
+    # Reuse the canonical verifier. This is ordinary-user observation of
+    # evidence, not authentication of a same-UID producer or an authority grant.
+    outcome = subprocess.run(
+        [sys.executable, "-I", "-B", str(repo / "scripts/nixos_day2_provenance.py"), str(path)],
+        cwd=repo, env=_subprocess_environment(repo), capture_output=True,
+        timeout=300, check=False,
+    )
+    if outcome.returncode != 0:
+        raise RuntimeError("independent Day2 provenance verification failed")
+    return _json_bytes(outcome.stdout)
+
+
+def preflight(operator: Any, parameters: dict[str, str] | None) -> dict[str, Any]:
+    preflight_plan(parameters)
+    operator._require_operator_capability("terminal_execute")
+    home = operator.HOME
+    repo = home / "repos/heim-pc"
+    receipts = home / ".local/state/heim-pc/managed-builds/native-nix/receipts"
+    revision = _protected_revision(operator)
+
+    def result(status: str, **fields: Any) -> dict[str, Any]:
+        return {
+            "operation": PREFLIGHT_OPERATION, "status": status,
+            "source_revision": revision, "success": False,
+            "activation_authorized": False, "effect_started": False,
+            "does_not_establish": ["local_same_uid_lifecycle_authenticity",
+                                   "activation_authority", "production_rollout"],
+            **fields,
+        }
+
+    if not _checkout_matches(operator, repo, revision):
+        return result("checkout_sync_required")
+    try:
+        existing = _existing(repo, receipts, revision)
+    except ReceiptInventoryError:
+        return result("receipt_inventory_reconciliation_required")
+    if existing is None:
+        return result("build_receipt_required")
+    path, receipt, digest = existing
+    _assert_source(operator, repo, revision)
+    try:
+        proof = _verify_preflight_provenance(repo, path)
+        evidence = receipt["native_evidence"]
+        native = evidence["native_receipt"]
+        expected = {
+            "schema_version": 1,
+            "kind": "heim_pc.day2_verified_build_provenance",
+            "source_revision": revision,
+            "system_closure": receipt["system_closure"],
+            "build_receipt_sha256": digest,
+            "native_build_identity_sha256": native["identity_sha256"],
+            "native_build_incarnation_id": native["incarnation_id"],
+            "task_lifecycle_receipt_sha256": evidence["task_lifecycle"]["receipt_sha256"],
+            "nar_hash": native["closure"]["nar_hash"],
+            "activation_authorized": False,
+        }
+        if (type(proof.get("schema_version")) is not int
+                or proof.get("activation_authorized") is not False
+                or any(proof.get(key) != value for key, value in expected.items())
+                or any(not isinstance(proof.get(key), str) or not _SHA.fullmatch(proof[key])
+                       for key in ("closure_manifest_sha256", "observation_sha256",
+                                   "verified_predicate_sha256"))
+                or any(type(proof.get(key)) is not int or proof[key] < 1
+                       for key in ("closure_path_count", "run_id", "run_attempt",
+                                   "build_job_id", "attestation_job_id"))):
+            return result("provenance_binding_mismatch")
+        if hashlib.sha256(_read(path)).hexdigest() != digest or not _root_matches(receipt):
+            return result("receipt_drift")
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError):
+        return result("provenance_not_verified")
+    _assert_source(operator, repo, revision)
+    # A successful proof is still not authority. There is deliberately no
+    # authority issuer, dispatch, lease acquisition or mutation in this path.
+    return result("activation_blocked", preflight_complete=True,
+                  provenance_verified=True, receipt_path=str(path),
+                  receipt_sha256=digest, system_closure=receipt["system_closure"],
+                  provenance=proof, blocker="supported_activation_authority_required")

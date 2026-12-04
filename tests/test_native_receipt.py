@@ -598,5 +598,153 @@ class NativeReceiptTests(unittest.TestCase):
         run.assert_called_once_with(operations.operator, None)
 
 
+    def _preflight_fixture(self):
+        self.producer["incarnation_id"] = "e" * 64
+        self.producer["closure"]["nar_hash"] = "sha256-example"
+        self.receipt["native_evidence"]["task_lifecycle"] = {"receipt_sha256": "f" * 64}
+        path = self.publish()
+        proof = {
+            "schema_version": 1, "kind": "heim_pc.day2_verified_build_provenance",
+            "source_revision": REV, "system_closure": str(self.closure),
+            "build_receipt_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            "native_build_identity_sha256": IDENTITY,
+            "native_build_incarnation_id": "e" * 64,
+            "task_lifecycle_receipt_sha256": "f" * 64,
+            "nar_hash": "sha256-example",
+            "closure_manifest_sha256": "1" * 64, "observation_sha256": "2" * 64,
+            "verified_predicate_sha256": "3" * 64, "closure_path_count": 2520,
+            "run_id": 1, "run_attempt": 1, "build_job_id": 2, "attestation_job_id": 3,
+            "activation_authorized": False,
+        }
+        return path, proof
+
+    def test_preflight_valid_provenance_is_not_activation_authority(self):
+        path, proof = self._preflight_fixture()
+        with (
+            patch.object(native, "_compiler", return_value=raw(self.receipt)),
+            patch.object(native, "_verify_preflight_provenance", return_value=proof) as verify,
+            patch.object(native, "_sync_checkout") as sync,
+            patch.object(native.tasks, "grabowski_task_start") as start,
+            patch.object(native.resources, "acquire_resources") as acquire,
+        ):
+            result = native.preflight(self.operator, None)
+        self.assertEqual("activation_blocked", result["status"])
+        self.assertTrue(result["preflight_complete"])
+        self.assertTrue(result["provenance_verified"])
+        self.assertFalse(result["success"])
+        self.assertIs(result["activation_authorized"], False)
+        self.assertIs(result["effect_started"], False)
+        self.assertEqual(proof, result["provenance"])
+        verify.assert_called_once_with(self.repo, path)
+        self.operator._require_operator_capability.assert_called_once_with("terminal_execute")
+        self.operator._require_operator_mutation.assert_not_called()
+        sync.assert_not_called()
+        start.assert_not_called()
+        acquire.assert_not_called()
+
+    def test_preflight_missing_receipt_and_dirty_checkout_never_repair(self):
+        with (
+            patch.object(native, "_sync_checkout") as sync,
+            patch.object(native.tasks, "grabowski_task_start") as start,
+            patch.object(native, "_verify_preflight_provenance") as verify,
+        ):
+            self.assertEqual("build_receipt_required", native.preflight(self.operator, {})["status"])
+            self.status["branch_preimage"]["head"] = OTHER
+            self.assertEqual("checkout_sync_required", native.preflight(self.operator, {})["status"])
+        sync.assert_not_called()
+        start.assert_not_called()
+        verify.assert_not_called()
+
+    def test_preflight_mismatched_proof_cannot_authorize(self):
+        path, proof = self._preflight_fixture()
+        for key, value in (
+            ("schema_version", True), ("kind", "other"), ("source_revision", OTHER),
+            ("system_closure", "/nix/store/wrong"), ("build_receipt_sha256", "0" * 64),
+            ("native_build_identity_sha256", "0" * 64),
+            ("native_build_incarnation_id", "0" * 64),
+            ("task_lifecycle_receipt_sha256", "0" * 64),
+            ("nar_hash", "wrong"), ("activation_authorized", True),
+            ("closure_manifest_sha256", None), ("verified_predicate_sha256", "bad"),
+            ("run_id", True), ("closure_path_count", 0), ("attestation_job_id", None),
+        ):
+            with (
+                self.subTest(key=key),
+                patch.object(native, "_compiler", return_value=raw(self.receipt)),
+                patch.object(native, "_verify_preflight_provenance", return_value={**proof, key: value}),
+            ):
+                result = native.preflight(self.operator, None)
+                self.assertEqual("provenance_binding_mismatch", result["status"])
+                self.assertIs(result["activation_authorized"], False)
+                self.assertNotIn("provenance", result)
+
+    def test_preflight_verifier_failure_and_drift_fail_closed(self):
+        path, proof = self._preflight_fixture()
+        with (
+            patch.object(native, "_compiler", return_value=raw(self.receipt)),
+            patch.object(native, "_verify_preflight_provenance", side_effect=RuntimeError("not verified")),
+        ):
+            self.assertEqual("provenance_not_verified", native.preflight(self.operator, None)["status"])
+        def drift(*args):
+            path.write_bytes(path.read_bytes() + b" ")
+            return proof
+        with (
+            patch.object(native, "_compiler", return_value=raw(self.receipt)),
+            patch.object(native, "_verify_preflight_provenance", side_effect=drift),
+        ):
+            self.assertEqual("receipt_drift", native.preflight(self.operator, None)["status"])
+
+    def test_preflight_source_changes_during_verification(self):
+        path, proof = self._preflight_fixture()
+        def drift(*args):
+            self.status["branch_preimage"]["head"] = OTHER
+            return proof
+        with (
+            patch.object(native, "_compiler", return_value=raw(self.receipt)),
+            patch.object(native, "_verify_preflight_provenance", side_effect=drift),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "source changed"):
+                native.preflight(self.operator, None)
+
+    def test_preflight_capability_denial_precedes_evidence_reads(self):
+        self.operator._require_operator_capability.side_effect = PermissionError("disabled")
+        with patch.object(native, "_existing") as inventory:
+            with self.assertRaises(PermissionError):
+                native.preflight(self.operator, None)
+        inventory.assert_not_called()
+        self.operator.grabowski_github.assert_not_called()
+
+    def test_preflight_verifier_uses_fixed_existing_script_and_rejects_failure(self):
+        import subprocess
+        path, proof = self._preflight_fixture()
+        with patch.object(native.subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 0, stdout=raw(proof), stderr=b"")) as command:
+            self.assertEqual(proof, native._verify_preflight_provenance(self.repo, path))
+        self.assertEqual([sys.executable, "-I", "-B",
+                          str(self.repo / "scripts/nixos_day2_provenance.py"), str(path)],
+                         command.call_args.args[0])
+        self.assertEqual(self.repo, command.call_args.kwargs["cwd"])
+        self.assertEqual(300, command.call_args.kwargs["timeout"])
+        self.assertNotIn("PYTHONPATH", command.call_args.kwargs["env"])
+        with patch.object(native.subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 1, stdout=raw(proof), stderr=b"failure")):
+            with self.assertRaisesRegex(RuntimeError, "verification failed"):
+                native._verify_preflight_provenance(self.repo, path)
+
+    def test_preflight_operation_is_reserved_and_no_caller_parameters(self):
+        with patch.object(operations.operator, "_require_operator_capability"):
+            value = operations.grabowski_operation_plan(native.PREFLIGHT_OPERATION)
+        self.assertEqual([], value["parameter_names"])
+        self.assertEqual("read_only", value["effect"])
+        self.assertIs(value["activation_authorized"], False)
+        self.assertIn(native.PREFLIGHT_OPERATION, operations.RESERVED_TYPED_OPERATIONS)
+        with self.assertRaises(ValueError):
+            native.preflight(self.operator, {"authority": "caller supplied"})
+        self.operator._require_operator_capability.assert_not_called()
+        with patch.object(native, "preflight", return_value={"status": "activation_blocked"}) as run:
+            self.assertEqual({"status": "activation_blocked"},
+                             operations.grabowski_operation_run(native.PREFLIGHT_OPERATION))
+        run.assert_called_once_with(operations.operator, None)
+
+
 if __name__ == "__main__":
     unittest.main()

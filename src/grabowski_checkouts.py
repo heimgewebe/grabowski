@@ -5648,6 +5648,7 @@ def _linked_checkout_coordination(
     include_resources: bool = True,
     ignored_lease_owner_ids: Iterable[str] = (),
     resource_leases: list[dict[str, Any]] | None = None,
+    inventory_processes: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     if owner_id is not None:
         _owner(owner_id)
@@ -5681,7 +5682,15 @@ def _linked_checkout_coordination(
         if include_tasks
         else []
     )
-    process_blockers = _processes_under([checkout_path]) if include_processes else []
+    process_blockers = []
+    if include_processes:
+        if inventory_processes is None:
+            process_blockers = _processes_under([checkout_path])
+        else:
+            process_blockers = [
+                record for record in inventory_processes
+                if _path_inside(Path(record["cwd"]), checkout_path)
+            ]
     return _coordination_result(resource_blockers, task_blockers, process_blockers)
 
 
@@ -6130,6 +6139,9 @@ def checkout_inventory(
     probe_errors: list[dict[str, Any]] = []
     omitted_worktree_count = 0
     attempted_worktree_count = 0
+    # Advisory evidence is shared only within this inventory. Effect paths
+    # must continue to call coordination without an inventory snapshot.
+    inventory_processes: list[dict[str, Any]] | None = None
     for index, record in enumerate(ordered_records):
         if (
             worktree_limit is not None
@@ -6175,6 +6187,11 @@ def checkout_inventory(
                     }
                 )
             break
+        if include_processes and inventory_processes is None:
+            inventory_processes = _processes_under([
+                Path(item["path"])
+                for item in ordered_records[:worktree_limit]
+            ])
         coordination = _linked_checkout_coordination(
             checkout_path,
             top_level,
@@ -6184,6 +6201,7 @@ def checkout_inventory(
             include_tasks=include_tasks,
             include_resources=include_resources,
             resource_leases=resource_leases,
+            inventory_processes=inventory_processes,
         )
         lifecycle = {
             "retention": retention.get(record["checkout_key"]),
