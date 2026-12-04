@@ -115,24 +115,43 @@ A repeated summary without new inspection is not an iteration; normalized duplic
 
 ## Workflow
 
-Create the self-review scaffold once for the current head and diff:
+Create the self-review scaffold once for the current head and diff using the
+managed preparation directory outside the reviewed checkout:
 
 ```bash
 python3 tools/pr_review_gate.py \
   --pr <PR_NUMBER> \
-  --write-self-review-template .review-audits/pr-<PR_NUMBER>-self-review.json \
+  --managed-artifacts --write-self-review-template self-review.json \
   --json
 ```
 
-Review the actual diff, fill the scaffold, then evaluate it:
+Review the actual diff and fill the file at the returned template path (keep
+mode 0600), then evaluate it using its managed artifact name:
 
 ```bash
 python3 tools/pr_review_gate.py \
   --pr <PR_NUMBER> \
-  --self-review .review-audits/pr-<PR_NUMBER>-self-review.json \
-  --write-self-review-audit .review-audits/pr-<PR_NUMBER>-self-review-audit.json \
+  --managed-artifacts --self-review self-review.json \
+  --write-self-review-audit self-review-audit.json \
   --json
 ```
+
+The gate derives the private directory under the existing self-review execution
+state from the live repository, PR, base, head and canonical diff digest.
+Managed artifact names are single components, not arbitrary paths; a changed
+revision never reuses prior files. External packet creation can also use
+`--managed-artifacts --write-external-review-packet packet`. The legacy
+explicit in-checkout paths remain supported, but must not be used to prepare a
+clean-checkout first-party review. No source path is ignored or automatically
+cleaned.
+
+Exit 0 means an evaluated PASS, exit 2 an evaluated BLOCK, and exit 3 a
+technical input or execution error. JSON includes `execution_status`
+(`evaluated`, `input_error`, or `execution_error`). Every nonzero exit
+continues to block merge. In particular a newly written template can coexist
+with a normal evaluated BLOCK; that does not make the preparation a failed
+technical effect. Neither an existing template nor an error authorizes retrying
+an old non-replayable task.
 
 Both template and audit are create-only. Existing paths are never overwritten. The audit is compact evidence, not review prose. It records the exact head and diff hash, tier, required and actual iterations, finding counts, uncertainty, residual-risk state, gate verdict, and tuning signal.
 
