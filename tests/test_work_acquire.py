@@ -3028,7 +3028,7 @@ class WorkAcquireTests(unittest.TestCase):
             any("--no-replace-objects" in call.args[0] for call in run.call_args_list)
         )
         self.assertIsNotNone(capture.call_args.kwargs["index_probe"])
-        self.assertEqual(capture.call_args.kwargs["max_tracked_paths"], 25_000)
+        self.assertEqual(capture.call_args.kwargs["max_tracked_paths"], 100_000)
         self.assertEqual(
             capture.call_args.kwargs["max_tracked_bytes"], 1024 * 1024 * 1024
         )
@@ -3069,18 +3069,35 @@ class WorkAcquireTests(unittest.TestCase):
             "updated_at_unix": 123,
         }
         timeouts: list[float] = []
+        raw_calls: list[list[str]] = []
+        flags = [b"".join(b"H catalog/" + str(i).encode() + b"/" + b"x" * 70 + b"\0" for i in range(59_248))]
+        large_status = b"## feat/authority-p0\n" + b"".join(
+            b" M catalog/" + str(i).encode() + b"/" + b"x" * 70 + b"\n"
+            for i in range(1200)
+        )
+        self.assertGreater(len(flags[0]), 65_536)
+        self.assertGreater(len(large_status), 65_536)
+
+        def bounded_probe(_cwd: Path, argv: list[str], **kwargs: object):
+            timeouts.append(float(kwargs["timeout_seconds"]))
+            raw_calls.append(argv)
+            self.assertEqual(kwargs["max_records"], 100_000)
+            self.assertEqual(kwargs["max_stdout_bytes"], 32 * 1024 * 1024)
+            if argv[0] == "status":
+                return __import__("subprocess").CompletedProcess([], 0, large_status, b"")
+            if argv == ["ls-files", "-v", "-z"]:
+                return __import__("subprocess").CompletedProcess([], 0, flags[0], b"")
+            raise AssertionError(argv)
 
         def operator_run(command: list[str], **kwargs: object) -> dict[str, object]:
             timeouts.append(float(kwargs["timeout_seconds"]))
             args = command[3:]
-            if args[0] == "status":
-                return {"returncode": 0, "stdout": "## feat/authority-p0\n"}
+            if args[0] in ("status", "ls-files"):
+                raise AssertionError("large observations must not use display-capped text runner")
             if args[0] == "rev-parse":
                 return {"returncode": 0, "stdout": SHA + "\n"}
             if args[0] in ("diff-index", "diff-files"):
-                return {"returncode": 0, "stdout": ""}
-            if args[0] == "ls-files":
-                return {"returncode": 0, "stdout": ""}
+                return {"returncode": int(args[0] == "diff-files"), "stdout": ""}
             raise AssertionError(args)
 
         completed = __import__("subprocess").CompletedProcess([], 0, b"", b"")
@@ -3117,6 +3134,7 @@ class WorkAcquireTests(unittest.TestCase):
                 return_value={"PATH": "/usr/bin"},
             ),
             patch.object(work_acquire.operator, "_run", side_effect=operator_run),
+            patch.object(work_acquire, "_bounded_raw_nul_git_probe", side_effect=bounded_probe),
             patch.object(work_acquire.subprocess, "run", return_value=completed),
             patch.object(
                 work_acquire.git_preimage,
@@ -3148,10 +3166,22 @@ class WorkAcquireTests(unittest.TestCase):
                 work_acquire._git_runner,
             )
 
-        self.assertIsNotNone(result)
-        self.assertEqual(len(timeouts), 10)
-        self.assertTrue(all(0 < timeout <= 30 for timeout in timeouts))
-        self.assertEqual(timeouts, sorted(timeouts, reverse=True))
+            self.assertIsNotNone(result)
+            self.assertTrue(result["dirty"])
+            self.assertEqual(len(result["status_entries"]), 100)
+            self.assertEqual(len(raw_calls), 4)
+            self.assertEqual(len(timeouts), 10)
+            self.assertTrue(all(0 < timeout <= 75 for timeout in timeouts))
+            self.assertEqual(timeouts, sorted(timeouts, reverse=True))
+            clean_flags = flags[0]
+            for tag, error in ((b"h", "assume-unchanged"), (b"S", "skip-worktree")):
+                with self.subTest(tag=tag):
+                    flags[0] = clean_flags + tag + b" hidden-tail\0"
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        work_acquire._continuation_preimage(prior, inputs, lifecycle_source, work_acquire._git_runner)
+            flags[0] = clean_flags + b"H incomplete-tail"
+            with self.assertRaisesRegex(RuntimeError, "index flag readback incomplete"):
+                work_acquire._continuation_preimage(prior, inputs, lifecycle_source, work_acquire._git_runner)
 
     def test_continuation_rejects_registration_scan_past_snapshot_deadline(self) -> None:
         params = self.parameters()
@@ -3208,7 +3238,7 @@ class WorkAcquireTests(unittest.TestCase):
         def capture_registered(*_args: object, **_kwargs: object) -> dict[str, object]:
             registration_calls[0] += 1
             if registration_calls[0] == 3:
-                now[0] = 131.0
+                now[0] = 176.0
             return PHYSICAL["git_dir"]
 
         completed = __import__("subprocess").CompletedProcess([], 0, b"", b"")
@@ -5179,7 +5209,7 @@ class WorkAcquireTests(unittest.TestCase):
             patch.object(
                 work_acquire.time,
                 "monotonic",
-                side_effect=lambda: 11.0 if deadline_state["expired"] else 0.0,
+                side_effect=lambda: (work_acquire.CONTINUATION_AUTHORIZATION_TIMEOUT_SECONDS + 1.0) if deadline_state["expired"] else 0.0,
             ),
             self.assertRaisesRegex(
                 RuntimeError,
@@ -9083,6 +9113,37 @@ class WorkAcquireTests(unittest.TestCase):
             self.assertEqual("pr_opened", result["terminal_closeout"]["closeout_state"])
             self.assertEqual(receipt["receipt_sha256"], result["terminal_closeout"]["expected_receipt_sha256"])
             self.assertEqual(SHA, result["terminal_closeout"]["assessment"]["terminal_head_sha"])
+            publication = result["terminal_closeout"]["published_pr"]
+            self.assertEqual(1845, publication["pr_number"])
+            self.assertEqual("opened", publication["pr_origin"])
+            self.assertEqual(SHA, publication["head_sha"])
+            self.assertEqual(result["lane_id"], publication["lane_id"])
+            self.assertEqual(
+                result["terminal_closeout"]["assessment"]["observation_sha256"],
+                publication["observation_sha256"],
+            )
+            self.assertEqual(
+                publication,
+                work_acquire._published_pr_receipt_binding(
+                    result, result["terminal_closeout"]["assessment"],
+                    pr_number=1845, pr_origin="opened",
+                ),
+            )
+            for wrong_number, wrong_origin in ((1846, "opened"), (1845, "updated")):
+                with self.assertRaises(RuntimeError):
+                    work_acquire._published_pr_receipt_binding(
+                        result, result["terminal_closeout"]["assessment"],
+                        pr_number=wrong_number, pr_origin=wrong_origin,
+                    )
+            tampered = {
+                **result, "terminal_closeout": {
+                    **result["terminal_closeout"], "published_pr": {
+                        **publication, "head_sha": "b" * 40,
+                    },
+                },
+            }
+            with self.assertRaisesRegex(RuntimeError, "publication|published PR receipt"):
+                work_acquire._terminal_closeout_assessment(tampered)
             self.assertNotEqual(receipt["receipt_sha256"], result["receipt_sha256"])
             self.assertEqual(result["receipt_sha256"], work_acquire._read_state(path)["receipt_sha256"])
             self.assertFalse(result["replayed"])
@@ -9169,6 +9230,7 @@ class WorkAcquireTests(unittest.TestCase):
                 invoke()
             pending = work_acquire._read_state(path)
             self.assertIn("terminal_closeout_pending", pending)
+            self.assertEqual(1845, pending["terminal_closeout_pending"]["published_pr"]["pr_number"])
             self.assertNotEqual(receipt["receipt_sha256"], pending["receipt_sha256"])
             with self.assertRaisesRegex(RuntimeError, "publication intent"):
                 invoke(number=1846)
