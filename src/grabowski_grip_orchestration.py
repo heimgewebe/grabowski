@@ -377,7 +377,7 @@ def prepare_captain_pr_settlement(
             independent_review_required=parameters.get("independent_review_required") is True,
         )
 
-    def require_live_pr() -> None:
+    def require_live_pr() -> dict[str, Any]:
         live, _query = core._captain_pr_view(
             repo_path, github_runner, repo_slug=repo_slug, pr_number=str(pr)
         )
@@ -389,11 +389,39 @@ def prepare_captain_pr_settlement(
             )
         ):
             raise core.GripPreflightError("settlement_prepare_live_pr_identity_or_state_drift")
+        return live
 
-    require_live_pr()
+    live = require_live_pr()
     checks = grabowski_merge_guard.required_pr_checks_probe(
         repo_path, github_runner, repo_slug=repo_slug, pr_number=pr,
     )
+    ci_source = "github required PR checks"
+    ci_binding: dict[str, Any] = {}
+    if (
+        checks.get("status") == "green"
+        and type(checks.get("required_check_count")) is int
+        and checks.get("required_check_count") == 0
+        and target.get("merge_method") in {None, "merge"}
+    ):
+        guard, guard_evidence, guard_errors = grabowski_merge_guard.verify_github_base_update_guard(
+            repo_path, github_runner, repo_slug=repo_slug, base_branch=target["base"],
+        )
+        receipt["repository_policy_ci_base_update_guard"] = guard_evidence
+        if not guard_errors:
+            checks = grabowski_merge_guard.repository_policy_ci_probe(
+                repo_path, github_runner, repo_slug=repo_slug, pr_number=pr,
+                base_branch=target["base"], base_sha=audit["base_sha"],
+                head_branch=live.get("headRefName"), head_sha=audit["head_sha"],
+                is_cross_repository=live.get("isCrossRepository"),
+                merge_state=live.get("mergeStateStatus"),
+                base_update_guard=guard, required_checks=checks,
+            )
+            receipt["repository_policy_ci"] = checks
+            ci_source = grabowski_merge_guard.REPOSITORY_POLICY_CI_SOURCE
+            ci_binding = {
+                "base_sha": audit["base_sha"],
+                "binding_sha256": checks.get("binding_sha256"),
+            }
     count = checks.get("required_check_count")
     names = checks.get("required_check_names")
     if (
@@ -432,8 +460,9 @@ def prepare_captain_pr_settlement(
         "status_projection_sha256": core.sha256_json(projection),
         "ci_evidence": {
             "state": "passed", "head_sha": audit["head_sha"],
-            "source": "github required PR checks",
+            "source": ci_source,
             "required_check_count": count, "required_check_names": names,
+            **ci_binding,
         },
     })
     context = {"purpose": request["purpose"]}
