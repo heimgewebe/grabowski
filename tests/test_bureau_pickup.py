@@ -2742,7 +2742,7 @@ class BureauPickupTests(unittest.TestCase):
             (fixture["run_dir"] / "registry-binding.json").read_bytes(),
         )
         self.assertTrue((fixture["run_dir"] / "registry-binding-recovery.json").is_file())
-        self.assertTrue((fixture["run_dir"] / "orphan-recovery.json").is_file())
+        self.assertEqual(1, len(list(fixture["run_dir"].glob("orphan-recovery-*.json"))))
 
     def test_current_registry_revision_uses_state_store_for_task_missing_from_snapshot(self) -> None:
         fixture = self.orphan_recovery_fixture()
@@ -3738,6 +3738,175 @@ class BureauPickupTests(unittest.TestCase):
         self.assertEqual("same-owner-rebind", second["actions"][0]["method"])
         rebind.assert_called_once()
 
+    def test_orphan_recovery_repeated_lease_generations(self) -> None:
+        key = f"repo:{self.root / 'repository'}"
+        fixture = self.orphan_recovery_fixture(keys=[key])
+        original = fixture["acquisition"]["leases"][0]
+        clock = [int(time.time())]
+        current = {**original, "expires_at_unix": clock[0] - 1}
+
+        def inspect(resource_key):
+            self.assertEqual(key, resource_key)
+            return dict(current) if current["expires_at_unix"] > clock[0] else None
+
+        def persisted(resource_key):
+            self.assertEqual(key, resource_key)
+            return dict(current)
+
+        def rebind(owner, keys, **kwargs):
+            self.assertEqual(fixture["intent"]["lease_owner_id"], owner)
+            self.assertEqual([key], keys)
+            self.assertEqual([pickup._lease_snapshot(current)],
+                             kwargs["expected_current_leases"])
+            current.update(updated_at_unix=clock[0], expires_at_unix=clock[0] + 300)
+            return {"owner_id": owner, "resource_keys": keys,
+                    "metadata_sha256": original["metadata_sha256"],
+                    "leases": [dict(current)]}
+
+        def recover():
+            result = pickup._recover_orphaned_journal_before_claim(
+                fixture["current_request"], fixture["current_binding"],
+                pickup._sha256(fixture["current_request"]),
+            )
+            self.assertEqual("resumed-existing-assignment", result["status"])
+            self.assertEqual(fixture["intent"]["run_id"], result["run_id"])
+            self.assertIsNotNone(inspect(key))
+            return result["orphan_recovery_receipt_sha256"]
+
+        with (
+            mock.patch.object(pickup.bureau, "_git_identity_lines", return_value=[]),
+            mock.patch.object(pickup, "_coordination_status", return_value=fixture["resumed"]),
+            mock.patch.object(pickup.resources, "_now", side_effect=lambda: clock[0]),
+            mock.patch.object(pickup.resources, "inspect_resource", side_effect=inspect),
+            mock.patch.object(pickup, "_persisted_resource_lease", side_effect=persisted),
+            mock.patch.object(pickup.resources, "rebind_same_owner_resources",
+                              side_effect=rebind) as effect,
+            mock.patch.object(pickup.resources, "release_resources", return_value={"released": [], "snapshot_guarded": True}) as release,
+            mock.patch.object(pickup, "_resume_orphaned_run") as resume,
+        ):
+            first = recover()
+            historical = {p.name: p.read_bytes() for p in fixture["run_dir"].glob("orphan-*.json")}
+            self.assertEqual(first, recover())
+            self.assertEqual(1, effect.call_count)
+            clock[0] += 301
+            receipt_path, = fixture["run_dir"].glob("orphan-lease-recovery-*.json")
+            original_receipt = receipt_path.read_bytes()
+            contradictory = json.loads(original_receipt)
+            contradictory.pop("receipt_sha256")
+            contradictory["actions"] = []
+            contradictory["receipt_sha256"] = pickup._sha256(contradictory)
+            receipt_path.write_bytes(pickup._canonical_json(contradictory))
+            try:
+                with self.assertRaisesRegex(pickup.BureauPickupError, "orphan-recovery-journal-drift"):
+                    recover()
+                self.assertEqual(1, effect.call_count)
+            finally:
+                receipt_path.write_bytes(original_receipt)
+            second = recover()
+            self.assertNotEqual(first, second)
+            self.assertEqual(second, recover())
+            self.assertEqual(2, effect.call_count)
+            for name, contents in historical.items():
+                self.assertEqual(contents, (fixture["run_dir"] / name).read_bytes())
+            # Process loss after durable pre-effect intent, before any CAS.
+            clock[0] += 301
+            real_write = pickup._write_bound_json
+            def interrupted_before_effect(path, value):
+                result = real_write(path, value)
+                if path.name.startswith("orphan-lease-attempt-"):
+                    raise OSError("interrupted before dispatch")
+                return result
+            with mock.patch.object(pickup, "_write_bound_json", side_effect=interrupted_before_effect):
+                with self.assertRaisesRegex(OSError, "interrupted before dispatch"):
+                    recover()
+            self.assertEqual(2, effect.call_count)
+            third = recover()
+            self.assertEqual(third, recover())
+            self.assertEqual(3, effect.call_count)
+
+            # Process loss after a journaled CAS, before the aggregate result.
+            clock[0] += 301
+            def interrupted_after_effect(path, value):
+                if path.name.startswith("orphan-lease-recovery-"):
+                    raise OSError("interrupted before aggregate")
+                return real_write(path, value)
+            with mock.patch.object(pickup, "_write_bound_json", side_effect=interrupted_after_effect):
+                with self.assertRaisesRegex(OSError, "interrupted before aggregate"):
+                    recover()
+            self.assertEqual(4, effect.call_count)
+            fourth = recover()
+            self.assertNotEqual(third, fourth)
+            self.assertEqual(fourth, recover())
+            self.assertEqual(4, effect.call_count)
+
+            # A changed snapshot without a durable effect receipt is ambiguous.
+            # Do not silently adopt it or issue another CAS.
+            clock[0] += 301
+            def lost_reply(*args, **kwargs):
+                rebind(*args, **kwargs)
+                raise OSError("lost rebind response")
+            effect.side_effect = lost_reply
+            with self.assertRaisesRegex(OSError, "lost rebind response"):
+                recover()
+            with self.assertRaisesRegex(pickup.BureauPickupError, "orphan-recovery-attempt-effect-uncertain"):
+                recover()
+            self.assertEqual(5, effect.call_count)
+            for name, contents in historical.items():
+                self.assertEqual(contents, (fixture["run_dir"] / name).read_bytes())
+            release.assert_not_called()
+            resume.assert_not_called()
+
+    def test_orphan_recovery_preserves_legacy_receipts_without_reusing_stale_evidence(self) -> None:
+        fixture = self.orphan_recovery_fixture()
+        intent = fixture["intent"]
+        run_dir = fixture["run_dir"]
+        lease = {
+            "schema_version": pickup.SCHEMA_VERSION,
+            "kind": "grabowski_bureau_pickup_orphan_lease_recovery",
+            "run_id": intent["run_id"], "task_id": intent["task_id"],
+            "owner_id": intent["lease_owner_id"],
+            "claim_intent_sha256": intent["intent_sha256"],
+            "resource_keys": [], "actions": [], "lease_identities": [],
+        }
+        lease["receipt_sha256"] = pickup._sha256(lease)
+        success = {
+            "schema_version": pickup.SCHEMA_VERSION,
+            "kind": "grabowski_bureau_pickup_orphan_recovery",
+            "status": "resumed-existing-assignment",
+            "run_id": intent["run_id"], "task_id": intent["task_id"],
+            "worker_id": intent["worker_id"],
+            "claim_intent_sha256": intent["intent_sha256"],
+            "registry_binding_recovery_receipt_sha256": "a" * 64,
+            "lease_recovery_receipt_sha256": lease["receipt_sha256"],
+            "run_readback_sha256": "b" * 64,
+            "response_loss_recovered": False,
+            "resume_effect_skipped_already_active": True,
+        }
+        success["receipt_sha256"] = pickup._sha256(success)
+        legacy = {"orphan-lease-recovery.json": lease, "orphan-recovery.json": success}
+        for filename, payload in legacy.items():
+            pickup._write_bound_json(run_dir / filename, payload)
+        old = {filename: (run_dir / filename).read_bytes() for filename in legacy}
+        with (
+            mock.patch.object(pickup.bureau, "_git_identity_lines", return_value=[]),
+            mock.patch.object(pickup, "_coordination_status", return_value=fixture["resumed"]),
+            mock.patch.object(pickup.resources, "rebind_same_owner_resources") as rebind,
+            mock.patch.object(pickup, "_resume_orphaned_run") as resume,
+        ):
+            result = pickup._recover_orphaned_journal_before_claim(
+                fixture["current_request"], fixture["current_binding"],
+                pickup._sha256(fixture["current_request"]),
+            )
+        self.assertNotEqual(success["receipt_sha256"], result["orphan_recovery_receipt_sha256"])
+        new_path, = run_dir.glob("orphan-recovery-*.json")
+        fresh = json.loads(new_path.read_bytes())
+        self.assertEqual(result["run_readback_sha256"], fresh["run_readback_sha256"])
+        self.assertNotEqual(lease["receipt_sha256"], fresh["lease_recovery_receipt_sha256"])
+        for filename, data in old.items():
+            self.assertEqual(data, (run_dir / filename).read_bytes())
+        rebind.assert_not_called()
+        resume.assert_not_called()
+
     def test_orphan_recovery_retry_after_prior_resume_skips_second_effect(self) -> None:
         fixture = self.orphan_recovery_fixture()
         with (
@@ -3976,9 +4145,9 @@ class BureauPickupTests(unittest.TestCase):
             [bureau_key],
             expected_leases=[pickup._lease_snapshot(rebound_bureau)],
         )
-        self.assertTrue((fixture["run_dir"] / "orphan-lease-effect-01.json").is_file())
+        self.assertEqual(1, len(list(fixture["run_dir"].glob("orphan-lease-effect-*.json"))))
         self.assertTrue(
-            (fixture["run_dir"] / "orphan-lease-recovery-compensation.json").is_file()
+            len(list(fixture["run_dir"].glob("orphan-lease-compensation-*.json"))) == 1
         )
 
     def test_orphan_recovery_compensates_rebind_when_final_readback_fails(self) -> None:
@@ -4136,7 +4305,8 @@ class BureauPickupTests(unittest.TestCase):
                 fixture["current_binding"],
                 pickup._sha256(fixture["current_request"]),
             )
-            receipt_bytes = (fixture["run_dir"] / "orphan-recovery.json").read_bytes()
+            receipt_path, = fixture["run_dir"].glob("orphan-recovery-*.json")
+            receipt_bytes = receipt_path.read_bytes()
             second = pickup._recover_orphaned_journal_before_claim(
                 fixture["current_request"],
                 fixture["current_binding"],
@@ -4147,7 +4317,7 @@ class BureauPickupTests(unittest.TestCase):
             second["orphan_recovery_receipt_sha256"],
         )
         self.assertEqual(
-            receipt_bytes, (fixture["run_dir"] / "orphan-recovery.json").read_bytes()
+            receipt_bytes, receipt_path.read_bytes()
         )
         resume.assert_called_once()
 

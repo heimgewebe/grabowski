@@ -2483,7 +2483,9 @@ def _own_pr_convergence_process_gone(identity: dict[str, Any]) -> bool:
 
 
 @contextmanager
-def _own_pr_convergence_attempt_lock(run_dir: Path):
+def _own_pr_convergence_attempt_lock(
+    run_dir: Path, *, operation: str = "own-pr-convergence"
+):
     """Exclusive attempt lifetime, not lifetime of the long-lived MCP server.
 
     Lock the already private, descriptor-validated run directory. There is
@@ -2493,17 +2495,17 @@ def _own_pr_convergence_attempt_lock(run_dir: Path):
     path, fd = _open_run_directory(run_dir.name, create=False)
     try:
         if path != run_dir:
-            raise BureauPickupError("own-pr-convergence-attempt-directory-drift")
+            raise BureauPickupError(f"{operation}-attempt-directory-drift")
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise BureauPickupError(
-                "own-pr-convergence-effect-recovery-required",
+                f"{operation}-effect-recovery-required",
                 details={"run_id": run_dir.name, "attempt_in_flight": True,
                          "lease_retained": True},
             ) from exc
         except OSError as exc:
-            raise BureauPickupError("own-pr-convergence-attempt-lock-unavailable") from exc
+            raise BureauPickupError(f"{operation}-attempt-lock-unavailable") from exc
         _assert_private_directory_binding(fd, path, label="pickup-run")
         yield fd
     finally:
@@ -4747,6 +4749,178 @@ def _orphan_recovery_original_leases(
     return by_key
 
 
+def _orphan_recovery_receipt(
+    path: Path, expected: dict[str, Any]
+) -> dict[str, Any]:
+    value = _read_bound_json(path, label="orphan-recovery-journal")
+    payload = dict(value)
+    digest = payload.pop("receipt_sha256", None)
+    if (
+        not isinstance(digest, str)
+        or SHA256_RE.fullmatch(digest) is None
+        or _sha256(payload) != digest
+        or any(value.get(key) != item for key, item in expected.items())
+    ):
+        raise BureauPickupError("orphan-recovery-journal-drift")
+    return value
+
+
+def _orphan_recovery_write_receipt(
+    path: Path, payload: dict[str, Any]
+) -> dict[str, Any]:
+    receipt = {**payload, "receipt_sha256": _sha256(payload)}
+    _write_bound_json(path, receipt)
+    return receipt
+
+
+def _orphan_lease_generation(
+    value: Any, identity: dict[str, Any], keys: list[str]
+) -> list[dict[str, Any]]:
+    if not keys and value == []:
+        return []
+    return _validated_lease_repair_generation(
+        value, _sha256(value),
+        {"required_resource_keys": keys, "lease_owner_id": identity["owner_id"]},
+    )
+
+
+def _orphan_lease_identities(
+    generation: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    return [
+        {key: item[key] for key in ("resource_key", "owner_id", "metadata_sha256")}
+        for item in generation
+    ]
+
+
+def _orphan_rebind_transition(
+    before: list[dict[str, Any]], after: list[dict[str, Any]],
+) -> None:
+    if len(before) != len(after) or any(
+        old["resource_key"] != new["resource_key"]
+        or old["owner_id"] != new["owner_id"]
+        or old["acquired_at_unix"] != new["acquired_at_unix"]
+        or old["metadata_sha256"] != new["metadata_sha256"]
+        or new["updated_at_unix"] < old["expires_at_unix"]
+        or new["expires_at_unix"] <= old["expires_at_unix"]
+        for old, new in zip(before, after)
+    ):
+        raise BureauPickupError("orphan-recovery-attempt-effect-drift")
+
+
+def _orphan_lease_attempt(
+    run_dir: Path,
+    identity: dict[str, Any],
+    plans: list[dict[str, Any]],
+    before: list[dict[str, Any]],
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Bind dispatch to exact snapshots, retaining every prior attempt.
+
+    A pending attempt can resume only with exact unchanged preimages or
+    journaled effects matching the current live generation. An unjournaled
+    changed snapshot is not proof of our effect.
+    """
+    base = {**identity, "kind": "grabowski_bureau_pickup_orphan_lease_attempt"}
+    receipt_identity = {
+        **identity, "kind": "grabowski_bureau_pickup_orphan_lease_recovery",
+    }
+    old_receipt = run_dir / "orphan-lease-recovery.json"
+    if os.path.lexists(old_receipt):
+        _orphan_recovery_receipt(old_receipt, receipt_identity)
+    elif any(re.fullmatch(r"orphan-lease-effect-\d+\.json", p.name)
+             for p in run_dir.glob("orphan-lease-effect-*.json")):
+        raise BureauPickupError("orphan-recovery-legacy-effect-uncertain")
+
+    pending = []
+    completed = []
+    for path in sorted(run_dir.glob("orphan-lease-attempt-*.json")):
+        attempt = _orphan_recovery_receipt(path, base)
+        digest = attempt["receipt_sha256"]
+        if path.name != f"orphan-lease-attempt-{digest}.json":
+            raise BureauPickupError("orphan-recovery-attempt-identity-drift")
+        initial = _orphan_lease_generation(
+            attempt.get("before"), identity, identity["resource_keys"]
+        )
+        original = {item["resource_key"]: item for item in initial}
+        expected = dict(original)
+        groups = attempt.get("groups")
+        if not isinstance(groups, list) or len(groups) != len(plans):
+            raise BureauPickupError("orphan-recovery-attempt-scope-drift")
+        actions: list[dict[str, Any]] = []
+        rebound: list[dict[str, Any]] = []
+        outstanding = []
+        for index, (plan, binding) in enumerate(zip(plans, groups), start=1):
+            group = plan["group"]
+            if not isinstance(binding, dict):
+                raise BureauPickupError("orphan-recovery-attempt-scope-drift")
+            keys = binding.get("resource_keys")
+            if (
+                binding.get("group") != group["name"]
+                or not _valid_lease_repair_resource_keys(keys)
+                or not set(keys).issubset(group["resource_keys"])
+            ):
+                raise BureauPickupError("orphan-recovery-attempt-scope-drift")
+            effect_path = run_dir / f"orphan-lease-effect-{digest}-{index:02d}.json"
+            if os.path.lexists(effect_path):
+                if not keys or any(outstanding):
+                    raise BureauPickupError("orphan-recovery-attempt-effect-drift")
+                effect = _orphan_recovery_receipt(effect_path, {
+                    **identity, "kind": "grabowski_bureau_pickup_orphan_lease_effect",
+                    "attempt_sha256": digest, "group": group["name"],
+                    "method": "same-owner-rebind", "resource_keys": keys,
+                    "before": [original[key] for key in keys],
+                })
+                after = _orphan_lease_generation(effect.get("after"), identity, keys)
+                _orphan_rebind_transition([original[key] for key in keys], after)
+                expected.update({item["resource_key"]: item for item in after})
+                rebound.extend(after)
+                actions.append({"group": group["name"], "method": "same-owner-rebind",
+                    "resource_keys": keys, "effect_receipt_sha256": effect["receipt_sha256"]})
+                outstanding.append([])
+            else:
+                outstanding.append(keys)
+        generation = [expected[key] for key in identity["resource_keys"]]
+        result_path = run_dir / f"orphan-lease-recovery-{digest}.json"
+        compensation_path = run_dir / f"orphan-lease-compensation-{digest}.json"
+        if os.path.lexists(result_path):
+            if any(outstanding) or os.path.lexists(compensation_path):
+                raise BureauPickupError("orphan-recovery-attempt-result-drift")
+            completed.append(_orphan_recovery_receipt(result_path, {
+                **receipt_identity, "attempt_sha256": digest,
+                "lease_generation": generation,
+                "lease_generation_sha256": _sha256(generation),
+                "lease_identities": _orphan_lease_identities(generation),
+                "actions": actions,
+            }))
+        else:
+            if os.path.lexists(compensation_path):
+                raise BureauPickupError("orphan-recovery-compensated-attempt-requires-readback")
+            pending.append((attempt, actions, rebound, generation, outstanding))
+    if len(pending) > 1:
+        raise BureauPickupError("orphan-recovery-multiple-pending-attempts")
+    expired_by_group = [
+        sorted(item["resource_key"] for item in plan["expired"]) for plan in plans
+    ]
+    if pending:
+        attempt, actions, rebound, generation, outstanding = pending[0]
+        if generation != before or outstanding != expired_by_group:
+            raise BureauPickupError("orphan-recovery-attempt-effect-uncertain")
+        return attempt, actions, rebound, completed
+
+    if any(expired_by_group):
+        groups = [
+            {"group": plan["group"]["name"], "resource_keys": keys}
+            for plan, keys in zip(plans, expired_by_group)
+        ]
+        payload = {**base, "before": before, "groups": groups}
+        digest = _sha256(payload)
+        attempt = _orphan_recovery_write_receipt(
+            run_dir / f"orphan-lease-attempt-{digest}.json", payload
+        )
+        return attempt, [], [], completed
+    return None, [], [], completed
+
+
 def _reacquire_orphaned_assignment_leases(
     intent: dict[str, Any],
     request: dict[str, Any],
@@ -4840,6 +5014,7 @@ def _reacquire_orphaned_assignment_leases(
                 "group": group,
                 "purpose": purpose,
                 "expired": expired,
+                "live": live,
             }
         )
 
@@ -4876,8 +5051,22 @@ def _reacquire_orphaned_assignment_leases(
                 details={"resource_keys": sorted(expired_keys)},
             )
 
-    actions: list[dict[str, Any]] = []
-    rebound_after_snapshots: list[dict[str, Any]] = []
+    identity = {
+        "schema_version": SCHEMA_VERSION,
+        "run_id": intent["run_id"],
+        "task_id": intent["task_id"],
+        "owner_id": intent["lease_owner_id"],
+        "claim_intent_sha256": intent["intent_sha256"],
+        "resource_keys": intent["required_resource_keys"],
+    }
+    before = sorted(
+        [_lease_snapshot(item) for plan in plans for item in plan["live"] + plan["expired"]],
+        key=lambda item: item["resource_key"],
+    )
+    attempt, actions, rebound_after_snapshots, completed = _orphan_lease_attempt(
+        run_dir, identity, plans, before
+    )
+    attempt_digest = attempt["receipt_sha256"] if attempt is not None else None
 
     def _raise_compensated_lease_effect_failure(exc: Exception) -> None:
         compensation: dict[str, Any] = {
@@ -4903,9 +5092,11 @@ def _reacquire_orphaned_assignment_leases(
                     "release_error_type": type(release_exc).__name__,
                 }
             )
-        compensation["receipt_sha256"] = _sha256(compensation)
-        _write_bound_json(
-            run_dir / "orphan-lease-recovery-compensation.json", compensation
+        assert attempt_digest is not None
+        compensation = _orphan_recovery_write_receipt(
+            run_dir / f"orphan-lease-compensation-{attempt_digest}.json",
+            {**identity, **compensation, "attempt_sha256": attempt_digest,
+             "kind": "grabowski_bureau_pickup_orphan_lease_compensation"},
         )
         raise BureauPickupError(
             "orphan-recovery-lease-effect-failed",
@@ -4924,7 +5115,7 @@ def _reacquire_orphaned_assignment_leases(
             expired = plan["expired"]
             if not expired:
                 continue
-            expired_keys = [item["resource_key"] for item in expired]
+            expired_keys = sorted(item["resource_key"] for item in expired)
             result = resources.rebind_same_owner_resources(
                 intent["lease_owner_id"],
                 expired_keys,
@@ -4943,12 +5134,11 @@ def _reacquire_orphaned_assignment_leases(
                     "orphan-recovery-lease-rebind-result-invalid",
                     details={"group": group["name"]},
                 )
-            after = [
-                _lease_snapshot(item)
-                for item in result_leases
-                if isinstance(item, dict)
-                and item.get("resource_key") in expired_keys
-            ]
+            after = sorted(
+                [_lease_snapshot(item) for item in result_leases
+                 if isinstance(item, dict) and item.get("resource_key") in expired_keys],
+                key=lambda item: item["resource_key"],
+            )
             if sorted(item["resource_key"] for item in after) != sorted(expired_keys):
                 raise BureauPickupError(
                     "orphan-recovery-lease-rebind-result-invalid",
@@ -4959,22 +5149,24 @@ def _reacquire_orphaned_assignment_leases(
             _validate_acquired_group(
                 intent["lease_owner_id"], rebound_group, result
             )
+            assert attempt_digest is not None
             effect = {
-                "schema_version": SCHEMA_VERSION,
+                **identity,
                 "kind": "grabowski_bureau_pickup_orphan_lease_effect",
-                "run_id": intent["run_id"],
-                "task_id": intent["task_id"],
-                "owner_id": intent["lease_owner_id"],
-                "claim_intent_sha256": intent["intent_sha256"],
+                "attempt_sha256": attempt_digest,
                 "group": group["name"],
                 "method": "same-owner-rebind",
                 "resource_keys": expired_keys,
-                "before": [_lease_snapshot(item) for item in expired],
+                "before": sorted(
+                    [_lease_snapshot(item) for item in expired],
+                    key=lambda item: item["resource_key"],
+                ),
                 "after": after,
             }
-            effect["receipt_sha256"] = _sha256(effect)
-            _write_bound_json(
-                run_dir / f"orphan-lease-effect-{index:02d}.json", effect
+            _orphan_rebind_transition(effect["before"], effect["after"])
+            effect = _orphan_recovery_write_receipt(
+                run_dir / f"orphan-lease-effect-{attempt_digest}-{index:02d}.json",
+                effect,
             )
             actions.append(
                 {
@@ -5019,56 +5211,50 @@ def _reacquire_orphaned_assignment_leases(
                 raise BureauPickupError(
                     "orphan-recovery-lease-too-short", details={"resource_key": key}
                 )
-            current_leases.append(_lease_snapshot(observed))
+            snapshot = _lease_snapshot(observed)
+            expected_after = next(
+                (item for item in rebound_after_snapshots if item["resource_key"] == key),
+                next(item for item in before if item["resource_key"] == key),
+            )
+            if snapshot != expected_after:
+                raise BureauPickupError("orphan-recovery-lease-readback-drift")
+            current_leases.append(snapshot)
     except Exception as exc:
         if not rebound_after_snapshots:
             raise
         _raise_compensated_lease_effect_failure(exc)
-    receipt = {
-        "schema_version": SCHEMA_VERSION,
+    receipt_identity = {
+        **identity,
         "kind": "grabowski_bureau_pickup_orphan_lease_recovery",
-        "run_id": intent["run_id"],
-        "task_id": intent["task_id"],
-        "owner_id": intent["lease_owner_id"],
-        "claim_intent_sha256": intent["intent_sha256"],
-        "resource_keys": intent["required_resource_keys"],
-        "actions": actions,
-        "lease_identities": [
-            {
-                "resource_key": item["resource_key"],
-                "owner_id": item["owner_id"],
-                "metadata_sha256": item["metadata_sha256"],
-            }
-            for item in current_leases
-        ],
     }
-    receipt["receipt_sha256"] = _sha256(receipt)
-    path = run_dir / "orphan-lease-recovery.json"
-    if os.path.lexists(path):
-        existing = _read_bound_json(path, label="orphan-lease-recovery")
-        existing_digest = existing.get("receipt_sha256")
-        existing_payload = dict(existing)
-        existing_payload.pop("receipt_sha256", None)
-        if (
-            not isinstance(existing_digest, str)
-            or SHA256_RE.fullmatch(existing_digest) is None
-            or _sha256(existing_payload) != existing_digest
-        ):
-            raise BureauPickupError("orphan-recovery-lease-receipt-digest-drift")
-        stable_fields = (
-            "schema_version",
-            "kind",
-            "run_id",
-            "task_id",
-            "owner_id",
-            "claim_intent_sha256",
-            "resource_keys",
-        )
-        if any(existing.get(field) != receipt.get(field) for field in stable_fields):
-            raise BureauPickupError("orphan-recovery-lease-receipt-drift")
-        return existing
-    _write_bound_json(path, receipt)
-    return receipt
+    generation_sha256 = _sha256(current_leases)
+    if attempt_digest is None:
+        matches = [prior for prior in completed if prior["lease_generation"] == current_leases]
+        live_path = run_dir / f"orphan-lease-recovery-live-{generation_sha256}.json"
+        if os.path.lexists(live_path):
+            matches.append(_orphan_recovery_receipt(live_path, {
+                **receipt_identity, "attempt_sha256": None,
+                "lease_generation": current_leases,
+                "lease_generation_sha256": generation_sha256,
+                "lease_identities": _orphan_lease_identities(current_leases),
+                "actions": [],
+            }))
+        if len(matches) > 1:
+            raise BureauPickupError("orphan-recovery-lease-receipt-ambiguous")
+        if matches:
+            return matches[0]
+    receipt = {
+        **receipt_identity,
+        "attempt_sha256": attempt_digest,
+        "lease_generation": current_leases,
+        "lease_generation_sha256": generation_sha256,
+        "actions": actions,
+        "lease_identities": _orphan_lease_identities(current_leases),
+    }
+    suffix = attempt_digest or f"live-{generation_sha256}"
+    return _orphan_recovery_write_receipt(
+        run_dir / f"orphan-lease-recovery-{suffix}.json", receipt
+    )
 
 
 def _resume_orphaned_run(
@@ -5173,6 +5359,20 @@ def _recover_orphaned_journal_before_claim(
     candidate = _journaled_orphan_recovery_candidate(request, current_binding)
     if candidate is None:
         return None
+    with _own_pr_convergence_attempt_lock(
+        candidate["run_dir"], operation="orphan-recovery"
+    ):
+        return _recover_selected_orphan(
+            request, current_binding, request_sha256, candidate
+        )
+
+
+def _recover_selected_orphan(
+    request: dict[str, Any],
+    current_binding: RegistryBinding,
+    request_sha256: str,
+    candidate: dict[str, Any],
+) -> dict[str, Any]:
     closeout_latch = _bound_bureau_call(
         current_binding, lambda: _machine_completion_closeout_latch(request)
     )
@@ -5330,36 +5530,25 @@ def _recover_orphaned_journal_before_claim(
         "response_loss_recovered": resume_error is not None,
         "resume_effect_skipped_already_active": already_resumed,
     }
-    success["receipt_sha256"] = _sha256(success)
-    success_path = candidate["run_dir"] / "orphan-recovery.json"
-    if os.path.lexists(success_path):
-        persisted_success = _read_bound_json(
-            success_path, label="orphan-recovery"
-        )
-        persisted_digest = persisted_success.get("receipt_sha256")
-        persisted_payload = dict(persisted_success)
-        persisted_payload.pop("receipt_sha256", None)
-        stable_success = {
-            "schema_version": SCHEMA_VERSION,
-            "kind": "grabowski_bureau_pickup_orphan_recovery",
-            "run_id": intent["run_id"],
-            "task_id": intent["task_id"],
-            "worker_id": intent["worker_id"],
-            "claim_intent_sha256": intent["intent_sha256"],
-        }
-        if (
-            not isinstance(persisted_digest, str)
-            or SHA256_RE.fullmatch(persisted_digest) is None
-            or _sha256(persisted_payload) != persisted_digest
-            or any(
-                persisted_success.get(field) != value
-                for field, value in stable_success.items()
+    stable_success = {
+        key: value for key, value in success.items()
+        if key not in {"response_loss_recovered", "resume_effect_skipped_already_active"}
+    }
+    legacy_path = candidate["run_dir"] / "orphan-recovery.json"
+    if os.path.lexists(legacy_path):
+        _orphan_recovery_receipt(legacy_path, {
+            key: success[key] for key in (
+                "schema_version", "kind", "status", "run_id", "task_id",
+                "worker_id", "claim_intent_sha256",
             )
-        ):
-            raise BureauPickupError("orphan-recovery-receipt-drift")
-        success = persisted_success
+        })
+    success_path = candidate["run_dir"] / (
+        f"orphan-recovery-{_sha256(stable_success)}.json"
+    )
+    if os.path.lexists(success_path):
+        success = _orphan_recovery_receipt(success_path, stable_success)
     else:
-        _write_bound_json(success_path, success)
+        success = _orphan_recovery_write_receipt(success_path, success)
     result = {
         "schema_version": SCHEMA_VERSION,
         "kind": "grabowski_bureau_pickup",
