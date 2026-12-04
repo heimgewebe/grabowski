@@ -2,7 +2,7 @@
   "capability_source": "src/grabowski_capabilities.py",
   "capability_source_sha256": "4bc309656cb7a385fca01d491d86c252565f0f7aaee295bc83460e459fbdf2e8",
   "contract": "config/runtime-entrypoint.json",
-  "contract_sha256": "134e10450275671a5c20abb36ee0e3038f667dba3587499c660fd986fb70a352",
+  "contract_sha256": "68f334e7af2d24fa0dd2f44cb12f7342219d0d12c567407f73adacb6cefc0115",
   "integrity": {
     "duplicate_tools": [],
     "missing_declarations": [],
@@ -2105,7 +2105,7 @@
     },
     {
       "category": "resource",
-      "description": "Release one terminal runtime-refresh attempt's exact unchanged resource leases.",
+      "description": "Release exact native result-bound or proven terminal pre-effect executor leases.",
       "effects": [
         "lease-remove",
         "audit-append",
