@@ -18,6 +18,9 @@ ChangedError = TypeVar("ChangedError", bound=Exception)
 INVENTORY_CHANGED_MESSAGE = (
     "Store changed while schema inventory was read; retry inventory"
 )
+STRICT_WAL_UNAVAILABLE_MESSAGE = (
+    "Strict read-only snapshot unavailable while SQLite WAL sidecars exist"
+)
 COPY_CHUNK_BYTES = 1024 * 1024
 # Linux FICLONE: clone extents, never fall back to a physical byte copy.
 FICLONE = 0x40049409
@@ -173,7 +176,7 @@ def inventory_readonly_sqlite(
     if not allow_wal_copy and not allow_checkpointed_empty_wal and (
         wal_present or shm_path.exists() or shm_path.is_symlink()
     ):
-        raise _changed(error_type, "Strict read-only snapshot unavailable while SQLite WAL sidecars exist")
+        raise _changed(error_type, STRICT_WAL_UNAVAILABLE_MESSAGE)
     # Explicit opt-in: a checkpointed, zero-length WAL contains no committed frames.  It can
     # safely be ignored by the immutable reader, but ONLY if the database and
     # every pre-existing sidecar retain their exact inode/stat identity through
@@ -187,20 +190,20 @@ def inventory_readonly_sqlite(
                 if not stat.S_ISREG(wal_status.st_mode) or wal_status.st_size != 0:
                     raise _changed(
                         error_type,
-                        "Strict read-only snapshot unavailable while SQLite WAL sidecars exist",
+                        STRICT_WAL_UNAVAILABLE_MESSAGE,
                     )
                 empty_wal_identity = status_identity(wal_status)
             if shm_path.exists() or shm_path.is_symlink():
                 if empty_wal_identity is None:
                     raise _changed(
                         error_type,
-                        "Strict read-only snapshot unavailable while SQLite WAL sidecars exist",
+                        STRICT_WAL_UNAVAILABLE_MESSAGE,
                     )
                 shm_status = os.lstat(shm_path)
                 if not stat.S_ISREG(shm_status.st_mode):
                     raise _changed(
                         error_type,
-                        "Strict read-only snapshot unavailable while SQLite WAL sidecars exist",
+                        STRICT_WAL_UNAVAILABLE_MESSAGE,
                     )
                 shm_identity = status_identity(shm_status)
         except OSError as exc:
@@ -393,7 +396,11 @@ def inventory_coherent_readonly_sqlite(
     for attempt in range(2):
         with ExitStack() as stack:
             try:
-                if (wal.exists() or wal.is_symlink()) and (shm.exists() or shm.is_symlink()):
+                native_selected = (
+                    (wal.exists() or wal.is_symlink())
+                    and (shm.exists() or shm.is_symlink())
+                )
+                if native_selected:
                     if wal_mutation_admission is None:
                         raise PermissionError(
                             "Native SQLite WAL observation requires mutation admission "
@@ -414,6 +421,18 @@ def inventory_coherent_readonly_sqlite(
                     ))
             except error_type as exc:
                 cause = exc.__cause__
+                # A writer can create both sidecars after immutable selection.
+                # Reselect only before yielding, with explicit WAL admission;
+                # the native reader still validates source identity and modes.
+                if (
+                    attempt == 0
+                    and not native_selected
+                    and wal_mutation_admission is not None
+                    and str(exc) == STRICT_WAL_UNAVAILABLE_MESSAGE
+                    and wal.is_file() and not wal.is_symlink()
+                    and shm.is_file() and not shm.is_symlink()
+                ):
+                    continue
                 if (
                     attempt == 0
                     and isinstance(cause, FileNotFoundError)
