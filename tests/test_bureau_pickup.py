@@ -1093,7 +1093,7 @@ class BureauPickupTests(unittest.TestCase):
                 self.assertEqual("foreign-regression-owner", observed["leases"][0]["owner_id"])
             self.assertEqual("partial", (path / "file").read_text())
 
-    def _assert_execute_own_pr_convergence(self, *, commit_applied):
+    def _assert_execute_own_pr_convergence(self, *, commit_applied, device_drift=False):
         # The real execute entrypoint owns the lock, journal and acquisition.
         # Only the external Bureau/GitHub observations are simulated.
         with mock.patch.object(pickup.resources, "RESOURCE_DB", self.root / "leases.sqlite3"):
@@ -1154,6 +1154,44 @@ class BureauPickupTests(unittest.TestCase):
                 commit_call.assert_called_once()
                 stored_request = json.loads((run_dir / "request.json").read_text())
                 pickup._own_pr_convergence_pending_guard(stored_request, self.default_registry_binding)
+                if device_drift:
+                    self.assertFalse(commit_applied)
+                    identity = pickup._own_pr_convergence_attempt_identity
+                    observed = json.loads((run_dir / pickup.OWN_PR_CONVERGENCE_INTENT_FILE).read_text())["attempt_lock"]
+                    def remounted(path, fd):
+                        current = identity(path, fd)
+                        self.assertEqual(observed, current)
+                        return {**current, "device": current["device"] + 1}
+                    with (
+                        mock.patch.object(pickup, "_own_pr_convergence_attempt_identity", side_effect=remounted),
+                        mock.patch.object(pickup.resources, "release_resources") as release,
+                        mock.patch.object(pickup, "_own_pr_convergence_native_ff") as dispatch,
+                    ):
+                        # A completed effect with proven compensation is history,
+                        # even when Linux assigns a different st_dev on remount.
+                        pickup._own_pr_convergence_pending_guard(stored_request, self.default_registry_binding)
+                        # Same restriction applies to an overlapping new task.
+                        pickup._own_pr_convergence_pending_guard(
+                            {**stored_request, "task_id": "unrelated-task"},
+                            self.default_registry_binding,
+                            selected_resource_keys=intent["required_resource_keys"],
+                        )
+                        acquisition = json.loads((run_dir / "acquisition.json").read_text())
+                        with mock.patch.object(pickup.resources, "list_resources", return_value=acquisition["leases"]):
+                            with self.assertRaisesRegex(pickup.BureauPickupError, "attempt-directory-drift"):
+                                pickup._own_pr_convergence_pending_guard(stored_request, self.default_registry_binding)
+                        result_path = run_dir / pickup.OWN_PR_CONVERGENCE_RESULT_FILE
+                        saved = result_path.read_bytes()
+                        result = json.loads(saved)
+                        result["outcome"] = "unknown"
+                        try:
+                            result_path.write_text(json.dumps(result))
+                            with self.assertRaisesRegex(pickup.BureauPickupError, "attempt-directory-drift"):
+                                pickup._own_pr_convergence_pending_guard(stored_request, self.default_registry_binding)
+                        finally:
+                            result_path.write_bytes(saved)
+                        release.assert_not_called()
+                        dispatch.assert_not_called()
             self.assertEqual(target, git(path, "rev-parse", "HEAD"))
             # The actual execute lifetime ended and the descriptor is free.
             with pickup._own_pr_convergence_attempt_lock(run_dir):
@@ -1164,6 +1202,9 @@ class BureauPickupTests(unittest.TestCase):
 
     def test_convergence_execute_commit_refusal_compensates_after_target(self):
         self._assert_execute_own_pr_convergence(commit_applied=False)
+
+    def test_convergence_terminal_journal_survives_device_renumbering(self):
+        self._assert_execute_own_pr_convergence(commit_applied=False, device_drift=True)
 
     def test_convergence_protected_plan_refused_before_acquisition(self):
         fixture = self._convergence_fixture(for_execute=True)
