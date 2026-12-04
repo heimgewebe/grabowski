@@ -72,6 +72,193 @@ class FrictionLedgerContractTests(unittest.TestCase):
 
 
 class FrictionFailureRuntimeTests(unittest.TestCase):
+    def test_platform_filter_alert_is_minimal_and_bound_to_record(self) -> None:
+        module = self._load_module()
+        import grabowski_alert_outbox as outbox
+
+        def enqueue(**fields):
+            event = json.loads(module.FRICTION_LOG.read_text().splitlines()[-1])
+            self.assertEqual(fields["correlation_key"], event["event_id"])
+            self.assertEqual(fields["deduplication_key"], event["event_id"])
+            self.assertEqual(fields["fields"], {
+                "event_id": event["event_id"],
+                "failure_class": "platform_filter",
+                "state": "reported_open",
+            })
+            self.assertEqual(fields["event_class"], "blocked_operation")
+            self.assertEqual(fields["producer"], "friction")
+            self.assertEqual(fields["subject"], "platform_filter")
+            return {"alert": {"alert_id": "a" * 32}, "dispatch_scheduled": False}
+
+        with patch.object(outbox, "enqueue_and_schedule", side_effect=enqueue) as publish:
+            result = module.record_friction_event(
+                kind="platform_filter", surface="chat_tool",
+                operation="private-operation", symptom="private-symptom",
+                notes=["private-note"],
+            )
+            self.assertEqual(result["notification"], {
+                "state": "queued", "alert_id": "a" * 32, "dispatch_scheduled": False,
+            })
+            publish.assert_called_once()
+
+    def test_platform_filter_alert_replays_one_real_isolated_receipt(self) -> None:
+        module = self._load_module()
+        import os
+        import grabowski_alert_outbox as outbox
+
+        root = module.FRICTION_LOG.parent / "isolated-alerts"
+        with patch.dict(os.environ, {"GRABOWSKI_ALERT_OUTBOX_ROOT": str(root)}), patch.object(
+            outbox, "schedule_dispatch", return_value=True
+        ):
+            result = module.record_friction_event(
+                kind="platform_filter", surface="chat_tool",
+                operation="private-operation", symptom="private-symptom",
+                notes=["private-note"],
+            )
+            event = json.loads(module.FRICTION_LOG.read_text())
+            replay = module._notify_reported_platform_filter(event)
+            self.assertEqual(replay, result["notification"])
+            queued = outbox.list_alerts(state="queued")
+            self.assertEqual(queued["queued_count"], 1)
+            self.assertEqual(queued["invalid_receipts"], [])
+            alert = queued["alerts"][0]
+            self.assertEqual(alert["alert_id"], replay["alert_id"])
+            self.assertEqual(alert["fields"]["event_id"], event["event_id"])
+            self.assertNotIn("private-", json.dumps(alert))
+            outbox.acknowledge_alert(alert["alert_id"], alert["receipt_sha256"], 200)
+            self.assertEqual(outbox.list_alerts(state="queued")["queued_count"], 0)
+            self.assertEqual(outbox.list_alerts(state="acknowledged")["acknowledged_count"], 1)
+
+    def test_alert_failure_preserves_friction_and_never_claims_delivery(self) -> None:
+        module = self._load_module()
+        import grabowski_alert_outbox as outbox
+
+        with patch.object(outbox, "enqueue_and_schedule", side_effect=RuntimeError("private")):
+            result = module.record_friction_event(
+                kind="platform_filter", surface="chat_tool",
+                operation="test", symptom="reported rejection",
+            )
+        self.assertTrue(result["recorded"])
+        self.assertEqual(result["notification"], {"state": "publication_unverified"})
+        self.assertEqual(json.loads(module.FRICTION_LOG.read_text())["event_id"], result["event_id"])
+
+    def test_resolved_and_unrelated_records_do_not_emit_platform_alert(self) -> None:
+        module = self._load_module()
+        import grabowski_alert_outbox as outbox
+
+        with patch.object(outbox, "enqueue_and_schedule") as publish:
+            for kind, resolved in [("platform_filter", True), ("unknown", False),
+                                   ("operator_bug", False)]:
+                result = module.record_friction_event(
+                    kind=kind, surface="chat_tool", operation="test",
+                    symptom="test", resolved=resolved,
+                )
+                self.assertEqual(result["notification"], {"state": "not_applicable"})
+            publish.assert_not_called()
+
+    def test_denial_reports_do_not_generate_route_proposals(self) -> None:
+        module = self._load_module()
+        event = {
+            "event_id": "denial-1", "kind": "platform_filter",
+            "surface": "connector", "symptom": "HTTP 502 and review gate",
+        }
+        self.assertEqual(module.classify_friction_event(event), "platform_filter")
+        self.assertEqual(module._proposal_pattern_hits(event, "connector_transport"), [])
+        self.assertEqual(
+            module.connector_transport_diagnostics([event])["event_count"], 0
+        )
+        self.assertIn(
+            "Do not retry or redirect", module.FAILURE_CLASS_DECISIONS["platform_filter"]
+        )
+        provenance = module._compact_friction_event(event)["observation_provenance"]
+        self.assertEqual(provenance["source"], "recorded_friction_report")
+        self.assertEqual(provenance["reported_kind"], "platform_filter")
+        self.assertIsNone(provenance["provider_request_id"])
+        self.assertIsNone(provenance["runtime_ingress_verified"])
+
+    def test_observation_coverage_has_no_invented_denominator(self) -> None:
+        module = self._load_module()
+        event = {"event_id": "denial-1", "kind": "platform_filter"}
+        coverage = module._friction_observation_coverage([
+            event, dict(event), {"kind": "operator_bug"}
+        ])
+        self.assertEqual(coverage["recorded_event_count"], 3)
+        self.assertEqual(coverage["distinct_event_id_count"], 1)
+        self.assertEqual(coverage["duplicate_event_id_record_count"], 1)
+        self.assertEqual(coverage["missing_event_id_count"], 1)
+        self.assertEqual(coverage["distinct_reported_platform_filter_event_id_count"], 1)
+        self.assertIsNone(coverage["attempt_denominator"])
+        self.assertIsNone(coverage["platform_denial_rate"])
+        self.assertIsNone(coverage["provider_decision_verified"])
+        self.assertIsNone(coverage["runtime_ingress_verified"])
+        self.assertEqual(module.friction_summary()["observation_coverage"]["recorded_event_count"], 0)
+
+    def test_reported_correlation_refs_are_bounded_and_not_verified(self) -> None:
+        module = self._load_module()
+        event = {"event_id": "denial-1", "kind": "platform_filter", "notes": [
+            "task:abc", "receipt:123", "task:abc", "correlation:request-4",
+            "provider_decision_verified:true", "task:" + "x" * 200,
+            "receipt:contains spaces", "event:one", "run:two", "pr:three",
+        ]}
+        evidence = module._bounded_event(event)["observation_provenance"]
+        self.assertEqual(evidence["report_event_id"], "denial-1")
+        self.assertEqual(evidence["reported_correlation_refs"], [
+            "task:abc", "receipt:123", "correlation:request-4", "event:one", "run:two",
+        ])
+        self.assertIsNone(evidence["correlation_refs_verified"])
+        self.assertIsNone(evidence["provider_decision_verified"])
+        self.assertIsNone(evidence["runtime_ingress_verified"])
+
+    def test_exact_duplicate_reports_cannot_create_recurrence(self) -> None:
+        module = self._load_module()
+        event = {
+            "event_id": "same-event", "kind": "operator_bug",
+            "surface": "runtime", "operation": "captain receipt",
+            "symptom": "missing receipt field for rollback", "resolved": False,
+        }
+        observations = [event, dict(event)]
+        proposals = module.propose_next_grip_from_friction(observations)
+        self.assertFalse(proposals["has_recommendations"])
+        self.assertEqual(proposals["raw_record_count"], 2)
+        self.assertEqual(proposals["distinct_identified_report_count"], 1)
+        coverage = module._friction_observation_coverage(observations)
+        self.assertEqual(coverage["distinct_unresolved_reports_by_failure_class"], {"actionable_failure": 1})
+        self.assertEqual(coverage["duplicate_event_id_record_count"], 1)
+        classification = module.classify_failure_events(observations)
+        self.assertEqual(classification["decision_required_count"], 2)
+        self.assertEqual(classification["distinct_decision_required_count"], 1)
+        self.assertEqual(classification["recurring_failure_classes"], [])
+
+    def test_conflicting_reports_cannot_supply_proposal_evidence(self) -> None:
+        module = self._load_module()
+        event = {
+            "event_id": "same-event", "kind": "operator_bug",
+            "surface": "runtime", "operation": "captain receipt",
+            "symptom": "missing receipt field for rollback", "resolved": False,
+        }
+        conflict = dict(event, kind="platform_filter")
+        observations = [event, conflict, dict(event, event_id="other-event")]
+        proposals = module.propose_next_grip_from_friction(observations)
+        self.assertEqual(proposals["conflicting_event_id_count"], 1)
+        self.assertFalse(proposals["has_recommendations"])
+        coverage = module._friction_observation_coverage(observations)
+        self.assertEqual(coverage["distinct_consistent_report_count"], 1)
+        self.assertEqual(coverage["reported_platform_filter_record_count"], 1)
+        self.assertIsNone(coverage["platform_denial_rate"])
+
+    def test_full_length_valid_event_ids_do_not_collapse(self) -> None:
+        module = self._load_module()
+        prefix = "x" * 80
+        event = {"event_id": prefix + "a", "kind": "operator_bug",
+                 "surface": "runtime", "operation": "captain receipt",
+                 "symptom": "missing receipt field", "resolved": False}
+        observations = [event, dict(event, event_id=prefix + "b")]
+        coverage = module._friction_observation_coverage(observations)
+        self.assertEqual(coverage["distinct_event_id_count"], 2)
+        self.assertEqual(coverage["duplicate_event_id_record_count"], 0)
+        self.assertEqual(coverage["distinct_consistent_report_count"], 2)
+        self.assertTrue(module.propose_next_grip_from_friction(observations)["has_recommendations"])
+
     def _load_module(self):
         sys_mod = __import__("sys")
         types_mod = __import__("types")
@@ -2408,13 +2595,12 @@ class FrictionFailureRuntimeTests(unittest.TestCase):
 
         proposals = module.friction_summary(view="evidence", limit=10)["next_grip_proposals"]
         group = {group["pattern"]: group for group in proposals["groups"]}["missing_receipt_fields"]
-        recommendation = {item["pattern"]: item for item in proposals["recommendations"]}["missing_receipt_fields"]
-
         self.assertEqual(group["missing_event_id_count"], 2)
         self.assertEqual(group["unresolved_missing_event_id_count"], 2)
         self.assertEqual(group["unresolved_evidence_event_ids"], ["unknown", "unknown"])
-        self.assertEqual(recommendation["missing_event_id_count"], 2)
-        self.assertEqual(recommendation["evidence_event_ids"], ["unknown", "unknown"])
+        self.assertEqual(group["unresolved_stable_evidence_count"], 0)
+        self.assertFalse(group["actionable_repeated"])
+        self.assertFalse(proposals["has_recommendations"])
 
     def test_next_grip_proposals_emit_no_action_for_empty_events(self) -> None:
         module = self._load_module()
