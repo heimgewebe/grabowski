@@ -3800,11 +3800,13 @@ class BureauPickupTests(unittest.TestCase):
                 self.assertEqual(1, effect.call_count)
             finally:
                 attempt_path.write_bytes(original_attempt)
+                attempt_path.chmod(0o600)
             effect_path, = fixture["run_dir"].glob("orphan-lease-effect-*.json")
             unexpected = effect_path.with_name(
                 effect_path.name.rsplit("-", 1)[0] + "-99.json"
             )
             unexpected.write_bytes(effect_path.read_bytes())
+            unexpected.chmod(0o600)
             try:
                 with self.assertRaisesRegex(
                     pickup.BureauPickupError, "orphan-recovery-attempt-child-unbound"

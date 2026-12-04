@@ -9061,7 +9061,19 @@ def grabowski_bureau_pickup_release(run_id: str) -> dict[str, Any]:
     """Release exactly one terminal coordinated run's unchanged Grabowski leases."""
     normalized_run_id = _text(run_id, label="run_id", maximum=128)
     binding = _root_binding_for_run(normalized_run_id)
-    _require_terminal_release_authority(binding)
+    registry_root = binding["registry_root"]
+    operator._require_operator_mutation(
+        "bureau_mutation", path=registry_root
+    )
+    coordination_effect_root = (
+        Path(binding["coordination_root"])
+        if binding["coordination_root"] is not None
+        else _legacy_coordination_root()
+    )
+    operator._require_operator_mutation(
+        "bureau_mutation", path=str(coordination_effect_root)
+    )
+    operator._require_operator_mutation("resource_lease")
     run_dir = _run_directory(normalized_run_id)
     with _own_pr_convergence_attempt_lock(run_dir, operation="terminal-release"):
         return _release_terminal_run_locked(normalized_run_id, binding, run_dir)
@@ -9542,7 +9554,19 @@ def grabowski_bureau_pickup_orphan_reconcile(
     normalized = _normalize_orphan_reconcile_request(request)
     run_id = normalized["run_id"]
     binding = _root_binding_for_run(run_id)
-    _require_terminal_release_authority(binding)
+    registry_root = binding["registry_root"]
+    operator._require_operator_mutation(
+        "bureau_mutation", path=registry_root
+    )
+    coordination_effect_root = (
+        Path(binding["coordination_root"])
+        if binding["coordination_root"] is not None
+        else _legacy_coordination_root()
+    )
+    operator._require_operator_mutation(
+        "bureau_mutation", path=str(coordination_effect_root)
+    )
+    operator._require_operator_mutation("resource_lease")
     mutation_registry_root = bureau._prepare_registry_root(
         str(bureau.BUREAU_ROOT), refresh=True, mutation=True
     )
