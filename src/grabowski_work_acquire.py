@@ -2667,6 +2667,11 @@ def _git_runner(
     )
 
 
+CONTINUATION_TRACKED_PATH_LIMIT = 100_000
+CONTINUATION_SNAPSHOT_TIMEOUT_SECONDS = 75.0
+CONTINUATION_AUTHORIZATION_TIMEOUT_SECONDS = 40.0
+
+
 def _bounded_raw_nul_git_probe(
     cwd: Path,
     arguments: list[str],
@@ -2780,7 +2785,7 @@ def _continuation_lifecycle_guard(timeout_seconds: float) -> Iterator[None]:
 def _continuation_authorization_guard(
     continuation_preimage: dict[str, Any] | None,
     *,
-    timeout_seconds: float = 10.0,
+    timeout_seconds: float = CONTINUATION_AUTHORIZATION_TIMEOUT_SECONDS,
 ) -> Iterator[None]:
     """Revalidate lifecycle and effective Git worktree through authorization."""
 
@@ -2927,7 +2932,7 @@ def _continuation_authorization_guard(
                 authorization_probe,
                 require_attached=True,
                 index_probe=authorization_index_probe,
-                max_tracked_paths=25_000,
+                max_tracked_paths=CONTINUATION_TRACKED_PATH_LIMIT,
                 max_tracked_bytes=1024 * 1024 * 1024,
                 deadline_monotonic=authorization_deadline,
                 reject_gitlinks=True,
@@ -3108,7 +3113,7 @@ def _continuation_preimage(
     if record.get("branch") != inputs["branch"] or record.get("detached"):
         raise RuntimeError("managed worktree continuation branch identity drifted")
 
-    snapshot_deadline = time.monotonic() + 30.0
+    snapshot_deadline = time.monotonic() + CONTINUATION_SNAPSHOT_TIMEOUT_SECONDS
 
     def remaining_snapshot_seconds() -> float:
         remaining = snapshot_deadline - time.monotonic()
@@ -3187,11 +3192,24 @@ def _continuation_preimage(
     def snapshot_runner(arguments: list[str]) -> dict[str, Any]:
         timeout_seconds = remaining_snapshot_seconds()
         if runner is _git_runner:
-            result = _git_runner(
-                target,
-                arguments,
-                timeout_seconds=timeout_seconds,
-            )
+            if arguments[0] == "status" or arguments == ["ls-files", "-v", "-z"]:
+                # These complete observations can exceed the display-oriented
+                # text runner's output cap. Keep the existing shared deadline
+                # and byte/record bounds; the exact worktree/index digests are
+                # still established by the separately bracketed raw preimage.
+                raw = bounded_tracked_index_probe(target, arguments)
+                if arguments[0] == "ls-files" and raw.stdout and not raw.stdout.endswith(b"\0"):
+                    raise RuntimeError("managed worktree continuation index flag readback incomplete")
+                result = {
+                    "returncode": raw.returncode,
+                    "stdout": raw.stdout.decode("utf-8", errors="backslashreplace"),
+                }
+            else:
+                result = _git_runner(
+                    target,
+                    arguments,
+                    timeout_seconds=timeout_seconds,
+                )
         else:
             result = runner(target, arguments)
         remaining_snapshot_seconds()
@@ -3236,7 +3254,7 @@ def _continuation_preimage(
                 raw_probe,
                 require_attached=True,
                 index_probe=bounded_tracked_index_probe,
-                max_tracked_paths=25_000,
+                max_tracked_paths=CONTINUATION_TRACKED_PATH_LIMIT,
                 max_tracked_bytes=1024 * 1024 * 1024,
                 deadline_monotonic=snapshot_deadline,
                 reject_gitlinks=True,
