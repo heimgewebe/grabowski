@@ -20,6 +20,65 @@ import grabowski_agent_sandbox as sandbox
 
 
 class NixStoreSandboxTests(unittest.TestCase):
+    def test_codex_metadata_atomic_replace_and_model_mount_separation(self) -> None:
+        bwrap = shutil.which("bwrap")
+        if bwrap is None:
+            self.skipTest("bubblewrap unavailable")
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            auth_root = root / "dedicated"
+            auth_root.mkdir(mode=0o700)
+            auth = auth_root / "auth.json"
+            auth.write_text("synthetic-original")
+            auth.chmod(0o600)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            executable = root / "codex-fixture"
+            executable.write_text(
+                "#!" + str(sandbox.sandbox_python_executable()) + "\n"
+                "from pathlib import Path\n"
+                "p=Path('/tmp/.codex/auth.json')\n"
+                "q=p.with_name('replacement')\n"
+                "q.write_text('synthetic-renewed')\n"
+                "q.chmod(0o600)\n"
+                "q.replace(p)\n"
+            )
+            executable.chmod(0o755)
+            with mock.patch.dict(os.environ, {
+                "GRABOWSKI_CODEX_BIN": str(executable),
+                "GRABOWSKI_CODEX_AUTH_ROOT": str(auth_root),
+            }), mock.patch.object(sandbox, "BWRAP", Path(bwrap).resolve()):
+                prepared = sandbox.prepare_external_agent_command(["codex", "app-server"])
+                arguments = sandbox.minimal_sandbox_argv(
+                    workspace=workspace,
+                    command=list(prepared.command),
+                    workspace_writable=False,
+                    extra_read_only=prepared.extra_read_only,
+                    extra_read_write=prepared.extra_read_write,
+                    extra_directories=prepared.extra_directories,
+                )
+                model = sandbox.runtime_sandbox_argv(arguments)
+                self.assertIn(str(auth), model)
+                self.assertNotIn(str(auth_root), model)
+                maintenance = sandbox.runtime_sandbox_argv(arguments, codex_metadata_maintenance=True)
+                self.assertIn(str(auth_root), maintenance)
+                self.assertEqual(maintenance[5], str(auth_root / ".auth.lock"))
+                subprocess.run(maintenance, check=True, timeout=20)
+                self.assertEqual(auth.read_text(), "synthetic-renewed")
+                self.assertEqual(stat.S_IMODE(auth.stat().st_mode), 0o600)
+                unsafe = sandbox.prepare_external_agent_command(["codex", "exec", "fixture"])
+                unsafe_argv = sandbox.minimal_sandbox_argv(
+                    workspace=workspace,
+                    command=list(unsafe.command),
+                    workspace_writable=False,
+                    extra_read_only=unsafe.extra_read_only,
+                    extra_read_write=unsafe.extra_read_write,
+                    extra_directories=unsafe.extra_directories,
+                )
+                with self.assertRaises(sandbox.AgentSandboxError):
+                    sandbox.runtime_sandbox_argv(unsafe_argv, codex_metadata_maintenance=True)
+
+
     def test_missing_nix_store_preserves_legacy_linux_bindings(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)

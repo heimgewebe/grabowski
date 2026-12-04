@@ -172,6 +172,51 @@ class CodingAgentRouterCliTests(unittest.TestCase):
         self.assertEqual(readback["authoritative_work"], "direct_operator")
         self.assertFalse(readback["automatic_execution_authorized"])
 
+
+    def test_claude_signin_lifetime_only_projects_documented_dates(self) -> None:
+        from datetime import datetime, timezone
+
+        now = datetime(2026, 12, 4, tzinfo=timezone.utc)
+        valid = {"ok": True, "stdout": (
+            "Email: private-account-marker\n"
+            "Sign-in ends: between 2026-12-10 and 2026-12-13 "
+            "(2026-12-13T17:04:11.000Z)\n"
+        )}
+        observed = cli._claude_signin_lifetime(valid, now=now)
+        self.assertEqual(observed, {
+            "status": "renewal_soon",
+            "renew_by": "2026-12-10",
+            "latest_end_date": "2026-12-13",
+        })
+        self.assertNotIn("private-account-marker", json.dumps(observed))
+        for line in ("Sign-in ends: any day now", "Sign-in may have ended"):
+            self.assertEqual(cli._claude_signin_lifetime(
+                {"ok": True, "stdout": line}, now=now
+            ), {"status": "renewal_due"})
+        for line in ("", "Sign-in ends: unknown private marker",
+                     "Sign-in ends: between 2026-12-13 and 2026-12-10 "
+                     "(2026-12-10T17:04:11.000Z)"):
+            self.assertEqual(cli._claude_signin_lifetime(
+                {"ok": True, "stdout": line}, now=now
+            ), {"status": "unobserved"})
+
+    def test_claude_signin_lifetime_old_cli_and_explicit_signout(self) -> None:
+        with mock.patch.object(cli, "_run_harness_metadata") as metadata:
+            self.assertEqual(cli._claude_native_signin_status(
+                {"claude": {"version": ["2.1.308 (Claude Code)"]}}, {},
+                {"ok": True}, {"logged_in": True, "auth_method": "claude.ai"},
+            ), {"status": "unsupported_cli"})
+            self.assertEqual(cli._claude_native_signin_status(
+                {}, {}, {"returncode": 1}, {"logged_in": False},
+            ), {"status": "sign_in_required"})
+            self.assertEqual(cli._claude_native_signin_status(
+                {}, {}, {"returncode": 1}, {},
+            ), {"status": "unobserved"})
+            self.assertEqual(cli._claude_native_signin_status(
+                {}, {}, {"ok": True}, {"logged_in": True, "auth_method": "oauth_token"},
+            ), {"status": "long_lived_end_unobserved"})
+            metadata.assert_not_called()
+
     def test_claude_auth_summary_emits_only_fixed_categories(self) -> None:
         raw = {
             "loggedIn": True,

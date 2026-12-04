@@ -521,7 +521,13 @@ def _authenticated_codex_metadata(*, model: str | None, effort: str | None) -> d
             # Runtime resolution pins argv[0] to the verified bwrap binary.
             # Its --unshare-pid/--die-with-parent gate prevents descendants
             # outliving the leader even when the launcher is reaped.
-            argv = runtime_sandbox_argv(sandbox_argv)
+            # The periodic inventory is a fixed no-model native maintenance
+            # call. It may atomically persist the provider's ordinary refresh
+            # in the dedicated store, under the same host lock as reviewers.
+            argv = (
+                runtime_sandbox_argv(sandbox_argv, codex_metadata_maintenance=True)
+                if model is None else runtime_sandbox_argv(sandbox_argv)
+            )
             return _check_protocol(argv, model=model, effort=effort)
     except CodexPreflightDenied:
         raise

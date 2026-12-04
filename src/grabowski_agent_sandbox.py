@@ -45,6 +45,9 @@ ANTIGRAVITY_SANDBOX_CONFIG_DIR = Path("/tmp/.gemini/antigravity-cli")
 CLAUDE_PROFILE = "claude-cli-readonly-auth-v1"
 CLAUDE_SANDBOX_EXECUTABLE = Path("/opt/grabowski-external/claude")
 CLAUDE_SANDBOX_CONFIG_DIR = Path("/tmp/.claude")
+CLAUDE_HEADLESS_PROFILE = "claude-cli-dedicated-headless-auth-v1"
+CLAUDE_HEADLESS_SETTINGS = Path("/tmp/.claude/settings.json")
+
 CODEX_PROFILE = "codex-cli-dedicated-durable-auth-v1"
 CODEX_SANDBOX_EXECUTABLE = Path("/opt/grabowski-external/codex")
 CODEX_SANDBOX_CONFIG_DIR = Path("/tmp/.codex")
@@ -62,16 +65,25 @@ _CODEX_WORKSPACE_WRITE_PROTECTED_KEYS = frozenset(
         "sandbox_workspace_write",
         "sandbox_workspace_write.exclude_slash_tmp",
         "sandbox_workspace_write.exclude_tmpdir_env_var",
+        "cli_auth_credentials_store",
     }
 )
 _CODEX_AUTH_SERIALIZED_LAUNCH_SOURCE = """\
 import fcntl
+import os
+import stat
 import subprocess
 import sys
 
-with open(sys.argv[1], "rb+") as lock_file:
-    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1 or st.st_mode & 0o077:
+        raise SystemExit("unsafe dedicated auth lock")
+    fcntl.flock(fd, fcntl.LOCK_EX)
     completed = subprocess.run(sys.argv[2:], check=False)
+finally:
+    os.close(fd)
 raise SystemExit(completed.returncode if completed.returncode >= 0 else 128 - completed.returncode)
 """
 
@@ -298,6 +310,32 @@ def _codex_command_with_protected_tmp(command: list[str]) -> tuple[str, ...]:
     return tuple(hardened)
 
 
+def claude_headless_settings_path() -> Path | None:
+    """An explicitly provisioned independent native settings file selects headless auth."""
+    override = os.environ.get("GRABOWSKI_CLAUDE_HEADLESS_SETTINGS")
+    candidate = Path(override) if override else Path.home() / ".local/state/grabowski/claude-auth/settings.json"
+    if not override and not os.path.lexists(candidate):
+        return None
+    _private_directory(candidate.parent, "Claude dedicated headless settings directory")
+    settings = _private_regular_file(candidate, "Claude dedicated headless settings")
+    try:
+        if settings.stat().st_size > 16384:
+            raise ValueError("size")
+        value = json.loads(settings.read_text(encoding="utf-8"))
+        # This independent profile is subscription-only; it must not admit
+        # arbitrary provider, helper, hook, API-key, or permission settings.
+        if not isinstance(value, dict) or set(value) != {"env"}:
+            raise ValueError("shape")
+        env = value["env"]
+        if not isinstance(env, dict) or set(env) != {"CLAUDE_CODE_OAUTH_TOKEN"}:
+            raise ValueError("shape")
+        if not isinstance(env["CLAUDE_CODE_OAUTH_TOKEN"], str) or not env["CLAUDE_CODE_OAUTH_TOKEN"].strip():
+            raise ValueError("shape")
+    except (OSError, UnicodeError, ValueError):
+        raise AgentSandboxError("Claude dedicated headless settings must contain only native subscription auth") from None
+    return settings
+
+
 def prepare_external_agent_command(command: list[str]) -> PreparedSandboxCommand:
     """Resolve supported external agents into explicit sandbox bindings."""
     if not command:
@@ -412,6 +450,23 @@ def prepare_external_agent_command(command: list[str]) -> PreparedSandboxCommand
         )
     executable_override = os.environ.get("GRABOWSKI_CLAUDE_BIN")
     executable = _resolved_executable(executable_override or command[0], "Claude executable")
+    headless_settings = claude_headless_settings_path()
+    if headless_settings is not None:
+        # The provider reads its own user settings in the isolated HOME. The
+        # owner provisions them locally; no secret is passed in argv or copied
+        # from a different login. No ordinary host config or auth is mounted.
+        if "--bare" in command[1:]:
+            raise AgentSandboxError("Claude bare mode does not support native headless subscription auth")
+        return PreparedSandboxCommand(
+            command=(str(CLAUDE_SANDBOX_EXECUTABLE), *command[1:]),
+            extra_read_only=(
+                (executable, CLAUDE_SANDBOX_EXECUTABLE),
+                (headless_settings, CLAUDE_HEADLESS_SETTINGS),
+            ),
+            extra_directories=(Path("/opt"), Path("/opt/grabowski-external"), CLAUDE_SANDBOX_CONFIG_DIR),
+            profile=CLAUDE_HEADLESS_PROFILE,
+            probe_executable=str(CLAUDE_SANDBOX_EXECUTABLE),
+        )
     auth_root = Path(
         os.environ.get("GRABOWSKI_CLAUDE_AUTH_ROOT", str(Path.home() / ".claude"))
     ).expanduser()
@@ -659,13 +714,80 @@ def safe_git_snapshot_filter_effect(
     finally:
         os.close(fd)
 
-def runtime_sandbox_argv(arguments: list[str]) -> list[str]:
-    """Bind execution to the validated, resolved bubblewrap binary."""
+def runtime_sandbox_argv(
+    arguments: list[str], *, codex_metadata_maintenance: bool = False
+) -> list[str]:
+    """Pin bubblewrap; serialize Codex *before* mounting the current auth inode.
+
+    Only fixed, metadata-only app-server inventory may mount its dedicated
+    owner-private home for native atomic replacement. Model sandboxes continue
+    to see only the individual auth file, never the persistent directory.
+    """
     if not arguments:
         raise AgentSandboxError("sandbox argv is empty")
     result = list(arguments)
     result[0] = str(require_bwrap())
-    return result
+    try:
+        boundary = result.index("--")
+    except ValueError:
+        if codex_metadata_maintenance:
+            raise AgentSandboxError("Codex metadata sandbox is missing")
+        return result
+    controls, inner = result[:boundary], result[boundary + 1:]
+    locks = [
+        i for i in range(1, len(controls) - 2)
+        if controls[i] == "--bind" and controls[i + 2] == str(CODEX_SANDBOX_AUTH_LOCK)
+    ]
+    if not locks:
+        if codex_metadata_maintenance:
+            raise AgentSandboxError("Codex metadata auth lock is missing")
+        return result
+    prefix = [
+        str(sandbox_python_executable()), "-I", "-S", "-c",
+        _CODEX_AUTH_SERIALIZED_LAUNCH_SOURCE, str(CODEX_SANDBOX_AUTH_LOCK),
+        str(CODEX_SANDBOX_EXECUTABLE),
+    ]
+    if len(locks) != 1 or inner[:len(prefix)] != prefix:
+        raise AgentSandboxError("Codex serialized sandbox identity mismatch")
+    lock_index = locks[0]
+    lock = _private_regular_file(Path(controls[lock_index + 1]), "Codex dedicated auth lock")
+    auth_target = str(CODEX_SANDBOX_CONFIG_DIR / "auth.json")
+    auth_mounts = [
+        i for i in range(1, len(controls) - 2)
+        if controls[i] == "--bind" and controls[i + 2] == auth_target
+    ]
+    if len(auth_mounts) != 1:
+        raise AgentSandboxError("Codex dedicated auth mount is missing or ambiguous")
+    auth = _private_regular_file(Path(controls[auth_mounts[0] + 1]), "Codex dedicated auth")
+    if auth.parent != lock.parent or lock.name != ".auth.lock":
+        raise AgentSandboxError("Codex dedicated auth lock does not bind the same store")
+    native = inner[len(prefix) - 1:]
+    expected_metadata = [str(CODEX_SANDBOX_EXECUTABLE)]
+    for assignment in _CODEX_WORKSPACE_WRITE_PROTECTED_CONFIG:
+        expected_metadata.extend(["-c", assignment])
+    expected_metadata.append("app-server")
+    if codex_metadata_maintenance:
+        if native != expected_metadata:
+            raise AgentSandboxError("Codex maintenance permits only fixed metadata app-server")
+        auth_root = _private_directory(auth.parent, "Codex dedicated auth root")
+        if os.path.lexists(auth_root / "config.toml"):
+            raise AgentSandboxError("Codex metadata maintenance requires a dedicated default-config store")
+        auth_index = auth_mounts[0]
+        controls[auth_index + 1:auth_index + 3] = [str(auth_root), str(CODEX_SANDBOX_CONFIG_DIR)]
+        # Never load persisted user extensions during metadata-only maintenance.
+        for name in ("plugins", "skills"):
+            source = auth_root / name
+            if os.path.lexists(source):
+                _owner_controlled_directory(source, f"Codex metadata {name}")
+                controls.extend(["--tmpfs", str(CODEX_SANDBOX_CONFIG_DIR / name)])
+        controls.extend(["--ro-bind", str(lock), str(CODEX_SANDBOX_CONFIG_DIR / lock.name)])
+    del controls[lock_index:lock_index + 3]
+    native = [native[0], "-c", 'cli_auth_credentials_store="file"', *native[1:]]
+    return [
+        str(sandbox_python_executable()), "-I", "-S", "-c",
+        _CODEX_AUTH_SERIALIZED_LAUNCH_SOURCE, str(lock),
+        *controls, "--", *native,
+    ]
 
 
 @dataclass(frozen=True)

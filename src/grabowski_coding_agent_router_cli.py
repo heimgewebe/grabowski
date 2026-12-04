@@ -324,6 +324,98 @@ def _claude_auth_summary(value: Any) -> dict[str, Any]:
     return _claude_auth_summary_from_codes(*_claude_auth_status_codes(value))
 
 
+
+def _claude_signin_lifetime(
+    status: dict[str, Any], *, now: datetime
+) -> dict[str, Any]:
+    """Project only documented sign-in dates, never raw native status output."""
+    if status.get("ok") is not True:
+        return {"status": "unobserved"}
+    lines = [
+        line.strip() for line in str(status.get("stdout", "")).splitlines()
+        if line.strip().startswith("Sign-in ")
+    ]
+    if len(lines) != 1:
+        return {"status": "unobserved"}
+    line = lines[0]
+    if line.startswith("Sign-in ") and (
+        "any day now" in line or "may have ended" in line
+    ):
+        return {"status": "renewal_due"}
+    match = re.fullmatch(
+        r"Sign-in ends: between (\d{4}-\d{2}-\d{2}) and "
+        r"(\d{4}-\d{2}-\d{2}) \((\d{4}-\d{2}-\d{2}T"
+        r"\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z)\)",
+        line,
+    )
+    if match is None:
+        return {"status": "unobserved"}
+    try:
+        early = datetime.fromisoformat(match[1]).date()
+        late = datetime.fromisoformat(match[2]).date()
+        end = datetime.fromisoformat(match[3].replace("Z", "+00:00"))
+    except ValueError:
+        return {"status": "unobserved"}
+    if early > late or end.date() != late:
+        return {"status": "unobserved"}
+    days = (early - now.astimezone(timezone.utc).date()).days
+    return {
+        "status": "renewal_due" if days <= 0 else (
+            "renewal_soon" if days <= 10 else "valid_until_window"
+        ),
+        "renew_by": early.isoformat(),
+        "latest_end_date": late.isoformat(),
+    }
+
+
+def _claude_auth_metadata(
+    harnesses: dict[str, Any], catalog: dict[str, Any], arguments: list[str],
+) -> dict[str, Any]:
+    """When dedicated headless auth is selected, observe the same isolated home as reviews."""
+    try:
+        from grabowski_agent_sandbox import (
+            claude_headless_settings_path, prepare_external_agent_command,
+            minimal_sandbox_argv, runtime_sandbox_argv,
+        )
+        if claude_headless_settings_path() is None:
+            return _run_harness_metadata(harnesses, "claude", arguments, catalog)
+        prepared = prepare_external_agent_command(["claude", *arguments])
+        with tempfile.TemporaryDirectory(prefix="grabowski-claude-auth-metadata-") as directory:
+            argv = runtime_sandbox_argv(minimal_sandbox_argv(
+                workspace=Path(directory),
+                command=list(prepared.command),
+                workspace_writable=False,
+                extra_read_only=prepared.extra_read_only,
+                extra_read_write=prepared.extra_read_write,
+                extra_directories=prepared.extra_directories,
+            ))
+            return _run_metadata(argv, catalog)
+    except Exception:
+        return {"ok": False, "error_type": "sandbox_unavailable"}
+
+
+def _claude_native_signin_status(
+    harnesses: dict[str, Any], catalog: dict[str, Any],
+    status: dict[str, Any], auth: dict[str, Any],
+) -> dict[str, Any]:
+    if auth.get("logged_in") is False and status.get("returncode") == 1:
+        return {"status": "sign_in_required"}
+    if auth.get("logged_in") is not True:
+        return {"status": "unobserved"}
+    if auth.get("auth_method") == "oauth_token":
+        return {"status": "long_lived_end_unobserved"}
+    if auth.get("auth_method") != "claude.ai":
+        return {"status": "unobserved"}
+    versions = harnesses.get("claude", {}).get("version", [])
+    version = re.match(r"^(\d+)\.(\d+)\.(\d+)\b", versions[0]) if (
+        isinstance(versions, list) and versions and isinstance(versions[0], str)
+    ) else None
+    if version is not None and tuple(map(int, version.groups())) < (2, 1, 318):
+        return {"status": "unsupported_cli"}
+    observed = _claude_auth_metadata(harnesses, catalog, ["auth", "status", "--text"])
+    return _claude_signin_lifetime(observed, now=datetime.now(timezone.utc))
+
+
 def _grok_subscription_auth_status(
     catalog: dict[str, Any],
     *,
@@ -987,21 +1079,24 @@ def _probe(catalog: dict[str, Any]) -> dict[str, Any]:
         ),
     }
 
-    claude_status = _run_harness_metadata(
-        harnesses, "claude", ["auth", "status"], catalog
-    )
+    claude_status = _claude_auth_metadata(harnesses, catalog, ["auth", "status"])
     claude_auth: dict[str, Any] = {}
-    if claude_status.get("ok") is True:
+    if claude_status.get("ok") is True or claude_status.get("returncode") == 1:
         try:
             value = json.loads(str(claude_status.get("stdout", "")))
         except json.JSONDecodeError:
             value = None
-        claude_auth = _claude_auth_summary_from_codes(
-            *_claude_auth_status_codes(value)
-        )
+        # The CLI deliberately exits 1 when signed out. A transport failure
+        # or malformed payload must not be interpreted as a known sign-out.
+        if isinstance(value, dict) and isinstance(value.get("loggedIn"), bool):
+            if claude_status.get("ok") is True or value["loggedIn"] is False:
+                claude_auth = _claude_auth_summary(value)
     providers["claude"] = {
         "available": harnesses.get("claude", {}).get("available") is True,
         "auth": claude_auth,
+        "signin_lifetime": _claude_native_signin_status(
+            harnesses, catalog, claude_status, claude_auth
+        ),
         "models": _configured_models(catalog, "claude"),
         "models_source": "configured-only",
         "review_model_inventory": _claude_review_inventory(
@@ -1671,8 +1766,9 @@ def main(argv: list[str] | None = None) -> int:
             output = _codex_review_inventory(catalog, available=True)
         elif arguments.command == "claude-review-inventory":
             executable = _resolve_executable(catalog["harnesses"]["claude"]["binary"])
-            auth_result = (_run_metadata([executable, "auth", "status"], catalog)
-                           if executable is not None else {})
+            auth_result = (_claude_auth_metadata(
+                {"claude": {"binary": executable}}, catalog, ["auth", "status"])
+                if executable is not None else {})
             auth = {}
             if auth_result.get("ok") is True:
                 try:
