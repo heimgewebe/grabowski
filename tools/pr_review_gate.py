@@ -3331,9 +3331,12 @@ def _write_private_packet_file(
         os.close(descriptor)
         descriptor = -1
         if create_only:
-            os.link(temporary_name, name, src_dir_fd=directory_descriptor,
-                    dst_dir_fd=directory_descriptor, follow_symlinks=False)
-            os.unlink(temporary_name, dir_fd=directory_descriptor)
+            try:
+                review_provenance._rename_private_record(directory_descriptor, temporary_name, name)
+            except review_provenance.ReviewExecutionRejected as exc:
+                if isinstance(exc.__cause__, OSError):
+                    raise exc.__cause__ from exc
+                raise GateInputError(f"cannot publish private packet file {name}: {exc}") from exc
         else:
             os.replace(
                 temporary_name, name, src_dir_fd=directory_descriptor,

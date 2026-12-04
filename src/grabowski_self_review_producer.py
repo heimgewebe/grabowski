@@ -12,6 +12,7 @@ injection is confined to the private _seal_review implementation and tests.
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import errno
 import hashlib
 import json
 import os
@@ -1370,12 +1371,17 @@ def _store_exact_preparation(fd: int, name: str, raw: bytes) -> None:
         _create_only(fd, temporary, raw)
         try:
             try:
-                os.link(temporary, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
-            except FileExistsError:
+                provenance._rename_private_record(fd, temporary, name)
+            except provenance.ReviewExecutionRejected as exc:
+                if not isinstance(exc.__cause__, OSError) or exc.__cause__.errno != errno.EEXIST:
+                    raise
                 # A concurrent publisher may have won; only exact readback is accepted.
                 pass
         finally:
-            os.unlink(temporary, dir_fd=fd)
+            try:
+                os.unlink(temporary, dir_fd=fd)
+            except FileNotFoundError:
+                pass
     observed = os.stat(name, dir_fd=fd, follow_symlinks=False)
     if not stat.S_ISREG(observed.st_mode):
         raise provenance.ReviewExecutionRejected("stored preparation is not a regular file")

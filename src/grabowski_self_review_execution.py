@@ -3774,6 +3774,16 @@ def review_receipt_errors(
             now_unix=int(time.time()) if _now_unix is None else _now_unix,
             root_owned_signers=_root_owned_signers,
             first_party_root=_first_party_root,
+            # Issuance/sealing require an admitted live review source. Once
+            # signed, a committed PR's exact object evidence is independent
+            # of the lifetime of that writer/checkout. The existing canonical
+            # verifier checks origin, raw diff, paths, signed diff and blobs;
+            # live PR/head/base and mutation authority remain Captain gates.
+            historical_objects=(
+                isinstance(audit, dict)
+                and audit.get("review_origin") == FIRST_PARTY_AUDIT_ORIGIN
+                and audit.get("review_purpose", "pull_request") == "pull_request"
+            ),
         )
     except (
         ReviewExecutionRejected, FileNotFoundError, PermissionError, OSError,

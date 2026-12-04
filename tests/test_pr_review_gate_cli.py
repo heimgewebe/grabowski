@@ -1221,6 +1221,64 @@ class PrReviewGateEvidenceHardeningTests(unittest.TestCase):
             self.assertFalse(template_path.exists())
 
 
+
+    def test_managed_artifact_survives_process_exit_at_publication(self):
+        for after in (False, True):
+            with self.subTest(after=after), tempfile.TemporaryDirectory() as root:
+                fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    provenance = pr_review_gate.review_provenance
+                    publish = provenance._rename_private_record
+                    def interrupt(*args):
+                        if after:
+                            publish(*args)
+                        os._exit(77)
+                    pid = os.fork()
+                    if pid == 0:
+                        with mock.patch.object(provenance, "_rename_private_record", side_effect=interrupt):
+                            pr_review_gate._write_private_packet_file(fd, "template.json", b"exact", create_only=True)
+                        os._exit(99)
+                    self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 77)
+                    path = pr_review_gate._managed_artifact_path(Path(root), "template.json", label="self-review")
+                    if not after:
+                        self.assertFalse(path.exists())
+                        pr_review_gate._write_private_packet_file(fd, "template.json", b"exact", create_only=True)
+                    self.assertEqual(path.read_bytes(), b"exact")
+                    self.assertEqual(path.stat().st_nlink, 1)
+                    with self.assertRaisesRegex(pr_review_gate.GateInputError, "already exists"):
+                        pr_review_gate._write_private_packet_file(fd, "template.json", b"changed", create_only=True)
+                    self.assertEqual(path.read_bytes(), b"exact")
+                finally:
+                    os.close(fd)
+
+    def test_concurrent_managed_artifact_publication_never_replaces(self):
+        with tempfile.TemporaryDirectory() as root:
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                children = []
+                for i in range(8):
+                    pid = os.fork()
+                    if pid == 0:
+                        try:
+                            pr_review_gate._write_private_packet_file(fd, "template.json", str(i).encode(), create_only=True)
+                        except pr_review_gate.GateInputError as exc:
+                            os._exit(10 if "already exists" in str(exc) else 11)
+                        except Exception:
+                            os._exit(12)
+                        os._exit(0)
+                    children.append(pid)
+                codes = [os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) for pid in children]
+                self.assertEqual(codes.count(0), 1)
+                self.assertEqual(codes.count(10), 7)
+                self.assertEqual(os.listdir(root), ["template.json"])
+                path = Path(root) / "template.json"
+                self.assertEqual(path.stat().st_nlink, 1)
+                self.assertIn(path.read_bytes(), [str(i).encode() for i in range(8)])
+                pr_review_gate._write_private_packet_file(fd, "template.json", b"replacement")
+                self.assertEqual(path.read_bytes(), b"replacement")
+            finally:
+                os.close(fd)
+
     def test_managed_artifacts_are_revision_bound_private_and_create_only(self) -> None:
         state = self._state()
         state["pr_diff_sha256"] = "0" * 64

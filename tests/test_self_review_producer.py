@@ -398,6 +398,53 @@ class ServerReviewProducerTests(unittest.TestCase):
             self.assertEqual(recovered["review_batch_id"], producer._preparation_batch_id(other))
             self.assertEqual(2, len(list((self.receipts / "plans").glob("*.json"))))
 
+
+    def test_preparation_survives_process_exit_before_or_after_publish(self):
+        for name in ("intent.json", "plan.json"):
+            for after in (False, True):
+                with self.subTest(name=name, after=after), tempfile.TemporaryDirectory() as root:
+                    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        publish = execute._rename_private_record
+                        def interrupt(*args):
+                            if after:
+                                publish(*args)
+                            os._exit(77)
+                        pid = os.fork()
+                        if pid == 0:
+                            with mock.patch.object(execute, "_rename_private_record", side_effect=interrupt):
+                                producer._store_exact_preparation(fd, name, b"exact")
+                            os._exit(99)
+                        self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 77)
+                        producer._store_exact_preparation(fd, name, b"exact")
+                        self.assertEqual(execute._private_read(fd, name, limit=100), b"exact")
+                        self.assertEqual(os.stat(name, dir_fd=fd).st_nlink, 1)
+                        with self.assertRaises(execute.ReviewExecutionRejected):
+                            producer._store_exact_preparation(fd, name, b"changed")
+                    finally:
+                        os.close(fd)
+
+    def test_concurrent_exact_preparation_has_one_complete_record(self):
+        with tempfile.TemporaryDirectory() as root:
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                children = []
+                for _ in range(8):
+                    pid = os.fork()
+                    if pid == 0:
+                        try:
+                            producer._store_exact_preparation(fd, "record.json", b"exact")
+                        except Exception:
+                            os._exit(1)
+                        os._exit(0)
+                    children.append(pid)
+                self.assertEqual([os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+                                  for pid in children], [0] * 8)
+                self.assertEqual(os.listdir(root), ["record.json"])
+                self.assertEqual(execute._private_read(fd, "record.json", limit=100), b"exact")
+            finally:
+                os.close(fd)
+
     def test_replayable_plan_refuses_partial_or_symlink_record(self):
         with mock.patch.object(producer, "RECEIPTS", self.receipts):
             path = self.receipts / "plans" / (self.binding["review_batch_id"] + ".json")
