@@ -129,6 +129,68 @@ class CodingAgentRouterCliTests(unittest.TestCase):
         self.assertEqual(review["primary_role"], "controller-reviewer")
         self.assertTrue(review["external_primary_reviewer_forbidden"])
 
+    def test_auth_attention_is_deduplicated_and_rearmed_only_after_recovery(self):
+        _, validation = router._load_catalog()
+        def probe(observed, providers):
+            value = {
+                "schema_version": 2, "observed_at": observed,
+                "harnesses": {}, "providers": providers,
+                "verified_quota_pools": [],
+                "api_key_environment_scrubbed": [],
+                "model_invocations": 0, "paid_api_requests_authorized": 0,
+            }
+            value["catalog_probe_sha256"] = cli._probe_digest(value)
+            return value
+        def at(minute):
+            return f"2026-12-04T08:{minute:02d}:00Z"
+        due = {"claude": {"signin_lifetime": {"status": "renewal_soon"}},
+               "codex": {"review_model_inventory": {"status": "unavailable",
+                          "reason": "chatgpt_auth_unavailable"}}}
+        unknown = {"claude": {"signin_lifetime": {"status": "unobserved"}},
+                   "codex": {"review_model_inventory": {"status": "unavailable",
+                             "reason": "reviewer_auth_busy"}}}
+        healthy = {"claude": {"signin_lifetime": {"status": "valid_until_window"},
+                              "auth": {"logged_in": True}},
+                   "codex": {"review_model_inventory": {"status": "observed",
+                             "remote_usage_authenticated": True}}}
+        with mock.patch("grabowski_alert_outbox.enqueue_and_schedule",
+                        side_effect=[{"dispatch_scheduled": False},
+                                     {"dispatch_scheduled": True},
+                                     {"dispatch_scheduled": True},
+                                     {"dispatch_scheduled": True},
+                                     {"dispatch_scheduled": True}]) as enqueue:
+            cli._write_probe(probe(at(1), due), validation)
+            first = enqueue.call_args_list[0].kwargs
+            self.assertEqual(first["subject"], "claude")
+            self.assertEqual(enqueue.call_args_list[1].kwargs["event_class"], "blocked_operation")
+            cli._write_probe(probe(at(2), unknown), validation)
+            self.assertEqual(enqueue.call_args_list[2].kwargs, first)
+            cli._write_probe(probe(at(3), due), validation)
+            self.assertEqual(enqueue.call_count, 3)
+            downgrade = {"claude": {"signin_lifetime": {"status": "unsupported_cli"},
+                                    "auth": {"logged_in": True}}}
+            cli._write_probe(probe(at(3), downgrade), validation)
+            self.assertIn("claude", json.loads(self.state.read_text())["provider_auth_attention"])
+            self.assertEqual(enqueue.call_count, 3)
+            cli._write_probe(probe(at(4), healthy), validation)
+            self.assertEqual(json.loads(self.state.read_text())["provider_auth_attention"], {})
+            cli._write_probe(probe(at(5), due), validation)
+            self.assertEqual(enqueue.call_count, 5)
+            self.assertNotEqual(enqueue.call_args_list[3].kwargs["deduplication_key"],
+                                first["deduplication_key"])
+            self.assertTrue(all(x["dispatch_scheduled"] for x in
+                                json.loads(self.state.read_text())["provider_auth_attention"].values()))
+
+    def test_auth_attention_no_write_does_not_enqueue(self):
+        fake = {"providers": {"claude": {"signin_lifetime": {"status": "sign_in_required"}}}}
+        with mock.patch.object(cli, "_probe", return_value=fake), \
+             mock.patch("grabowski_alert_outbox.enqueue_and_schedule") as enqueue:
+            status, result = self._main(["probe", "--no-write"])
+        self.assertEqual(status, 0)
+        self.assertEqual(result, fake)
+        enqueue.assert_not_called()
+        self.assertFalse(self.state.exists())
+
     def test_probe_preserves_history_and_status_binds_deployment_catalog(self) -> None:
         catalog, validation = router._load_catalog()
         previous = {

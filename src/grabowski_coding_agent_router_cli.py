@@ -1279,6 +1279,8 @@ def _load_mutable_state(catalog_sha256: str) -> dict[str, Any]:
     if value.get("catalog_sha256") != catalog_sha256:
         reset = _default_state(catalog_sha256)
         reset["history"] = value["history"]
+        if "provider_auth_attention" in value:
+            reset["provider_auth_attention"] = value["provider_auth_attention"]
         return reset
     return value
 
@@ -1397,6 +1399,93 @@ def _atomic_write_private_json(path: Path, value: dict[str, Any]) -> None:
             pass
 
 
+def _provider_auth_attention(probe: dict[str, Any]) -> dict[str, str]:
+    """Only explicit native evidence changes an authentication incident."""
+    providers = probe.get("providers", {})
+    claude = providers.get("claude", {})
+    codex = providers.get("codex", {}).get("review_model_inventory", {})
+    result: dict[str, str] = {}
+    lifetime = claude.get("signin_lifetime", {}).get("status")
+    if lifetime in {"renewal_due", "renewal_soon"}:
+        result["claude"] = "renewal_due"
+    elif lifetime == "sign_in_required":
+        result["claude"] = "sign_in_required"
+    elif lifetime == "valid_until_window" and claude.get("auth", {}).get("logged_in") is True:
+        result["claude"] = "healthy"
+    elif lifetime == "long_lived_end_unobserved" and (
+        claude.get("auth", {}).get("logged_in") is True
+        and claude.get("review_model_inventory", {}).get("status") == "observed"
+    ):
+        # A newly selected, observed headless session can clear an old
+        # interactive-login incident. A CLI downgrade or unknown lifetime
+        # by itself cannot clear a known upcoming expiry.
+        result["claude"] = "healthy"
+    if codex.get("status") == "observed" and codex.get("remote_usage_authenticated") is True:
+        result["codex"] = "healthy"
+    elif codex.get("rpc_error_kind") == "credential_rejected":
+        result["codex"] = "sign_in_required"
+    elif codex.get("status") == "unavailable" and codex.get("reason") == "chatgpt_auth_unavailable":
+        # Missing remote account is not proof of revocation or expiry.
+        result["codex"] = "dedicated_account_unavailable"
+    return result
+
+
+def _advance_provider_auth_attention(
+    state: dict[str, Any], probe: dict[str, Any],
+) -> dict[str, Any]:
+    attention = state.get("provider_auth_attention", {})
+    if not isinstance(attention, dict):
+        raise CodingAgentRouterCliError("provider auth attention state is invalid")
+    next_attention = dict(attention)
+    for provider, status in _provider_auth_attention(probe).items():
+        if status == "healthy":
+            next_attention.pop(provider, None)
+            continue
+        previous = next_attention.get(provider)
+        if isinstance(previous, dict) and previous.get("status") == status:
+            continue
+        next_attention[provider] = {
+            "status": status, "started_at": probe["observed_at"],
+            "dispatch_scheduled": False,
+        }
+    return next_attention
+
+
+def _enqueue_provider_auth_attention(attention: dict[str, Any]) -> bool:
+    # Called only after the incident was persisted, so a process crash can
+    # replay the same immutable outbox identity. No credentials or raw
+    # provider output cross the alert boundary.
+    changed = False
+    for provider in ("claude", "codex"):
+        entry = attention.get(provider)
+        if not isinstance(entry, dict) or entry.get("dispatch_scheduled") is True:
+            continue
+        status = entry.get("status")
+        started = entry.get("started_at")
+        if status not in {"renewal_due", "sign_in_required", "dedicated_account_unavailable"}:
+            continue
+        if router._parse_time(started) is None:
+            continue
+        try:
+            from grabowski_alert_outbox import enqueue_and_schedule
+            result = enqueue_and_schedule(
+                event_class="owner_decision" if status != "dedicated_account_unavailable" else "blocked_operation",
+                producer="coding-agent-probe",
+                subject=provider,
+                correlation_key=f"provider-auth-{provider}",
+                deduplication_key=f"{status}:{started}",
+                fields={"state": status, "operation": "provider-auth-continuity"},
+            )
+        except Exception:
+            # The next scheduled probe retries the same incident; probe
+            # metadata must not become unusable because notification failed.
+            continue
+        if result.get("dispatch_scheduled") is True:
+            entry["dispatch_scheduled"] = True
+            changed = True
+    return changed
+
+
 def _write_probe_locked(probe: dict[str, Any], validation: dict[str, Any]) -> None:
     observed_at = probe.get("observed_at")
     if router._parse_time(observed_at) is None:
@@ -1422,7 +1511,12 @@ def _write_probe_locked(probe: dict[str, Any], validation: dict[str, Any]) -> No
         elif isinstance(pool, dict):
             pool.pop("verified_at", None)
     state["updated_at"] = _iso_now()
+    attention = _advance_provider_auth_attention(state, probe)
+    if attention or "provider_auth_attention" in state:
+        state["provider_auth_attention"] = attention
     _atomic_write_private_json(router._state_path(), state)
+    if _enqueue_provider_auth_attention(attention):
+        _atomic_write_private_json(router._state_path(), state)
 
 
 def _write_probe(probe: dict[str, Any], validation: dict[str, Any]) -> None:
