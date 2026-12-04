@@ -23,6 +23,80 @@ class InventoryChanged(RuntimeError):
 
 
 class SQLiteStoreTests(unittest.TestCase):
+    def test_coherent_reader_reselects_new_wal_only_before_yield_with_admission(self) -> None:
+        for case in ("appears", "no_gate", "gate_denied", "incomplete", "after_yield", "quiet"):
+            with self.subTest(case=case), TemporaryDirectory() as directory:
+                db = Path(directory) / "transition.sqlite3"
+                wal, shm = Path(f"{db}-wal"), Path(f"{db}-shm")
+                writer = sqlite3.connect(db)
+                writer.execute("PRAGMA journal_mode=WAL")
+                writer.execute("CREATE TABLE sample(value INTEGER)")
+                writer.execute("INSERT INTO sample VALUES (1)")
+                writer.commit()
+                writer.close()
+                self.assertFalse(wal.exists() or shm.exists())
+                writer = None
+                admissions = []
+                yielded = []
+                original = sqlite_store.inventory_readonly_sqlite
+
+                def start_writer():
+                    nonlocal writer
+                    writer = sqlite3.connect(db)
+                    writer.execute("INSERT INTO sample VALUES (2)")
+                    writer.commit()
+                    self.assertTrue(wal.is_file() and shm.is_file())
+
+                def start_before_entry(*args, **kwargs):
+                    if case in {"appears", "no_gate", "gate_denied"}:
+                        start_writer()
+                    elif case == "incomplete":
+                        shm.touch()
+                    return original(*args, **kwargs)
+
+                def admit():
+                    admissions.append(True)
+                    if case == "gate_denied":
+                        raise PermissionError("test gate refused")
+
+                def observe():
+                    with sqlite_store.inventory_coherent_readonly_sqlite(
+                        db, temporary_prefix="unused-transition-",
+                        error_type=InventoryChanged,
+                        wal_mutation_admission=None if case == "no_gate" else admit,
+                    ) as connection:
+                        yielded.append([r[0] for r in connection.execute(
+                            "SELECT value FROM sample ORDER BY value"
+                        )])
+                        if case == "after_yield":
+                            start_writer()
+
+                try:
+                    with patch.object(
+                        sqlite_store, "inventory_readonly_sqlite",
+                        side_effect=start_before_entry,
+                    ) as selected:
+                        if case in {"appears", "quiet"}:
+                            observe()
+                        elif case == "gate_denied":
+                            with self.assertRaises(PermissionError):
+                                observe()
+                        else:
+                            with self.assertRaises(InventoryChanged):
+                                observe()
+                        selected.assert_called_once()
+                    self.assertEqual(
+                        admissions, [True] if case in {"appears", "gate_denied"} else []
+                    )
+                    self.assertEqual(
+                        yielded,
+                        [[1, 2]] if case == "appears" else
+                        [[1]] if case in {"quiet", "after_yield"} else [],
+                    )
+                finally:
+                    if writer is not None:
+                        writer.close()
+
     def test_ungated_native_wal_public_snapshot_never_opens_sqlite(self) -> None:
         with TemporaryDirectory() as directory:
             database = Path(directory) / "live.sqlite3"

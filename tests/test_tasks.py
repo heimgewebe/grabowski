@@ -16652,6 +16652,16 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(result["task"]["unit"], evidence["executor_unit"])
         self.assertEqual(len(fixture["resource_keys"]), evidence["resource_count"])
         self.assertEqual(
+            evidence["bound_leases"],
+            [tasks.resources._runtime_refresh_executor_lease_snapshot(
+                tasks.resources.inspect_resource(key)
+            ) for key in fixture["resource_keys"]],
+        )
+        self.assertEqual(
+            tasks._sha256_json({key: value for key, value in evidence.items() if key != "evidence_sha256"}),
+            evidence["evidence_sha256"],
+        )
+        self.assertEqual(
             evidence,
             result["task"]["launcher"]["runtime_refresh_executor_lease_binding"],
         )
@@ -16927,22 +16937,111 @@ class TaskTests(unittest.TestCase):
             dispatch_mock,
             _audit_mock,
         ):
-            with self.assertRaisesRegex(
-                PermissionError, "resource lease is owned by another owner"
-            ):
-                tasks.grabowski_task_start(
-                    "local",
-                    fixture["argv"],
-                    cwd=str(tasks.operator.HOME),
-                    runtime_seconds=60,
-                    resume_policy="never",
-                )
+            result = tasks.grabowski_task_start(
+                "local",
+                fixture["argv"],
+                cwd=str(tasks.operator.HOME),
+                runtime_seconds=60,
+                resume_policy="never",
+            )
+        self.assertIsNone(result["task"])
+        denial = result["runtime_refresh_prelaunch_denial"]
+        self.assertEqual("resource_conflict", denial["reason_code"])
+        self.assertEqual(fixture["intent_sha256"], denial["intent_sha256"])
+        self.assertEqual(fixture["intent"]["target_sha256"], denial["target_sha256"])
+        self.assertEqual(fixture["approval_task_id"], denial["approval_task_id"])
+        self.assertEqual(fixture["lease_owner"], denial["lease_owner"])
+        self.assertTrue(denial["no_task_record_created"])
+        self.assertTrue(denial["no_process_started"])
+        self.assertTrue(denial["current_invocation_prelaunch_cleanup_complete"])
         dispatch_mock.assert_not_called()
         self.assertIsNone(tasks.resources.inspect_resource(second))
         self.assertEqual(
             "runtime-refresh:foreignowner",
             tasks.resources.inspect_resource(first)["owner_id"],
         )
+
+    def test_runtime_refresh_atomic_conflict_returns_denial_and_recovers(self) -> None:
+        fixture = self._runtime_refresh_prelaunch_fixture()
+        first, second = fixture["resource_keys"]
+        real_acquire = tasks.resources.acquire_resources
+        foreign_owner = "runtime-refresh:raceowner"
+
+        def acquire_with_race(owner, keys, **kwargs):
+            if owner == fixture["lease_owner"]:
+                real_acquire(foreign_owner, [first], purpose="race", ttl_seconds=1200)
+            return real_acquire(owner, keys, **kwargs)
+
+        with self._runtime_refresh_start_environment(fixture) as (dispatch_mock, _audit):
+            with patch.object(tasks.resources, "acquire_resources", side_effect=acquire_with_race):
+                denied = tasks.grabowski_task_start(
+                    "local", fixture["argv"], cwd=str(tasks.operator.HOME),
+                    runtime_seconds=60, resume_policy="never",
+                )
+            dispatch_mock.assert_not_called()
+            self.assertIsNone(denied["task"])
+            self.assertEqual("resource_conflict",
+                             denied["runtime_refresh_prelaunch_denial"]["reason_code"])
+            self.assertIsNone(tasks.resources.inspect_resource(second))
+            self.assertEqual(foreign_owner, tasks.resources.inspect_resource(first)["owner_id"])
+            with sqlite3.connect(self.database) as connection:
+                rows = connection.execute(
+                    "SELECT key FROM metadata WHERE key LIKE ?",
+                    (tasks.BUREAU_RUNTIME_REFRESH_PRELAUNCH_ACQUISITION_JOURNAL_KEY_PREFIX + "%",),
+                ).fetchall()
+                self.assertEqual([], rows)
+                self.assertEqual(0, connection.execute("SELECT COUNT(*) FROM tasks").fetchone()[0])
+            tasks.resources.release_resources(foreign_owner, [first])
+            started = tasks.grabowski_task_start(
+                "local", fixture["argv"], cwd=str(tasks.operator.HOME),
+                runtime_seconds=60, resume_policy="never",
+            )
+        self.assertEqual(1, dispatch_mock.call_count)
+        self.assertEqual(fixture["lease_owner"], tasks.resources.inspect_resource(first)["owner_id"])
+        self.assertIsInstance(started["task"], dict)
+
+    def test_runtime_refresh_denial_cleanup_failure_is_not_no_dispatch_receipt(self) -> None:
+        fixture = self._runtime_refresh_prelaunch_fixture()
+        first = fixture["resource_keys"][0]
+        tasks.resources.acquire_resources(
+            "runtime-refresh:foreignowner", [first], purpose="foreign", ttl_seconds=1200,
+        )
+        with self._runtime_refresh_start_environment(fixture) as (dispatch_mock, _audit):
+            with patch.object(tasks, "_delete_runtime_refresh_prelaunch_acquisition_journal",
+                              side_effect=RuntimeError("forced cleanup failure")):
+                with self.assertRaisesRegex(RuntimeError, "compensation failed"):
+                    tasks.grabowski_task_start(
+                        "local", fixture["argv"], cwd=str(tasks.operator.HOME),
+                        runtime_seconds=60, resume_policy="never",
+                    )
+        dispatch_mock.assert_not_called()
+        self.assertEqual("runtime-refresh:foreignowner",
+                         tasks.resources.inspect_resource(first)["owner_id"])
+
+    def test_runtime_refresh_typed_authority_denial_before_dispatch(self) -> None:
+        for failure_call in (1, 2, 3):
+            with self.subTest(failure_call=failure_call):
+                fixture = self._runtime_refresh_prelaunch_fixture()
+                error = tasks.bureau_runtime_refresh_executor.BureauRuntimeRefreshExecutorError(
+                    "authority revision drifted"
+                )
+                with self._runtime_refresh_start_environment(fixture) as (dispatch_mock, _audit):
+                    with patch.object(
+                        tasks.bureau_runtime_refresh_executor,
+                        "validate_authority_execution_contract",
+                        side_effect=[fixture["authority"]] * (failure_call - 1) + [error],
+                    ):
+                        denied = tasks.grabowski_task_start(
+                            "local", fixture["argv"], cwd=str(tasks.operator.HOME),
+                            runtime_seconds=60, resume_policy="never",
+                        )
+                dispatch_mock.assert_not_called()
+                self.assertIsNone(denied["task"])
+                self.assertEqual("authority_validation_denied",
+                                 denied["runtime_refresh_prelaunch_denial"]["reason_code"])
+                self.assertTrue(denied["runtime_refresh_prelaunch_denial"]["no_process_started"])
+                self.assertTrue(all(tasks.resources.inspect_resource(key) is None
+                                    for key in fixture["resource_keys"]))
 
     def test_runtime_refresh_task_precommit_failure_releases_server_acquired_leases(
         self,
@@ -17397,14 +17496,19 @@ class TaskTests(unittest.TestCase):
                     side_effect=AssertionError("journal recovery must not run"),
                 ) as reconcile,
             ):
-                with self.assertRaisesRegex(ValueError, "intent expires too soon"):
-                    tasks.grabowski_task_start(
-                        "local",
-                        expired_fixture["argv"],
-                        cwd=str(tasks.operator.HOME),
-                        runtime_seconds=60,
-                        resume_policy="never",
-                    )
+                denied = tasks.grabowski_task_start(
+                    "local",
+                    expired_fixture["argv"],
+                    cwd=str(tasks.operator.HOME),
+                    runtime_seconds=60,
+                    resume_policy="never",
+                )
+        self.assertIsNone(denied["task"])
+        receipt = denied["runtime_refresh_prelaunch_denial"]
+        self.assertEqual("intent_expiring", receipt["reason_code"])
+        self.assertEqual(expired_digest, receipt["intent_sha256"])
+        self.assertTrue(receipt["no_process_started"])
+        self.assertTrue(receipt["current_invocation_prelaunch_cleanup_complete"])
         resolve_operation.assert_not_called()
         reconcile.assert_not_called()
         with sqlite3.connect(self.database) as connection:

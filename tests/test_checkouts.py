@@ -6346,6 +6346,58 @@ class CheckoutLifecycleTests(unittest.TestCase):
         self.assertEqual(inventory["observed_worktree_count"], 2)
         read_leases.assert_called_once_with()
 
+    def test_inventory_reuses_process_observation_but_effect_check_is_fresh(self) -> None:
+        main_process = {"pid": 101, "cwd": str(self.repo), "command": "main"}
+        topic_process = {
+            "pid": 102, "cwd": str(self.checkout / "nested"), "command": "worker",
+            "systemd_units": ["example.service"],
+        }
+        sibling_process = {
+            "pid": 103, "cwd": str(self.checkout.with_name("topic-other")),
+            "command": "unrelated",
+        }
+        late_process = {"pid": 104, "cwd": str(self.checkout), "command": "late"}
+
+        def observe(paths):
+            return [
+                item for item in (main_process, topic_process, sibling_process)
+                if checkouts._path_inside_any(Path(item["cwd"]), paths)
+            ]
+
+        with patch.object(checkouts, "_processes_under", side_effect=observe) as probe:
+            inventory = checkouts.checkout_inventory(
+                self.repo, include_tasks=False, include_resources=False,
+            )
+            self.assertEqual(probe.call_count, 1)
+            rows = {item["path"]: item for item in inventory["worktrees"]}
+            self.assertEqual(rows[str(self.repo)]["coordination"]["processes"], [main_process])
+            self.assertEqual(rows[str(self.checkout)]["coordination"]["processes"], [topic_process])
+            self.assertTrue(rows[str(self.checkout)]["coordination"]["blocking"])
+            probe.side_effect = None
+            probe.return_value = [late_process]
+            fresh = checkouts._linked_checkout_coordination(
+                self.checkout, self.repo, self.repo / ".git",
+                include_tasks=False, include_resources=False,
+            )
+            self.assertEqual(fresh["processes"], [late_process])
+            self.assertTrue(fresh["blocking"])
+            probe.assert_called_with([self.checkout])
+            # A second inventory must observe the current process set again.
+            again = checkouts.checkout_inventory(
+                self.repo, include_tasks=False, include_resources=False,
+            )
+            rows = {item["path"]: item for item in again["worktrees"]}
+            self.assertEqual(rows[str(self.checkout)]["coordination"]["processes"], [late_process])
+            self.assertEqual(rows[str(self.repo)]["coordination"]["processes"], [])
+            self.assertEqual(probe.call_count, 3)
+
+        with patch.object(checkouts, "_processes_under") as probe:
+            checkouts.checkout_inventory(
+                self.repo, include_processes=False, include_tasks=False,
+                include_resources=False,
+            )
+            probe.assert_not_called()
+
     def test_bounded_inventory_does_not_probe_expired_capacity_paths(self) -> None:
         binding = self._managed_binding()
         expired = int(time.time()) - 1

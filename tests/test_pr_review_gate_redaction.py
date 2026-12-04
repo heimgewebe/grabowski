@@ -88,8 +88,10 @@ class PrReviewGateSourceHardeningTests(unittest.TestCase):
             contextlib.redirect_stdout(stdout),
         ):
             rc = pr_review_gate.main(["--pr", "880", "--json"])
-        self.assertEqual(rc, 2)
+        self.assertEqual(rc, 3)
         payload = json.loads(stdout.getvalue())
+        self.assertEqual(payload["execution_status"], "execution_error")
+        self.assertEqual(payload["verdict"], "BLOCK")
         self.assertEqual(payload["failures"], ["review gate evaluation failed"])
         self.assertNotIn(sensitive_value, stdout.getvalue())
 

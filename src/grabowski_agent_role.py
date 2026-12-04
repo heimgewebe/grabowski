@@ -1045,6 +1045,7 @@ def _claude_json_review_command(
     expected_base_head: str,
     review_diff: bytes,
     review_input_source: str = "committed_diff",
+    decision_bound: bool = False,
 ) -> tuple[tuple[str, ...], bytes]:
     """Normalize a catalogue-bound Claude reviewer without changing its origin.
 
@@ -1103,13 +1104,12 @@ def _claude_json_review_command(
           "PASS requires no actionable P1/P2 and an empty findings list. "
           "NEEDS_CHANGE/BLOCK require specific findings. Do not invoke any external tool."
     ).encode("utf-8")
-    # The automatic advisory has no semantic axis/batch identity. Do not offer
-    # those optional properties to Claude: a partial semantic document is valid
-    # against the generic provider schema but is correctly rejected by the role
-    # parser. Match the canonical dispatch prompt, not untrusted diff content.
+    # Authenticated decision-review jobs have no semantic axis/batch identity.
+    # Select their narrow schema from the validated job origin, not free-text
+    # instructions. Retain the canonical prompt fallback for legacy callers.
     from grabowski_critical_review_dispatch import PROMPT as advisory_prompt
     review_schema = CLAUDE_REVIEW_SCHEMA
-    if prepared_command[-1] == advisory_prompt:
+    if decision_bound or prepared_command[-1] == advisory_prompt:
         review_schema = {
             **CLAUDE_REVIEW_SCHEMA,
             "properties": {
@@ -1149,6 +1149,7 @@ def _review_sandbox_argv(
     expected_base_head: str,
     review_diff: bytes,
     review_input_source: str = "committed_diff",
+    decision_bound: bool = False,
 ) -> tuple[list[str], str | None, bytes | None]:
     from grabowski_self_review_producer import candidate_review_batch, verify_candidate_review_command
     if candidate_review_batch(command) is not None:
@@ -1180,6 +1181,7 @@ def _review_sandbox_argv(
             expected_base_head=expected_base_head,
             review_diff=review_diff,
             review_input_source=review_input_source,
+            decision_bound=decision_bound,
         )
         return (
             sandbox_argv(repo, list(actual), declared_command=command),
@@ -1737,6 +1739,7 @@ def main(argv: list[str] | None = None) -> int:
             expected_base_head=args.expected_base_head,
             review_diff=review_input or b"",
             review_input_source=review_input_source or "committed_diff",
+            decision_bound=attempt_unit is not None,
         )
     else:
         role_sandbox_argv = sandbox_argv(repo, command)
