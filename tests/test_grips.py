@@ -691,6 +691,7 @@ class FakeGh:
                 fields = argv[argv.index("--json") + 1].split(",")
                 value = [
                     {**({"body": ""} if "body" in fields else {}),
+                     **({"title": ""} if "title" in fields else {}),
                      **({"labels": []} if "labels" in fields else {}), **item}
                     if isinstance(item, dict) else item
                     for item in value
@@ -905,6 +906,7 @@ class FakeGh:
             fields = argv[argv.index("--json") + 1].split(",") if "--json" in argv else []
             view = {
                 **({"body": ""} if "body" in fields else {}),
+                **({"title": ""} if "title" in fields else {}),
                 **({"labels": []} if "labels" in fields else {}),
                 **self.view,
             }
@@ -9255,6 +9257,9 @@ class GripFoundationTests(unittest.TestCase):
                 "Bureau-Tasks: BUREAU-TEST-T001, BUREAU-TEST-T002",
                 "Bureau-Task: BUREAU-TEST-T001\nBureau-Task: BUREAU-TEST-T001",
                 "Bureau-Task: BUREAU-TEST-T001\nBureau-Task-Binding-Exception: legacy",
+                "Bureau-Task: BUREAU-TEST-T001\nBureau-PR-Task-Binding-Exception: legacy",
+                "Existing provenance Bureau-Task: BUREAU-TEST-T002\nBureau-Task: BUREAU-TEST-T001",
+                "Bureau-Task: BUREAU-TEST-T002 # old marker\nBureau-Task: BUREAU-TEST-T001",
             ):
                 fake_gh = FakeGh()
                 with self.subTest(body=body):
@@ -9325,6 +9330,60 @@ class GripFoundationTests(unittest.TestCase):
             observed = {**pr, **change}
             result = grips._candidate_open_pr_readback(Path("/repo"), FakeGh(existing=observed), branch="feat/work", base="main", expected_head="a" * 40, expected_body=body)
             self.assertEqual(not change, result is not None)
+
+    def test_publication_legacy_metadata_cannot_change_bound_identity(self) -> None:
+        task = "BUREAU-TEST-T001"
+        other = "BUREAU-TEST-T002"
+        body = f"Bureau-Task: {task}"
+        self.assertEqual([task], grips._publication_task_ids(body))
+        self.assertEqual([task, task], grips._publication_task_ids(body + "\n" + body))
+        self.assertEqual([task, other], grips._publication_task_ids(
+            body + f"\nOld provenance Bureau-Task: {other}"))
+        self.assertTrue(grips._publication_binding_exception(
+            body + "\nBureau-PR-Task-Binding-Exception: legacy"))
+        self.assertFalse(grips._publication_binding_labels_compatible(
+            {"labels": [{"name": "Bureau-PR-Task-Binding-Exception: legacy"}]}, task))
+        self.assertTrue(grips._publication_title_compatible("Ordinary title", task, body))
+        self.assertFalse(grips._publication_title_compatible(
+            f"Previous Bureau-Task: {other}", task, body))
+        self.assertFalse(grips._publication_title_compatible(
+            f"Previous Bureau-Task: {task}", None, "Details"))
+        self.assertFalse(grips._publication_title_compatible(
+            "Bureau-PR-Task-Binding-Exception: legacy", task, body))
+
+    def test_publication_title_conflict_prevents_github_mutation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = FakeGh()
+            result = grips.run_grip(
+                "pr-create-or-update",
+                {"repo": tmp, "branch": "feat/work", "base": "main",
+                 "expected_head": "a" * 40, "title": "Bureau-Task: OTHER",
+                 "body": "Bureau-Task: BUREAU-TEST-T001"},
+                allow_mutation=True, command_runner=FakeGit(branch="feat/work", head="a" * 40),
+                github_runner=fake,
+            )
+            self.assertNotEqual("passed", result["receipt"]["status"])
+            self.assertFalse(any(c[:2] in (
+                ("pr", "create"), ("pr", "edit"), ("pr", "ready")) for c in fake.calls))
+
+    def test_legacy_replay_refuses_unexpected_exception_and_title_binding(self) -> None:
+        pr = {"number": 7, "baseRefName": "main", "headRefName": "feat/work",
+              "headRefOid": "a" * 40, "isDraft": False, "title": "Title",
+              "body": "Details", "labels": []}
+        for change in (
+            {"body": "Bureau-PR-Task-Binding-Exception: legacy"},
+            {"title": "Bureau-Task: OTHER"},
+            {"body": "Old provenance Bureau-Task: OTHER"},
+        ):
+            with self.subTest(change=change):
+                observed = {**pr, **change}
+                self.assertIsNone(grips._candidate_open_pr_readback(
+                    Path("/repo"), FakeGh(existing=observed), branch="feat/work",
+                    base="main", expected_head="a" * 40, expected_body="Details"))
+                self.assertEqual("drifted", grips._delivery_pr_readback(
+                    Path("/repo"), FakeGh(existing=observed), branch="feat/work",
+                    base="main", expected_head="a" * 40, title="Title",
+                    body="Details", draft=False)["state"])
 
     def test_candidate_integration_ready_composes_exact_happy_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

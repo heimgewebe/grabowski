@@ -9012,7 +9012,9 @@ def _run_pr_create_or_update(
     if len(binding_ids) > 1 or (binding_ids and _publication_binding_exception(body)):
         raise GripPreflightError("PR body has conflicting Bureau task markers")
     bound_id = binding_ids[0] if binding_ids else None
-    binding_fields = ",body,labels"
+    if not _publication_title_compatible(title, bound_id, body):
+        raise GripPreflightError("PR title conflicts with the Bureau task binding")
+    binding_fields = ",title,body,labels"
     requested_draft: bool | None = None
     if "draft" in parameters:
         requested_draft = _bool_parameter(parameters, "draft", False)
@@ -9082,6 +9084,7 @@ def _run_pr_create_or_update(
             or (_publication_binding_exception(existing_body) and
                 (bound_id is not None or not _publication_binding_exception(body)))
             or any(item != bound_id for item in _publication_task_ids(existing_body))
+            or not _publication_title_compatible(existing.get("title"), bound_id, body)
             or not _publication_binding_labels_compatible(existing, bound_id)
         ):
             raise GripPreflightError("existing PR Bureau binding is conflicting or unavailable")
@@ -9156,7 +9159,10 @@ def _run_pr_create_or_update(
     if (
         not isinstance(viewed_body, str)
         or (bound_id is not None and viewed_body != body)
+        or (_publication_binding_exception(viewed_body) and
+            (bound_id is not None or not _publication_binding_exception(body)))
         or any(item != bound_id for item in _publication_task_ids(viewed_body))
+        or not _publication_title_compatible(viewed.get("title"), bound_id, body)
         or not _publication_binding_labels_compatible(viewed, bound_id)
     ):
         raise GripActionError("PR Bureau binding readback is not exact")
@@ -10949,18 +10955,33 @@ def _candidate_lane_lease_preservation_readback(
 
 
 def _publication_task_ids(body: str) -> list[str]:
-    return [
+    # Preserve duplicate structured declarations, but also recognize the
+    # consumer's legacy inline single-task markers without double-counting.
+    items = [
         item
         for match in re.finditer(r"(?im)^\s*Bureau-Tasks?\s*:\s*([^\n#]+)\s*$", body)
         for item in re.split(r"[,\s]+", match.group(1).strip())
         if item
     ]
+    for item in re.findall(r"Bureau-Task:\s*([A-Za-z0-9][A-Za-z0-9._/-]*)", body):
+        if item not in items:
+            items.append(item)
+    return items
 
 
 def _publication_binding_exception(body: str) -> bool:
     return re.search(
-        r"(?im)^\s*Bureau[-_ ]Task[-_ ]Binding[-_ ]Exception\s*:", body
+        r"(?im)^\s*Bureau[-_ ](?:PR[-_ ])?Task[-_ ]Binding[-_ ]Exception\s*:", body
     ) is not None
+
+
+def _publication_title_compatible(title: Any, task_id: str | None, body: str) -> bool:
+    return (
+        isinstance(title, str)
+        and not any(value != task_id for value in _publication_task_ids(title))
+        and not (_publication_binding_exception(title) and
+                 (task_id is not None or not _publication_binding_exception(body)))
+    )
 
 
 def _verified_lane_publication_body(
@@ -11027,7 +11048,7 @@ def _publication_binding_labels_compatible(pr: dict[str, Any], task_id: str | No
         name = label.get("name") if isinstance(label, dict) else None
         if not isinstance(name, str):
             return False
-        if re.match(r"(?i)^\s*Bureau[-_ ]Task[-_ ]Binding[-_ ]Exception\s*(?::|/|=)", name):
+        if re.match(r"(?i)^\s*Bureau[-_ ](?:PR[-_ ])?Task[-_ ]Binding[-_ ]Exception\s*(?::|/|=)", name):
             if task_id is not None:
                 return False
             continue
@@ -11048,7 +11069,7 @@ def _candidate_open_pr_readback(
 ) -> dict[str, Any] | None:
     binding_ids = _publication_task_ids(expected_body or "")
     bound_id = binding_ids[0] if len(binding_ids) == 1 else None
-    fields = "number,url,state,baseRefName,headRefName,headRefOid,isDraft,body,labels"
+    fields = "number,url,state,baseRefName,headRefName,headRefOid,isDraft,title,body,labels"
     value = _json_stdout(
         _github(
             repo,
@@ -11075,7 +11096,10 @@ def _candidate_open_pr_readback(
         and item.get("isDraft") is False
         and isinstance(item.get("body"), str)
         and (bound_id is None or item.get("body") == expected_body)
+        and not (_publication_binding_exception(item["body"]) and
+                 (bound_id is not None or not _publication_binding_exception(expected_body or "")))
         and not any(value != bound_id for value in _publication_task_ids(item["body"]))
+        and _publication_title_compatible(item.get("title"), bound_id, expected_body or "")
         and _publication_binding_labels_compatible(item, bound_id)
     ):
         return dict(item)
@@ -11174,6 +11198,7 @@ def _delivery_pr_readback(
         or (_publication_binding_exception(item["body"]) and
             (bound_id is not None or not _publication_binding_exception(body)))
         or any(value != bound_id for value in _publication_task_ids(item["body"]))
+        or not _publication_title_compatible(item.get("title"), bound_id, body)
         or not _publication_binding_labels_compatible(item, bound_id)
     ):
         return {"state": "drifted", "pr": dict(item)}
@@ -11380,6 +11405,9 @@ def _run_candidate_delivery_profile(
             expected_result_sha256=expected_result_sha256,
         )
         body = _verified_lane_publication_body(context["manifest"], context["inputs"], body, runner)
+        binding_ids = _publication_task_ids(body)
+        if not _publication_title_compatible(title, binding_ids[0] if binding_ids else None, body):
+            raise GripPreflightError("PR title conflicts with the Bureau task binding")
         if context["terminal_closeout"] is None:
             _candidate_lane_lease_snapshots(
                 resource_store,
@@ -12088,6 +12116,9 @@ def _run_candidate_integration_ready(
     if not isinstance(inputs, dict):
         raise GripPreflightError("source Work Lane inputs are missing")
     body = _verified_lane_publication_body(manifest, inputs, body, runner)
+    binding_ids = _publication_task_ids(body)
+    if not _publication_title_compatible(title, binding_ids[0] if binding_ids else None, body):
+        raise GripPreflightError("PR title conflicts with the Bureau task binding")
 
     try:
         adoption = workspace.grabowski_agent_workspace_adopt(workspace_id, expected_candidate_id, expected_result_sha256)
