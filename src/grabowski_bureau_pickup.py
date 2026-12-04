@@ -2631,8 +2631,6 @@ def _own_pr_convergence_pending_guard(
             if not _definitive_missing_run(coordination, expected_run_id=run_id):
                 raise BureauPickupError("own-pr-convergence-run-readback-unknown",
                                         details={"run_id": run_id})
-            if "attempt_lock" in marker and marker["attempt_lock"] != _own_pr_convergence_attempt_identity(run_dir, attempt_fd):
-                raise BureauPickupError("own-pr-convergence-attempt-directory-drift")
             marker_sha256 = _sha256(marker)
             terminal = None
             result_path = run_dir / OWN_PR_CONVERGENCE_RESULT_FILE
@@ -2659,8 +2657,13 @@ def _own_pr_convergence_pending_guard(
             ) == keys and all(
                 _owner_lease_matches_snapshot(original[item["resource_key"]], item) for item in rows
             )
+            # A digest-bound terminal result with no remaining lease is
+            # historical. Linux st_dev may change across a remount; no
+            # recovery or release effect is permitted on this branch.
             if terminal is not None and not rows:
                 continue
+            if "attempt_lock" in marker and marker["attempt_lock"] != _own_pr_convergence_attempt_identity(run_dir, attempt_fd):
+                raise BureauPickupError("own-pr-convergence-attempt-directory-drift")
             if foreign_task:
                 # A different task cannot settle another task's uncertain
                 # attempt merely because its TTL leases have expired.
