@@ -3281,6 +3281,10 @@
         "source": "src/grabowski_bureau_runtime_refresh_executor.py"
       },
       {
+        "module": "grabowski_bureau_runtime_refresh_reconcile",
+        "source": "src/grabowski_bureau_runtime_refresh_reconcile.py"
+      },
+      {
         "module": "grabowski_effect_receipt",
         "source": "src/grabowski_effect_receipt.py"
       },
@@ -3421,6 +3425,22 @@
         "source": "src/grabowski_grip_orchestration.py"
       },
       {
+        "module": "pr_review_gate",
+        "source": "tools/pr_review_gate.py"
+      },
+      {
+        "module": "review_evidence_schemas",
+        "source": "tools/review_evidence_schemas.py"
+      },
+      {
+        "module": "plain_llm_review_contract",
+        "source": "tools/plain_llm_review_contract.py"
+      },
+      {
+        "module": "external_review_plain",
+        "source": "tools/external_review_plain.py"
+      },
+      {
         "module": "grabowski_merge_delivery",
         "source": "src/grabowski_merge_delivery.py"
       },
@@ -3551,6 +3571,10 @@
       {
         "module": "grabowski_operations",
         "source": "src/grabowski_operations.py"
+      },
+      {
+        "module": "grabowski_native_receipt",
+        "source": "src/grabowski_native_receipt.py"
       },
       {
         "module": "grabowski_privileged",
@@ -3818,7 +3842,7 @@
     },
     "runtime_contract": {
       "path": "config/runtime-entrypoint.json",
-      "sha256": "905c7fd9acc38068f9b837db21e0b66a0a2ae6dfe2306f8cf100ee71cd8ed76e"
+      "sha256": "68f334e7af2d24fa0dd2f44cb12f7342219d0d12c567407f73adacb6cefc0115"
     },
     "runtime_source_digest_contract": "mcp-tool-surface-v1",
     "runtime_sources": {
@@ -3844,6 +3868,7 @@
       "src/grabowski_bureau_leases.py": "b47ca45533721975b2c6d31f74811a3e75ce93e9ad8dbe4e1fb6498d90b02b7c",
       "src/grabowski_bureau_pickup.py": "3b313231401a72af8aa9dbd360a1978190696961ecc190260775911ef6cefc7f",
       "src/grabowski_bureau_runtime_refresh_executor.py": "e72a5dfcfc45d1b682e96c59cd2c0550594ca2775a8c573748cacaa47e655371",
+      "src/grabowski_bureau_runtime_refresh_reconcile.py": "7e6f040bde8f6d5c701fa242f0c32b0664d589dad985a1081de6d01686902065",
       "src/grabowski_candidate_adoption.py": "e45e958c1a52a0bbc50e459572c101dba1f2c16cae8e68bc68aaf596a40c3563",
       "src/grabowski_candidate_verification.py": "7bad671d686f5581930f1c764d8fb3d45c28a2dd456f7d8925149c0ac4edeaeb",
       "src/grabowski_capabilities.py": "b4636b55b018da17db05faccc470729283cf7f4b5d3b2f3e9f92bf816a13860c",
@@ -3905,6 +3930,7 @@
       "src/grabowski_midcutover_resume.py": "63c85c3133c83417d66454ca95eba1358626f1412a74eb3b37608fb93d86a803",
       "src/grabowski_n8n_provider.py": "6ee33f84ef9e63df05116b5fa264c7a782061c46aac14ef8c5f14183545687bd",
       "src/grabowski_n8n_runtime.py": "14d4eaf3b4a68901577a63a005e8ef045321b843af89a13e2c5590f033f3dc9f",
+      "src/grabowski_native_receipt.py": "1487c42c1ad0d1e2ac01d00b812925b7b8ce2d1d946242ab4b8422b7dff3a200",
       "src/grabowski_nonconflict.py": "ea52f020e073a6417bc699edf031db40fb201faee217803e1502529ddc4f0bf2",
       "src/grabowski_ntfy_dispatch.py": "baf5c167603f442fb2672dd108611aa448d9414c59a8a97fad27ab3bc4aea363",
       "src/grabowski_operations.py": "dbefeb9b7623d5ef8e42025b9b9afe604e0c2378fcbb7dcde45eb30ef3fff232",
@@ -3956,7 +3982,11 @@
       "src/grabowski_work_admission.py": "5c7529ac26df8ae698d59dbac8267dc1065711b9579274267e9a661e55748c2a",
       "src/grabowski_worker_process.py": "36b8bef1785e9e41c4a8a041b95cc69f3686c881680a89ac6680f2074f5919c0",
       "src/grabowski_workers.py": "a8fa8f49e6030a88acc270840be3cba4a1a39682ba8fbad933b7ce3c28eda1ad",
-      "src/grabowski_worktree_ensure.py": "4b16010a5209e0b1ca02633eee2ce14da9fe1ff989fc04110995a3bc62abaff0"
+      "src/grabowski_worktree_ensure.py": "4b16010a5209e0b1ca02633eee2ce14da9fe1ff989fc04110995a3bc62abaff0",
+      "tools/external_review_plain.py": "f3cf39a64328c958e8bbeaca57418743f8568874ba97eebf0423567fe075b6d9",
+      "tools/plain_llm_review_contract.py": "82fbae2fd73188e957938a2cd6733e8ddbd77f23293cee1ce66a3ebfc950eb05",
+      "tools/pr_review_gate.py": "6658661ab959be29e82970b2298009b8cd2621ecbac9f613006209a454791d05",
+      "tools/review_evidence_schemas.py": "363c0547edec2bb238e7684ef2794ff74914a032069a0f6e1cdd2c5689da69e5"
     }
   }
 }

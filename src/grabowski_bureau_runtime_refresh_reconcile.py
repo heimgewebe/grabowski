@@ -34,9 +34,13 @@ TASK_UNIT = re.compile(r"grabowski-task-([0-9a-f]{24})-a1\.service")
 ACTIVE = {"launching", "running"}
 MIN_INTENT_REMAINING_SECONDS = 600
 FRESHNESS_SLO_SECONDS = 5400
-MUTATING_TOOLS = {
+# Follow the canonical MCP effect classification, not the apparent operation
+# name: resource inventory and task logs can perform reconciliation/WAL effects.
+TRANSPORT_GATED_TOOLS = {
+    "grabowski_resource_list",
     "grabowski_task_start",
     "grabowski_task_status",
+    "grabowski_task_logs",
     "grabowski_runtime_refresh_lease_release",
 }
 
@@ -147,7 +151,7 @@ class Native:
     async def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         args = dict(arguments)
         timeout = timedelta(seconds=120)
-        if name not in MUTATING_TOOLS:
+        if name not in TRANSPORT_GATED_TOOLS:
             result = await self.session.call_tool(name, args, read_timeout_seconds=timeout)
             if result.isError or not isinstance(result.structuredContent, dict):
                 raise ReconcileError("native readback unavailable: " + name)

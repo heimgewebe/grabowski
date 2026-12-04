@@ -526,6 +526,46 @@ class NativeAdapterTests(unittest.TestCase):
         self.assertNotIn("operation_identity", args)
         self.assertNotIn("reason", args)
 
+    def test_inventory_and_logs_use_transport_guard(self):
+        for name, args in (
+            ("grabowski_resource_list", {"limit": 200}),
+            ("grabowski_task_logs", {"task_id": EXECUTOR, "max_lines": 20}),
+        ):
+            with self.subTest(name=name):
+                begin = SimpleNamespace(isError=False, structuredContent={
+                    "status": "passed",
+                    "output": {"challenge_receipt_sha256": TARGET},
+                })
+                execute = SimpleNamespace(isError=False, structuredContent={
+                    "status": "passed", "output": {
+                        "state": "executed",
+                        "application_result_observed": True,
+                        "target_result": {"structured_content": {"observed": True}},
+                    },
+                })
+                session = SimpleNamespace(
+                    call_tool=AsyncMock(side_effect=[begin, execute]))
+                self.assertEqual(asyncio.run(rr.Native(session).call(name, args)),
+                                 {"observed": True})
+                calls = session.call_tool.await_args_list
+                self.assertEqual(len(calls), 2)
+                for call, action in zip(calls, ("begin", "execute")):
+                    self.assertEqual(call.args[0], "grip_run")
+                    params = call.args[1]["parameters"]
+                    self.assertEqual(params["action"], action)
+                    self.assertEqual(params["target_tool_name"], name)
+                    self.assertEqual(params["target_arguments"], args)
+
+    def test_standby_lookup_stays_direct_read_only(self):
+        response = {"tasks": []}
+        session = SimpleNamespace(call_tool=AsyncMock(return_value=SimpleNamespace(
+            isError=False, structuredContent=response)))
+        self.assertEqual(asyncio.run(rr.Native(session).call(
+            "grabowski_bureau_task_find", {"repo": "heimgewebe/bureau"})), response)
+        self.assertEqual(session.call_tool.await_count, 1)
+        self.assertEqual(session.call_tool.await_args.args[0],
+                         "grabowski_bureau_task_find")
+
     def test_begin_failure_does_not_execute(self):
         session = SimpleNamespace(call_tool=AsyncMock(return_value=SimpleNamespace(
             isError=True, structuredContent=None)))
@@ -618,6 +658,24 @@ class NativeAdapterTests(unittest.TestCase):
             path.write_text(json.dumps(value))
             with self.assertRaises(rr.ReconcileError):
                 rr.native_json(path, "result_sha256")
+
+
+class NativePackagingTests(unittest.TestCase):
+    def test_reconciler_is_in_native_runtime_source_contract(self):
+        root = Path(__file__).resolve().parents[1]
+        contract = json.loads((root / "config/runtime-entrypoint.json").read_text())
+        for module in (
+            "grabowski_bureau_runtime_refresh_executor",
+            "grabowski_bureau_runtime_refresh_reconcile",
+        ):
+            records = [
+                record for record in contract["supporting_sources"]
+                if record["module"] == module
+            ]
+            self.assertEqual(records, [{
+                "module": module, "source": f"src/{module}.py",
+            }])
+            self.assertTrue((root / records[0]["source"]).is_file())
 
 
 if __name__ == "__main__":
