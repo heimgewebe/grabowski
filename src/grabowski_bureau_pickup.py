@@ -4833,6 +4833,7 @@ def _orphan_lease_attempt(
 
     pending = []
     completed = []
+    bound_child_names: set[str] = set()
     for path in sorted(run_dir.glob("orphan-lease-attempt-*.json")):
         attempt = _orphan_recovery_receipt(path, base)
         digest = attempt["receipt_sha256"]
@@ -4861,6 +4862,7 @@ def _orphan_lease_attempt(
             ):
                 raise BureauPickupError("orphan-recovery-attempt-scope-drift")
             effect_path = run_dir / f"orphan-lease-effect-{digest}-{index:02d}.json"
+            bound_child_names.add(effect_path.name)
             if os.path.lexists(effect_path):
                 if not keys or any(outstanding):
                     raise BureauPickupError("orphan-recovery-attempt-effect-drift")
@@ -4882,6 +4884,7 @@ def _orphan_lease_attempt(
         generation = [expected[key] for key in identity["resource_keys"]]
         result_path = run_dir / f"orphan-lease-recovery-{digest}.json"
         compensation_path = run_dir / f"orphan-lease-compensation-{digest}.json"
+        bound_child_names.update((result_path.name, compensation_path.name))
         if os.path.lexists(result_path):
             if any(outstanding) or os.path.lexists(compensation_path):
                 raise BureauPickupError("orphan-recovery-attempt-result-drift")
@@ -4896,6 +4899,29 @@ def _orphan_lease_attempt(
             if os.path.lexists(compensation_path):
                 raise BureauPickupError("orphan-recovery-compensated-attempt-requires-readback")
             pending.append((attempt, actions, rebound, generation, outstanding))
+    # A missing attempt parent must not turn its effect/result into
+    # invisible history or authorize another CAS. Legacy and live-only
+    # receipts have their own (non-attempt) identity formats.
+    for pattern in (
+        "orphan-lease-effect-*.json",
+        "orphan-lease-recovery-*.json",
+        "orphan-lease-compensation-*.json",
+    ):
+        for child in run_dir.glob(pattern):
+            if child.name in bound_child_names:
+                continue
+            if (
+                re.fullmatch(r"orphan-lease-effect-\d+\.json", child.name)
+                or child.name == "orphan-lease-recovery-compensation.json"
+                or re.fullmatch(
+                    r"orphan-lease-recovery-live-[0-9a-f]{64}\.json", child.name
+                )
+            ):
+                continue
+            raise BureauPickupError(
+                "orphan-recovery-attempt-child-unbound",
+                details={"journal": child.name},
+            )
     if len(pending) > 1:
         raise BureauPickupError("orphan-recovery-multiple-pending-attempts")
     expired_by_group = [

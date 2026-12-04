@@ -3789,6 +3789,30 @@ class BureauPickupTests(unittest.TestCase):
             self.assertEqual(first, recover())
             self.assertEqual(1, effect.call_count)
             clock[0] += 301
+            attempt_path, = fixture["run_dir"].glob("orphan-lease-attempt-*.json")
+            original_attempt = attempt_path.read_bytes()
+            attempt_path.unlink()
+            try:
+                with self.assertRaisesRegex(
+                    pickup.BureauPickupError, "orphan-recovery-attempt-child-unbound"
+                ):
+                    recover()
+                self.assertEqual(1, effect.call_count)
+            finally:
+                attempt_path.write_bytes(original_attempt)
+            effect_path, = fixture["run_dir"].glob("orphan-lease-effect-*.json")
+            unexpected = effect_path.with_name(
+                effect_path.name.rsplit("-", 1)[0] + "-99.json"
+            )
+            unexpected.write_bytes(effect_path.read_bytes())
+            try:
+                with self.assertRaisesRegex(
+                    pickup.BureauPickupError, "orphan-recovery-attempt-child-unbound"
+                ):
+                    recover()
+                self.assertEqual(1, effect.call_count)
+            finally:
+                unexpected.unlink()
             receipt_path, = fixture["run_dir"].glob("orphan-lease-recovery-*.json")
             original_receipt = receipt_path.read_bytes()
             contradictory = json.loads(original_receipt)
