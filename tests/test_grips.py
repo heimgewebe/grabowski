@@ -9350,6 +9350,16 @@ class GripFoundationTests(unittest.TestCase):
             f"Previous Bureau-Task: {task}", None, "Details"))
         self.assertFalse(grips._publication_title_compatible(
             "Bureau-PR-Task-Binding-Exception: legacy", task, body))
+        self.assertFalse(grips._publication_title_compatible(
+            "Bureau-Run: BUR-RUN-FOREIGN", task, body))
+        self.assertTrue(grips._publication_title_compatible(
+            "Bureau-Run: BUR-RUN-EXPLICIT", task,
+            body + "\nBureau-Run: BUR-RUN-EXPLICIT"))
+        for candidate_binding in ({}, {"kind": "bureau_task", "id": task}):
+            with self.assertRaisesRegex(grips.GripPreflightError, "unverified Bureau run"):
+                grips._verified_lane_publication_body(
+                    {"binding": candidate_binding}, {"source": candidate_binding},
+                    body + "\nBureau-Run: BUR-RUN-FOREIGN", FakeGit())
 
     def test_publication_title_conflict_prevents_github_mutation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -9374,6 +9384,8 @@ class GripFoundationTests(unittest.TestCase):
             {"body": "Bureau-PR-Task-Binding-Exception: legacy"},
             {"title": "Bureau-Task: OTHER"},
             {"body": "Old provenance Bureau-Task: OTHER"},
+            {"title": "Bureau-Run: BUR-RUN-FOREIGN"},
+            {"body": "Bureau-Run: BUR-RUN-FOREIGN"},
         ):
             with self.subTest(change=change):
                 observed = {**pr, **change}

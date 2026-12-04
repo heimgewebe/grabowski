@@ -9011,6 +9011,8 @@ def _run_pr_create_or_update(
     binding_ids = _publication_task_ids(body)
     if len(binding_ids) > 1 or (binding_ids and _publication_binding_exception(body)):
         raise GripPreflightError("PR body has conflicting Bureau task markers")
+    if len(_publication_run_ids(body)) > 1:
+        raise GripPreflightError("PR body has conflicting Bureau run markers")
     bound_id = binding_ids[0] if binding_ids else None
     if not _publication_title_compatible(title, bound_id, body):
         raise GripPreflightError("PR title conflicts with the Bureau task binding")
@@ -9084,6 +9086,8 @@ def _run_pr_create_or_update(
             or (_publication_binding_exception(existing_body) and
                 (bound_id is not None or not _publication_binding_exception(body)))
             or any(item != bound_id for item in _publication_task_ids(existing_body))
+            or (_publication_run_ids(existing_body) and
+                _publication_run_ids(existing_body) != _publication_run_ids(body))
             or not _publication_title_compatible(existing.get("title"), bound_id, body)
             or not _publication_binding_labels_compatible(existing, bound_id)
         ):
@@ -9162,6 +9166,7 @@ def _run_pr_create_or_update(
         or (_publication_binding_exception(viewed_body) and
             (bound_id is not None or not _publication_binding_exception(body)))
         or any(item != bound_id for item in _publication_task_ids(viewed_body))
+        or _publication_run_ids(viewed_body) != _publication_run_ids(body)
         or not _publication_title_compatible(viewed.get("title"), bound_id, body)
         or not _publication_binding_labels_compatible(viewed, bound_id)
     ):
@@ -10969,6 +10974,10 @@ def _publication_task_ids(body: str) -> list[str]:
     return items
 
 
+def _publication_run_ids(text: str) -> list[str]:
+    return list(dict.fromkeys(re.findall(r"Bureau-Run:\s*([A-Za-z0-9][A-Za-z0-9._/-]*)", text)))
+
+
 def _publication_binding_exception(body: str) -> bool:
     return re.search(
         r"(?im)^\s*Bureau[-_ ](?:PR[-_ ])?Task[-_ ]Binding[-_ ]Exception\s*:", body
@@ -10979,6 +10988,7 @@ def _publication_title_compatible(title: Any, task_id: str | None, body: str) ->
     return (
         isinstance(title, str)
         and not any(value != task_id for value in _publication_task_ids(title))
+        and set(_publication_run_ids(title)).issubset(_publication_run_ids(body))
         and not (_publication_binding_exception(title) and
                  (task_id is not None or not _publication_binding_exception(body)))
     )
@@ -10993,6 +11003,11 @@ def _verified_lane_publication_body(
     This establishes identity only; the existing lane and lease contracts
     remain responsible for write and publication authority.
     """
+    # This producer verifies a task identity, not a run identity. Bureau gives
+    # run markers precedence over task markers; accepting an unverified run
+    # here can make a correctly bound publication ambiguous or taskless.
+    if _publication_run_ids(body):
+        raise GripPreflightError("candidate publication cannot declare an unverified Bureau run binding")
     binding = manifest.get("binding")
     source = inputs.get("source")
     if not any(
@@ -11099,6 +11114,7 @@ def _candidate_open_pr_readback(
         and not (_publication_binding_exception(item["body"]) and
                  (bound_id is not None or not _publication_binding_exception(expected_body or "")))
         and not any(value != bound_id for value in _publication_task_ids(item["body"]))
+        and _publication_run_ids(item["body"]) == _publication_run_ids(expected_body or "")
         and _publication_title_compatible(item.get("title"), bound_id, expected_body or "")
         and _publication_binding_labels_compatible(item, bound_id)
     ):
@@ -11198,6 +11214,7 @@ def _delivery_pr_readback(
         or (_publication_binding_exception(item["body"]) and
             (bound_id is not None or not _publication_binding_exception(body)))
         or any(value != bound_id for value in _publication_task_ids(item["body"]))
+        or _publication_run_ids(item["body"]) != _publication_run_ids(body)
         or not _publication_title_compatible(item.get("title"), bound_id, body)
         or not _publication_binding_labels_compatible(item, bound_id)
     ):
