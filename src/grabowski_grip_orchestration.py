@@ -171,6 +171,117 @@ def _settlement_read_sealed_review(batch_id: str) -> dict[str, Any]:
     return _read_private_json(RECEIPT_ROOT / "batches" / (batch_id + ".json"))
 
 
+def _settlement_read_local_review(
+    core: CoreModule, worktree: Path, repo_slug: str, pr: int,
+    runner: Any, *, independent_review_required: bool,
+) -> dict[str, Any]:
+    """Re-evaluate ordinary local review evidence through the installed gate.
+
+    Do not execute code from the proposed PR, infer a risk tier from the
+    caller, or treat a locally supplied five-pass summary as a sealed batch.
+    The existing gate owns risk classification and semantic self-review
+    validation; Captain still owns every execution gate.
+    """
+    try:
+        # The managed runtime already installs this exact module for
+        # grabowski-pr-review-gate. No import from the selected checkout.
+        import pr_review_gate as gate
+    except ImportError as exc:
+        raise core.GripPreflightError("settlement_prepare_review_gate_unavailable") from exc
+
+    def worktree_head() -> str:
+        root = str(core._git(worktree, runner, [
+            "rev-parse", "--show-toplevel",
+        ]).get("stdout", "")).strip()
+        head = str(core._git(worktree, runner, [
+            "rev-parse", "HEAD",
+        ]).get("stdout", "")).strip()
+        if root != str(worktree) or not core._is_hex_sha(head, lengths=(40,)):
+            raise core.GripPreflightError("settlement_prepare_local_review_worktree_invalid")
+        # A PR must not publish the evidence that authorizes its own merge.
+        for args in (
+            ["ls-files", "-z", "--", ".review-audits"],
+            ["ls-tree", "-z", "HEAD", "--", ".review-audits"],
+        ):
+            if core._git(worktree, runner, args).get("stdout") != "":
+                raise core.GripPreflightError("settlement_prepare_local_review_tracked")
+        return head
+
+    try:
+        head = worktree_head()
+        review, existing_audit = gate.load_settlement_local_self_review(worktree, pr)
+        state = gate.load_pr_state(worktree, pr)
+    except core.GripPreflightError:
+        raise
+    except Exception as exc:
+        raise core.GripPreflightError("settlement_prepare_local_review_unavailable") from exc
+    live = state.get("pr") if isinstance(state, dict) else None
+    diff = state.get("pr_diff_sha256") if isinstance(state, dict) else None
+    if (
+        not isinstance(live, dict)
+        or type(live.get("number")) is not int or live["number"] != pr
+        or live.get("headRefOid") != head
+        or not core._is_hex_sha(live.get("baseRefOid"), lengths=(40,))
+        or live.get("pullFilesEvidenceComplete") is not True
+        or not core._is_sha256_hex(diff)
+        or state.get("pr_diff_error") is not None
+        or state.get("pr_diff_bypass") is True
+        or not isinstance(state.get("repoName"), str)
+        or state["repoName"].casefold() != repo_slug.casefold()
+    ):
+        raise core.GripPreflightError("settlement_prepare_local_review_live_identity_invalid")
+
+    if existing_audit is not None:
+        previous_diff = existing_audit.get("diff_sha256")
+        if (
+            not core._is_sha256_hex(previous_diff)
+            or previous_diff not in (diff, state.get("pr_diff_previous_sha256"))
+            or existing_audit.get("review_tier") == "high_critical"
+            or core._self_review_audit_errors(
+                existing_audit, expected_head=head,
+                expected_base_sha=live["baseRefOid"],
+                expected_diff_sha256=previous_diff,
+                expected_repo=repo_slug, expected_pr=pr,
+            )
+        ):
+            raise core.GripPreflightError("settlement_prepare_existing_local_audit_invalid")
+        # Never erase a previously explicit independent-review requirement.
+        independent_review_required = (
+            independent_review_required
+            or existing_audit["independent_review_required"]
+        )
+    try:
+        result = gate.evaluate_review_gate(
+            state, self_review=review,
+            require_independent_review=independent_review_required,
+            # The audit is self-review evidence only. Captain independently
+            # probes the exact required CI contract below.
+            expected_check_names=(),
+        )
+        audit = gate.build_self_review_audit(state, result, review)
+        final_head = worktree_head()
+    except core.GripPreflightError:
+        raise
+    except Exception as exc:
+        raise core.GripPreflightError("settlement_prepare_local_review_evaluation_failed") from exc
+    if audit.get("review_tier") == "high_critical":
+        raise core.GripPreflightError("settlement_prepare_high_critical_batch_required")
+    if final_head != head or core._self_review_audit_errors(
+        audit, expected_head=head, expected_base_sha=live["baseRefOid"],
+        expected_diff_sha256=diff, expected_repo=repo_slug, expected_pr=pr,
+    ):
+        raise core.GripPreflightError("settlement_prepare_local_review_invalid")
+    if existing_audit is not None:
+        # Re-evaluation may refresh the timestamp/canonical digest and
+        # strengthen an explicit opt-in, but must not silently replace any
+        # other recorded review facts for the same revision.
+        refreshed = {"generated_at", "diff_sha256", "independent_review_required"}
+        if any(existing_audit.get(key) != value for key, value in audit.items()
+               if key not in refreshed):
+            raise core.GripPreflightError("settlement_prepare_existing_local_audit_drift")
+    return audit
+
+
 def _settlement_bureau_status(repo_slug: str) -> dict[str, Any]:
     from grabowski_bureau_intake import (
         BUREAU_STATE_ROOT,
@@ -198,22 +309,25 @@ def prepare_captain_pr_settlement(
 ) -> dict[str, Any]:
     """Produce the exact ordinary Captain request; never dispatch its effect.
 
-    The caller selects an existing sealed review and an authorized PR action.
+    The caller selects an authorized PR action and, for high-critical work,
+    an existing sealed review batch. Otherwise use the documented local
+    self-review of the exact PR checkout, re-evaluated by the installed gate.
     Evidence is read and hashed here, before the authenticated Captain-run
     ingress binds its request. That ingress and its atomic guard remain the
     only execution path; this read-only preparation confers no authority.
     """
     request = parameters.get("prepare_pr_settlement")
-    required = {"review_batch_id", "actor_id", "purpose"}
+    required = {"actor_id", "purpose"}
     if (
         not isinstance(request, dict)
         or not required.issubset(request)
-        or set(request) - (required | {"lease_owner_id"})
+        or set(request) - (required | {"lease_owner_id", "review_batch_id"})
         or any(
             not isinstance(value, str) or not value.strip() or len(value) > 1024
             for value in request.values()
         )
-        or re.fullmatch(r"[a-f0-9]{32}", request["review_batch_id"]) is None
+        or ("review_batch_id" in request
+            and re.fullmatch(r"[a-f0-9]{32}", request["review_batch_id"]) is None)
     ):
         raise core.GripPreflightError("settlement_prepare_selector_invalid")
     derived = {
@@ -232,31 +346,36 @@ def prepare_captain_pr_settlement(
     repo_slug, pr = target["repo"], target["pr"]
     if not isinstance(parameters.get("local_repo"), str) or not parameters["local_repo"].strip():
         raise core.GripPreflightError("settlement_prepare_local_repo_required")
+    worktree = core._captain_execution_cwd(parameters)
     try:
-        repo_path, observed_repo = grabowski_merge_guard.merge_guard_repository_identity(
-            core._captain_execution_cwd(parameters)
-        )
+        repo_path, observed_repo = grabowski_merge_guard.merge_guard_repository_identity(worktree)
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         raise core.GripPreflightError("settlement_prepare_repository_unavailable") from exc
     if observed_repo.casefold() != repo_slug.casefold():
         raise core.GripPreflightError("settlement_prepare_repository_mismatch")
-    try:
-        audit = _settlement_read_sealed_review(request["review_batch_id"])
-    except (OSError, RuntimeError, TypeError, ValueError) as exc:
-        raise core.GripPreflightError("settlement_prepare_sealed_review_unavailable") from exc
-    if (
-        not isinstance(audit, dict)
-        or audit.get("review_batch_id") != request["review_batch_id"]
-        or audit.get("review_purpose") != "pull_request"
-        or audit.get("review_tier") != "high_critical"
-        or not core._is_hex_sha(audit.get("head_sha"), lengths=(40,))
-        or not core._is_hex_sha(audit.get("base_sha"), lengths=(40,))
-        or not core._is_sha256_hex(audit.get("diff_sha256"))
-        or not isinstance(audit.get("repo"), str)
-        or audit["repo"].casefold() != repo_slug.casefold()
-        or type(audit.get("pr")) is not int or audit["pr"] != pr
-    ):
-        raise core.GripPreflightError("settlement_prepare_sealed_review_identity_invalid")
+    if "review_batch_id" in request:
+        try:
+            audit = _settlement_read_sealed_review(request["review_batch_id"])
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            raise core.GripPreflightError("settlement_prepare_sealed_review_unavailable") from exc
+        if (
+            not isinstance(audit, dict)
+            or audit.get("review_batch_id") != request["review_batch_id"]
+            or audit.get("review_purpose") != "pull_request"
+            or audit.get("review_tier") != "high_critical"
+            or not core._is_hex_sha(audit.get("head_sha"), lengths=(40,))
+            or not core._is_hex_sha(audit.get("base_sha"), lengths=(40,))
+            or not core._is_sha256_hex(audit.get("diff_sha256"))
+            or not isinstance(audit.get("repo"), str)
+            or audit["repo"].casefold() != repo_slug.casefold()
+            or type(audit.get("pr")) is not int or audit["pr"] != pr
+        ):
+            raise core.GripPreflightError("settlement_prepare_sealed_review_identity_invalid")
+    else:
+        audit = _settlement_read_local_review(
+            core, worktree, repo_slug, pr, runner,
+            independent_review_required=parameters.get("independent_review_required") is True,
+        )
 
     def require_live_pr() -> None:
         live, _query = core._captain_pr_view(

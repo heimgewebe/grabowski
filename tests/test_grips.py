@@ -687,6 +687,15 @@ class FakeGh:
                 value = self.existing
             else:
                 value = [self.existing]
+            if "--json" in argv and isinstance(value, list):
+                fields = argv[argv.index("--json") + 1].split(",")
+                value = [
+                    {**({"body": ""} if "body" in fields else {}),
+                     **({"title": ""} if "title" in fields else {}),
+                     **({"labels": []} if "labels" in fields else {}), **item}
+                    if isinstance(item, dict) else item
+                    for item in value
+                ]
             return {"returncode": 0, "stdout": json.dumps(value), "stderr": ""}
         if argv[:2] == ["api", "graphql"] and not self.is_native_enqueue(argv):
             query = next(
@@ -894,7 +903,14 @@ class FakeGh:
             if self.merged and self.post_merge_view_failures > 0:
                 self.post_merge_view_failures -= 1
                 return {"returncode": 1, "stdout": "", "stderr": "transient PR view failure"}
-            return {"returncode": 0, "stdout": json.dumps(self.view), "stderr": ""}
+            fields = argv[argv.index("--json") + 1].split(",") if "--json" in argv else []
+            view = {
+                **({"body": ""} if "body" in fields else {}),
+                **({"title": ""} if "title" in fields else {}),
+                **({"labels": []} if "labels" in fields else {}),
+                **self.view,
+            }
+            return {"returncode": 0, "stdout": json.dumps(view), "stderr": ""}
         return {"returncode": 1, "stdout": "", "stderr": f"unexpected gh command: {argv}"}
 
 
@@ -2805,6 +2821,147 @@ class GripFoundationTests(unittest.TestCase):
         self.assertEqual("passed", result["status"])
         self.assertEqual("completed_retained", result["output"]["capacity_effect"]["to_phase"])
         self.assertTrue(result["output"]["capacity_effect"]["active_binding_released"])
+
+    def _legacy_retention_grip_receipt(self):
+        import grabowski_checkouts as checkouts
+
+        key, lane = "a" * 64, "b" * 32
+        owner = "lane:" + lane
+        before = {
+            "checkout_key": key, "owner_id": owner,
+            "repo_path": "/repo", "repo_common_dir": "/repo/.git",
+            "checkout_path": "/worktree", "purpose": "review",
+            "expected_head": "1" * 40, "expected_branch": "topic",
+            "retention_until_unix": 50, "created_at_unix": 10,
+            "updated_at_unix": 10, "terminal_at_unix": None,
+            "archived_at_unix": None, "phase": "active",
+            "artifact_class": "review-worktree",
+            "source": {"kind": "thread_focus", "id": "focus"},
+        }
+        after = dict(before, phase="completed_retained",
+                     updated_at_unix=101, terminal_at_unix=101)
+        fields = ("checkout_key", "owner_id", "repo_path", "repo_common_dir",
+                  "checkout_path", "purpose", "expected_head", "expected_branch",
+                  "retention_until_unix")
+        retention = {k: before[k] for k in fields}
+        retention.update(created_at_unix=101, updated_at_unix=101)
+        recovery = {
+            "kind": "interrupted_exact_review_retention", "lane_id": lane,
+            "lane_receipt_sha256": "e" * 64, "assessment_sha256": "f" * 64,
+        }
+        evidence = {
+            "kind": "thread_focus", "source_id": "focus",
+            "terminal_state": "completed_without_current_obligation",
+            "completion_basis": "terminal_work_lanes",
+            "work_lanes": [{
+                "lane_id": lane, "terminal_state": "no_change_proven",
+                "terminal_head_sha": before["expected_head"],
+                "assessment_sha256": recovery["assessment_sha256"],
+                "terminal_closeout_audit_record_sha256": "d" * 64,
+            }],
+        }
+        evidence["evidence_sha256"] = checkouts._sha256_json(evidence)
+        return {
+            "checkout_key": key, "owner_id": owner,
+            "preview_sha256": "c" * 64, "preview_created_at_unix": 100,
+            "reconciliation_mode": "present_retained", "checkout_preserved": True,
+            "binding_before": before, "binding_after": after,
+            "binding_before_sha256": checkouts._sha256_json(before),
+            "binding_after_sha256": checkouts._sha256_json(after),
+            "retention_before": None, "retention_sha256": checkouts._sha256_json(None),
+            "retention_before_sha256": checkouts._sha256_json(None),
+            "retention_after": retention,
+            "retention_after_sha256": checkouts._sha256_json(retention),
+            "legacy_retention_recovery": recovery,
+            "source_evidence": evidence, "source_evidence_sha256": evidence["evidence_sha256"],
+            "applied_at_unix": 101, "branch_head_rebind": None,
+            "identity_catchup": None, "receipt_sha256": "9" * 64,
+            "effects": ["lifecycle_phase_transition", "active_capacity_release",
+                        "legacy_missing_retention_recovered"],
+        }
+
+    def _run_legacy_retention_grip_receipt(self, terminal_receipt, status="applied"):
+        params = {
+            "checkout_key": "a" * 64, "owner_id": "lane:" + "b" * 32,
+            "expected_preview_sha256": "c" * 64, "preview_created_at_unix": 100,
+            "confirmation": "reconcile-terminal-missing-checkout",
+        }
+        with patch("grabowski_checkouts.grabowski_checkout_binding_terminal_apply",
+                   return_value={"schema_version": 1,
+                                 "kind": "checkout_terminal_reconciliation_result",
+                                 "status": status, "receipt": terminal_receipt}):
+            return grips.grip_run("checkout-binding-terminal-apply", params,
+                                  allow_mutation=True)
+
+    def test_checkout_terminal_grip_accepts_exact_legacy_retention_and_replay(self):
+        for status in ("applied", "already_applied"):
+            with self.subTest(status=status):
+                result = self._run_legacy_retention_grip_receipt(
+                    self._legacy_retention_grip_receipt(), status)
+                self.assertEqual("passed", result["status"])
+                self.assertTrue(result["output"]["capacity_effect"]["active_binding_released"])
+
+    def test_checkout_terminal_grip_accepts_real_legacy_retention_cas(self):
+        from test_checkout_terminal_reconciliation import (
+            CheckoutTerminalReconciliationTests,
+            checkouts, reconciliation, sources, work_acquire,
+        )
+
+        fixture = CheckoutTerminalReconciliationTests()
+        fixture.setUp()
+        self.addCleanup(fixture.tearDown)
+        binding, lane_root, record, evidence = fixture._legacy_missing_retention_fixture()
+        key = binding["checkout_key"]
+        with (
+            patch.object(work_acquire, "_state_root", return_value=lane_root),
+            patch.object(sources, "source_terminal_evidence", return_value=evidence),
+            patch.object(checkouts, "_remote_secured_observation",
+                         return_value=fixture._remote_secured()),
+        ):
+            preview = reconciliation.preview(key)
+            self.assertTrue(preview["safe_to_apply"], preview["blockers"])
+            params = {
+                "checkout_key": key, "owner_id": binding["owner_id"],
+                "expected_preview_sha256": preview["preview_sha256"],
+                "preview_created_at_unix": preview["preview_created_at_unix"],
+                "confirmation": reconciliation.CONFIRMATION,
+            }
+            first = grips.grip_run("checkout-binding-terminal-apply", params,
+                                   allow_mutation=True)
+            self.assertEqual("passed", first["status"], first)
+            replay = grips.grip_run("checkout-binding-terminal-apply", params,
+                                    allow_mutation=True)
+            self.assertEqual("passed", replay["status"], replay)
+        self.assertEqual("applied", first["output"]["status"])
+        self.assertEqual("already_applied", replay["output"]["status"])
+        self.assertEqual(first["output"]["receipt"], replay["output"]["receipt"])
+        self.assertEqual("completed_retained",
+                         checkouts._lifecycle_bindings([key])[key]["phase"])
+        self.assertEqual(binding["owner_id"], checkouts._retention_records([key])[key]["owner_id"])
+        self.assertTrue(fixture.checkout.is_dir())
+        self.assertEqual({}, checkouts._latest_archives([key]))
+
+    def test_checkout_terminal_grip_rejects_unbound_legacy_retention(self):
+        variants = {
+            "missing proof": lambda r: r.pop("legacy_retention_recovery"),
+            "wrong owner lane": lambda r: r["legacy_retention_recovery"].update(lane_id="0"*32),
+            "wrong proof digest": lambda r: r["legacy_retention_recovery"].update(lane_receipt_sha256="bad"),
+            "non-null preimage": lambda r: r.update(retention_before={}),
+            "wrong preimage digest": lambda r: r.update(retention_before_sha256="0"*64),
+            "wrong retention identity": lambda r: r["retention_after"].update(expected_head="0"*40),
+            "wrong deadline": lambda r: r["retention_after"].update(retention_until_unix=999),
+            "wrong recovery timestamp": lambda r: r["retention_after"].update(created_at_unix=1),
+            "wrong source": lambda r: r["source_evidence"].update(source_id="other"),
+            "wrong assessment": lambda r: r["source_evidence"]["work_lanes"][0].update(assessment_sha256="0"*64),
+            "unadmitted rebind": lambda r: r.update(branch_head_rebind={"relation": "descendant"}),
+            "missing effect": lambda r: r["effects"].pop(),
+        }
+        for name, mutate in variants.items():
+            with self.subTest(name=name):
+                receipt = self._legacy_retention_grip_receipt()
+                mutate(receipt)
+                result = self._run_legacy_retention_grip_receipt(receipt)
+                self.assertEqual("failed", result["status"])
 
     def test_checkout_binding_terminal_apply_recovers_applied_runtime_error_by_readback(self) -> None:
         checkout_key = "a" * 64
@@ -9053,6 +9210,231 @@ class GripFoundationTests(unittest.TestCase):
                 github_runner=case["fake_gh"],
             )
 
+    def test_verified_lane_publication_body_binds_only_current_exact_bureau_task(self) -> None:
+        task_id = "BUREAU-TEST-T001"
+        source = {"kind": "bureau_task", "id": task_id}
+        manifest = {"binding": source, "repository": "/repo"}
+        inputs = {"source": source, "repo": "/repo"}
+        runner = Mock(return_value={"returncode": 0, "stdout": "git@github.com:heimgewebe/grabowski.git", "stderr": ""})
+        observed = {"status": "ok", "matching_count": 1, "tasks": [{"task_id": task_id, "effective_state": "ready"}]}
+        with patch("grabowski_bureau_intake.grabowski_bureau_task_find", return_value=observed) as find:
+            body = grips._verified_lane_publication_body(manifest, inputs, "Details", runner)
+            self.assertEqual("Details\n\nBureau-Task: " + task_id, body)
+            self.assertEqual(body, grips._verified_lane_publication_body(manifest, inputs, body, runner))
+            find.assert_called_with("heimgewebe/grabowski", task_id=task_id, limit=1)
+            with self.assertRaises(grips.GripPreflightError):
+                grips._verified_lane_publication_body(manifest, inputs, "Bureau-Task: OTHER-TASK", runner)
+            with self.assertRaises(grips.GripPreflightError):
+                grips._verified_lane_publication_body(manifest, {"source": {"kind": "github_issue", "id": "42"}}, "Details", runner)
+        for state in ("verified", "cancelled", "superseded"):
+            terminal = deepcopy(observed)
+            terminal["tasks"][0]["effective_state"] = state
+            with patch("grabowski_bureau_intake.grabowski_bureau_task_find", return_value=terminal):
+                with self.assertRaises(grips.GripPreflightError):
+                    grips._verified_lane_publication_body(manifest, inputs, "Details", runner)
+        with patch("grabowski_bureau_intake.grabowski_bureau_task_find") as find:
+            external = {"kind": "github_issue", "id": "42"}
+            self.assertEqual("Details", grips._verified_lane_publication_body({"binding": external}, {"source": external}, "Details", runner))
+            find.assert_not_called()
+
+    def test_external_lane_cannot_supply_unverified_bureau_task_marker(self) -> None:
+        for kind in ("github_issue", "direct", "thread_focus"):
+            source = {"kind": kind, "id": "42"}
+            manifest = {"binding": source}
+            inputs = {"source": source}
+            with self.subTest(kind=kind), patch(
+                "grabowski_bureau_intake.grabowski_bureau_task_find"
+            ) as find:
+                with self.assertRaises(grips.GripPreflightError):
+                    grips._verified_lane_publication_body(
+                        manifest, inputs, "Details\n\nBureau-Task: BUREAU-TEST-T001", Mock()
+                    )
+                find.assert_not_called()
+
+    def test_pr_publication_rejects_multiple_task_markers_before_github_effect(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for body in (
+                "Bureau-Tasks: BUREAU-TEST-T001, BUREAU-TEST-T002",
+                "Bureau-Task: BUREAU-TEST-T001\nBureau-Task: BUREAU-TEST-T001",
+                "Bureau-Task: BUREAU-TEST-T001\nBureau-Task-Binding-Exception: legacy",
+                "Bureau-Task: BUREAU-TEST-T001\nBureau-PR-Task-Binding-Exception: legacy",
+                "Existing provenance Bureau-Task: BUREAU-TEST-T002\nBureau-Task: BUREAU-TEST-T001",
+                "Bureau-Task: BUREAU-TEST-T002 # old marker\nBureau-Task: BUREAU-TEST-T001",
+            ):
+                fake_gh = FakeGh()
+                with self.subTest(body=body):
+                    result = grips.run_grip(
+                        "pr-create-or-update",
+                        {"repo": tmp, "branch": "feat/work", "base": "main",
+                         "expected_head": "a" * 40, "title": "Test", "body": body},
+                        allow_mutation=True,
+                        command_runner=FakeGit(branch="feat/work", head="a" * 40),
+                        github_runner=fake_gh,
+                    )
+                    self.assertNotEqual("passed", result["receipt"]["status"])
+                    self.assertFalse(any(c[:2] in (
+                        ("pr", "create"), ("pr", "edit"), ("pr", "ready")
+                    ) for c in fake_gh.calls))
+
+    def test_unbound_publication_cannot_remove_existing_bureau_identity(self) -> None:
+        existing = {
+            "number": 7, "baseRefName": "main", "headRefName": "feat/work",
+            "headRefOid": "a" * 40, "isDraft": False, "body": "", "labels": [],
+        }
+        for change in (
+            {"body": "Bureau-Task: BUREAU-TEST-T001"},
+            {"labels": [{"name": "Bureau-Task: BUREAU-TEST-T001"}]},
+            {"body": "Bureau-Task-Binding-Exception: legacy"},
+            {"labels": None},
+        ):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
+                fake_gh = FakeGh(existing={**existing, **change})
+                result = grips.run_grip(
+                    "pr-create-or-update",
+                    {"repo": tmp, "branch": "feat/work", "base": "main",
+                     "expected_head": "a" * 40, "title": "Test", "body": "Details"},
+                    allow_mutation=True,
+                    command_runner=FakeGit(branch="feat/work", head="a" * 40),
+                    github_runner=fake_gh,
+                )
+                self.assertNotEqual("passed", result["receipt"]["status"])
+                self.assertFalse(any(c[:2] == ("pr", "edit") for c in fake_gh.calls))
+
+    def test_unbound_replay_does_not_adopt_pr_bound_to_another_task(self) -> None:
+        pr = {"number": 7, "baseRefName": "main", "headRefName": "feat/work",
+              "headRefOid": "a" * 40, "isDraft": False, "title": "Title",
+              "body": "Details", "labels": []}
+        for change in (
+            {}, {"body": "Bureau-Task: BUREAU-TEST-T001"},
+            {"labels": [{"name": "Bureau-Task: BUREAU-TEST-T001"}]},
+            {"labels": None},
+        ):
+            with self.subTest(change=change):
+                observed = {**pr, **change}
+                result = grips._candidate_open_pr_readback(
+                    Path("/repo"), FakeGh(existing=observed), branch="feat/work",
+                    base="main", expected_head="a" * 40, expected_body="Details",
+                )
+                self.assertEqual(not change, result is not None)
+                delivery = grips._delivery_pr_readback(
+                    Path("/repo"), FakeGh(existing=observed), branch="feat/work",
+                    base="main", expected_head="a" * 40, title="Title",
+                    body="Details", draft=False,
+                )
+                self.assertEqual("drifted" if change else "exact", delivery["state"])
+
+    def test_existing_task_binding_cannot_acquire_unverified_run_marker(self) -> None:
+        task = "BUREAU-TEST-T001"
+        marker = f"Bureau-Task: {task}"
+        run = "Bureau-Run: BUR-RUN-EXISTING"
+        foreign = "Bureau-Run: BUR-RUN-FOREIGN"
+        existing = {
+            "number": 77, "url": "https://github.com/heimgewebe/grabowski/pull/77",
+            "state": "OPEN", "baseRefName": "main", "headRefName": "feat/work",
+            "headRefOid": "a" * 40, "isDraft": False, "title": "Title",
+            "body": marker, "labels": [],
+        }
+        cases = (
+            ({}, marker + "\n" + foreign, False),
+            ({"body": "", "title": marker}, marker + "\n" + foreign, False),
+            ({"body": "", "labels": [{"name": marker}]}, marker + "\n" + foreign, False),
+            ({"body": marker + "\n" + run}, marker + "\n" + foreign, False),
+            ({"body": marker + "\n" + run}, marker + "\n" + run, True),
+            ({"title": run}, marker + "\n" + run, True),
+            ({"body": ""}, marker, True),
+            ({"body": ""}, run, True),
+        )
+        for change, requested, accepted in cases:
+            with self.subTest(change=change, requested=requested), tempfile.TemporaryDirectory() as tmp:
+                fake = FakeGh(
+                    existing={**existing, **change},
+                    view={**existing, "body": requested, "mergeable": "MERGEABLE"},
+                )
+                result = grips.run_grip(
+                    "pr-create-or-update",
+                    {"repo": tmp, "branch": "feat/work", "base": "main",
+                     "expected_head": "a" * 40, "title": "Title", "body": requested},
+                    allow_mutation=True,
+                    command_runner=FakeGit(branch="feat/work", head="a" * 40),
+                    github_runner=fake,
+                )
+                self.assertEqual(accepted, result["receipt"]["status"] == "passed")
+                self.assertEqual(accepted, any(c[:2] == ("pr", "edit") for c in fake.calls))
+
+    def test_candidate_pr_readback_requires_exact_bureau_body_and_compatible_labels(self) -> None:
+        body = "Bureau-Task: BUREAU-TEST-T001"
+        pr = {"number": 7, "baseRefName": "main", "headRefName": "feat/work", "headRefOid": "a" * 40, "isDraft": False, "body": body, "labels": []}
+        for change in ({}, {"body": ""}, {"labels": [{"name": "Bureau-Task: OTHER-TASK"}]}, {"labels": [{"name": "Bureau-Task-Binding-Exception: legacy"}]}):
+            observed = {**pr, **change}
+            result = grips._candidate_open_pr_readback(Path("/repo"), FakeGh(existing=observed), branch="feat/work", base="main", expected_head="a" * 40, expected_body=body)
+            self.assertEqual(not change, result is not None)
+
+    def test_publication_legacy_metadata_cannot_change_bound_identity(self) -> None:
+        task = "BUREAU-TEST-T001"
+        other = "BUREAU-TEST-T002"
+        body = f"Bureau-Task: {task}"
+        self.assertEqual([task], grips._publication_task_ids(body))
+        self.assertEqual([task, task], grips._publication_task_ids(body + "\n" + body))
+        self.assertEqual([task, other], grips._publication_task_ids(
+            body + f"\nOld provenance Bureau-Task: {other}"))
+        self.assertTrue(grips._publication_binding_exception(
+            body + "\nBureau-PR-Task-Binding-Exception: legacy"))
+        self.assertFalse(grips._publication_binding_labels_compatible(
+            {"labels": [{"name": "Bureau-PR-Task-Binding-Exception: legacy"}]}, task))
+        self.assertTrue(grips._publication_title_compatible("Ordinary title", task, body))
+        self.assertFalse(grips._publication_title_compatible(
+            f"Previous Bureau-Task: {other}", task, body))
+        self.assertFalse(grips._publication_title_compatible(
+            f"Previous Bureau-Task: {task}", None, "Details"))
+        self.assertFalse(grips._publication_title_compatible(
+            "Bureau-PR-Task-Binding-Exception: legacy", task, body))
+        self.assertFalse(grips._publication_title_compatible(
+            "Bureau-Run: BUR-RUN-FOREIGN", task, body))
+        self.assertTrue(grips._publication_title_compatible(
+            "Bureau-Run: BUR-RUN-EXPLICIT", task,
+            body + "\nBureau-Run: BUR-RUN-EXPLICIT"))
+        for candidate_binding in ({}, {"kind": "bureau_task", "id": task}):
+            with self.assertRaisesRegex(grips.GripPreflightError, "unverified Bureau run"):
+                grips._verified_lane_publication_body(
+                    {"binding": candidate_binding}, {"source": candidate_binding},
+                    body + "\nBureau-Run: BUR-RUN-FOREIGN", FakeGit())
+
+    def test_publication_title_conflict_prevents_github_mutation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = FakeGh()
+            result = grips.run_grip(
+                "pr-create-or-update",
+                {"repo": tmp, "branch": "feat/work", "base": "main",
+                 "expected_head": "a" * 40, "title": "Bureau-Task: OTHER",
+                 "body": "Bureau-Task: BUREAU-TEST-T001"},
+                allow_mutation=True, command_runner=FakeGit(branch="feat/work", head="a" * 40),
+                github_runner=fake,
+            )
+            self.assertNotEqual("passed", result["receipt"]["status"])
+            self.assertFalse(any(c[:2] in (
+                ("pr", "create"), ("pr", "edit"), ("pr", "ready")) for c in fake.calls))
+
+    def test_legacy_replay_refuses_unexpected_exception_and_title_binding(self) -> None:
+        pr = {"number": 7, "baseRefName": "main", "headRefName": "feat/work",
+              "headRefOid": "a" * 40, "isDraft": False, "title": "Title",
+              "body": "Details", "labels": []}
+        for change in (
+            {"body": "Bureau-PR-Task-Binding-Exception: legacy"},
+            {"title": "Bureau-Task: OTHER"},
+            {"body": "Old provenance Bureau-Task: OTHER"},
+            {"title": "Bureau-Run: BUR-RUN-FOREIGN"},
+            {"body": "Bureau-Run: BUR-RUN-FOREIGN"},
+        ):
+            with self.subTest(change=change):
+                observed = {**pr, **change}
+                self.assertIsNone(grips._candidate_open_pr_readback(
+                    Path("/repo"), FakeGh(existing=observed), branch="feat/work",
+                    base="main", expected_head="a" * 40, expected_body="Details"))
+                self.assertEqual("drifted", grips._delivery_pr_readback(
+                    Path("/repo"), FakeGh(existing=observed), branch="feat/work",
+                    base="main", expected_head="a" * 40, title="Title",
+                    body="Details", draft=False)["state"])
+
     def test_candidate_integration_ready_composes_exact_happy_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             case = self._candidate_integration_case(tmp)
@@ -13004,6 +13386,162 @@ class GithubBaseUpdateGuardTests(unittest.TestCase):
         self.assertIn("base_update_guard_no_unbypassable_strict_ruleset", errors)
 
 
+class CaptainSettlementLocalReviewTests(unittest.TestCase):
+    def setUp(self) -> None:
+        from tools import pr_review_gate as gate
+
+        self.gate = gate
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.audit_dir = self.root / ".review-audits"
+        self.audit_dir.mkdir()
+        self.review_path = self.audit_dir / "pr-88-self-review.json"
+        self.audit_path = self.audit_dir / "pr-88-self-review-audit.json"
+        self.head = "a" * 40
+        self.base = "b" * 40
+        self.diff = "0" * 64
+        self.tracked = False
+        module_patch = patch.dict(sys.modules, {"pr_review_gate": gate})
+        module_patch.start()
+        self.addCleanup(module_patch.stop)
+        history_patch = patch.object(
+            gate.review_provenance, "FIRST_PARTY_REVIEW_ROOT",
+            self.root / "no-first-party-sessions",
+        )
+        history_patch.start()
+        self.addCleanup(history_patch.stop)
+
+    def runner(self, repo, args):
+        self.assertEqual(self.root, repo)
+        if args == ["rev-parse", "--show-toplevel"]:
+            stdout = str(self.root) + "\n"
+        elif args == ["rev-parse", "HEAD"]:
+            stdout = self.head + "\n"
+        elif args in (
+            ["ls-files", "-z", "--", ".review-audits"],
+            ["ls-tree", "-z", "HEAD", "--", ".review-audits"],
+        ):
+            stdout = ".review-audits/pr-88-self-review.json\x00" if self.tracked else ""
+        else:
+            self.fail(f"unexpected Git read: {args}")
+        return {"returncode": 0, "stdout": stdout, "stderr": ""}
+
+    def fixture(self, repo, path, lines, depth):
+        state = {
+            "repoName": repo,
+            "pr_diff_required": True,
+            "pr_diff_sha256": self.diff,
+            "pr": {
+                "number": 88, "title": "test", "state": "OPEN", "isDraft": False,
+                "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE",
+                "headRefOid": self.head, "baseRefOid": self.base,
+                "changedFiles": 1, "additions": lines, "deletions": 0,
+                "files": [{"path": path, "status": "modified"}],
+                "pullFilesEvidenceComplete": True,
+            },
+            "checks": [{"name": "validate", "bucket": "pass"}],
+        }
+        review = {
+            "schema_version": 1, "kind": "grabowski_self_review",
+            "review_mode": "critical_diff_review", "verdict": "PASS",
+            "repo": repo, "pr": 88, "head_sha": self.head,
+            "base_sha": self.base, "diff_sha256": self.diff,
+            "reviewed_files": [path],
+            "review_focus": ["correctness", "regression_risk", "tests", "security", "integration"],
+            "diff_reviewed": True, "all_findings_triaged": True,
+            "review_iterations": [
+                {"n": i, "summary": f"Distinct review angle {i} on current diff", "material_findings": 0}
+                for i in range(1, depth + 1)
+            ],
+            "stop_reason": "clean_pass", "findings": [],
+            "material_findings_remaining": 0, "material_findings_after_first_review": 0,
+            "uncertainty": 0.1, "claude_review": {"required": False, "reason": "ordinary diff"},
+        }
+        self.review_path.write_text(json.dumps(review), encoding="utf-8")
+        self.review_path.chmod(0o644)
+        return state, review
+
+    def read_review(self, state, *, independent=False):
+        with patch.object(self.gate, "load_pr_state", return_value=state):
+            return grip_orchestration._settlement_read_local_review(
+                grips, self.root, state["repoName"], 88, self.runner,
+                independent_review_required=independent,
+            )
+
+    def test_all_ordinary_tiers_use_real_current_review_policy(self):
+        for tier, repo, path, lines, depth in (
+            ("documentation", "heimgewebe/grabowski", "docs/example.md", 1, 1),
+            ("very_small", "heimgewebe/grabowski", "feature/example.py", 1, 1),
+            ("standard", "heimgewebe/grabowski", "feature/example.py", 100, 2),
+            ("important_repo", "heimgewebe/weltgewebe", "feature/example.py", 100, 3),
+        ):
+            with self.subTest(tier=tier):
+                state, _ = self.fixture(repo, path, lines, depth)
+                audit = self.read_review(state)
+                self.assertEqual(tier, audit["review_tier"])
+                self.assertEqual(depth, audit["minimum_review_iterations"])
+                self.assertEqual("PASS", audit["gate_verdict"])
+                self.assertEqual(self.diff, audit["diff_sha256"])
+                self.assertFalse(self.audit_path.exists(), "read-only preparation must not create evidence")
+
+    def test_ordinary_source_cannot_lower_live_risk_or_depth(self):
+        state, _ = self.fixture("heimgewebe/grabowski", "src/grabowski_grips.py", 1, 1)
+        with self.assertRaisesRegex(grips.GripPreflightError, "high_critical_batch_required"):
+            self.read_review(state)
+        state, _ = self.fixture("heimgewebe/grabowski", "feature/example.py", 100, 1)
+        with self.assertRaisesRegex(grips.GripPreflightError, "local_review_invalid"):
+            self.read_review(state)
+
+    def test_prior_audit_opt_in_is_retained_and_tampering_blocks(self):
+        state, review = self.fixture("heimgewebe/grabowski", "docs/example.md", 1, 1)
+        previous = self.gate.build_self_review_audit(
+            state, self.gate.evaluate_review_gate(
+                state, self_review=review, require_independent_review=True,
+                expected_check_names=(),
+            ), review,
+        )
+        self.audit_path.write_text(json.dumps(previous), encoding="utf-8")
+        self.assertTrue(self.read_review(state)["independent_review_required"])
+        previous["review_pass_evidence_sha256"] = "f" * 64
+        self.audit_path.write_text(json.dumps(previous), encoding="utf-8")
+        with self.assertRaisesRegex(grips.GripPreflightError, "existing_local_audit_drift"):
+            self.read_review(state)
+
+    def test_stale_mismatched_and_incomplete_evidence_blocks(self):
+        state, review = self.fixture("heimgewebe/grabowski", "docs/example.md", 1, 1)
+        for key, wrong in (("base_sha", "c" * 40), ("diff_sha256", "d" * 64)):
+            with self.subTest(key=key):
+                self.review_path.write_text(json.dumps({**review, key: wrong}), encoding="utf-8")
+                with self.assertRaisesRegex(grips.GripPreflightError, "local_review_invalid"):
+                    self.read_review(state)
+        self.review_path.write_text(json.dumps(review), encoding="utf-8")
+        for changed in (
+            {**state["pr"], "headRefOid": "e" * 40},
+            {**state["pr"], "pullFilesEvidenceComplete": False},
+            {**state["pr"], "number": 89},
+        ):
+            with self.subTest(changed=changed):
+                with self.assertRaisesRegex(grips.GripPreflightError, "live_identity_invalid"):
+                    self.read_review({**state, "pr": changed})
+
+    def test_tracked_symlink_and_writable_evidence_blocks(self):
+        state, _ = self.fixture("heimgewebe/grabowski", "docs/example.md", 1, 1)
+        self.tracked = True
+        with self.assertRaisesRegex(grips.GripPreflightError, "local_review_tracked"):
+            self.read_review(state)
+        self.tracked = False
+        self.review_path.chmod(0o664)
+        with self.assertRaisesRegex(grips.GripPreflightError, "local_review_unavailable"):
+            self.read_review(state)
+        self.review_path.chmod(0o644)
+        outside = self.root / "other.json"
+        self.review_path.rename(outside)
+        self.review_path.symlink_to(outside)
+        with self.assertRaisesRegex(grips.GripPreflightError, "local_review_unavailable"):
+            self.read_review(state)
+
+
 class CaptainAuthorityPathTests(unittest.TestCase):
     @staticmethod
     def _active_bureau_run_status(run_id: str) -> dict[str, object]:
@@ -13349,6 +13887,48 @@ class CaptainAuthorityPathTests(unittest.TestCase):
                 prepared_only = grips.grip_run("captain-settlement-prepare", request, profile="captain")
                 self.assertEqual("passed", prepared_only["receipt"]["status"])
                 merge.assert_not_called()
+
+    def test_captain_settlement_prepare_local_review_keeps_execution_gates(self) -> None:
+        import grabowski_grip_orchestration as orchestration
+
+        full = captain_parameters()
+        audit = dict(_self_review_audit(head=CAPTAIN_HEAD, diff_sha256=CAPTAIN_DIFF),
+                     base_sha=CAPTAIN_BASE_SHA, pr=96)
+        action = full["actions"][0]
+        request = {
+            "actions": full["actions"], "local_repo": "/tmp/exact-settlement",
+            "trusted_owner_mode": True,
+            "autonomy_policy": grips.CAPTAIN_TRUSTED_OWNER_AUTONOMY_POLICY,
+            "allow_execution": True,
+            "prepare_pr_settlement": {"actor_id": "operator", "purpose": "authorized integration"},
+        }
+        live = {
+            "number": action["target"]["pr"], "state": "OPEN", "isDraft": False,
+            "headRefOid": audit["head_sha"], "baseRefOid": audit["base_sha"],
+            "baseRefName": action["target"]["base"],
+            "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+        }
+        status = {"healthy": True, "generated_at": datetime.now(timezone.utc).isoformat()}
+        checks = {"status": "green", "required_check_count": 1, "required_check_names": ["validate"]}
+        with patch.object(merge_guard, "merge_guard_repository_identity",
+                          return_value=(Path(request["local_repo"]), action["target"]["repo"])), \
+             patch.object(orchestration, "_settlement_read_local_review", return_value=audit) as ordinary, \
+             patch.object(orchestration, "_settlement_read_sealed_review",
+                          side_effect=AssertionError("ordinary preparation must not invent a batch")), \
+             patch.object(orchestration, "_settlement_bureau_status", return_value=status), \
+             patch.object(grips, "_captain_pr_view", return_value=(live, {})), \
+             patch.object(merge_guard, "required_pr_checks_probe", return_value=checks), \
+             patch.object(grips, "_run_captain_pr_merge", side_effect=AssertionError("preview cannot merge")) as merge:
+            result = grips.grip_run("captain-settlement-prepare", request, profile="captain")
+            self.assertEqual("passed", result["receipt"]["status"], result["output"])
+            self.assertEqual(audit, result["output"]["prepared_parameters"]["review_evidence"])
+            self.assertFalse(result["output"]["execution_invoked"])
+            ordinary.assert_called_once()
+            merge.assert_not_called()
+            with patch.object(merge_guard, "required_pr_checks_probe", return_value={"status": "red"}):
+                result = grips.grip_run("captain-settlement-prepare", request, profile="captain")
+                self.assertEqual("blocked", result["receipt"]["status"], result["output"])
+                self.assertNotIn("prepared_parameters", result["output"])
 
     def test_captain_preflight_exposes_authority_contract(self) -> None:
         result = self.run_captain(captain_parameters())

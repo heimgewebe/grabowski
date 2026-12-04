@@ -879,7 +879,7 @@ GRIP_SPECS: dict[str, GripSpec] = {
     "captain-settlement-prepare": GripSpec(
         name="captain-settlement-prepare",
         version="1.0",
-        summary="Prepare one exact PR settlement request from sealed review and live evidence without executing it.",
+        summary="Prepare one exact PR settlement from policy-validated local or sealed review and live evidence without executing it.",
         effect=READ_ONLY,
         required_parameters=("actions", "prepare_pr_settlement"),
         acceptance_ids=("settlement-request-prepared",),
@@ -6682,6 +6682,79 @@ def _run_checkout_binding_terminal_apply(
             raise GripActionError("present checkout terminal apply must preserve checkout")
     else:
         raise GripActionError("checkout terminal apply reconciliation mode is invalid")
+    recovery = terminal_receipt.get("legacy_retention_recovery")
+    recovery_effect = "legacy_missing_retention_recovered"
+    if isinstance(effects, list) and recovery_effect in effects:
+        retention_after = terminal_receipt.get("retention_after")
+        source = binding_before.get("source")
+        evidence = terminal_receipt.get("source_evidence")
+        lanes = evidence.get("work_lanes") if isinstance(evidence, dict) else None
+        lane = lanes[0] if isinstance(lanes, list) and len(lanes) == 1 else None
+        applied_at = terminal_receipt.get("applied_at_unix")
+        until = binding_before.get("retention_until_unix")
+        fields = (
+            "checkout_key", "repo_common_dir", "repo_path", "checkout_path",
+            "owner_id", "purpose", "retention_until_unix", "expected_head",
+            "expected_branch",
+        )
+        null_digest = grabowski_checkouts._sha256_json(None)
+        if (
+            reconciliation_mode != "present_retained"
+            or binding_before.get("phase") != "active"
+            or binding_before.get("checkout_key") != checkout_key
+            or binding_before.get("owner_id") != owner_id
+            or not isinstance(source, dict)
+            or source.get("kind") != "thread_focus"
+            or not isinstance(source.get("id"), str)
+            or not isinstance(recovery, dict)
+            or recovery.get("kind") != "interrupted_exact_review_retention"
+            or not isinstance(recovery.get("lane_id"), str)
+            or re.fullmatch(r"[0-9a-f]{32}", recovery["lane_id"]) is None
+            or owner_id != "lane:" + recovery["lane_id"]
+            or not _is_sha256_hex(recovery.get("lane_receipt_sha256"))
+            or not _is_sha256_hex(recovery.get("assessment_sha256"))
+            or "retention_before" not in terminal_receipt
+            or terminal_receipt["retention_before"] is not None
+            or terminal_receipt.get("retention_before_sha256") != null_digest
+            or terminal_receipt.get("retention_sha256") != null_digest
+            or not isinstance(retention_after, dict)
+            or any(k not in binding_before or k not in retention_after
+                   or retention_after[k] != binding_before[k]
+                   or binding_after.get(k) != binding_before[k] for k in fields)
+            or binding_after.get("source") != source
+            or binding_after.get("artifact_class") != binding_before.get("artifact_class")
+            or type(applied_at) is not int
+            or type(until) is not int
+            or not 0 < until <= applied_at
+            or retention_after.get("created_at_unix") != applied_at
+            or retention_after.get("updated_at_unix") != applied_at
+            or terminal_receipt.get("retention_after_sha256")
+            != grabowski_checkouts._sha256_json(retention_after)
+            or terminal_receipt.get("binding_before_sha256")
+            != grabowski_checkouts._sha256_json(binding_before)
+            or terminal_receipt.get("binding_after_sha256")
+            != grabowski_checkouts._sha256_json(binding_after)
+            or not isinstance(evidence, dict)
+            or evidence.get("evidence_sha256") != source_evidence_sha256
+            or evidence.get("kind") != "thread_focus"
+            or evidence.get("source_id") != source["id"]
+            or evidence.get("terminal_state") != "completed_without_current_obligation"
+            or evidence.get("completion_basis") != "terminal_work_lanes"
+            or not isinstance(lane, dict)
+            or lane.get("lane_id") != recovery["lane_id"]
+            or lane.get("terminal_state") != "no_change_proven"
+            or lane.get("terminal_head_sha") != binding_before.get("expected_head")
+            or lane.get("assessment_sha256") != recovery["assessment_sha256"]
+            or not _is_sha256_hex(lane.get("terminal_closeout_audit_record_sha256"))
+            or terminal_receipt.get("branch_head_rebind") is not None
+            or terminal_receipt.get("identity_catchup") is not None
+        ):
+            raise GripActionError("checkout terminal legacy retention recovery receipt is inconsistent")
+        allowed_effects = (
+            ["lifecycle_phase_transition", "active_capacity_release", recovery_effect],
+        )
+    elif recovery is not None:
+        raise GripActionError("checkout terminal legacy retention recovery claim lacks its bounded effect")
     snapshot = terminal_receipt.get("review_evidence_snapshot")
     if snapshot is not None:
         import grabowski_checkout_terminal_reconciliation as reconciliation
@@ -8935,6 +9008,15 @@ def _run_pr_create_or_update(
         body = body_value
     else:
         raise GripPreflightError("body parameter must be a string when provided")
+    binding_ids = _publication_task_ids(body)
+    if len(binding_ids) > 1 or (binding_ids and _publication_binding_exception(body)):
+        raise GripPreflightError("PR body has conflicting Bureau task markers")
+    if len(_publication_run_ids(body)) > 1:
+        raise GripPreflightError("PR body has conflicting Bureau run markers")
+    bound_id = binding_ids[0] if binding_ids else None
+    if not _publication_title_compatible(title, bound_id, body):
+        raise GripPreflightError("PR title conflicts with the Bureau task binding")
+    binding_fields = ",title,body,labels"
     requested_draft: bool | None = None
     if "draft" in parameters:
         requested_draft = _bool_parameter(parameters, "draft", False)
@@ -8987,7 +9069,7 @@ def _run_pr_create_or_update(
             "--state",
             "open",
             "--json",
-            "number,url,baseRefName,headRefName,headRefOid,isDraft",
+            "number,url,baseRefName,headRefName,headRefOid,isDraft" + binding_fields,
         ],
     ))
     existing = _open_pr_from_stdout(lookup)
@@ -8998,6 +9080,28 @@ def _run_pr_create_or_update(
         if existing.get("headRefOid") != expected_head:
             _check(receipt, "pr_head", "fail", f"actual={existing.get('headRefOid')} expected={expected_head}")
             raise GripPreflightError("existing PR head does not match expected_head")
+        existing_body = existing.get("body")
+        if (
+            not isinstance(existing_body, str)
+            or (_publication_binding_exception(existing_body) and
+                (bound_id is not None or not _publication_binding_exception(body)))
+            or any(item != bound_id for item in _publication_task_ids(existing_body))
+            or (_publication_run_ids(existing_body) and
+                _publication_run_ids(existing_body) != _publication_run_ids(body))
+            or not _publication_title_compatible(existing.get("title"), bound_id, body)
+            # A run marker takes precedence over a task marker in Bureau.
+            # Preserve observed run identity rather than introducing an
+            # unverified run on an explicitly task-bound publication.
+            or (
+                bound_id is not None
+                and not set(_publication_run_ids(body)).issubset(
+                    _publication_run_ids(existing_body)
+                    + _publication_run_ids(existing["title"])
+                )
+            )
+            or not _publication_binding_labels_compatible(existing, bound_id)
+        ):
+            raise GripPreflightError("existing PR Bureau binding is conflicting or unavailable")
         existing_draft = existing.get("isDraft")
         if not isinstance(existing_draft, bool):
             _check(receipt, "existing_pr_draft_state", "fail", f"actual={existing_draft!r}")
@@ -9056,7 +9160,7 @@ def _run_pr_create_or_update(
             "view",
             view_target,
             "--json",
-            "number,url,state,baseRefName,headRefName,headRefOid,isDraft,mergeable",
+            "number,url,state,baseRefName,headRefName,headRefOid,isDraft,mergeable" + binding_fields,
         ],
     ))
     if not isinstance(viewed, dict):
@@ -9065,6 +9169,18 @@ def _run_pr_create_or_update(
         _check(receipt, "pr_verify", "fail", json.dumps(viewed, sort_keys=True))
         raise GripActionError("PR verification did not match requested branch/base/head")
     _check(receipt, "pr_verify", "pass", str(viewed.get("number")))
+    viewed_body = viewed.get("body")
+    if (
+        not isinstance(viewed_body, str)
+        or (bound_id is not None and viewed_body != body)
+        or (_publication_binding_exception(viewed_body) and
+            (bound_id is not None or not _publication_binding_exception(body)))
+        or any(item != bound_id for item in _publication_task_ids(viewed_body))
+        or _publication_run_ids(viewed_body) != _publication_run_ids(body)
+        or not _publication_title_compatible(viewed.get("title"), bound_id, body)
+        or not _publication_binding_labels_compatible(viewed, bound_id)
+    ):
+        raise GripActionError("PR Bureau binding readback is not exact")
     viewed_draft = viewed.get("isDraft")
     if not isinstance(viewed_draft, bool):
         _check(receipt, "pr_draft_state", "fail", f"actual={viewed_draft!r}")
@@ -10853,6 +10969,120 @@ def _candidate_lane_lease_preservation_readback(
     return {"leases_preserved": None, "lease_state": "ambiguous_or_partial"}
 
 
+def _publication_task_ids(body: str) -> list[str]:
+    # Preserve duplicate structured declarations, but also recognize the
+    # consumer's legacy inline single-task markers without double-counting.
+    items = [
+        item
+        for match in re.finditer(r"(?im)^\s*Bureau-Tasks?\s*:\s*([^\n#]+)\s*$", body)
+        for item in re.split(r"[,\s]+", match.group(1).strip())
+        if item
+    ]
+    for item in re.findall(r"Bureau-Task:\s*([A-Za-z0-9][A-Za-z0-9._/-]*)", body):
+        if item not in items:
+            items.append(item)
+    return items
+
+
+def _publication_run_ids(text: str) -> list[str]:
+    return list(dict.fromkeys(re.findall(r"Bureau-Run:\s*([A-Za-z0-9][A-Za-z0-9._/-]*)", text)))
+
+
+def _publication_binding_exception(body: str) -> bool:
+    return re.search(
+        r"(?im)^\s*Bureau[-_ ](?:PR[-_ ])?Task[-_ ]Binding[-_ ]Exception\s*:", body
+    ) is not None
+
+
+def _publication_title_compatible(title: Any, task_id: str | None, body: str) -> bool:
+    return (
+        isinstance(title, str)
+        and not any(value != task_id for value in _publication_task_ids(title))
+        and set(_publication_run_ids(title)).issubset(_publication_run_ids(body))
+        and not (_publication_binding_exception(title) and
+                 (task_id is not None or not _publication_binding_exception(body)))
+    )
+
+
+def _verified_lane_publication_body(
+    manifest: dict[str, Any], inputs: dict[str, Any], body: str,
+    runner: CommandRunner,
+) -> str:
+    """Bind PR metadata to an exact open repository task, not a caller hint.
+
+    This establishes identity only; the existing lane and lease contracts
+    remain responsible for write and publication authority.
+    """
+    # This producer verifies a task identity, not a run identity. Bureau gives
+    # run markers precedence over task markers; accepting an unverified run
+    # here can make a correctly bound publication ambiguous or taskless.
+    if _publication_run_ids(body):
+        raise GripPreflightError("candidate publication cannot declare an unverified Bureau run binding")
+    binding = manifest.get("binding")
+    source = inputs.get("source")
+    if not any(
+        isinstance(value, dict) and value.get("kind") == "bureau_task"
+        for value in (binding, source)
+    ):
+        if _publication_task_ids(body):
+            raise GripPreflightError("external publication cannot declare an unverified Bureau task binding")
+        return body
+    if not isinstance(binding, dict) or binding != source:
+        raise GripPreflightError("Bureau publication source binding drifted")
+    task_id = binding.get("id")
+    if not isinstance(task_id, str) or re.fullmatch(r"[A-Z0-9][A-Z0-9._-]{2,127}", task_id) is None:
+        raise GripPreflightError("Bureau publication task identity is invalid")
+    repository = manifest.get("repository")
+    if not isinstance(repository, str) or repository != inputs.get("repo"):
+        raise GripPreflightError("Bureau publication repository binding drifted")
+    remote = str(_git(Path(repository), runner, ["remote", "get-url", "origin"]).get("stdout", "")).strip()
+    match = re.fullmatch(
+        r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
+        r"(heimgewebe/[A-Za-z0-9_.-]+?)(?:\.git)?", remote
+    )
+    if match is None:
+        raise GripPreflightError("Bureau publication repository identity is unavailable")
+    from grabowski_bureau_intake import grabowski_bureau_task_find
+
+    observed = grabowski_bureau_task_find(match.group(1), task_id=task_id, limit=1)
+    tasks = observed.get("tasks") if isinstance(observed, dict) else None
+    if (
+        not isinstance(observed, dict)
+        or observed.get("status") != "ok"
+        or observed.get("matching_count") != 1
+        or not isinstance(tasks, list)
+        or len(tasks) != 1
+        or not isinstance(tasks[0], dict)
+        or tasks[0].get("task_id") != task_id
+        or tasks[0].get("effective_state") not in {"inbox", "planned", "ready", "blocked", "stale"}
+    ):
+        raise GripPreflightError("Bureau publication task is not a verified open repository task")
+    declared = _publication_task_ids(body)
+    if _publication_binding_exception(body) or (declared and declared != [task_id]):
+        raise GripPreflightError("PR body conflicts with the verified Bureau task binding")
+    if declared:
+        return body
+    return (body.rstrip() + "\n\n" if body.strip() else "") + f"Bureau-Task: {task_id}"
+
+
+def _publication_binding_labels_compatible(pr: dict[str, Any], task_id: str | None) -> bool:
+    labels = pr.get("labels")
+    if not isinstance(labels, list):
+        return False
+    for label in labels:
+        name = label.get("name") if isinstance(label, dict) else None
+        if not isinstance(name, str):
+            return False
+        if re.match(r"(?i)^\s*Bureau[-_ ](?:PR[-_ ])?Task[-_ ]Binding[-_ ]Exception\s*(?::|/|=)", name):
+            if task_id is not None:
+                return False
+            continue
+        match = re.match(r"(?i)^\s*Bureau[-_ ]Tasks?\s*(?::|/|=)\s*(.+?)\s*$", name)
+        if match and match.group(1).strip() != task_id:
+            return False
+    return True
+
+
 def _candidate_open_pr_readback(
     repo: Path,
     github_runner: GithubRunner,
@@ -10860,14 +11090,18 @@ def _candidate_open_pr_readback(
     branch: str,
     base: str,
     expected_head: str,
+    expected_body: str | None = None,
 ) -> dict[str, Any] | None:
+    binding_ids = _publication_task_ids(expected_body or "")
+    bound_id = binding_ids[0] if len(binding_ids) == 1 else None
+    fields = "number,url,state,baseRefName,headRefName,headRefOid,isDraft,title,body,labels"
     value = _json_stdout(
         _github(
             repo,
             github_runner,
             [
                 "pr", "list", "--head", branch, "--state", "open", "--json",
-                "number,url,state,baseRefName,headRefName,headRefOid,isDraft",
+                fields,
             ],
         )
     )
@@ -10885,6 +11119,14 @@ def _candidate_open_pr_readback(
         and item.get("headRefName") == branch
         and item.get("headRefOid") == expected_head
         and item.get("isDraft") is False
+        and isinstance(item.get("body"), str)
+        and (bound_id is None or item.get("body") == expected_body)
+        and not (_publication_binding_exception(item["body"]) and
+                 (bound_id is not None or not _publication_binding_exception(expected_body or "")))
+        and not any(value != bound_id for value in _publication_task_ids(item["body"]))
+        and _publication_run_ids(item["body"]) == _publication_run_ids(expected_body or "")
+        and _publication_title_compatible(item.get("title"), bound_id, expected_body or "")
+        and _publication_binding_labels_compatible(item, bound_id)
     ):
         return dict(item)
     return None
@@ -10938,6 +11180,9 @@ def _delivery_pr_readback(
     body: str,
     draft: bool,
 ) -> dict[str, Any]:
+    binding_ids = _publication_task_ids(body)
+    bound_id = binding_ids[0] if len(binding_ids) == 1 else None
+    fields = "number,url,state,baseRefName,headRefName,headRefOid,isDraft,title,body,labels"
     try:
         value = _json_stdout(
             _github(
@@ -10951,7 +11196,7 @@ def _delivery_pr_readback(
                     "--state",
                     "open",
                     "--json",
-                    "number,url,state,baseRefName,headRefName,headRefOid,isDraft,title,body",
+                    fields,
                 ],
             )
         )
@@ -10973,6 +11218,16 @@ def _delivery_pr_readback(
         and isinstance(item.get("number"), int)
     )
     if not structural_exact:
+        return {"state": "drifted", "pr": dict(item)}
+    if (
+        not isinstance(item.get("body"), str)
+        or (_publication_binding_exception(item["body"]) and
+            (bound_id is not None or not _publication_binding_exception(body)))
+        or any(value != bound_id for value in _publication_task_ids(item["body"]))
+        or _publication_run_ids(item["body"]) != _publication_run_ids(body)
+        or not _publication_title_compatible(item.get("title"), bound_id, body)
+        or not _publication_binding_labels_compatible(item, bound_id)
+    ):
         return {"state": "drifted", "pr": dict(item)}
     metadata_exact = bool(
         item.get("isDraft") is draft
@@ -11176,6 +11431,10 @@ def _run_candidate_delivery_profile(
             expected_candidate_id=expected_candidate_id,
             expected_result_sha256=expected_result_sha256,
         )
+        body = _verified_lane_publication_body(context["manifest"], context["inputs"], body, runner)
+        binding_ids = _publication_task_ids(body)
+        if not _publication_title_compatible(title, binding_ids[0] if binding_ids else None, body):
+            raise GripPreflightError("PR title conflicts with the Bureau task binding")
         if context["terminal_closeout"] is None:
             _candidate_lane_lease_snapshots(
                 resource_store,
@@ -11879,6 +12138,15 @@ def _run_candidate_integration_ready(
     ):
         raise GripPreflightError("workspace Work Lane identity is invalid")
 
+    record = _candidate_lane_record(work_acquire, lane_id)
+    inputs = record.get("inputs")
+    if not isinstance(inputs, dict):
+        raise GripPreflightError("source Work Lane inputs are missing")
+    body = _verified_lane_publication_body(manifest, inputs, body, runner)
+    binding_ids = _publication_task_ids(body)
+    if not _publication_title_compatible(title, binding_ids[0] if binding_ids else None, body):
+        raise GripPreflightError("PR title conflicts with the Bureau task binding")
+
     try:
         adoption = workspace.grabowski_agent_workspace_adopt(workspace_id, expected_candidate_id, expected_result_sha256)
     except Exception as exc:
@@ -12022,6 +12290,7 @@ def _run_candidate_integration_ready(
                 branch=branch,
                 base=base,
                 expected_head=adopted_commit,
+                expected_body=body,
             )
         except GripActionError as exc:
             _check(receipt, "pr-exact-head", "fail", "open PR readback unavailable")
