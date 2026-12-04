@@ -2222,6 +2222,51 @@ def _task_unit(task_id: str, attempt: int) -> str:
 BUREAU_RUNTIME_REFRESH_PRELAUNCH_MIN_REMAINING_SECONDS = 600
 
 
+class _RuntimeRefreshPrelaunchDenied(ValueError):
+    """Definitive no-dispatch rejection at a named prelaunch boundary."""
+
+    def __init__(self, reason_code: str, message: str) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+
+
+def _runtime_refresh_prelaunch_denial(
+    request: dict[str, Any], intent: dict[str, Any], denied: _RuntimeRefreshPrelaunchDenied
+) -> dict[str, Any]:
+    # Only call before dispatch, after this invocation's journal/lease
+    # compensation is proven. This does not certify prior invocations.
+    return {
+        "task": None,
+        "runtime_refresh_prelaunch_denial": {
+            "schema_version": 1,
+            "kind": "grabowski_bureau_runtime_refresh_prelaunch_denial",
+            "status": "not_started",
+            "reason_code": denied.reason_code,
+            "intent_sha256": request["expected_intent_sha256"],
+            "target_sha256": intent["target_sha256"],
+            "approval_task_id": request["lease_task_id"],
+            "lease_owner": request["lease_owner"],
+            "no_task_record_created": True,
+            "no_process_started": True,
+            "current_invocation_prelaunch_cleanup_complete": True,
+            "does_not_establish": [
+                "absence of previous invocation or effects",
+                "future lease availability",
+                "future authority or deployment eligibility",
+            ],
+        },
+    }
+
+
+def _runtime_refresh_prelaunch_authority(intent: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return bureau_runtime_refresh_executor.validate_authority_execution_contract(intent)
+    except bureau_runtime_refresh_executor.BureauRuntimeRefreshExecutorError as exc:
+        raise _RuntimeRefreshPrelaunchDenied(
+            "authority_validation_denied", "Bureau runtime-refresh authority validation denied"
+        ) from exc
+
+
 def _runtime_refresh_prelaunch_lease_binding_request(
     request: dict[str, str],
     intent: dict[str, Any],
@@ -2288,7 +2333,9 @@ def _runtime_refresh_prelaunch_lease_binding_request(
         raise ValueError("Bureau runtime-refresh prelaunch expiry is invalid")
     remaining_seconds = int((expires - datetime.now(timezone.utc)).total_seconds())
     if remaining_seconds < BUREAU_RUNTIME_REFRESH_PRELAUNCH_MIN_REMAINING_SECONDS:
-        raise ValueError("Bureau runtime-refresh prelaunch intent expires too soon")
+        raise _RuntimeRefreshPrelaunchDenied(
+            "intent_expiring", "Bureau runtime-refresh prelaunch intent expires too soon"
+        )
     lease_owner = request.get("lease_owner")
     expected_lease_owner = f"runtime-refresh:{expected_intent[:16]}"
     if (
@@ -2353,9 +2400,10 @@ def _acquire_missing_runtime_refresh_prelaunch_leases(
         key for key, lease in current.items() if lease.get("owner_id") != owner
     )
     if foreign:
-        raise PermissionError(
+        raise _RuntimeRefreshPrelaunchDenied(
+            "resource_conflict",
             "Bureau runtime-refresh prelaunch resource lease is owned by another owner: "
-            + foreign[0]
+            + foreign[0],
         )
     missing = [key for key in keys if key not in current]
     if not missing:
@@ -2372,8 +2420,9 @@ def _acquire_missing_runtime_refresh_prelaunch_leases(
         raise ValueError("Bureau runtime-refresh prelaunch expiry is invalid")
     remaining_seconds = int((expires - datetime.now(timezone.utc)).total_seconds())
     if remaining_seconds <= BUREAU_RUNTIME_REFRESH_PRELAUNCH_MIN_REMAINING_SECONDS:
-        raise ValueError(
-            "Bureau runtime-refresh prelaunch approval expires too soon for lease acquisition"
+        raise _RuntimeRefreshPrelaunchDenied(
+            "intent_expiring",
+            "Bureau runtime-refresh prelaunch approval expires too soon for lease acquisition",
         )
     acquisition_marker = {
         "schema_version": 1,
@@ -2381,17 +2430,24 @@ def _acquire_missing_runtime_refresh_prelaunch_leases(
         "executor_unit": request["executor_unit"],
         "request_sha256": request["request_sha256"],
     }
-    acquired = resources.acquire_resources(
-        owner,
-        missing,
-        purpose=f"Bureau runtime-refresh prelaunch {request['intent_sha256'][:16]}",
-        ttl_seconds=min(resources.MAX_TTL_SECONDS, remaining_seconds),
-        metadata={
-            "approval_task_id": request["lease_task_id"],
-            "intent_sha256": request["intent_sha256"],
-            BUREAU_RUNTIME_REFRESH_PRELAUNCH_ACQUISITION_METADATA_KEY: acquisition_marker,
-        },
-    )
+    try:
+        acquired = resources.acquire_resources(
+            owner,
+            missing,
+            purpose=f"Bureau runtime-refresh prelaunch {request['intent_sha256'][:16]}",
+            ttl_seconds=min(resources.MAX_TTL_SECONDS, remaining_seconds),
+            metadata={
+                "approval_task_id": request["lease_task_id"],
+                "intent_sha256": request["intent_sha256"],
+                BUREAU_RUNTIME_REFRESH_PRELAUNCH_ACQUISITION_METADATA_KEY: acquisition_marker,
+            },
+        )
+    except (resources.ResourceConflict, resources.ResourceUncertaintyConflict) as exc:
+        # The resource transaction rolls back on conflict. The caller still
+        # must remove its own acquisition journal before reporting no dispatch.
+        raise _RuntimeRefreshPrelaunchDenied(
+            "resource_conflict", "Bureau runtime-refresh atomic lease acquisition denied"
+        ) from exc
     return {
         "owner_id": owner,
         "resource_keys": missing,
@@ -9245,11 +9301,10 @@ def grabowski_task_start(
             )
         executor_request = bureau_runtime_refresh_executor.parse_reserved_task_request(argv)
         executor_intent = bureau_runtime_refresh_executor.load_bound_intent(executor_request)
-        executor_authority_contract = (
-            bureau_runtime_refresh_executor.validate_authority_execution_contract(
-                executor_intent
-            )
-        )
+        try:
+            executor_authority_contract = _runtime_refresh_prelaunch_authority(executor_intent)
+        except _RuntimeRefreshPrelaunchDenied as denied:
+            return _runtime_refresh_prelaunch_denial(executor_request, executor_intent, denied)
         command = bureau_runtime_refresh_executor.build_executor_command(
             executor_request, runtime_python=GRABOWSKI_RUNTIME_PYTHON
         )
@@ -9305,15 +9360,16 @@ def grabowski_task_start(
             raise RuntimeError(
                 "Bureau runtime-refresh executor authority vanished before prelaunch validation"
             )
-        executor_lease_binding_request = (
-            _runtime_refresh_prelaunch_lease_binding_request(
+        try:
+            executor_lease_binding_request = _runtime_refresh_prelaunch_lease_binding_request(
                 executor_request,
                 executor_intent,
                 executor_authority_contract,
                 task_id,
                 _task_unit(task_id, 1),
             )
-        )
+        except _RuntimeRefreshPrelaunchDenied as denied:
+            return _runtime_refresh_prelaunch_denial(executor_request, executor_intent, denied)
     executor_prelaunch_recovery: dict[str, Any] | None = None
     if executor_request is not None:
         operator._require_operator_mutation(
@@ -9332,24 +9388,24 @@ def grabowski_task_start(
         recovery_executor_intent = (
             bureau_runtime_refresh_executor.load_bound_intent(executor_request)
         )
-        recovery_executor_authority_contract = (
-            bureau_runtime_refresh_executor.validate_authority_execution_contract(
+        try:
+            recovery_executor_authority_contract = _runtime_refresh_prelaunch_authority(
                 recovery_executor_intent
             )
-        )
-        recovery_executor_lease_binding_request = (
-            _runtime_refresh_prelaunch_lease_binding_request(
+            recovery_executor_lease_binding_request = _runtime_refresh_prelaunch_lease_binding_request(
                 executor_request,
                 recovery_executor_intent,
                 recovery_executor_authority_contract,
                 task_id,
                 _task_unit(task_id, 1),
             )
-        )
-        if recovery_executor_lease_binding_request != executor_lease_binding_request:
-            raise RuntimeError(
-                "Bureau runtime-refresh prelaunch authority changed before recovery"
-            )
+            if recovery_executor_lease_binding_request != executor_lease_binding_request:
+                raise _RuntimeRefreshPrelaunchDenied(
+                    "authority_validation_denied",
+                    "Bureau runtime-refresh prelaunch authority changed before recovery",
+                )
+        except _RuntimeRefreshPrelaunchDenied as denied:
+            return _runtime_refresh_prelaunch_denial(executor_request, executor_intent, denied)
         executor_intent = recovery_executor_intent
         executor_authority_contract = recovery_executor_authority_contract
         executor_lease_binding_request = recovery_executor_lease_binding_request
@@ -9895,10 +9951,8 @@ def grabowski_task_start(
             live_executor_intent = (
                 bureau_runtime_refresh_executor.load_bound_intent(executor_request)
             )
-            live_executor_authority_contract = (
-                bureau_runtime_refresh_executor.validate_authority_execution_contract(
-                    live_executor_intent
-                )
+            live_executor_authority_contract = _runtime_refresh_prelaunch_authority(
+                live_executor_intent
             )
             revalidated_executor_lease_binding_request = (
                 _runtime_refresh_prelaunch_lease_binding_request(
@@ -9914,8 +9968,9 @@ def grabowski_task_start(
                 or revalidated_executor_lease_binding_request
                 != executor_lease_binding_request
             ):
-                raise RuntimeError(
-                    "Bureau runtime-refresh prelaunch authority changed before mutation"
+                raise _RuntimeRefreshPrelaunchDenied(
+                    "authority_validation_denied",
+                    "Bureau runtime-refresh prelaunch authority changed before mutation",
                 )
             executor_intent = live_executor_intent
             executor_authority_contract = live_executor_authority_contract
@@ -9974,6 +10029,9 @@ def grabowski_task_start(
                 "intent_sha256": executor_lease_binding_request["intent_sha256"],
                 "request_sha256": executor_lease_binding_request["request_sha256"],
                 "binding_sha256": executor_lease_binding["binding_sha256"],
+                # Retain exact post-bind snapshots in the existing task record.
+                # A terminal pre-effect failure has no Bureau attempt result.
+                "bound_leases": executor_lease_binding["bound_leases"],
                 "binding_plan_sha256": executor_lease_binding_plan["plan_sha256"],
                 "journal_sha256": executor_lease_binding_journal["journal_sha256"],
                 "executor_unit": unit,
@@ -10135,6 +10193,19 @@ def grabowski_task_start(
                         + compensation_detail
                     )
                 raise failure from exc
+        if (
+            isinstance(exc, _RuntimeRefreshPrelaunchDenied)
+            and executor_request is not None
+            and executor_intent is not None
+            and executor_lease_binding is None
+            and executor_prelaunch_acquisition is None
+            and executor_lease_binding_journal is None
+            and not task_resources
+        ):
+            # These typed denials occur strictly before task persistence and
+            # before binding any executor lease. The native compensation above
+            # has removed the acquisition journal, if one was created.
+            return _runtime_refresh_prelaunch_denial(executor_request, executor_intent, exc)
         raise
     launcher = {
         **_launch(record),

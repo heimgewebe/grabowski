@@ -2165,7 +2165,7 @@
     },
     {
       "category": "resource",
-      "description": "Release one terminal runtime-refresh attempt's exact unchanged resource leases.",
+      "description": "Release exact native result-bound or proven terminal pre-effect executor leases.",
       "effects": [
         "lease-remove",
         "audit-append",
@@ -3281,6 +3281,10 @@
         "source": "src/grabowski_bureau_runtime_refresh_executor.py"
       },
       {
+        "module": "grabowski_bureau_runtime_refresh_reconcile",
+        "source": "src/grabowski_bureau_runtime_refresh_reconcile.py"
+      },
+      {
         "module": "grabowski_effect_receipt",
         "source": "src/grabowski_effect_receipt.py"
       },
@@ -3838,7 +3842,7 @@
     },
     "runtime_contract": {
       "path": "config/runtime-entrypoint.json",
-      "sha256": "134e10450275671a5c20abb36ee0e3038f667dba3587499c660fd986fb70a352"
+      "sha256": "68f334e7af2d24fa0dd2f44cb12f7342219d0d12c567407f73adacb6cefc0115"
     },
     "runtime_source_digest_contract": "mcp-tool-surface-v1",
     "runtime_sources": {
@@ -3864,6 +3868,7 @@
       "src/grabowski_bureau_leases.py": "b47ca45533721975b2c6d31f74811a3e75ce93e9ad8dbe4e1fb6498d90b02b7c",
       "src/grabowski_bureau_pickup.py": "3b313231401a72af8aa9dbd360a1978190696961ecc190260775911ef6cefc7f",
       "src/grabowski_bureau_runtime_refresh_executor.py": "e72a5dfcfc45d1b682e96c59cd2c0550594ca2775a8c573748cacaa47e655371",
+      "src/grabowski_bureau_runtime_refresh_reconcile.py": "7e6f040bde8f6d5c701fa242f0c32b0664d589dad985a1081de6d01686902065",
       "src/grabowski_candidate_adoption.py": "e45e958c1a52a0bbc50e459572c101dba1f2c16cae8e68bc68aaf596a40c3563",
       "src/grabowski_candidate_verification.py": "7bad671d686f5581930f1c764d8fb3d45c28a2dd456f7d8925149c0ac4edeaeb",
       "src/grabowski_capabilities.py": "b4636b55b018da17db05faccc470729283cf7f4b5d3b2f3e9f92bf816a13860c",
@@ -3955,7 +3960,7 @@
       "src/grabowski_repobrief.py": "1e842a9f310c967012914afbaf2dbbc4af3a29c222734f14f902421773713ded",
       "src/grabowski_repoground_catalog.py": "b8ea8d611a37bb287ae8836790c6aa7abf29c08dcccf252492fb355c9f9ba58f",
       "src/grabowski_repoground_post_merge.py": "6907ea6de2a66209975d3b835fe4bf70683a35bffdcbe479182e9ae010954a5a",
-      "src/grabowski_resources.py": "28fee9a0fe8f04c0d99e218ee64ef536f30db9a525d6efe5859cd0184fe81a43",
+      "src/grabowski_resources.py": "8a176e6d1a5b47744ab644c182a01593bbd0bf4ec98156f98b24e8eed56f1c05",
       "src/grabowski_runtime.py": "d3c1aa17cd080c22ad5dfe412a5ff99099a6c79fa47f6d06c059f726bc0b3dfb",
       "src/grabowski_runtime_contract.py": "4528ec08c1019a2b773a7e05250f4842ca2403d1c9171b19ef98a63c6e588054",
       "src/grabowski_runtime_extensions.py": "4bbaabe4120acc6879297e85d3664c69193fe0a9850e48522d1839b7844b2297",

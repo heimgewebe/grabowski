@@ -285,7 +285,7 @@ Limit = Annotated[int, 5]
         git_main_blob: bool = False,
         tamper_installed: bool = False,
     ) -> dict[str, object]:
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(prefix="qwen-fixture-") as directory:
             home = Path(directory)
             installed = home / ".config/heimgewebe/operator-entry.v1.json"
             canonical = home / "repos/heim-pc/manifest/operator-entry.v1.json"
@@ -408,7 +408,12 @@ print(json.dumps(runtime.resolve_host_capability({intent!r}), sort_keys=True))
             result["contract_identity"]["canonical"]["sha256"],
         )
         self.assertTrue(Path(result["resolved_locator"]["policy"]).is_absolute())
-        rendered = json.dumps(result, ensure_ascii=False).lower()
+        # The fixture home is random and may itself contain a model name.
+        # Strip only its known path prefix, not any semantic locator fields.
+        fixture_home = Path(result["contract_identity"]["canonical"]["path"]).parents[3]
+        rendered = json.dumps(result, ensure_ascii=False).replace(
+            json.dumps(str(fixture_home), ensure_ascii=False)[1:-1] + "/", "${home}/"
+        ).lower()
         for engine_name in ("faster-whisper", "qwen", "parakeet"):
             self.assertNotIn(engine_name, rendered)
 
