@@ -4360,6 +4360,8 @@ def _completed_orphan_reconciliation(
     stored_binding: RegistryBinding,
 ) -> bool:
     """Distinguish a released terminal orphan from a resumable assignment."""
+    terminal_present = os.path.lexists(run_dir / "terminal-readback.json")
+    release_present = os.path.lexists(run_dir / "release-result.json")
     try:
         receipt = _read_bound_json(
             run_dir / "orphan-reconcile.json", label="orphan-reconcile"
@@ -4367,46 +4369,52 @@ def _completed_orphan_reconciliation(
     except BureauPickupError as exc:
         if exc.code != "orphan-reconcile-missing":
             raise
+        # Public terminal release is independently valid. Do not require an
+        # orphan-reconcile receipt from a different operation.
         if any(os.path.lexists(run_dir / name) for name in (
-            "terminal-readback.json", "release-result.json", "orphan-pre-effect.json",
-            "orphan-fail-result.json",
+            "orphan-pre-effect.json", "orphan-fail-result.json",
         )) or any(
             child
             for pattern in ("orphan-pre-effect-retry-*.json", "orphan-fail-unknown*.json")
             for child in run_dir.glob(pattern)
         ):
             raise BureauPickupError("orphan-reconciliation-incomplete")
-        return False
+        if not terminal_present and not release_present:
+            return False
+        if not terminal_present or not release_present:
+            raise BureauPickupError("orphan-reconciliation-incomplete")
+        receipt = None
 
-    material = dict(receipt)
-    digest = material.pop("receipt_sha256", None)
-    if _sha256(material) != digest:
-        raise BureauPickupError("orphan-reconciliation-receipt-drift")
-    expected = {
-        "schema_version": SCHEMA_VERSION,
-        "kind": "grabowski_bureau_pickup_orphan_reconcile_receipt",
-        "status": "reconciled",
-        "run_id": intent["run_id"],
-        "expected_registry_binding_sha256": stored_binding["identity"]["binding_sha256"],
-        "expected_lease_sha256": acquisition["acquisition_sha256"],
-    }
-    if any(receipt.get(key) != value for key, value in expected.items()):
-        raise BureauPickupError("orphan-reconciliation-binding-drift")
     terminal = _read_bound_json(
         run_dir / "terminal-readback.json", label="terminal-readback"
     )
-    if _sha256(terminal) != receipt.get("terminal_readback_sha256"):
-        raise BureauPickupError("orphan-reconciliation-terminal-drift")
-    observed_digest = _coordination_cas_sha256(terminal)
-    expected_digest = receipt.get("expected_coordination_sha256")
-    if (
-        not isinstance(expected_digest, str)
-        or receipt.get("observed_coordination_sha256") != observed_digest
-        or expected_digest not in (
-            {observed_digest} | _read_orphan_pre_effect_coordination_digests(run_dir)
-        )
-    ):
-        raise BureauPickupError("orphan-reconciliation-coordination-drift")
+    if receipt is not None:
+        material = dict(receipt)
+        digest = material.pop("receipt_sha256", None)
+        if _sha256(material) != digest:
+            raise BureauPickupError("orphan-reconciliation-receipt-drift")
+        expected = {
+            "schema_version": SCHEMA_VERSION,
+            "kind": "grabowski_bureau_pickup_orphan_reconcile_receipt",
+            "status": "reconciled",
+            "run_id": intent["run_id"],
+            "expected_registry_binding_sha256": stored_binding["identity"]["binding_sha256"],
+            "expected_lease_sha256": acquisition["acquisition_sha256"],
+        }
+        if any(receipt.get(key) != value for key, value in expected.items()):
+            raise BureauPickupError("orphan-reconciliation-binding-drift")
+        if _sha256(terminal) != receipt.get("terminal_readback_sha256"):
+            raise BureauPickupError("orphan-reconciliation-terminal-drift")
+        observed_digest = _coordination_cas_sha256(terminal)
+        expected_digest = receipt.get("expected_coordination_sha256")
+        if (
+            not isinstance(expected_digest, str)
+            or receipt.get("observed_coordination_sha256") != observed_digest
+            or expected_digest not in (
+                {observed_digest} | _read_orphan_pre_effect_coordination_digests(run_dir)
+            )
+        ):
+            raise BureauPickupError("orphan-reconciliation-coordination-drift")
     _validate_recoverable_orphan(terminal, intent, acquisition, journal_identity)
     _validate_recoverable_orphan(coordination, intent, acquisition, journal_identity)
     # Lease availability changes after release. The durable run and its
@@ -4419,13 +4427,15 @@ def _completed_orphan_reconciliation(
     released = release.get("released_resource_keys")
     preserved = release.get("preserved_resource_keys")
     if (
-        receipt.get("release_status") not in ("released", "already-released")
+        (receipt is not None and receipt.get("release_status") not in (
+            "released", "already-released",
+        ))
         or release.get("owner_id") != acquisition["owner_id"]
         or not isinstance(released, list)
         or not isinstance(preserved, list)
         or not all(isinstance(key, str) for key in released + preserved)
         or sorted(released + preserved) != sorted(acquisition["resource_keys"])
-        or preserved != receipt.get("preserved_resource_keys")
+        or (receipt is not None and preserved != receipt.get("preserved_resource_keys"))
     ):
         raise BureauPickupError("orphan-reconciliation-release-drift")
     released_snapshots = release.get("released")
@@ -9030,11 +9040,7 @@ def _write_or_reuse_terminal_readback(
     return existing
 
 
-@mcp.tool(name="grabowski_bureau_pickup_release", annotations=MUTATING)
-def grabowski_bureau_pickup_release(run_id: str) -> dict[str, Any]:
-    """Release exactly one terminal coordinated run's unchanged Grabowski leases."""
-    normalized_run_id = _text(run_id, label="run_id", maximum=128)
-    binding = _root_binding_for_run(normalized_run_id)
+def _require_terminal_release_authority(binding: dict[str, Any]) -> None:
     registry_root = binding["registry_root"]
     operator._require_operator_mutation(
         "bureau_mutation", path=registry_root
@@ -9048,6 +9054,14 @@ def grabowski_bureau_pickup_release(run_id: str) -> dict[str, Any]:
         "bureau_mutation", path=str(coordination_effect_root)
     )
     operator._require_operator_mutation("resource_lease")
+
+
+@mcp.tool(name="grabowski_bureau_pickup_release", annotations=MUTATING)
+def grabowski_bureau_pickup_release(run_id: str) -> dict[str, Any]:
+    """Release exactly one terminal coordinated run's unchanged Grabowski leases."""
+    normalized_run_id = _text(run_id, label="run_id", maximum=128)
+    binding = _root_binding_for_run(normalized_run_id)
+    _require_terminal_release_authority(binding)
     run_dir = _run_directory(normalized_run_id)
     with _own_pr_convergence_attempt_lock(run_dir, operation="terminal-release"):
         return _release_terminal_run_locked(normalized_run_id, binding, run_dir)
@@ -9056,6 +9070,7 @@ def grabowski_bureau_pickup_release(run_id: str) -> dict[str, Any]:
 def _release_terminal_run_locked(
     normalized_run_id: str, binding: dict[str, Any], run_dir: Path,
 ) -> dict[str, Any]:
+    _require_terminal_release_authority(binding)
     registry_root = binding["registry_root"]
     acquisition = _read_bound_json(run_dir / "acquisition.json", label="acquisition")
     _validate_acquisition(acquisition)
@@ -9527,19 +9542,10 @@ def grabowski_bureau_pickup_orphan_reconcile(
     normalized = _normalize_orphan_reconcile_request(request)
     run_id = normalized["run_id"]
     binding = _root_binding_for_run(run_id)
-    registry_root = binding["registry_root"]
+    _require_terminal_release_authority(binding)
     mutation_registry_root = bureau._prepare_registry_root(
         str(bureau.BUREAU_ROOT), refresh=True, mutation=True
     )
-    coordination_effect_root = (
-        Path(binding["coordination_root"])
-        if binding["coordination_root"] is not None
-        else _legacy_coordination_root()
-    )
-    operator._require_operator_mutation(
-        "bureau_mutation", path=str(coordination_effect_root)
-    )
-    operator._require_operator_mutation("resource_lease")
 
     observed_registry_sha256 = binding["registry_binding"]["identity"]["binding_sha256"]
     if observed_registry_sha256 != normalized["expected_registry_binding_sha256"]:

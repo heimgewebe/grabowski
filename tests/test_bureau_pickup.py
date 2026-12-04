@@ -4006,6 +4006,56 @@ class BureauPickupTests(unittest.TestCase):
                     release.assert_not_called()
                     acquire.assert_not_called()
 
+    def test_orphan_reconcile_preserves_terminal_release_authority(self):
+        fixture = self.orphan_recovery_fixture(keys=[f"repo:{self.root / 'repository'}"])
+        intent = fixture["intent"]
+        run_dir = fixture["run_dir"]
+        registry_root = fixture["stored_request"]["registry_root"]
+        request = {
+            "run_id": intent["run_id"],
+            "expected_registry_binding_sha256": fixture["stored_binding"]["identity"]["binding_sha256"],
+            "expected_coordination_sha256": pickup._coordination_cas_sha256(fixture["orphaned"]),
+            "expected_lease_sha256": fixture["acquisition"]["acquisition_sha256"],
+        }
+        registry_checks = 0
+        deny_at = 1
+
+        def gate(capability, **kwargs):
+            nonlocal registry_checks
+            if capability == "bureau_mutation" and kwargs.get("path") == registry_root:
+                registry_checks += 1
+                if registry_checks >= deny_at:
+                    raise PermissionError("historical registry path blocked")
+
+        original = fixture["acquisition"]["leases"][0]
+        live = {original["resource_key"]: original}
+
+        def release_effect(owner_id, keys, *, expected_leases):
+            return {"owner_id": owner_id, "force": False, "snapshot_guarded": True,
+                    "released": [live.pop(key) for key in keys]}
+
+        with (
+            mock.patch.object(pickup.operator, "_require_operator_mutation", side_effect=gate),
+            mock.patch.object(pickup, "_coordination_status", return_value=fixture["orphaned"]),
+            mock.patch.object(pickup.resources, "inspect_resource", side_effect=live.get),
+            mock.patch.object(pickup.resources, "release_resources", side_effect=release_effect) as release,
+            mock.patch.object(pickup, "_fail_bureau_run") as fail,
+        ):
+            with self.assertRaisesRegex(PermissionError, "historical registry path blocked"):
+                pickup.grabowski_bureau_pickup_orphan_reconcile(request)
+            self.assertFalse((run_dir / "terminal-readback.json").exists())
+            release.assert_not_called()
+            fail.assert_not_called()
+            registry_checks = 0
+            deny_at = 2
+            with self.assertRaisesRegex(PermissionError, "historical registry path blocked"):
+                pickup.grabowski_bureau_pickup_orphan_reconcile(request)
+            self.assertTrue((run_dir / "terminal-readback.json").exists())
+            self.assertFalse((run_dir / "release-result.json").exists())
+            self.assertFalse((run_dir / "orphan-reconcile.json").exists())
+            release.assert_not_called()
+            fail.assert_not_called()
+
     def test_orphan_reconcile_and_release_share_recovery_run_lock(self):
         fixture = self.orphan_recovery_fixture(keys=[f"repo:{self.root / 'repository'}"])
         intent = fixture["intent"]
@@ -4101,8 +4151,14 @@ class BureauPickupTests(unittest.TestCase):
             receipt_path = run_dir / "orphan-reconcile.json"
             original = receipt_path.read_bytes()
             receipt_path.unlink()
+            self.assertIsNone(select())
+            terminal_path = run_dir / "terminal-readback.json"
+            terminal_bytes = terminal_path.read_bytes()
+            terminal_path.unlink()
             with self.assertRaisesRegex(pickup.BureauPickupError, "orphan-reconciliation-incomplete"):
                 select()
+            terminal_path.write_bytes(terminal_bytes)
+            terminal_path.chmod(0o600)
             receipt_path.write_bytes(original)
             receipt_path.chmod(0o600)
             tampered = json.loads(original)
@@ -4171,6 +4227,49 @@ class BureauPickupTests(unittest.TestCase):
         ):
             outcome = pickup.grabowski_bureau_pickup_orphan_reconcile(request)
             self.assertEqual("reconciled", outcome["status"])
+            self.assertIsNone(select())
+            path = fixture["run_dir"] / "release-result.json"
+            bad = json.loads(path.read_text())
+            bad["snapshot_guarded"] = False
+            path.write_bytes(pickup._canonical_json(bad))
+            with self.assertRaisesRegex(
+                pickup.BureauPickupError, "orphan-reconciliation-release-drift"
+            ):
+                select()
+            effect.assert_called_once()
+            acquire.assert_not_called()
+
+    def test_orphan_recovery_accepts_direct_public_terminal_release(self):
+        key = f"repo:{self.root / 'repository'}"
+        fixture = self.orphan_recovery_fixture(keys=[key])
+        terminal = fixture["orphaned"]
+        original = fixture["acquisition"]["leases"][0]
+        request = {
+            "run_id": fixture["intent"]["run_id"],
+            "expected_registry_binding_sha256": fixture["stored_binding"]["identity"]["binding_sha256"],
+            "expected_coordination_sha256": pickup._coordination_cas_sha256(terminal),
+            "expected_lease_sha256": fixture["acquisition"]["acquisition_sha256"],
+        }
+        live = {key: original}
+        def release(owner_id, keys, *, expected_leases):
+            self.assertEqual(fixture["intent"]["lease_owner_id"], owner_id)
+            self.assertEqual([key], keys)
+            self.assertEqual([pickup._lease_snapshot(original)], expected_leases)
+            return {"owner_id": owner_id, "force": False, "snapshot_guarded": True,
+                    "released": [live.pop(key)]}
+        def select():
+            return pickup._journaled_orphan_recovery_candidate(
+                fixture["current_request"], fixture["current_binding"]
+            )
+        with (
+            mock.patch.object(pickup, "_coordination_status", return_value=terminal),
+            mock.patch.object(pickup.resources, "inspect_resource", side_effect=live.get),
+            mock.patch.object(pickup.resources, "release_resources", side_effect=release) as effect,
+            mock.patch.object(pickup.resources, "acquire_resources") as acquire,
+        ):
+            outcome = pickup.grabowski_bureau_pickup_release(fixture["intent"]["run_id"])
+            self.assertEqual("released", outcome["status"])
+            self.assertFalse((fixture["run_dir"] / "orphan-reconcile.json").exists())
             self.assertIsNone(select())
             path = fixture["run_dir"] / "release-result.json"
             bad = json.loads(path.read_text())
