@@ -652,11 +652,30 @@ def _has_positive_term(haystack: str, terms: frozenset[str]) -> bool:
     return False
 
 
+def _reported_correlation_refs(notes: Any) -> list[str]:
+    """Project existing typed report references, not verified provider evidence."""
+    if not isinstance(notes, list):
+        return []
+    refs: list[str] = []
+    for value in notes[:20]:
+        if (
+            isinstance(value, str)
+            and len(value) <= 160
+            and re.fullmatch(r"(?:receipt|task|run|pr|artifact|event|correlation):[0-9A-Za-z][0-9A-Za-z_./:@#-]{0,143}", value)
+            and _bounded_summary_text(value, max_chars=160) == value
+            and value not in refs
+        ):
+            refs.append(value)
+            if len(refs) == 5:
+                break
+    return refs
+
+
 def _bounded_event(event: dict[str, Any]) -> dict[str, Any]:
     notes = event.get("notes")
     closeout = event.get("closeout") if isinstance(event.get("closeout"), dict) else None
     return {
-        "event_id": _bounded_summary_text(event.get("event_id"), max_chars=80),
+        "event_id": _bounded_summary_text(event.get("event_id"), max_chars=128),
         "recorded_at_unix": (
             event.get("recorded_at_unix")
             if isinstance(event.get("recorded_at_unix"), int)
@@ -695,6 +714,9 @@ def _bounded_event(event: dict[str, Any]) -> dict[str, Any]:
             "source": "recorded_friction_report",
             "reported_kind": _known_enum_value(event.get("kind"), FRICTION_KINDS),
             "reported_surface": _known_enum_value(event.get("surface"), FRICTION_SURFACES),
+            "report_event_id": _stable_event_id(event),
+            "reported_correlation_refs": _reported_correlation_refs(notes),
+            "correlation_refs_verified": None,
             "provider_request_id": None,
             "provider_decision_verified": None,
             "runtime_ingress_verified": None,
@@ -1924,7 +1946,7 @@ def classify_friction_event(event: dict[str, Any]) -> str:
 
 def _decision_event(event: dict[str, Any], failure_class: str) -> dict[str, Any]:
     return {
-        "event_id": _bounded_summary_text(event.get("event_id"), max_chars=80),
+        "event_id": _bounded_summary_text(event.get("event_id"), max_chars=128),
         "failure_class": failure_class,
         "kind": _known_enum_value(event.get("kind"), FRICTION_KINDS),
         "surface": _known_enum_value(event.get("surface"), FRICTION_SURFACES),
@@ -1934,13 +1956,50 @@ def _decision_event(event: dict[str, Any], failure_class: str) -> dict[str, Any]
     }
 
 
+def _stable_event_id(event: dict[str, Any]) -> str | None:
+    """Use the full validated identity, never a truncated or redacted alias."""
+    value = event.get("event_id")
+    if (
+        isinstance(value, str)
+        and FRICTION_EVENT_ID_RE.fullmatch(value) is not None
+        and _bounded_summary_text(value, max_chars=128) == value
+    ):
+        return value
+    return None
+
+
 def _event_id(event: dict[str, Any]) -> str:
-    value = _bounded_summary_text(event.get("event_id", ""), max_chars=80)
-    return value or "unknown"
+    return _stable_event_id(event) or "unknown"
 
 
 def _has_event_id(event: dict[str, Any]) -> bool:
-    return bool(_bounded_summary_text(event.get("event_id", ""), max_chars=80))
+    return _stable_event_id(event) is not None
+
+
+def _distinct_friction_observations(
+    events: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[str]]:
+    """One exact report per identity; conflicts and missing IDs prove no repetition.
+
+    Raw records remain available for diagnosis and existing integrity checks.
+    Never choose one of two contradictory records as authoritative.
+    """
+    by_id: dict[str, dict[str, Any]] = {}
+    unidentified: list[dict[str, Any]] = []
+    conflicting: set[str] = set()
+    for event in events:
+        event_id = _stable_event_id(event)
+        if event_id is None:
+            unidentified.append(event)
+        elif event_id not in by_id:
+            by_id[event_id] = event
+        elif by_id[event_id] != event:
+            conflicting.add(event_id)
+    return (
+        [event for event_id, event in by_id.items() if event_id not in conflicting],
+        unidentified,
+        conflicting,
+    )
 
 
 def _proposal_event_ids(events: list[dict[str, Any]]) -> list[str]:
@@ -1972,6 +2031,8 @@ def _proposal_pattern_hits(event: dict[str, Any], failure_class: str) -> list[st
 
 def _proposal_group(pattern: str, events: list[dict[str, Any]]) -> dict[str, Any]:
     unresolved_events = [event for event in events if event.get("resolved") is not True]
+    stable_count = sum(_has_event_id(event) for event in events)
+    stable_unresolved_count = sum(_has_event_id(event) for event in unresolved_events)
     failure_classes: Counter[str] = Counter()
     kinds: Counter[str] = Counter()
     surfaces: Counter[str] = Counter()
@@ -1986,8 +2047,10 @@ def _proposal_group(pattern: str, events: list[dict[str, Any]]) -> dict[str, Any
         "pattern": pattern,
         "count": len(events),
         "unresolved": len(unresolved_events),
-        "repeated": len(events) >= PATTERN_EVIDENCE_THRESHOLD,
-        "actionable_repeated": len(unresolved_events) >= PATTERN_EVIDENCE_THRESHOLD,
+        "stable_evidence_count": stable_count,
+        "unresolved_stable_evidence_count": stable_unresolved_count,
+        "repeated": stable_count >= PATTERN_EVIDENCE_THRESHOLD,
+        "actionable_repeated": stable_unresolved_count >= PATTERN_EVIDENCE_THRESHOLD,
         "evidence_event_ids": _proposal_event_ids(events),
         "evidence_event_ids_truncated": len(events) > MAX_PROPOSAL_EVIDENCE_IDS,
         "unresolved_evidence_event_ids": _proposal_event_ids(unresolved_events),
@@ -2070,11 +2133,15 @@ def propose_next_grip_from_friction(events: list[dict[str, Any]]) -> dict[str, A
     grip and never promotes a recommendation into a task. One event may support
     multiple proposal groups; that is not evidence for multiple root causes.
     """
+    distinct, unidentified, conflicting = _distinct_friction_observations(events)
+    # Unidentified reports remain diagnostic, but cannot satisfy recurrence.
+    # Exclude contradictory IDs from all proposal patterns.
+    observations = distinct + unidentified
     grouped: dict[str, list[dict[str, Any]]] = {
         pattern: [] for pattern in FRICTION_PROPOSAL_PATTERNS
     }
     matched_event_count = 0
-    for event in events:
+    for event in observations:
         failure_class = classify_friction_event(event)
         patterns = _proposal_pattern_hits(event, failure_class)
         if patterns:
@@ -2101,7 +2168,11 @@ def propose_next_grip_from_friction(events: list[dict[str, Any]]) -> dict[str, A
         "max_evidence_event_ids": MAX_PROPOSAL_EVIDENCE_IDS,
         "does_not_establish": list(PROPOSAL_DOES_NOT_ESTABLISH),
         "matched_event_count": matched_event_count,
-        "unmatched_event_count": len(events) - matched_event_count,
+        "unmatched_event_count": len(observations) - matched_event_count,
+        "raw_record_count": len(events),
+        "distinct_identified_report_count": len(distinct),
+        "unidentified_report_count": len(unidentified),
+        "conflicting_event_id_count": len(conflicting),
         "groups": groups,
         "recommendations": recommendations,
         "recommendation_count": len(recommendations),
@@ -2121,6 +2192,13 @@ def classify_failure_events(events: list[dict[str, Any]]) -> dict[str, Any]:
     by_failure_class: dict[str, int] = {}
     unresolved_by_failure_class: dict[str, int] = {}
     decision_required_events: list[dict[str, Any]] = []
+    distinct, _, _ = _distinct_friction_observations(events)
+    distinct_decision_events = [
+        _decision_event(event, failure_class)
+        for event in distinct
+        if event.get("resolved") is not True
+        and (failure_class := classify_friction_event(event)) in ACTION_REQUIRED_FAILURE_CLASSES
+    ]
 
     for event in events:
         failure_class = classify_friction_event(event)
@@ -2131,13 +2209,17 @@ def classify_failure_events(events: list[dict[str, Any]]) -> dict[str, Any]:
         if unresolved and failure_class in ACTION_REQUIRED_FAILURE_CLASSES:
             decision_required_events.append(_decision_event(event, failure_class))
 
+    distinct_unresolved_by_failure_class = Counter(
+        classify_friction_event(event) for event in distinct
+        if event.get("resolved") is not True
+    )
     recurring_failure_classes = [
         {
             "failure_class": failure_class,
             "unresolved": count,
             "next_decision": FAILURE_CLASS_DECISIONS[failure_class],
         }
-        for failure_class, count in sorted(unresolved_by_failure_class.items())
+        for failure_class, count in sorted(distinct_unresolved_by_failure_class.items())
         if count > 1
     ]
 
@@ -2147,11 +2229,16 @@ def classify_failure_events(events: list[dict[str, Any]]) -> dict[str, Any]:
         "does_not_establish": list(CLASSIFICATION_DOES_NOT_ESTABLISH),
         "by_failure_class": dict(sorted(by_failure_class.items())),
         "unresolved_by_failure_class": dict(sorted(unresolved_by_failure_class.items())),
+        "distinct_unresolved_by_failure_class": dict(sorted(distinct_unresolved_by_failure_class.items())),
+        "record_count_semantics": "raw reports; recurrence requires distinct consistent identities",
         "decision_required_count": len(decision_required_events),
         "decision_required_events": decision_required_events[:20],
         "decision_required_events_truncated": len(decision_required_events) > 20,
+        "distinct_decision_required_events": distinct_decision_events[:20],
+        "distinct_decision_required_count": len(distinct_decision_events),
+        "distinct_decision_required_events_truncated": len(distinct_decision_events) > 20,
         "recurring_failure_classes": recurring_failure_classes,
-        "recurring_scope": "recent_valid_events",
+        "recurring_scope": "distinct_consistent_identities_in_recent_valid_events",
         "next_decisions_by_class": dict(sorted(FAILURE_CLASS_DECISIONS.items())),
     }
 
@@ -2785,6 +2872,14 @@ def _compact_friction_event(event: dict[str, Any]) -> dict[str, Any]:
 def _friction_observation_coverage(events: list[dict[str, Any]]) -> dict[str, Any]:
     """Describe the recorded page, not the population of attempted calls."""
     ids = [_event_id(event) for event in events if _has_event_id(event)]
+    distinct, unidentified, conflicting = _distinct_friction_observations(events)
+    distinct_classes: Counter[str] = Counter(
+        classify_friction_event(event) for event in distinct
+    )
+    distinct_unresolved: Counter[str] = Counter(
+        classify_friction_event(event) for event in distinct
+        if event.get("resolved") is not True
+    )
     reported_filter_events = [
         event for event in events
         if _known_enum_value(event.get("kind"), FRICTION_KINDS) == "platform_filter"
@@ -2798,6 +2893,12 @@ def _friction_observation_coverage(events: list[dict[str, Any]]) -> dict[str, An
         "distinct_event_id_count": len(set(ids)),
         "missing_event_id_count": len(events) - len(ids),
         "duplicate_event_id_record_count": len(ids) - len(set(ids)),
+        "conflicting_event_id_count": len(conflicting),
+        "distinct_consistent_report_count": len(distinct),
+        "unidentified_report_count": len(unidentified),
+        "distinct_reports_by_failure_class": dict(sorted(distinct_classes.items())),
+        "distinct_unresolved_reports_by_failure_class": dict(sorted(distinct_unresolved.items())),
+        "statistics_semantics": "page-local consistent report identities; not distinct attempted operations",
         "reported_platform_filter_record_count": len(reported_filter_events),
         "distinct_reported_platform_filter_event_id_count": len(filter_event_ids),
         "provenance": "recorded_reports_not_provider_telemetry",
@@ -2943,6 +3044,9 @@ def friction_summary(
                 "unresolved_by_failure_class", {}
             ),
             "decision_required_count": classification.get("decision_required_count", 0),
+            "distinct_decision_required_count": classification.get("distinct_decision_required_count", 0),
+            "distinct_unresolved_by_failure_class": classification.get("distinct_unresolved_by_failure_class", {}),
+            "record_count_semantics": classification.get("record_count_semantics"),
             "authority": classification.get("authority"),
             "does_not_establish": classification.get("does_not_establish", []),
         },
@@ -3229,16 +3333,16 @@ def _execution_event_ids(values: list[str] | None) -> list[str]:
 def _execution_friction_evidence(*, limit: int, prior_failure_class: str) -> dict[str, Any]:
     summary = friction_summary(limit=limit, view="evidence")
     classification = summary["failure_classification"]
-    unresolved = dict(classification.get("unresolved_by_failure_class", {}))
-    decision_events = classification.get("decision_required_events", [])
-    evidence_ids = [
-        str(event.get("event_id"))
+    unresolved = dict(classification["distinct_unresolved_by_failure_class"])
+    decision_events = classification.get("distinct_decision_required_events", [])
+    evidence_ids = list(dict.fromkeys(
+        _event_id(event)
         for event in decision_events
         if isinstance(event, dict)
         and event.get("failure_class") in {prior_failure_class, "connector_transport", "platform_filter"}
-        and isinstance(event.get("event_id"), str)
-        and event.get("event_id")
-    ][:EXECUTION_GOVERNOR_MAX_EVENT_IDS]
+        and _has_event_id(event)
+    ))[:EXECUTION_GOVERNOR_MAX_EVENT_IDS]
+    # The projection and recurrence count both use consistent identities.
     event_invalid_lines = int(summary.get("invalid_lines", 0))
     event_non_event_lines = int(summary.get("non_event_lines", 0))
     fingerprint_payload = {

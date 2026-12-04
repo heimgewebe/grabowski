@@ -196,6 +196,17 @@ class ExecutionGovernorRuntimeTests(unittest.TestCase):
         )
         self.assertRegex(result["recommendation_id"], r"^[0-9a-f]{64}$")
 
+    def test_duplicate_reports_do_not_count_as_recurrence_and_keep_integrity_stop(self) -> None:
+        module = self._load_module()
+        event = {"event_id": "transport-1", "kind": "connector_transport",
+                 "surface": "connector", "symptom": "stream exception", "resolved": False}
+        self._write_events(module, [event, dict(event)])
+        result = self._recommend(module, prior_failure_class="connector_transport")
+        self.assertEqual(result["recommended_route"], "operator_stop")
+        self.assertNotIn("recurring_connector_transport_evidence", result["reason_codes"])
+        self.assertEqual(result["friction_evidence"]["unresolved_by_failure_class"], {"connector_transport": 1})
+        self.assertEqual(result["friction_evidence"]["evidence_event_ids"], ["transport-1"])
+
     def test_denial_stops_action_even_when_all_execution_surfaces_available(self) -> None:
         module = self._load_module()
         result = self._recommend(
