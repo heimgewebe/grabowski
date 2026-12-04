@@ -597,6 +597,12 @@ def _failure_navigation(
             elif message.startswith(("Resource is leased: ", "Resource is durably fenced by uncertain user-systemd state: ")):
                 kind, code = "fail_closed_gate", "resource-conflict"
                 action = "Inspect the exact blocking resource and its owner before continuing."
+            elif (
+                tool_name == "grabowski_task_start"
+                and message == "Task argv appears to contain secret material"
+            ):
+                kind, code = "fail_closed_gate", "task-secret-material-rejected"
+                action = "Do not repeat this request. Review the documented secret handling contract; do not expose secret values."
             elif message.startswith("unchanged terminal task retry blocked;"):
                 kind, code = "fail_closed_gate", "unchanged-terminal-task-retry-blocked"
                 action = "Bind the retry to the changed source or state and the previous terminal receipt; do not repeat unchanged."

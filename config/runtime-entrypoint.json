@@ -372,6 +372,22 @@
       "source": "src/grabowski_grip_orchestration.py"
     },
     {
+      "module": "pr_review_gate",
+      "source": "tools/pr_review_gate.py"
+    },
+    {
+      "module": "review_evidence_schemas",
+      "source": "tools/review_evidence_schemas.py"
+    },
+    {
+      "module": "plain_llm_review_contract",
+      "source": "tools/plain_llm_review_contract.py"
+    },
+    {
+      "module": "external_review_plain",
+      "source": "tools/external_review_plain.py"
+    },
+    {
       "module": "grabowski_merge_delivery",
       "source": "src/grabowski_merge_delivery.py"
     },
@@ -502,6 +518,10 @@
     {
       "module": "grabowski_operations",
       "source": "src/grabowski_operations.py"
+    },
+    {
+      "module": "grabowski_native_receipt",
+      "source": "src/grabowski_native_receipt.py"
     },
     {
       "module": "grabowski_privileged",

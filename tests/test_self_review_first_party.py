@@ -847,7 +847,7 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
         spec.loader.exec_module(actual)
         return actual.review_receipt_errors(
             audit, _receipts=receipts, _signers=self.signers,
-            _first_party_root=self.state, _repository=self.repo,
+            _first_party_root=self.state,
             _root_owned_signers=False, _now_unix=self.now,
         )
 
@@ -2133,6 +2133,48 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
             self.state / "sessions" / audit["review_pass_receipts"][0]["session_id"] / "reads"
         ).glob("*.data"))
         persisted_read.write_bytes(b"tampered source bytes")
+        self.assertTrue(self._receipt_errors(audit, receipts))
+
+    def test_sealed_pr_receipts_survive_review_worktree_retirement(self) -> None:
+        # Keep issuance and sealing on a real, clean, registered checkout.
+        # Only the later immutable PR verifier must survive worktree retirement.
+        pool = self.root / ".grabowski-worktrees"
+        pool.mkdir()
+        worktree = pool / "retained-review"
+        self._git("worktree", "add", "--detach", str(worktree), self.head)
+        plan = producer.plan_first_party_review(
+            repo=worktree, pr=1649, base_sha=self.base, head_sha=self.head,
+            diff_sha256=hashlib.sha256(review._first_party_diff(
+                worktree, {"base_sha": self.base, "head_sha": self.head},
+            )).hexdigest(),
+        )
+        started = self._start_plan(plan)
+        for number, axis in enumerate(review.REQUIRED_AXES, 1):
+            self._submit_axis(started, axis, number)
+        receipts = self.root / "retired-review-audits"
+        sealed = producer._seal_first_party_review(
+            plan, signers=self.signers, receipts=receipts,
+            first_party_root=self.state, repository=worktree,
+            root_owned_signers=False, now_unix=self.now,
+        )
+        audit = json.loads(Path(sealed["audit_path"]).read_text())
+        self._git("worktree", "remove", str(worktree))
+        self.assertFalse(worktree.exists())
+        # New live reads still require the original, admitted source.
+        with self.assertRaises((review.ReviewExecutionRejected, OSError)):
+            self._read(started, review.REQUIRED_AXES[0], "source",
+                       self.source_path, "head", 1, 2)
+        # Exact signed Git objects, not a mutable live lane, are the proof.
+        self.assertEqual([], self._receipt_errors(audit, receipts))
+        changed = copy.deepcopy(audit)
+        changed["head_sha"] = self.base
+        self.assertTrue(self._receipt_errors(changed, receipts))
+        self._git("remote", "set-url", "origin", "git@github.com:heimgewebe/nixer.git")
+        self.assertTrue(self._receipt_errors(audit, receipts))
+        self._git("remote", "set-url", "origin", "git@github.com:heimgewebe/grabowski.git")
+        persisted = next((self.state / "sessions" /
+                          started["review_session_id"] / "reads").glob("*.data"))
+        persisted.write_bytes(b"tampered bytes")
         self.assertTrue(self._receipt_errors(audit, receipts))
 
     def test_late_signed_read_cannot_rewrite_sealed_axis_provenance(self) -> None:

@@ -292,6 +292,36 @@ class FlowlinesObservabilityTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(nav["retry_unchanged"])
                 self.assertEqual(decorated.content[0], result.content[0])
 
+    def test_failure_navigation_task_input_denial_is_exact_and_non_authorizing(self) -> None:
+        from mcp.types import CallToolResult, TextContent
+
+        message = "Task argv appears to contain secret material"
+        cases = [
+            ("grabowski_task_start", message, "fail_closed_gate", "task-secret-material-rejected"),
+            ("grabowski_task_start", f"Error executing tool grabowski_task_start: {message}",
+             "fail_closed_gate", "task-secret-material-rejected"),
+            ("other_tool", message, "unknown", "mcp-tool-error"),
+            ("grabowski_task_start", message + " (unverified)", "unknown", "mcp-tool-error"),
+        ]
+        for tool, text, kind, code in cases:
+            with self.subTest(tool=tool, text=text):
+                result = CallToolResult(
+                    isError=True, content=[TextContent(type="text", text=text)]
+                )
+                decorated = flowlines._with_failure_navigation(
+                    result, tool, {"argv": ["synthetic-input-marker"]},
+                    classify=lambda event: event["kind"], manager=None,
+                )
+                nav = decorated.structuredContent["failure_navigation"]
+                self.assertEqual(nav["failure_class"], kind)
+                self.assertEqual(nav["error_code"], code)
+                self.assertIsNone(nav["alternative_tool"])
+                self.assertFalse(nav["retry_unchanged"])
+                self.assertFalse(nav["authority_changed"])
+                self.assertNotIn("synthetic-input-marker", json.dumps(nav))
+                self.assertTrue(decorated.isError)
+                self.assertEqual(decorated.content[0], result.content[0])
+
     def test_failure_navigation_reported_errors_and_role_preflight(self) -> None:
         from mcp.types import CallToolResult, TextContent
 
