@@ -3946,6 +3946,103 @@ def _repository_policy_expected_checks(
     return names
 
 
+def _current_retry_check(
+    repo_path: Path, github_runner: Any, *, repo_slug: str, head_sha: str,
+    name: str, matches: list[dict[str, Any]], queries: list[Any],
+) -> dict[str, Any] | None:
+    """Resolve duplicates only when authoritative Actions attempts explain all of them."""
+    repo_url = f"https://api.github.com/repos/{repo_slug}"
+    run_ids = set()
+    suite_ids = set()
+    check_ids = set()
+    for item in matches:
+        check_id = item.get("id")
+        app = item.get("app")
+        suite = item.get("check_suite")
+        url = item.get("details_url")
+        if (
+            type(check_id) is not int or check_id < 1 or check_id in check_ids
+            or item.get("head_sha") != head_sha
+            or not isinstance(app, dict) or app.get("slug") != "github-actions"
+            or not isinstance(app.get("owner"), dict) or app["owner"].get("login") != "github"
+            or not isinstance(suite, dict) or type(suite.get("id")) is not int or suite["id"] < 1
+            or not isinstance(url, str)
+        ):
+            return None
+        match = re.fullmatch(
+            rf"https://github\.com/{re.escape(repo_slug)}/actions/runs/([1-9][0-9]*)/job/{check_id}",
+            url,
+        )
+        if match is None:
+            return None
+        run_ids.add(int(match.group(1)))
+        suite_ids.add(suite["id"])
+        check_ids.add(check_id)
+    if len(run_ids) != 1 or len(suite_ids) != 1:
+        return None
+    run_id = next(iter(run_ids))
+    suite_id = next(iter(suite_ids))
+    run_endpoint = f"repos/{repo_slug}/actions/runs/{run_id}"
+    jobs, query, errors = _github_json_call(
+        repo_path, github_runner, ["api", run_endpoint + "/jobs?filter=all&per_page=100"],
+        label="repository_policy_ci_retry_jobs",
+    )
+    queries.append(query)
+    if (
+        errors or not isinstance(jobs, dict)
+        or type(jobs.get("total_count")) is not int
+        or not isinstance(jobs.get("jobs"), list)
+        or not 1 <= jobs["total_count"] <= 100
+        or jobs["total_count"] != len(jobs["jobs"])
+        or any(not isinstance(job, dict) for job in jobs["jobs"])
+    ):
+        return None
+    named_jobs = [job for job in jobs["jobs"] if job.get("name") == name]
+    if (
+        len(named_jobs) != len(matches)
+        or any(type(job.get("id")) is not int for job in named_jobs)
+        or {job["id"] for job in named_jobs} != check_ids
+    ):
+        return None
+    jobs_by_id = {job["id"]: job for job in named_jobs}
+    attempts = {}
+    for item in matches:
+        job = jobs_by_id[item["id"]]
+        attempt = job.get("run_attempt")
+        if (
+            type(attempt) is not int or attempt < 1 or attempt in attempts
+            or job.get("run_id") != run_id or job.get("head_sha") != head_sha
+            or job.get("check_run_url") != f"{repo_url}/check-runs/{item['id']}"
+            or job.get("html_url") != item["details_url"]
+            or job.get("status") != item.get("status")
+            or job.get("conclusion") != item.get("conclusion")
+        ):
+            return None
+        attempts[attempt] = item
+    newest = max(attempts)
+    if any(item.get("status") != "completed" for n, item in attempts.items() if n != newest):
+        return None
+    run, query, errors = _github_json_call(
+        repo_path, github_runner, ["api", run_endpoint],
+        label="repository_policy_ci_retry_run",
+    )
+    queries.append(query)
+    # Check after reading jobs: a newly started rerun must never be hidden
+    # by an earlier complete CheckRun listing.
+    if (
+        errors or not isinstance(run, dict)
+        or run.get("id") != run_id or run.get("check_suite_id") != suite_id
+        or run.get("head_sha") != head_sha or run.get("run_attempt") != newest
+        or run.get("status") != "completed"
+        or not isinstance(run.get("repository"), dict)
+        or run["repository"].get("full_name") != repo_slug
+        or not isinstance(run.get("head_repository"), dict)
+        or run["head_repository"].get("full_name") != repo_slug
+    ):
+        return None
+    return attempts[newest]
+
+
 def repository_policy_ci_probe(
     repo_path: Path,
     github_runner: Any,
@@ -4052,9 +4149,14 @@ def repository_policy_ci_probe(
     observations = []
     for name in sorted(names):
         matches = by_name[name]
-        if len(matches) != 1:
+        if not matches:
             return block("repository_policy_ci_required_check_missing_or_ambiguous")
-        item = matches[0]
+        item = matches[0] if len(matches) == 1 else _current_retry_check(
+            repo_path, github_runner, repo_slug=repo_slug, head_sha=head_sha,
+            name=name, matches=matches, queries=probe.setdefault("retry_queries", []),
+        )
+        if item is None:
+            return block("repository_policy_ci_required_check_missing_or_ambiguous")
         app = item.get("app")
         pulls = item.get("pull_requests")
         if (

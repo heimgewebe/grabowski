@@ -48,12 +48,46 @@ def payload():
     }
 
 
+def retry_payload():
+    data = payload()
+    old = data["check_runs"][0]
+    old.update(conclusion="failure", check_suite={"id": 789},
+               details_url=f"https://github.com/{REPO}/actions/runs/321/job/123")
+    new = copy.deepcopy(old)
+    new.update(id=456, conclusion="success",
+               details_url=f"https://github.com/{REPO}/actions/runs/321/job/456")
+    data["check_runs"].append(new)
+    data["total_count"] = 2
+    jobs = {"total_count": 2, "jobs": [
+        {"id": check["id"], "name": check["name"], "run_id": 321,
+         "run_attempt": attempt, "head_sha": HEAD, "status": check["status"],
+         "conclusion": check["conclusion"],
+         "check_run_url": f"{URL}/check-runs/{check['id']}",
+         "html_url": check["details_url"]}
+        for attempt, check in enumerate(data["check_runs"], 1)
+    ]}
+    run = {"id": 321, "run_attempt": 2, "check_suite_id": 789,
+           "head_sha": HEAD, "status": "completed",
+           "repository": {"full_name": REPO}, "head_repository": {"full_name": REPO}}
+    return data, jobs, run
+
+
 class PrivateRepositoryCIContractTests(unittest.TestCase):
-    def probe(self, data=None, names=("validate",), **overrides):
+    def probe(self, data=None, names=("validate",), retry_api=None, **overrides):
         data = payload() if data is None else data
-        run = mock.Mock(return_value={
-            "returncode": 0, "stdout": json.dumps(data), "stderr": "",
-        })
+        def response(value):
+            return {"returncode": 0, "stdout": json.dumps(value), "stderr": ""}
+        run = mock.Mock(return_value=response(data))
+        if retry_api is not None:
+            jobs, workflow = retry_api
+            def github(repo, args):
+                values = {
+                    f"repos/{REPO}/commits/{HEAD}/check-runs?filter=all&per_page=100": data,
+                    f"repos/{REPO}/actions/runs/321/jobs?filter=all&per_page=100": jobs,
+                    f"repos/{REPO}/actions/runs/321": workflow,
+                }
+                return response(values[args[1]])
+            run.side_effect = github
         params = dict(
             repo_slug=REPO, pr_number=PR, base_branch="main", base_sha=BASE,
             head_branch=BRANCH, head_sha=HEAD, is_cross_repository=False,
@@ -123,6 +157,55 @@ class PrivateRepositoryCIContractTests(unittest.TestCase):
         data["check_runs"][1]["id"] = 124
         data["total_count"] = 2
         self.assertEqual("blocked", self.probe(data)[0]["status"])
+
+    def test_verified_same_workflow_retry_selects_current_attempt(self):
+        for reversed_order in (False, True):
+            data, jobs, workflow = retry_payload()
+            if reversed_order:
+                data["check_runs"].reverse()
+                jobs["jobs"].reverse()
+            with self.subTest(reversed_order=reversed_order):
+                result, runner = self.probe(data, retry_api=(jobs, workflow))
+                self.assertEqual("green", result["status"])
+                self.assertEqual([{"name": "validate", "id": 456}],
+                                 result["binding"]["required_checks"])
+                self.assertEqual(3, runner.call_count)
+
+    def test_retry_ambiguity_or_unproven_supersession_stays_blocked(self):
+        cases = (
+            ("same-attempt", lambda d,j,r: j["jobs"][1].update(run_attempt=1)),
+            ("foreign-suite", lambda d,j,r: d["check_runs"][1].update(check_suite={"id": 999})),
+            ("foreign-run", lambda d,j,r: d["check_runs"][1].update(
+                details_url=f"https://github.com/{REPO}/actions/runs/999/job/456")),
+            ("foreign-job-head", lambda d,j,r: j["jobs"][0].update(head_sha="c" * 40)),
+            ("incomplete-jobs", lambda d,j,r: j.update(total_count=3)),
+            ("missing-job", lambda d,j,r: j.update(total_count=1, jobs=j["jobs"][:1])),
+            ("stale-run", lambda d,j,r: r.update(run_attempt=3)),
+            ("newer-run-active", lambda d,j,r: r.update(status="in_progress")),
+            ("wrong-run-suite", lambda d,j,r: r.update(check_suite_id=999)),
+            ("foreign-run-repo", lambda d,j,r: r.update(repository={"full_name": "other/repo"})),
+            ("old-job-unfinished", lambda d,j,r: (
+                d["check_runs"][0].update(status="in_progress"),
+                j["jobs"][0].update(status="in_progress"))),
+            ("wrong-job-binding", lambda d,j,r: j["jobs"][1].update(
+                check_run_url=f"{URL}/check-runs/123")),
+        )
+        for label, mutate in cases:
+            data, jobs, workflow = retry_payload()
+            mutate(data, jobs, workflow)
+            with self.subTest(case=label):
+                self.assertEqual("blocked", self.probe(data, retry_api=(jobs, workflow))[0]["status"])
+
+    def test_latest_retry_must_itself_pass_exact_pr_bound_check(self):
+        for status, conclusion in (("completed", "failure"), ("in_progress", None)):
+            data, jobs, workflow = retry_payload()
+            data["check_runs"][1].update(status=status, conclusion=conclusion)
+            jobs["jobs"][1].update(status=status, conclusion=conclusion)
+            with self.subTest(status=status, conclusion=conclusion):
+                self.assertEqual("blocked", self.probe(data, retry_api=(jobs, workflow))[0]["status"])
+        data, jobs, workflow = retry_payload()
+        data["check_runs"][1]["pull_requests"] = []
+        self.assertEqual("blocked", self.probe(data, retry_api=(jobs, workflow))[0]["status"])
 
     def test_wrong_check_head_app_or_completion_blocks(self):
         for change in (
