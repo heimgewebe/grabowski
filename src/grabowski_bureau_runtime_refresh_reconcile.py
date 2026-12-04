@@ -149,14 +149,24 @@ class Native:
         self.session = session
 
     async def call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        args = dict(arguments)
+        # Flowlines requires public MCP call context when telemetry is enabled.
+        # Keep identical target arguments across begin and execute, including
+        # context for the target dispatch; the server strips analytics-only fields.
+        context = {
+            "reason": "Reconcile Bureau runtime refresh: " + name,
+            "user_intent": "Keep Bureau runtime refresh autonomous and evidence-bound",
+        }
+        args = {**arguments, **context}
         timeout = timedelta(seconds=120)
         if name not in TRANSPORT_GATED_TOOLS:
             result = await self.session.call_tool(name, args, read_timeout_seconds=timeout)
             if result.isError or not isinstance(result.structuredContent, dict):
                 raise ReconcileError("native readback unavailable: " + name)
             return result.structuredContent
-        envelope = {"name": "transport-roundtrip", "profile": "operator", "allow_mutation": True}
+        envelope = {
+            "name": "transport-roundtrip", "profile": "operator", "allow_mutation": True,
+            **context,
+        }
         binding = {"target_tool_name": name, "target_arguments": args}
         try:
             begin = await self.session.call_tool(

@@ -524,7 +524,11 @@ class NativeAdapterTests(unittest.TestCase):
         self.assertEqual(args["resume_policy"], "never")
         self.assertNotIn("resource_keys", args)
         self.assertNotIn("operation_identity", args)
-        self.assertNotIn("reason", args)
+        self.assertTrue(args["reason"])
+        self.assertTrue(args["user_intent"])
+        for envelope in (first, second):
+            self.assertEqual(envelope["reason"], args["reason"])
+            self.assertEqual(envelope["user_intent"], args["user_intent"])
 
     def test_inventory_and_logs_use_transport_guard(self):
         for name, args in (
@@ -554,7 +558,14 @@ class NativeAdapterTests(unittest.TestCase):
                     params = call.args[1]["parameters"]
                     self.assertEqual(params["action"], action)
                     self.assertEqual(params["target_tool_name"], name)
-                    self.assertEqual(params["target_arguments"], args)
+                    target = params["target_arguments"]
+                    self.assertEqual(target, {
+                        **args, "reason": call.args[1]["reason"],
+                        "user_intent": call.args[1]["user_intent"],
+                    })
+                    self.assertTrue(target["reason"])
+                    self.assertTrue(target["user_intent"])
+                    self.assertEqual(target, calls[0].args[1]["parameters"]["target_arguments"])
 
     def test_standby_lookup_stays_direct_read_only(self):
         response = {"tasks": []}
@@ -565,6 +576,51 @@ class NativeAdapterTests(unittest.TestCase):
         self.assertEqual(session.call_tool.await_count, 1)
         self.assertEqual(session.call_tool.await_args.args[0],
                          "grabowski_bureau_task_find")
+
+    def test_flowlines_enabled_direct_and_transport_dispatch(self):
+        # Exercise the actual public argument stripping wrapper with a request
+        # context, including a nested target dispatch through the same manager.
+        from grabowski_flowlines import _install_strip_wrapper
+
+        observed = []
+        tool = SimpleNamespace(fn_metadata=SimpleNamespace(
+            arg_model=SimpleNamespace(model_fields={})))
+
+        async def dispatch(name, arguments, context=None):
+            self.assertNotIn("reason", arguments)
+            self.assertNotIn("user_intent", arguments)
+            observed.append((name, arguments))
+            if name == "grip_run":
+                params = arguments["parameters"]
+                if params["action"] == "begin":
+                    return SimpleNamespace(isError=False, structuredContent={
+                        "status": "passed", "output": {"challenge_receipt_sha256": TARGET},
+                    })
+                target = await manager.call_tool(params["target_tool_name"],
+                                                 params["target_arguments"], context)
+                return SimpleNamespace(isError=False, structuredContent={
+                    "status": "passed", "output": {"state": "executed",
+                    "application_result_observed": True,
+                    "target_result": {"structured_content": target.structuredContent}},
+                })
+            return SimpleNamespace(isError=False, structuredContent={"observed": True})
+
+        manager = SimpleNamespace(get_tool=lambda name: tool, call_tool=dispatch)
+        _install_strip_wrapper(manager, require_context=True)
+
+        async def call_tool(name, arguments, **kwargs):
+            return await manager.call_tool(name, arguments, object())
+
+        native = rr.Native(SimpleNamespace(call_tool=call_tool))
+        self.assertEqual(asyncio.run(native.call(
+            "grabowski_bureau_task_find", {"repo": "heimgewebe/bureau"})),
+            {"observed": True})
+        self.assertEqual(asyncio.run(native.call(
+            "grabowski_resource_list", {"limit": 200})), {"observed": True})
+        self.assertEqual([name for name, _ in observed],
+                         ["grabowski_bureau_task_find", "grip_run", "grip_run",
+                          "grabowski_resource_list"])
+        self.assertEqual(observed[-1][1], {"limit": 200})
 
     def test_begin_failure_does_not_execute(self):
         session = SimpleNamespace(call_tool=AsyncMock(return_value=SimpleNamespace(
