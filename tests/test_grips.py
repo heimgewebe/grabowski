@@ -9323,6 +9323,44 @@ class GripFoundationTests(unittest.TestCase):
                 )
                 self.assertEqual("drifted" if change else "exact", delivery["state"])
 
+    def test_existing_task_binding_cannot_acquire_unverified_run_marker(self) -> None:
+        task = "BUREAU-TEST-T001"
+        marker = f"Bureau-Task: {task}"
+        run = "Bureau-Run: BUR-RUN-EXISTING"
+        foreign = "Bureau-Run: BUR-RUN-FOREIGN"
+        existing = {
+            "number": 77, "url": "https://github.com/heimgewebe/grabowski/pull/77",
+            "state": "OPEN", "baseRefName": "main", "headRefName": "feat/work",
+            "headRefOid": "a" * 40, "isDraft": False, "title": "Title",
+            "body": marker, "labels": [],
+        }
+        cases = (
+            ({}, marker + "\n" + foreign, False),
+            ({"body": "", "title": marker}, marker + "\n" + foreign, False),
+            ({"body": "", "labels": [{"name": marker}]}, marker + "\n" + foreign, False),
+            ({"body": marker + "\n" + run}, marker + "\n" + foreign, False),
+            ({"body": marker + "\n" + run}, marker + "\n" + run, True),
+            ({"title": run}, marker + "\n" + run, True),
+            ({"body": ""}, marker, True),
+            ({"body": ""}, run, True),
+        )
+        for change, requested, accepted in cases:
+            with self.subTest(change=change, requested=requested), tempfile.TemporaryDirectory() as tmp:
+                fake = FakeGh(
+                    existing={**existing, **change},
+                    view={**existing, "body": requested, "mergeable": "MERGEABLE"},
+                )
+                result = grips.run_grip(
+                    "pr-create-or-update",
+                    {"repo": tmp, "branch": "feat/work", "base": "main",
+                     "expected_head": "a" * 40, "title": "Title", "body": requested},
+                    allow_mutation=True,
+                    command_runner=FakeGit(branch="feat/work", head="a" * 40),
+                    github_runner=fake,
+                )
+                self.assertEqual(accepted, result["receipt"]["status"] == "passed")
+                self.assertEqual(accepted, any(c[:2] == ("pr", "edit") for c in fake.calls))
+
     def test_candidate_pr_readback_requires_exact_bureau_body_and_compatible_labels(self) -> None:
         body = "Bureau-Task: BUREAU-TEST-T001"
         pr = {"number": 7, "baseRefName": "main", "headRefName": "feat/work", "headRefOid": "a" * 40, "isDraft": False, "body": body, "labels": []}

@@ -9089,6 +9089,16 @@ def _run_pr_create_or_update(
             or (_publication_run_ids(existing_body) and
                 _publication_run_ids(existing_body) != _publication_run_ids(body))
             or not _publication_title_compatible(existing.get("title"), bound_id, body)
+            # A run marker takes precedence over a task marker in Bureau.
+            # Preserve observed run identity rather than introducing an
+            # unverified run on an explicitly task-bound publication.
+            or (
+                bound_id is not None
+                and not set(_publication_run_ids(body)).issubset(
+                    _publication_run_ids(existing_body)
+                    + _publication_run_ids(existing["title"])
+                )
+            )
             or not _publication_binding_labels_compatible(existing, bound_id)
         ):
             raise GripPreflightError("existing PR Bureau binding is conflicting or unavailable")
