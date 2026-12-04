@@ -4351,6 +4351,114 @@ def _compensated_unapplied_journal(
     )
 
 
+def _completed_orphan_reconciliation(
+    run_dir: Path,
+    coordination: dict[str, Any],
+    intent: dict[str, Any],
+    acquisition: dict[str, Any],
+    journal_identity: dict[str, Any],
+    stored_binding: RegistryBinding,
+) -> bool:
+    """Distinguish a released terminal orphan from a resumable assignment."""
+    try:
+        receipt = _read_bound_json(
+            run_dir / "orphan-reconcile.json", label="orphan-reconcile"
+        )
+    except BureauPickupError as exc:
+        if exc.code != "orphan-reconcile-missing":
+            raise
+        if any(os.path.lexists(run_dir / name) for name in (
+            "terminal-readback.json", "release-result.json", "orphan-pre-effect.json",
+            "orphan-fail-result.json",
+        )) or any(
+            child
+            for pattern in ("orphan-pre-effect-retry-*.json", "orphan-fail-unknown*.json")
+            for child in run_dir.glob(pattern)
+        ):
+            raise BureauPickupError("orphan-reconciliation-incomplete")
+        return False
+
+    material = dict(receipt)
+    digest = material.pop("receipt_sha256", None)
+    if _sha256(material) != digest:
+        raise BureauPickupError("orphan-reconciliation-receipt-drift")
+    expected = {
+        "schema_version": SCHEMA_VERSION,
+        "kind": "grabowski_bureau_pickup_orphan_reconcile_receipt",
+        "status": "reconciled",
+        "run_id": intent["run_id"],
+        "expected_registry_binding_sha256": stored_binding["identity"]["binding_sha256"],
+        "expected_lease_sha256": acquisition["acquisition_sha256"],
+    }
+    if any(receipt.get(key) != value for key, value in expected.items()):
+        raise BureauPickupError("orphan-reconciliation-binding-drift")
+    terminal = _read_bound_json(
+        run_dir / "terminal-readback.json", label="terminal-readback"
+    )
+    if _sha256(terminal) != receipt.get("terminal_readback_sha256"):
+        raise BureauPickupError("orphan-reconciliation-terminal-drift")
+    observed_digest = _coordination_cas_sha256(terminal)
+    expected_digest = receipt.get("expected_coordination_sha256")
+    if (
+        not isinstance(expected_digest, str)
+        or receipt.get("observed_coordination_sha256") != observed_digest
+        or expected_digest not in (
+            {observed_digest} | _read_orphan_pre_effect_coordination_digests(run_dir)
+        )
+    ):
+        raise BureauPickupError("orphan-reconciliation-coordination-drift")
+    _validate_recoverable_orphan(terminal, intent, acquisition, journal_identity)
+    _validate_recoverable_orphan(coordination, intent, acquisition, journal_identity)
+    # Lease availability changes after release. The durable run and its
+    # authority, not the transient lease diagnostic, must remain identical.
+    if any(terminal.get(key) != coordination.get(key) for key in (
+        "run", "release", "claim_intent_sha256", "stored_lease_binding",
+    )):
+        raise BureauPickupError("orphan-reconciliation-current-run-drift")
+    release = _read_bound_json(run_dir / "release-result.json", label="release-result")
+    released = release.get("released_resource_keys")
+    preserved = release.get("preserved_resource_keys")
+    if (
+        receipt.get("release_status") not in ("released", "already-released")
+        or release.get("owner_id") != acquisition["owner_id"]
+        or not isinstance(released, list)
+        or not isinstance(preserved, list)
+        or not all(isinstance(key, str) for key in released + preserved)
+        or sorted(released + preserved) != sorted(acquisition["resource_keys"])
+        or preserved != receipt.get("preserved_resource_keys")
+    ):
+        raise BureauPickupError("orphan-reconciliation-release-drift")
+    released_snapshots = release.get("released")
+    original_by_key = {
+        row["resource_key"]: row for row in acquisition["leases"]
+    }
+    if (
+        not isinstance(released_snapshots, list)
+        or not all(
+            isinstance(row, dict)
+            and isinstance(row.get("resource_key"), str)
+            and row["resource_key"] in original_by_key
+            and _owner_lease_matches_terminal_lineage(
+                original_by_key[row["resource_key"]], row
+            )
+            for row in released_snapshots
+        )
+        or sorted(row["resource_key"] for row in released_snapshots) != sorted(released)
+        or (
+            bool(released)
+            and (release.get("force") is not False or release.get("snapshot_guarded") is not True)
+        )
+        or (not released and release.get("status") != "no-op")
+    ):
+        raise BureauPickupError("orphan-reconciliation-release-drift")
+    owner, live_keys, _preserved, _snapshots = _verify_release_binding(
+        intent["run_id"], coordination, acquisition
+    )
+    if owner != acquisition["owner_id"] or live_keys:
+        raise BureauPickupError("orphan-reconciliation-owner-still-live")
+    return True
+
+
 def _journaled_orphan_recovery_candidate(
     request: dict[str, Any], current_binding: RegistryBinding
 ) -> dict[str, Any] | None:
@@ -4431,6 +4539,11 @@ def _journaled_orphan_recovery_candidate(
                 "orphan-recovery-requires-canonical-registry",
                 details={"run_id": run_id},
             )
+        if _completed_orphan_reconciliation(
+            run_dir, coordination, validated_intent, acquisition,
+            journal_identity, stored_binding,
+        ):
+            continue
         if already_resumed:
             _validate_resumed_run(
                 coordination,
@@ -5444,6 +5557,11 @@ def _recover_selected_orphan(
                 coordination_root=request["coordination_root"],
             ),
         )
+        if _completed_orphan_reconciliation(
+            candidate["run_dir"], observed, intent, acquisition,
+            journal_identity, candidate["stored_binding"],
+        ):
+            raise BureauPickupError("orphan-recovery-already-reconciled")
         if already_resumed:
             validated = _validate_resumed_run(
                 observed,
@@ -8931,6 +9049,14 @@ def grabowski_bureau_pickup_release(run_id: str) -> dict[str, Any]:
     )
     operator._require_operator_mutation("resource_lease")
     run_dir = _run_directory(normalized_run_id)
+    with _own_pr_convergence_attempt_lock(run_dir, operation="terminal-release"):
+        return _release_terminal_run_locked(normalized_run_id, binding, run_dir)
+
+
+def _release_terminal_run_locked(
+    normalized_run_id: str, binding: dict[str, Any], run_dir: Path,
+) -> dict[str, Any]:
+    registry_root = binding["registry_root"]
     acquisition = _read_bound_json(run_dir / "acquisition.json", label="acquisition")
     _validate_acquisition(acquisition)
     existing_release_path = run_dir / "release-result.json"
@@ -9429,6 +9555,19 @@ def grabowski_bureau_pickup_orphan_reconcile(
         )
 
     run_dir = _run_directory(run_id)
+    with _own_pr_convergence_attempt_lock(run_dir, operation="orphan-reconcile"):
+        return _reconcile_orphan_locked(
+            normalized, binding, mutation_registry_root, run_dir
+        )
+
+
+def _reconcile_orphan_locked(
+    normalized: dict[str, str], binding: dict[str, Any],
+    mutation_registry_root: str, run_dir: Path,
+) -> dict[str, Any]:
+    run_id = normalized["run_id"]
+    registry_root = binding["registry_root"]
+    observed_registry_sha256 = binding["registry_binding"]["identity"]["binding_sha256"]
     acquisition = _read_bound_json(run_dir / "acquisition.json", label="acquisition")
     _validate_acquisition(acquisition)
     if acquisition.get("acquisition_sha256") != normalized["expected_lease_sha256"]:
@@ -9690,7 +9829,7 @@ def grabowski_bureau_pickup_orphan_reconcile(
     terminal_readback = _write_or_reuse_terminal_readback(
         run_dir / "terminal-readback.json", status
     )
-    release_result = grabowski_bureau_pickup_release(run_id)
+    release_result = _release_terminal_run_locked(run_id, binding, run_dir)
     receipt = {
         "schema_version": SCHEMA_VERSION,
         "kind": "grabowski_bureau_pickup_orphan_reconcile_receipt",

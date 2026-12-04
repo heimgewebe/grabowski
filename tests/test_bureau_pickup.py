@@ -4006,6 +4006,183 @@ class BureauPickupTests(unittest.TestCase):
                     release.assert_not_called()
                     acquire.assert_not_called()
 
+    def test_orphan_reconcile_and_release_share_recovery_run_lock(self):
+        fixture = self.orphan_recovery_fixture(keys=[f"repo:{self.root / 'repository'}"])
+        intent = fixture["intent"]
+        run_dir = fixture["run_dir"]
+        request = {
+            "run_id": intent["run_id"],
+            "expected_registry_binding_sha256": fixture["stored_binding"]["identity"]["binding_sha256"],
+            "expected_coordination_sha256": pickup._coordination_cas_sha256(fixture["orphaned"]),
+            "expected_lease_sha256": fixture["acquisition"]["acquisition_sha256"],
+        }
+        with (
+            mock.patch.object(pickup, "_coordination_status", return_value=fixture["orphaned"]),
+            mock.patch.object(pickup.resources, "inspect_resource", return_value=None),
+            mock.patch.object(pickup.resources, "release_resources") as release,
+            mock.patch.object(pickup.resources, "rebind_same_owner_resources") as rebind,
+            pickup._own_pr_convergence_attempt_lock(run_dir, operation="orphan-recovery"),
+        ):
+            with self.assertRaisesRegex(pickup.BureauPickupError, "orphan-reconcile-effect-recovery-required"):
+                pickup.grabowski_bureau_pickup_orphan_reconcile(request)
+            with self.assertRaisesRegex(pickup.BureauPickupError, "terminal-release-effect-recovery-required"):
+                pickup.grabowski_bureau_pickup_release(intent["run_id"])
+            self.assertFalse((run_dir / "terminal-readback.json").exists())
+            self.assertFalse((run_dir / "orphan-reconcile.json").exists())
+            release.assert_not_called()
+            rebind.assert_not_called()
+
+    def test_orphan_recovery_excludes_reconciled_terminal_assignment(self):
+        key = f"repo:{self.root / 'repository'}"
+        fixture = self.orphan_recovery_fixture(keys=[key])
+        run_dir = fixture["run_dir"]
+        terminal = fixture["orphaned"]
+        request = {
+            "run_id": fixture["intent"]["run_id"],
+            "expected_registry_binding_sha256": fixture["stored_binding"]["identity"]["binding_sha256"],
+            "expected_coordination_sha256": pickup._coordination_cas_sha256(terminal),
+            "expected_lease_sha256": fixture["acquisition"]["acquisition_sha256"],
+        }
+        def select():
+            return pickup._journaled_orphan_recovery_candidate(
+                fixture["current_request"], fixture["current_binding"]
+            )
+        with (
+            mock.patch.object(pickup, "_coordination_status", return_value=terminal),
+            mock.patch.object(pickup.resources, "inspect_resource", return_value=None),
+            mock.patch.object(pickup.resources, "release_resources") as release,
+            mock.patch.object(pickup.resources, "acquire_resources") as acquire,
+            mock.patch.object(pickup.resources, "rebind_same_owner_resources") as rebind,
+        ):
+            self.assertIsNotNone(select())
+            unknown = run_dir / "orphan-fail-unknown.json"
+            pickup._write_bound_json(unknown, {"test": "detached unknown result"})
+            with self.assertRaisesRegex(
+                pickup.BureauPickupError, "orphan-reconciliation-incomplete"
+            ):
+                select()
+            unknown.unlink()
+            outcome = pickup.grabowski_bureau_pickup_orphan_reconcile(request)
+            self.assertEqual("reconciled", outcome["status"])
+            self.assertIsNone(select())
+            original_lease = fixture["acquisition"]["leases"][0]
+            with mock.patch.object(
+                pickup.resources, "inspect_resource", return_value=original_lease
+            ):
+                with self.assertRaisesRegex(
+                    pickup.BureauPickupError, "orphan-reconciliation-owner-still-live"
+                ):
+                    select()
+            successor = {
+                **original_lease, "owner_id": "successor-owner",
+                "acquired_at_unix": original_lease["expires_at_unix"] + 1,
+                "updated_at_unix": original_lease["expires_at_unix"] + 1,
+                "expires_at_unix": original_lease["expires_at_unix"] + 301,
+            }
+            with mock.patch.object(
+                pickup.resources, "inspect_resource", return_value=successor
+            ):
+                self.assertIsNone(select())
+            with mock.patch.object(
+                pickup.resources, "inspect_resource",
+                return_value={**original_lease, "owner_id": "ambiguous-owner"},
+            ):
+                with self.assertRaisesRegex(
+                    pickup.BureauPickupError, "lease-release-foreign-owner"
+                ):
+                    select()
+            with mock.patch.object(
+                pickup, "_coordination_status", return_value=fixture["resumed"]
+            ):
+                with self.assertRaisesRegex(
+                    pickup.BureauPickupError, "orphan-recovery-run-not-eligible"
+                ):
+                    select()
+            receipt_path = run_dir / "orphan-reconcile.json"
+            original = receipt_path.read_bytes()
+            receipt_path.unlink()
+            with self.assertRaisesRegex(pickup.BureauPickupError, "orphan-reconciliation-incomplete"):
+                select()
+            receipt_path.write_bytes(original)
+            receipt_path.chmod(0o600)
+            tampered = json.loads(original)
+            tampered["expected_lease_sha256"] = "0" * 64
+            tampered.pop("receipt_sha256")
+            tampered["receipt_sha256"] = pickup._sha256(tampered)
+            receipt_path.write_bytes(pickup._canonical_json(tampered))
+            with self.assertRaisesRegex(pickup.BureauPickupError, "orphan-reconciliation-binding-drift"):
+                select()
+            receipt_path.write_bytes(original)
+            release_path = run_dir / "release-result.json"
+            release_original = release_path.read_bytes()
+            release_path.unlink()
+            with self.assertRaisesRegex(pickup.BureauPickupError, "release-result-missing"):
+                select()
+            release_path.write_bytes(release_original)
+            release_path.chmod(0o600)
+            tampered_release = json.loads(release_original)
+            tampered_release["released"] = [original_lease]
+            release_path.write_bytes(pickup._canonical_json(tampered_release))
+            with self.assertRaisesRegex(
+                pickup.BureauPickupError, "orphan-reconciliation-release-drift"
+            ):
+                select()
+            release_path.write_bytes(release_original)
+            terminal_path = run_dir / "terminal-readback.json"
+            terminal_original = terminal_path.read_bytes()
+            terminal_path.write_bytes(pickup._canonical_json({**terminal, "blocking": True}))
+            with self.assertRaisesRegex(
+                pickup.BureauPickupError, "orphan-reconciliation-terminal-drift"
+            ):
+                select()
+            terminal_path.write_bytes(terminal_original)
+            self.assertIsNone(select())
+            release.assert_not_called()
+            acquire.assert_not_called()
+            rebind.assert_not_called()
+
+    def test_orphan_recovery_accepts_snapshot_guarded_terminal_release(self):
+        key = f"repo:{self.root / 'repository'}"
+        fixture = self.orphan_recovery_fixture(keys=[key])
+        terminal = fixture["orphaned"]
+        original = fixture["acquisition"]["leases"][0]
+        request = {
+            "run_id": fixture["intent"]["run_id"],
+            "expected_registry_binding_sha256": fixture["stored_binding"]["identity"]["binding_sha256"],
+            "expected_coordination_sha256": pickup._coordination_cas_sha256(terminal),
+            "expected_lease_sha256": fixture["acquisition"]["acquisition_sha256"],
+        }
+        live = {key: original}
+        def release(owner_id, keys, *, expected_leases):
+            self.assertEqual(fixture["intent"]["lease_owner_id"], owner_id)
+            self.assertEqual([key], keys)
+            self.assertEqual([pickup._lease_snapshot(original)], expected_leases)
+            return {"owner_id": owner_id, "force": False, "snapshot_guarded": True,
+                    "released": [live.pop(key)]}
+        def select():
+            return pickup._journaled_orphan_recovery_candidate(
+                fixture["current_request"], fixture["current_binding"]
+            )
+        with (
+            mock.patch.object(pickup, "_coordination_status", return_value=terminal),
+            mock.patch.object(pickup.resources, "inspect_resource", side_effect=live.get),
+            mock.patch.object(pickup.resources, "release_resources", side_effect=release) as effect,
+            mock.patch.object(pickup.resources, "acquire_resources") as acquire,
+        ):
+            outcome = pickup.grabowski_bureau_pickup_orphan_reconcile(request)
+            self.assertEqual("reconciled", outcome["status"])
+            self.assertIsNone(select())
+            path = fixture["run_dir"] / "release-result.json"
+            bad = json.loads(path.read_text())
+            bad["snapshot_guarded"] = False
+            path.write_bytes(pickup._canonical_json(bad))
+            with self.assertRaisesRegex(
+                pickup.BureauPickupError, "orphan-reconciliation-release-drift"
+            ):
+                select()
+            effect.assert_called_once()
+            acquire.assert_not_called()
+
     def test_orphan_recovery_skips_incomplete_pre_acquisition_journal(self) -> None:
         fixture = self.orphan_recovery_fixture()
         (fixture["run_dir"] / "acquisition.json").unlink()
