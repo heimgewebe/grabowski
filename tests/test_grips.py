@@ -13348,6 +13348,162 @@ class GithubBaseUpdateGuardTests(unittest.TestCase):
         self.assertIn("base_update_guard_no_unbypassable_strict_ruleset", errors)
 
 
+class CaptainSettlementLocalReviewTests(unittest.TestCase):
+    def setUp(self) -> None:
+        from tools import pr_review_gate as gate
+
+        self.gate = gate
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name).resolve()
+        self.audit_dir = self.root / ".review-audits"
+        self.audit_dir.mkdir()
+        self.review_path = self.audit_dir / "pr-88-self-review.json"
+        self.audit_path = self.audit_dir / "pr-88-self-review-audit.json"
+        self.head = "a" * 40
+        self.base = "b" * 40
+        self.diff = "0" * 64
+        self.tracked = False
+        module_patch = patch.dict(sys.modules, {"pr_review_gate": gate})
+        module_patch.start()
+        self.addCleanup(module_patch.stop)
+        history_patch = patch.object(
+            gate.review_provenance, "FIRST_PARTY_REVIEW_ROOT",
+            self.root / "no-first-party-sessions",
+        )
+        history_patch.start()
+        self.addCleanup(history_patch.stop)
+
+    def runner(self, repo, args):
+        self.assertEqual(self.root, repo)
+        if args == ["rev-parse", "--show-toplevel"]:
+            stdout = str(self.root) + "\n"
+        elif args == ["rev-parse", "HEAD"]:
+            stdout = self.head + "\n"
+        elif args in (
+            ["ls-files", "-z", "--", ".review-audits"],
+            ["ls-tree", "-z", "HEAD", "--", ".review-audits"],
+        ):
+            stdout = ".review-audits/pr-88-self-review.json\x00" if self.tracked else ""
+        else:
+            self.fail(f"unexpected Git read: {args}")
+        return {"returncode": 0, "stdout": stdout, "stderr": ""}
+
+    def fixture(self, repo, path, lines, depth):
+        state = {
+            "repoName": repo,
+            "pr_diff_required": True,
+            "pr_diff_sha256": self.diff,
+            "pr": {
+                "number": 88, "title": "test", "state": "OPEN", "isDraft": False,
+                "mergeStateStatus": "CLEAN", "mergeable": "MERGEABLE",
+                "headRefOid": self.head, "baseRefOid": self.base,
+                "changedFiles": 1, "additions": lines, "deletions": 0,
+                "files": [{"path": path, "status": "modified"}],
+                "pullFilesEvidenceComplete": True,
+            },
+            "checks": [{"name": "validate", "bucket": "pass"}],
+        }
+        review = {
+            "schema_version": 1, "kind": "grabowski_self_review",
+            "review_mode": "critical_diff_review", "verdict": "PASS",
+            "repo": repo, "pr": 88, "head_sha": self.head,
+            "base_sha": self.base, "diff_sha256": self.diff,
+            "reviewed_files": [path],
+            "review_focus": ["correctness", "regression_risk", "tests", "security", "integration"],
+            "diff_reviewed": True, "all_findings_triaged": True,
+            "review_iterations": [
+                {"n": i, "summary": f"Distinct review angle {i} on current diff", "material_findings": 0}
+                for i in range(1, depth + 1)
+            ],
+            "stop_reason": "clean_pass", "findings": [],
+            "material_findings_remaining": 0, "material_findings_after_first_review": 0,
+            "uncertainty": 0.1, "claude_review": {"required": False, "reason": "ordinary diff"},
+        }
+        self.review_path.write_text(json.dumps(review), encoding="utf-8")
+        self.review_path.chmod(0o644)
+        return state, review
+
+    def read_review(self, state, *, independent=False):
+        with patch.object(self.gate, "load_pr_state", return_value=state):
+            return grip_orchestration._settlement_read_local_review(
+                grips, self.root, state["repoName"], 88, self.runner,
+                independent_review_required=independent,
+            )
+
+    def test_all_ordinary_tiers_use_real_current_review_policy(self):
+        for tier, repo, path, lines, depth in (
+            ("documentation", "heimgewebe/grabowski", "docs/example.md", 1, 1),
+            ("very_small", "heimgewebe/grabowski", "feature/example.py", 1, 1),
+            ("standard", "heimgewebe/grabowski", "feature/example.py", 100, 2),
+            ("important_repo", "heimgewebe/weltgewebe", "feature/example.py", 100, 3),
+        ):
+            with self.subTest(tier=tier):
+                state, _ = self.fixture(repo, path, lines, depth)
+                audit = self.read_review(state)
+                self.assertEqual(tier, audit["review_tier"])
+                self.assertEqual(depth, audit["minimum_review_iterations"])
+                self.assertEqual("PASS", audit["gate_verdict"])
+                self.assertEqual(self.diff, audit["diff_sha256"])
+                self.assertFalse(self.audit_path.exists(), "read-only preparation must not create evidence")
+
+    def test_ordinary_source_cannot_lower_live_risk_or_depth(self):
+        state, _ = self.fixture("heimgewebe/grabowski", "src/grabowski_grips.py", 1, 1)
+        with self.assertRaisesRegex(grips.GripPreflightError, "high_critical_batch_required"):
+            self.read_review(state)
+        state, _ = self.fixture("heimgewebe/grabowski", "feature/example.py", 100, 1)
+        with self.assertRaisesRegex(grips.GripPreflightError, "local_review_invalid"):
+            self.read_review(state)
+
+    def test_prior_audit_opt_in_is_retained_and_tampering_blocks(self):
+        state, review = self.fixture("heimgewebe/grabowski", "docs/example.md", 1, 1)
+        previous = self.gate.build_self_review_audit(
+            state, self.gate.evaluate_review_gate(
+                state, self_review=review, require_independent_review=True,
+                expected_check_names=(),
+            ), review,
+        )
+        self.audit_path.write_text(json.dumps(previous), encoding="utf-8")
+        self.assertTrue(self.read_review(state)["independent_review_required"])
+        previous["review_pass_evidence_sha256"] = "f" * 64
+        self.audit_path.write_text(json.dumps(previous), encoding="utf-8")
+        with self.assertRaisesRegex(grips.GripPreflightError, "existing_local_audit_drift"):
+            self.read_review(state)
+
+    def test_stale_mismatched_and_incomplete_evidence_blocks(self):
+        state, review = self.fixture("heimgewebe/grabowski", "docs/example.md", 1, 1)
+        for key, wrong in (("base_sha", "c" * 40), ("diff_sha256", "d" * 64)):
+            with self.subTest(key=key):
+                self.review_path.write_text(json.dumps({**review, key: wrong}), encoding="utf-8")
+                with self.assertRaisesRegex(grips.GripPreflightError, "local_review_invalid"):
+                    self.read_review(state)
+        self.review_path.write_text(json.dumps(review), encoding="utf-8")
+        for changed in (
+            {**state["pr"], "headRefOid": "e" * 40},
+            {**state["pr"], "pullFilesEvidenceComplete": False},
+            {**state["pr"], "number": 89},
+        ):
+            with self.subTest(changed=changed):
+                with self.assertRaisesRegex(grips.GripPreflightError, "live_identity_invalid"):
+                    self.read_review({**state, "pr": changed})
+
+    def test_tracked_symlink_and_writable_evidence_blocks(self):
+        state, _ = self.fixture("heimgewebe/grabowski", "docs/example.md", 1, 1)
+        self.tracked = True
+        with self.assertRaisesRegex(grips.GripPreflightError, "local_review_tracked"):
+            self.read_review(state)
+        self.tracked = False
+        self.review_path.chmod(0o664)
+        with self.assertRaisesRegex(grips.GripPreflightError, "local_review_unavailable"):
+            self.read_review(state)
+        self.review_path.chmod(0o644)
+        outside = self.root / "other.json"
+        self.review_path.rename(outside)
+        self.review_path.symlink_to(outside)
+        with self.assertRaisesRegex(grips.GripPreflightError, "local_review_unavailable"):
+            self.read_review(state)
+
+
 class CaptainAuthorityPathTests(unittest.TestCase):
     @staticmethod
     def _active_bureau_run_status(run_id: str) -> dict[str, object]:
@@ -13693,6 +13849,48 @@ class CaptainAuthorityPathTests(unittest.TestCase):
                 prepared_only = grips.grip_run("captain-settlement-prepare", request, profile="captain")
                 self.assertEqual("passed", prepared_only["receipt"]["status"])
                 merge.assert_not_called()
+
+    def test_captain_settlement_prepare_local_review_keeps_execution_gates(self) -> None:
+        import grabowski_grip_orchestration as orchestration
+
+        full = captain_parameters()
+        audit = dict(_self_review_audit(head=CAPTAIN_HEAD, diff_sha256=CAPTAIN_DIFF),
+                     base_sha=CAPTAIN_BASE_SHA, pr=96)
+        action = full["actions"][0]
+        request = {
+            "actions": full["actions"], "local_repo": "/tmp/exact-settlement",
+            "trusted_owner_mode": True,
+            "autonomy_policy": grips.CAPTAIN_TRUSTED_OWNER_AUTONOMY_POLICY,
+            "allow_execution": True,
+            "prepare_pr_settlement": {"actor_id": "operator", "purpose": "authorized integration"},
+        }
+        live = {
+            "number": action["target"]["pr"], "state": "OPEN", "isDraft": False,
+            "headRefOid": audit["head_sha"], "baseRefOid": audit["base_sha"],
+            "baseRefName": action["target"]["base"],
+            "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
+        }
+        status = {"healthy": True, "generated_at": datetime.now(timezone.utc).isoformat()}
+        checks = {"status": "green", "required_check_count": 1, "required_check_names": ["validate"]}
+        with patch.object(merge_guard, "merge_guard_repository_identity",
+                          return_value=(Path(request["local_repo"]), action["target"]["repo"])), \
+             patch.object(orchestration, "_settlement_read_local_review", return_value=audit) as ordinary, \
+             patch.object(orchestration, "_settlement_read_sealed_review",
+                          side_effect=AssertionError("ordinary preparation must not invent a batch")), \
+             patch.object(orchestration, "_settlement_bureau_status", return_value=status), \
+             patch.object(grips, "_captain_pr_view", return_value=(live, {})), \
+             patch.object(merge_guard, "required_pr_checks_probe", return_value=checks), \
+             patch.object(grips, "_run_captain_pr_merge", side_effect=AssertionError("preview cannot merge")) as merge:
+            result = grips.grip_run("captain-settlement-prepare", request, profile="captain")
+            self.assertEqual("passed", result["receipt"]["status"], result["output"])
+            self.assertEqual(audit, result["output"]["prepared_parameters"]["review_evidence"])
+            self.assertFalse(result["output"]["execution_invoked"])
+            ordinary.assert_called_once()
+            merge.assert_not_called()
+            with patch.object(merge_guard, "required_pr_checks_probe", return_value={"status": "red"}):
+                result = grips.grip_run("captain-settlement-prepare", request, profile="captain")
+                self.assertEqual("blocked", result["receipt"]["status"], result["output"])
+                self.assertNotIn("prepared_parameters", result["output"])
 
     def test_captain_preflight_exposes_authority_contract(self) -> None:
         result = self.run_captain(captain_parameters())
