@@ -5848,13 +5848,38 @@ def _effective_observed_state(record: dict[str, Any], observed_state: str) -> st
     return stored_state if _is_terminal_state(stored_state) else observed_state
 
 
+def _confirmed_task_unit_absence(observation: dict[str, Any] | None) -> bool:
+    observation = observation or {}
+    probe, props = observation.get("probe"), observation.get("properties")
+    return (
+        isinstance(probe, dict) and isinstance(props, dict)
+        and type(probe.get("returncode")) is int
+        and probe["returncode"] in {0, 1, 3, 4}
+        and not probe.get("timed_out")
+        and not probe.get("outcome_unknown")
+        and not probe.get("stdout_truncated")
+        and props.get("LoadState") == "not-found"
+        and props.get("ActiveState") == "inactive"
+        and props.get("SubState") == "dead"
+        and props.get("Result") in {None, "", "success"}
+        and props.get("ExecMainCode") in {None, "", "0"}
+        and props.get("ExecMainStatus") in {None, "", "0"}
+    )
+
+
 @_serialize_task_mutation
 def _maintain_record_resources(
     record: dict[str, Any],
     state: str,
+    *,
+    observation: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     if state not in LEASE_MAINTENANCE_TASK_STATES:
         return None
+    if state == "outcome_unknown" and _confirmed_task_unit_absence(observation):
+        # The result remains unknown, but no supervised process exists to renew
+        # or reacquire a writer lease for. Existing leases retain their TTL.
+        return {"maintained": False, "mode": "not_renewed_confirmed_absence"}
     keys = _record_resource_keys(record)
     if not keys:
         return None
@@ -6874,7 +6899,8 @@ def _task_output_cleanup_run(
 
 
 def _launch_argv(
-    record: dict[str, Any], *, include_managed_runtime: bool
+    record: dict[str, Any], *, include_managed_runtime: bool,
+    retain_native_result: bool = False,
 ) -> list[str]:
     command = _task_output_capture_argv(record)
     unit = _authoritative_unit(record)
@@ -6886,10 +6912,6 @@ def _launch_argv(
         unit,
         "--slice=grabowski-tasks.slice",
         "--property=Type=exec",
-        # Keep the manager's actual result until the existing receipt is durable.
-        # ExitType=cgroup prevents a surviving child from losing its task lease.
-        "--property=RemainAfterExit=yes",
-        "--property=ExitType=cgroup",
         "--property=KillMode=control-group",
         "--property=TimeoutStopSec=10s",
         "--property=LimitCORE=0",
@@ -6908,6 +6930,10 @@ def _launch_argv(
         f"--property=CPUWeight={record['cpu_weight']}",
         f"--property=IOWeight={record['io_weight']}",
     ]
+    if retain_native_result:
+        # Keep the manager result until the receipt is durable, without releasing
+        # a lease while a descendant lives. ExitType was added in systemd 250.
+        argv.extend(("--property=RemainAfterExit=yes", "--property=ExitType=cgroup"))
     if record["memory_max_bytes"] is not None:
         argv.append(f"--property=MemoryMax={record['memory_max_bytes']}")
     try:
@@ -6956,6 +6982,33 @@ def _root_task_payload(record: dict[str, Any], operation: str, **extra: Any) -> 
     return {"operation": operation, "unit": _authoritative_unit(record), **extra}
 
 
+def _task_result_retention_capability(
+    record: dict[str, Any], *, expected_target: str | None,
+) -> dict[str, Any]:
+    """Select native retention from the running manager, not installed CLI version."""
+    try:
+        probe = _dispatch(
+            record["host"], ["systemctl", "--user", "show", "--property=Version"],
+            timeout_seconds=30, expected_target=expected_target,
+        )
+        if (
+            probe.get("returncode") == 0
+            and not probe.get("timed_out")
+            and not probe.get("outcome_unknown")
+            and not probe.get("stdout_truncated")
+        ):
+            match = re.fullmatch(r"Version=([0-9]+)(?:[^\n]*)\n?", probe.get("stdout", ""))
+            if match:
+                version = int(match.group(1))
+                return {"mode": "native" if version >= 250 else "legacy",
+                        "manager_major_version": version}
+    except (OSError, ValueError, RuntimeError, PermissionError):
+        pass
+    # Capability absence must not prevent existing task execution. A legacy
+    # unit's missing exit evidence never implies success.
+    return {"mode": "legacy", "manager_major_version": None}
+
+
 def _launch(record: dict[str, Any]) -> dict[str, Any]:
     if _is_root_systemd_backend(record):
         try:
@@ -6990,15 +7043,20 @@ def _launch(record: dict[str, Any]) -> dict[str, Any]:
         _stage_task_output_capture_script(
             record["host"], transport=target["transport"], record=record
         )
-        return _dispatch(
+        retention = _task_result_retention_capability(
+            record, expected_target=expected_remote_target,
+        )
+        result = _dispatch(
             record["host"],
             _launch_argv(
                 record,
                 include_managed_runtime=target["transport"] == "local",
+                retain_native_result=retention["mode"] == "native",
             ),
             timeout_seconds=60,
             expected_target=expected_remote_target,
         )
+        return {**result, "task_result_retention": retention}
     except (OSError, PermissionError, RuntimeError, ValueError) as exc:
         # The row is already committed as launching and its leases are held.
         # Raising here would strand it, so report the same undispatched shape
@@ -7110,6 +7168,13 @@ def _retire_retained_task_unit(
     if recovered or not 0 <= _now() - int((observation or {}).get("observed_at_unix", 0)) <= 30:
         current = _observe(record)
         probe, live = current["probe"], current["properties"]
+        if (
+            probe.get("returncode") not in {0, 1, 3, 4}
+            or probe.get("timed_out")
+            or probe.get("outcome_unknown")
+            or probe.get("stdout_truncated")
+        ):
+            raise RuntimeError("Native task outcome persisted; retained unit cleanup pending: probe unavailable")
         if (
             probe.get("returncode") in {0, 1, 3, 4}
             and not probe.get("timed_out")
@@ -8980,6 +9045,8 @@ def recovery_active_task_effects(
                 f"recovery_task_observation_unavailable:{record.get('task_id', 'unknown')}"
             ) from exc
         observed_state = str(observation.get("state") or "outcome_unknown")
+        if observed_state == "outcome_unknown" and _confirmed_task_unit_absence(observation):
+            continue
         if observed_state in active_states or observed_state == "outcome_unknown":
             effects.append(
                 "task:"
@@ -10523,7 +10590,7 @@ def _task_status_after_mutation_guard(
     record = _task_row_after_scope_snapshot(task_id, snapshot)
     observation = _observe(record)
     effective_state = _effective_observed_state(record, observation["state"])
-    lease_maintenance = _maintain_record_resources(record, effective_state)
+    lease_maintenance = _maintain_record_resources(record, effective_state, observation=observation)
     if lease_maintenance is not None:
         observation["lease_maintenance"] = lease_maintenance
     stored = _set_state(
@@ -13437,7 +13504,7 @@ def _reconcile_tasks_refresh_locked(
             denied.append(_reconcile_unknown_host(record, exc))
             continue
         effective_state = _effective_observed_state(record, observation["state"])
-        lease_maintenance = _maintain_record_resources(record, effective_state)
+        lease_maintenance = _maintain_record_resources(record, effective_state, observation=observation)
         if lease_maintenance is not None:
             observation["lease_maintenance"] = lease_maintenance
         stored = _set_state(
@@ -13658,7 +13725,7 @@ def reconcile_tasks_resume(
             continue
 
         effective_state = _effective_observed_state(record, observation["state"])
-        lease_maintenance = _maintain_record_resources(record, effective_state)
+        lease_maintenance = _maintain_record_resources(record, effective_state, observation=observation)
         if lease_maintenance is not None:
             observation["lease_maintenance"] = lease_maintenance
         stored = _set_state(

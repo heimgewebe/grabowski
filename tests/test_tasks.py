@@ -131,6 +131,24 @@ class TaskExitObservationTruthTests(unittest.TestCase):
                 "ControlGroup": "", "InvocationID": "a"*32,
                 "Id": "grabowski-task-" + "a"*24 + "-a1.service"}
 
+    def test_native_manager_capability_preserves_249_launch_compatibility(self):
+        for version, mode in (("249.11-0ubuntu3.1", "legacy"), ("250", "native"), ("262.2", "native")):
+            with patch.object(tasks, "_dispatch", return_value=dict(_launcher(), stdout=f"Version={version}\n")):
+                self.assertEqual(tasks._task_result_retention_capability({"host":"remote"}, expected_target="remote")["mode"], mode)
+        with patch.object(tasks, "_dispatch", return_value=dict(_launcher(255), timed_out=True)):
+            self.assertEqual(tasks._task_result_retention_capability({"host":"remote"}, expected_target="remote"), {"mode":"legacy","manager_major_version":None})
+        command=["/bin/true"]
+        record={"task_id":"a"*24,"unit":"grabowski-task-"+"a"*24+"-a1.service",
+                "argv_json":json.dumps(command),"argv_sha256":command_identity.argv_sha256(command),
+                "cwd":"/tmp","runtime_seconds":60,"cpu_weight":100,"io_weight":100,"memory_max_bytes":None}
+        with patch.object(tasks,"_task_output_capture_argv",return_value=command):
+            old=tasks._launch_argv(record,include_managed_runtime=False,retain_native_result=False)
+            new=tasks._launch_argv(record,include_managed_runtime=False,retain_native_result=True)
+        self.assertNotIn("--property=ExitType=cgroup",old)
+        self.assertNotIn("--property=RemainAfterExit=yes",old)
+        self.assertIn("--property=ExitType=cgroup",new)
+        self.assertIn("--property=RemainAfterExit=yes",new)
+
     def test_missing_unit_default_is_not_completion(self):
         props = {"LoadState": "not-found", "ActiveState": "inactive",
                  "SubState": "dead", "Result": "success",
@@ -175,6 +193,10 @@ class TaskExitObservationTruthTests(unittest.TestCase):
             foreign = dict(props, InvocationID="b"*32)
             with patch.object(tasks, "_observe", return_value={"properties":foreign,"probe":_launcher(),"state":"completed"}):
                 with self.assertRaisesRegex(RuntimeError, "identity changed"):
+                    tasks._retire_retained_task_unit(record, observation, recovered=True)
+            stop.assert_not_called()
+            with patch.object(tasks, "_observe", return_value={"properties":{},"probe":dict(_launcher(255),timed_out=True),"state":"outcome_unknown"}):
+                with self.assertRaisesRegex(RuntimeError, "probe unavailable"):
                     tasks._retire_retained_task_unit(record, observation, recovered=True)
             stop.assert_not_called()
             stop.return_value = _launcher(1)
@@ -348,6 +370,12 @@ class TaskTests(unittest.TestCase):
         self.capture_script_root_patch.start()
         self.resource_patch.start()
         self.admission_patch.start()
+        self.retention_patch = patch.object(
+            tasks, "_task_result_retention_capability",
+            return_value={"mode": "native", "manager_major_version": 262},
+        )
+        self.retention_patch.start()
+        self.addCleanup(self.retention_patch.stop)
         self.start_counter = 0
 
     def tearDown(self) -> None:
@@ -2889,7 +2917,7 @@ class TaskTests(unittest.TestCase):
         )
 
     def test_collected_unit_without_exit_evidence_stays_unknown(self) -> None:
-        started = self._start()
+        started = self._start(resource_keys=["component:legacy-absent-unit"])
         task_id = started["task"]["task_id"]
         probe = _launcher()
         probe["stdout"] = (
@@ -2900,9 +2928,13 @@ class TaskTests(unittest.TestCase):
             "ExecMainCode=0\n"
             "ExecMainStatus=0\n"
         )
-        with patch.object(tasks, "_dispatch", return_value=probe):
+        lease_before = resources.inspect_resource("component:legacy-absent-unit")
+        with patch.object(tasks, "_dispatch", return_value=probe), patch.object(resources, "renew_resources") as renew:
             status = tasks.grabowski_task_status(task_id)
         self.assertEqual(status["state"], "outcome_unknown")
+        self.assertEqual(status["lease_maintenance"]["mode"], "not_renewed_confirmed_absence")
+        renew.assert_not_called()
+        self.assertEqual(resources.inspect_resource("component:legacy-absent-unit"), lease_before)
         receipt = tasks.TASK_OUTCOMES_DIR / f"{task_id}.json"
         self.assertFalse(receipt.is_file())
 
