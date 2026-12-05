@@ -217,6 +217,32 @@ class TaskExitObservationTruthTests(unittest.TestCase):
             candidate=dict(record,state=state,launcher_json=json.dumps(launcher))
             self.assertEqual(tasks._task_launch_acknowledged(candidate),expected)
 
+    def test_drain_skips_journal_only_for_acknowledged_absent_launch(self):
+        record = self.record()
+        launcher = json.loads(record["launcher_json"])
+        launcher["returncode"] = 0
+        record["launcher_json"] = json.dumps(launcher)
+        native = self.journal(record)
+        with patch.object(tasks.operator, "_run", return_value=native) as run:
+            observed = tasks._resolve_collected_task_outcome(
+                record, self.absent(), bound_local_user=True, effect_only=True,
+            )
+            self.assertEqual(observed, self.absent())
+            run.assert_not_called()
+            observed = tasks._resolve_collected_task_outcome(
+                record, self.absent(), bound_local_user=True,
+            )
+            self.assertEqual(observed["state"], "completed")
+            run.assert_called_once()
+            run.reset_mock()
+            launcher["outcome_unknown"] = True
+            record["launcher_json"] = json.dumps(launcher)
+            observed = tasks._resolve_collected_task_outcome(
+                record, self.absent(), bound_local_user=True, effect_only=True,
+            )
+            self.assertEqual(observed["state"], "completed")
+            run.assert_called_once()
+
     def test_active_or_unobservable_unit_never_uses_journal(self):
         record=self.record()
         with patch.object(tasks.operator,"_run") as run:

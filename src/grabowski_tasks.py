@@ -8830,12 +8830,18 @@ def _task_terminal_journal_evidence(
 
 def _resolve_collected_task_outcome(
     record: dict[str, Any], observation: dict[str, Any], *, bound_local_user: bool = False,
+    effect_only: bool = False,
 ) -> dict[str, Any]:
     if (
         observation["state"] != "outcome_unknown"
         or _is_terminal_state(str(record.get("state")))
         or not _confirmed_task_unit_absence(observation)
     ):
+        return observation
+    if effect_only and _task_launch_acknowledged(record):
+        # The drain caller needs only absence of a live effect. It must not
+        # query the journal for a result that cannot change that decision.
+        # Ambiguous launches still need positive evidence of termination.
         return observation
     try:
         launcher = json.loads(record.get("launcher_json") or "{}")
@@ -8876,7 +8882,7 @@ def _resolve_collected_task_outcome(
 
 
 def _observe(
-    record: dict[str, Any], *, bound_local_user: bool = False
+    record: dict[str, Any], *, bound_local_user: bool = False, effect_only: bool = False
 ) -> dict[str, Any]:
     if bound_local_user and (
         _is_root_systemd_backend(record)
@@ -8902,7 +8908,7 @@ def _observe(
             "systemd_scope": _systemd_scope(record),
         }
         properties: dict[str, str] = {}
-        for line in result.get("stdout", "").splitlines():
+        for line in str(result.get("stdout") or "").splitlines():
             if "=" in line:
                 key, value = line.split("=", 1)
                 properties[key] = value
@@ -8913,7 +8919,7 @@ def _observe(
             "probe": result,
             "observer": observer,
             "observed_at_unix": _now(),
-        })
+        }, effect_only=effect_only)
 
     command = [
         "systemctl",
@@ -8973,7 +8979,7 @@ def _observe(
                 "fallback_from": "fleet-dispatch-permission-denied",
             }
     properties: dict[str, str] = {}
-    for line in result.get("stdout", "").splitlines():
+    for line in str(result.get("stdout") or "").splitlines():
         if "=" in line:
             key, value = line.split("=", 1)
             properties[key] = value
@@ -8984,7 +8990,7 @@ def _observe(
         "probe": result,
         "observer": observer,
         "observed_at_unix": _now(),
-    }, bound_local_user=bound_local_user)
+    }, bound_local_user=bound_local_user, effect_only=effect_only)
 
 
 
@@ -9045,7 +9051,7 @@ def recovery_active_task_effects(
     for row in rows:
         record = dict(row)
         try:
-            observation = _observe(record)
+            observation = _observe(record, effect_only=True)
         except Exception as exc:
             raise RuntimeError(
                 f"recovery_task_observation_unavailable:{record.get('task_id', 'unknown')}"
