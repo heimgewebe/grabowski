@@ -150,6 +150,7 @@ TASK_OUTPUT_CAPTURE_ARGUMENT_MAX_BYTES = 4096
 TASK_LOG_RATE_LIMIT_INTERVAL_SECONDS = 30
 TASK_LOG_RATE_LIMIT_BURST = 200
 TASK_OUTPUT_CAPTURE_CODE = r"""
+import json
 import os
 import signal
 import stat
@@ -157,10 +158,15 @@ import subprocess
 import sys
 import threading
 
-directory = sys.argv[1]
-limit = int(sys.argv[2])
-tail_limit = int(sys.argv[3])
-command = sys.argv[4:]
+finalizing = sys.argv[1] == "--finalize"
+if finalizing:
+    directory, argv_digest = sys.argv[2:]
+    limit, tail_limit, command = 4096, 256, ["finalize"]
+else:
+    directory = sys.argv[1]
+    limit = int(sys.argv[2])
+    tail_limit = int(sys.argv[3])
+    command = sys.argv[4:]
 parent = os.path.dirname(directory)
 name = os.path.basename(directory)
 if (
@@ -196,7 +202,8 @@ if (
     or (stat.S_IMODE(parent_before.st_mode) & 0o022) != 0
 ):
     raise RuntimeError("task output parent identity is unsafe")
-os.mkdir(name, 0o700, dir_fd=parent_fd)
+if not finalizing:
+    os.mkdir(name, 0o700, dir_fd=parent_fd)
 directory_fd = os.open(name, directory_flags, dir_fd=parent_fd)
 opened_directory = os.fstat(directory_fd)
 linked_directory = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
@@ -212,6 +219,33 @@ if (
     or stat.S_IMODE(opened_directory.st_mode) != 0o700
 ):
     raise RuntimeError("task output directory identity is unsafe")
+# The main invocation creates the attempt directory exclusively. StopPost must
+# never attach a later failed launch to a previous attempt's output.
+invocation_id = os.environ.get("INVOCATION_ID")
+if finalizing:
+    try:
+        if not invocation_id or os.getxattr(directory_fd, "user.grabowski.invocation") != invocation_id.encode("ascii"):
+            raise RuntimeError("task invocation identity changed")
+        evidence = {
+            "schema_version": 1,
+            "attempt_directory": name,
+            "argv_sha256": argv_digest,
+            "invocation_id": invocation_id,
+            "service_result": os.environ.get("SERVICE_RESULT", ""),
+            "exit_code": os.environ.get("EXIT_CODE", ""),
+            "exit_status": os.environ.get("EXIT_STATUS", ""),
+        }
+        os.setxattr(directory_fd, "user.grabowski.service_exit",
+                    json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode("utf-8"),
+                    os.XATTR_CREATE)
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
+        os.close(parent_fd)
+    raise SystemExit(0)
+if invocation_id:
+    os.setxattr(directory_fd, "user.grabowski.invocation",
+                invocation_id.encode("ascii"), os.XATTR_CREATE)
 stdout_fd = os.open("stdout.log", file_flags, 0o600, dir_fd=directory_fd)
 try:
     stderr_fd = os.open("stderr.log", file_flags, 0o600, dir_fd=directory_fd)
@@ -393,6 +427,7 @@ except BaseException:
 sys.stdout.write("written")
 """.strip()
 TASK_OUTPUT_REMOTE_READ_CODE = r"""
+import errno
 import os
 import stat
 import sys
@@ -408,7 +443,7 @@ if (
     or os.path.normpath(directory) != directory
     or not directory_name
     or parent == directory
-    or name not in {"stdout.log", "stderr.log"}
+    or name not in {"stdout.log", "stderr.log", "exit"}
     or max_lines < 1
     or max_lines > 2000
     or byte_limit < 1024
@@ -454,6 +489,34 @@ try:
         or stat.S_IMODE(opened_directory.st_mode) != 0o700
     ):
         raise RuntimeError("task output directory identity is unsafe")
+    if name == "exit":
+        try:
+            evidence = os.getxattr(directory_fd, "user.grabowski.service_exit")
+        except OSError as exc:
+            if exc.errno == errno.ENODATA:
+                raise SystemExit(45)
+            raise
+        import json
+        marker = os.getxattr(directory_fd, "user.grabowski.invocation")
+        if json.loads(evidence).get("invocation_id", "").encode("ascii") != marker:
+            raise RuntimeError("task exit evidence invocation differs from attempt")
+        def identity(metadata):
+            return (metadata.st_dev, metadata.st_ino, metadata.st_mode,
+                    metadata.st_uid, metadata.st_gid, metadata.st_nlink)
+        after = os.fstat(directory_fd)
+        linked_after = os.stat(directory_name, dir_fd=parent_fd, follow_symlinks=False)
+        if (
+            identity(after) != identity(opened_directory)
+            or identity(linked_after) != identity(opened_directory)
+            or after.st_ctime_ns != opened_directory.st_ctime_ns
+            or linked_after.st_ctime_ns != opened_directory.st_ctime_ns
+            or identity(os.fstat(parent_fd)) != identity(parent_before)
+            or identity(os.lstat(parent)) != identity(parent_before)
+            or len(evidence) > 1024
+        ):
+            raise RuntimeError("task exit evidence identity changed during read")
+        sys.stdout.buffer.write(evidence)
+        raise SystemExit(0)
     flags = os.O_RDONLY | os.O_CLOEXEC
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
@@ -1261,27 +1324,41 @@ def _write_outcome_receipt(
             pass
     raise RuntimeError("Task lifecycle receipt could not be persisted")
 
+def _classify_terminal_result(
+    unit_result: str | None, exec_code: str | None, exec_status: str | None,
+) -> str:
+    if unit_result == "timeout":
+        return "timed_out"
+    if unit_result in {"signal", "core-dump"} or exec_code in {"2", "3", "killed", "dumped"}:
+        return "signalled"
+    if unit_result in {"exit-code", "resources", "protocol", "watchdog", "oom-kill", "start-limit-hit"}:
+        return "failed"
+    if unit_result == "success" and exec_code in {"1", "exited"} and exec_status == "0":
+        return "completed"
+    return "outcome_unknown"
+
+
 def _classify_observation(result: dict[str, Any], properties: dict[str, str]) -> str:
     active = properties.get("ActiveState")
     load = properties.get("LoadState")
     unit_result = properties.get("Result")
     exec_code = properties.get("ExecMainCode")
     exec_status = properties.get("ExecMainStatus")
-    if unit_result == "success" and exec_status in {None, "", "0"}:
-        return "completed" if active not in {"active", "activating", "reloading"} else "running"
-    if active in {"active", "activating", "reloading"}:
-        return "running"
-    if unit_result == "timeout":
-        return "timed_out"
-    if unit_result in {"signal", "core-dump"} or exec_code in {"2", "3"}:
-        return "signalled"
-    if unit_result in {"exit-code", "resources", "protocol", "watchdog"} or active == "failed":
-        return "failed"
-    if result["returncode"] != 0 or load in {None, "not-found"}:
+    # systemd returns default success/zero properties even for a missing unit.
+    # A transport failure or incomplete observation cannot establish an outcome.
+    if (
+        result.get("returncode") != 0
+        or result.get("timed_out")
+        or result.get("outcome_unknown")
+        or result.get("stdout_truncated")
+    ):
         return "outcome_unknown"
-    if active in {"inactive", "deactivating"}:
-        return "completed" if unit_result in {None, "", "success"} else "failed"
-    return "outcome_unknown"
+    if load not in {None, "", "not-found"} and active in {"active", "activating", "reloading", "deactivating"}:
+        return "running"
+    if load != "loaded" or active not in {"inactive", "failed"}:
+        return "outcome_unknown"
+    state = _classify_terminal_result(unit_result, exec_code, exec_status)
+    return "outcome_unknown" if active == "failed" and state == "completed" else state
 
 
 TASK_SCHEMA_V5_COLUMN_SHAPES = {
@@ -6854,6 +6931,11 @@ def _launch_argv(
 ) -> list[str]:
     command = _task_output_capture_argv(record)
     unit = _authoritative_unit(record)
+    finalizer = [*command[:2], "--finalize", command[2], record["argv_sha256"]]
+    finalizer_property = " ".join(
+        json.dumps(arg, ensure_ascii=False)
+        for arg in command_identity.systemd_escape_argv(finalizer)
+    )
     argv = [
         "systemd-run",
         "--user",
@@ -6873,6 +6955,7 @@ def _launch_argv(
         "--property=UMask=0077",
         "--property=StandardOutput=null",
         "--property=StandardError=journal",
+        f"--property=ExecStopPost={finalizer_property}",
         f"--property=LogRateLimitIntervalSec={TASK_LOG_RATE_LIMIT_INTERVAL_SECONDS}s",
         f"--property=LogRateLimitBurst={TASK_LOG_RATE_LIMIT_BURST}",
         f"--property=RuntimeMaxSec={record['runtime_seconds']}s",
@@ -8693,6 +8776,103 @@ def _set_state(
     chronik.record_task_state_safely(updated, state)
     return updated
 
+def _task_exit_evidence(
+    record: dict[str, Any], *, bound_local_user: bool = False
+) -> tuple[str, dict[str, Any] | None]:
+    """Read only the existing attempt's private capture metadata."""
+    try:
+        directory = _task_output_paths(record)["directory"]
+        argv = [
+            TASK_OUTPUT_CAPTURE_PYTHON, "-c", TASK_OUTPUT_REMOTE_READ_CODE,
+            str(directory), "exit", "1", "1024",
+        ]
+        if bound_local_user:
+            result = operator._run(
+                argv, cwd=operator.HOME, timeout_seconds=30, max_output_bytes=8192,
+            )
+        else:
+            expected_target = _task_output_remote_target(record)
+            envelope = fleet.run_fleet_task_output_read(
+                str(record["host"]), argv, timeout_seconds=30, max_output_bytes=8192,
+                **({"expected_target": expected_target} if expected_target is not None else {}),
+            )
+            result = envelope["result"]
+        if result.get("timed_out") or result.get("outcome_unknown") or result.get("stdout_truncated"):
+            return "unreadable", None
+        if result.get("returncode") in {44, 45}:
+            return "absent", None
+        if result.get("returncode") != 0:
+            return "unreadable", None
+        evidence = json.loads(result["stdout"])
+        if not isinstance(evidence, dict) or set(evidence) != {
+            "schema_version", "attempt_directory", "argv_sha256",
+            "invocation_id", "service_result", "exit_code", "exit_status",
+        }:
+            return "invalid", None
+        if (
+            type(evidence["schema_version"]) is not int
+            or evidence["schema_version"] != 1
+            or evidence["attempt_directory"] != directory.name
+            or evidence["argv_sha256"] != record["argv_sha256"]
+            or not isinstance(evidence["invocation_id"], str)
+            or re.fullmatch(r"[0-9a-fA-F]{32}", evidence["invocation_id"]) is None
+            or evidence["invocation_id"] == "0" * 32
+        ):
+            return "invalid", None
+        if any(not isinstance(evidence[key], str) or len(evidence[key]) > 64
+               for key in ("service_result", "exit_code", "exit_status")):
+            return "invalid", None
+        return "valid", evidence
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, IndexError):
+        return "unreadable", None
+
+
+def _resolve_task_exit_observation(
+    record: dict[str, Any], result: dict[str, Any], properties: dict[str, str],
+    *, bound_local_user: bool = False,
+) -> tuple[str, dict[str, Any] | None]:
+    state = _classify_observation(result, properties)
+    if state == "running" or _is_terminal_state(str(record.get("state"))):
+        return state, None
+    if (
+        result.get("timed_out") or result.get("outcome_unknown")
+        or result.get("stdout_truncated")
+    ):
+        return state, None
+    absent = (
+        result.get("returncode") in {0, 1, 3, 4}
+        and properties.get("LoadState") == "not-found"
+        and properties.get("ActiveState") == "inactive"
+        and properties.get("SubState") == "dead"
+        and properties.get("Result") in {None, "", "success"}
+        and properties.get("ExecMainCode") in {None, "", "0"}
+        and properties.get("ExecMainStatus") in {None, "", "0"}
+    )
+    loaded_terminal = (
+        result.get("returncode") == 0
+        and properties.get("LoadState") == "loaded"
+        and properties.get("ActiveState") in {"inactive", "failed"}
+    )
+    if not absent and not loaded_terminal:
+        return state, None
+    status, proof = _task_exit_evidence(record, bound_local_user=bound_local_user)
+    observation = {"status": status, "evidence": proof}
+    if proof is None:
+        # Legacy captures have no exit attribute. A loaded unit with an explicit
+        # exit is still authoritative; absent units are never successful by default.
+        return ("outcome_unknown" if status == "invalid" else state), observation
+    captured_state = _classify_terminal_result(proof["service_result"], proof["exit_code"], proof["exit_status"])
+    if absent:
+        return captured_state, observation
+    # A capture from another invocation or inconsistent native result cannot
+    # establish a successful outcome.
+    invocation = properties.get("InvocationID")
+    if invocation != proof["invocation_id"] or state != captured_state:
+        observation["status"] = "contradictory"
+        return "outcome_unknown", observation
+    return state, observation
+
+
 def _observe(
     record: dict[str, Any], *, bound_local_user: bool = False
 ) -> dict[str, Any]:
@@ -8708,7 +8888,7 @@ def _observe(
                 record,
                 "show",
                 properties=[
-                    *fleet.TASK_UNIT_SHOW_PROPERTIES, "Id", "Names", "InvocationID",
+                    *fleet.TASK_UNIT_SHOW_PROPERTIES, "Id", "Names",
                 ],
             ),
             timeout_seconds=30,
@@ -8795,13 +8975,16 @@ def _observe(
         if "=" in line:
             key, value = line.split("=", 1)
             properties[key] = value
-    state = _classify_observation(result, properties)
+    state, exit_evidence = _resolve_task_exit_observation(
+        record, result, properties, bound_local_user=bound_local_user,
+    )
     return {
         "state": state,
         "properties": properties,
         "probe": result,
         "observer": observer,
         "observed_at_unix": _now(),
+        **({"exit_evidence": exit_evidence} if exit_evidence is not None else {}),
     }
 
 

@@ -123,6 +123,154 @@ def _missing_unit_observation(
     }
 
 
+class TaskExitObservationTruthTests(unittest.TestCase):
+    def test_missing_unit_default_is_not_completion(self):
+        props = {"LoadState": "not-found", "ActiveState": "inactive",
+                 "SubState": "dead", "Result": "success",
+                 "ExecMainCode": "0", "ExecMainStatus": "0"}
+        for rc in (0, 1, 4):
+            with self.subTest(rc=rc):
+                self.assertEqual(tasks._classify_observation(_launcher(rc), props),
+                                 "outcome_unknown")
+
+    def test_loaded_explicit_exit_and_transport(self):
+        props = {"LoadState": "loaded", "ActiveState": "inactive",
+                 "SubState": "dead", "Result": "success",
+                 "ExecMainCode": "1", "ExecMainStatus": "0"}
+        self.assertEqual(tasks._classify_observation(_launcher(), props), "completed")
+        self.assertEqual(tasks._classify_observation(_launcher(1), props), "outcome_unknown")
+        self.assertEqual(tasks._classify_observation(_launcher(), dict(props, ExecMainCode="0")), "outcome_unknown")
+        self.assertEqual(tasks._classify_observation(_launcher(), dict(props, ExecMainStatus="7")), "outcome_unknown")
+
+    def test_running_and_non_success(self):
+        props = {"LoadState": "loaded", "ActiveState": "inactive",
+                 "SubState": "dead", "Result": "success",
+                 "ExecMainCode": "1", "ExecMainStatus": "0"}
+        for active in ("active", "activating", "reloading", "deactivating"):
+            self.assertEqual(tasks._classify_observation(_launcher(), dict(props, ActiveState=active)), "running")
+        for result, state in (("exit-code", "failed"), ("signal", "signalled"), ("timeout", "timed_out")):
+            self.assertEqual(tasks._classify_observation(_launcher(), dict(props, Result=result, ActiveState="failed")), state)
+
+
+    def test_capture_exit_and_reader_survive_unit_loss(self):
+        invocation = "a" * 32
+        with tempfile.TemporaryDirectory() as temp:
+            for index, (command, expected) in enumerate((
+                ([sys.executable, "-c", "pass"], 0),
+                ([sys.executable, "-c", "raise SystemExit(7)"], 7),
+                ([sys.executable, "-c", "import os,signal;os.kill(os.getpid(),signal.SIGTERM)"], -15),
+            ), 1):
+                with self.subTest(expected=expected):
+                    directory = Path(temp) / (".grabowski-task-output-" + "a" * 24 + f"-a{index}")
+                    captured = subprocess.run(
+                        [sys.executable, "-c", tasks.TASK_OUTPUT_CAPTURE_CODE,
+                         str(directory), "4096", "256", *command],
+                        env=dict(os.environ, INVOCATION_ID=invocation),
+                        capture_output=True, check=False,
+                    )
+                    self.assertEqual(captured.returncode, expected, captured.stderr)
+                    self.assertEqual({p.name for p in directory.iterdir()}, {"stdout.log", "stderr.log"})
+                    digest = command_identity.argv_sha256(command)
+                    finalizer = subprocess.run(
+                        [sys.executable, "-c", tasks.TASK_OUTPUT_CAPTURE_CODE,
+                         "--finalize", str(directory), digest],
+                        env=dict(os.environ, INVOCATION_ID=invocation,
+                                 SERVICE_RESULT="success" if expected <= 0 else "exit-code",
+                                 EXIT_CODE="killed" if expected < 0 else "exited",
+                                 EXIT_STATUS="TERM" if expected < 0 else str(expected)),
+                        capture_output=True, check=False,
+                    )
+                    self.assertEqual(finalizer.returncode, 0, finalizer.stderr)
+                    read = subprocess.run(
+                        [sys.executable, "-c", tasks.TASK_OUTPUT_REMOTE_READ_CODE,
+                         str(directory), "exit", "1", "1024"],
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(read.returncode, 0, read.stderr)
+                    proof = json.loads(read.stdout)
+                    self.assertEqual(proof["exit_code"], "killed" if expected < 0 else "exited")
+                    self.assertEqual(proof["exit_status"], "TERM" if expected < 0 else str(expected))
+                    record = {"state": "running", "argv_json": json.dumps(command),
+                              "argv_sha256": command_identity.argv_sha256(command)}
+                    probe = dict(_launcher(), stdout=read.stdout)
+                    with patch.object(tasks, "_task_output_paths", return_value={"directory": directory}), patch.object(tasks.operator, "_run", return_value=probe):
+                        self.assertEqual(tasks._task_exit_evidence(record, bound_local_user=True), ("valid", proof))
+                        self.assertEqual(tasks._task_exit_evidence(dict(record, argv_sha256="b"*64), bound_local_user=True), ("invalid", None))
+                    props = {"LoadState": "not-found", "ActiveState": "inactive",
+                             "SubState": "dead", "Result": "success",
+                             "ExecMainCode": "0", "ExecMainStatus": "0"}
+                    with patch.object(tasks, "_task_exit_evidence", return_value=("valid", proof)):
+                        state, evidence = tasks._resolve_task_exit_observation(record, _launcher(), props)
+                        self.assertEqual(state, "completed" if expected == 0 else ("failed" if expected > 0 else "signalled"))
+                        self.assertEqual(evidence["evidence"], proof)
+                        self.assertEqual(tasks._resolve_task_exit_observation(record, dict(_launcher(), timed_out=True), props), ("outcome_unknown", None))
+
+    def test_successful_child_is_not_success_before_native_finalization(self):
+        invocation = "a" * 32
+        command = [sys.executable, "-c", "pass"]
+        digest = command_identity.argv_sha256(command)
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp) / (".grabowski-task-output-" + "a" * 24 + "-a1")
+            capture = [sys.executable, "-c", tasks.TASK_OUTPUT_CAPTURE_CODE]
+            result = subprocess.run(
+                [*capture, str(directory), "4096", "256", *command],
+                env=dict(os.environ, INVOCATION_ID=invocation), capture_output=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            read = [sys.executable, "-c", tasks.TASK_OUTPUT_REMOTE_READ_CODE,
+                    str(directory), "exit", "1", "1024"]
+            self.assertEqual(subprocess.run(read, capture_output=True).returncode, 45)
+            # A different invocation cannot finalize a pre-existing attempt.
+            finalize = [*capture, "--finalize", str(directory), digest]
+            foreign = subprocess.run(finalize, env=dict(os.environ,
+                INVOCATION_ID="b"*32, SERVICE_RESULT="success", EXIT_CODE="exited",
+                EXIT_STATUS="0"), capture_output=True)
+            self.assertNotEqual(foreign.returncode, 0)
+            self.assertEqual(subprocess.run(read, capture_output=True).returncode, 45)
+            # The manager calls StopPost after a successful child but a killed wrapper.
+            result = subprocess.run(finalize, env=dict(os.environ,
+                INVOCATION_ID=invocation, SERVICE_RESULT="success", EXIT_CODE="killed",
+                EXIT_STATUS="TERM"), capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            proof = json.loads(subprocess.check_output(read))
+            props = {"LoadState": "not-found", "ActiveState": "inactive",
+                     "SubState": "dead", "Result": "success",
+                     "ExecMainCode": "0", "ExecMainStatus": "0"}
+            with patch.object(tasks, "_task_exit_evidence", return_value=("valid", proof)):
+                state, _ = tasks._resolve_task_exit_observation({"state": "running"}, _launcher(), props)
+                self.assertEqual(state, "signalled")
+            os.setxattr(directory, "user.grabowski.invocation", b"b"*32)
+            self.assertNotEqual(subprocess.run(read, capture_output=True).returncode, 0)
+
+    def test_foreign_invocation_or_contradictory_capture_is_unknown(self):
+        record = {"state": "running"}
+        props = {"LoadState": "loaded", "ActiveState": "inactive", "SubState": "dead",
+                 "Result": "success", "ExecMainCode": "1", "ExecMainStatus": "0",
+                 "InvocationID": "a" * 32}
+        for proof in ({"service_result": "success", "exit_code": "exited", "exit_status": "0", "invocation_id": "b" * 32},
+                      {"service_result": "success", "exit_code": "killed", "exit_status": "TERM", "invocation_id": "a" * 32}):
+            with patch.object(tasks, "_task_exit_evidence", return_value=("valid", proof)):
+                state, evidence = tasks._resolve_task_exit_observation(record, _launcher(), props)
+                self.assertEqual(state, "outcome_unknown")
+                self.assertEqual(evidence["status"], "contradictory")
+
+    def test_no_capture_evidence_for_launch_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp) / (".grabowski-task-output-" + "a" * 24 + "-a1")
+            captured = subprocess.run(
+                [sys.executable, "-c", tasks.TASK_OUTPUT_CAPTURE_CODE,
+                 str(directory), "4096", "256", str(Path(temp) / "missing")],
+                capture_output=True, check=False,
+            )
+            self.assertNotEqual(captured.returncode, 0)
+            read = subprocess.run(
+                [sys.executable, "-c", tasks.TASK_OUTPUT_REMOTE_READ_CODE,
+                 str(directory), "exit", "1", "1024"],
+                capture_output=True, check=False,
+            )
+            self.assertEqual(read.returncode, 45, read.stderr)
+
+
 class TaskConsumerProjectionTests(unittest.TestCase):
     def setUp(self) -> None:
         payload = "embedded program " * 2048
@@ -2783,7 +2931,7 @@ class TaskTests(unittest.TestCase):
             "stale_or_invalid_systemd_observation",
         )
 
-    def test_collected_success_unit_maps_to_completed_not_unknown(self) -> None:
+    def test_collected_unit_without_exit_evidence_stays_unknown(self) -> None:
         started = self._start()
         task_id = started["task"]["task_id"]
         probe = _launcher()
@@ -2797,21 +2945,18 @@ class TaskTests(unittest.TestCase):
         )
         with patch.object(tasks, "_dispatch", return_value=probe):
             status = tasks.grabowski_task_status(task_id)
-        self.assertEqual(status["state"], "completed")
+        self.assertEqual(status["state"], "outcome_unknown")
         receipt = tasks.TASK_OUTCOMES_DIR / f"{task_id}.json"
-        self.assertTrue(receipt.is_file())
-        payload = json.loads(receipt.read_text())
-        self.assertEqual(payload["state"], "completed")
-        self.assertIn("receipt_sha256", payload)
+        self.assertFalse(receipt.is_file())
 
     def test_status_resolves_legacy_local_host_to_unique_registered_local_host(self) -> None:
         started = self._start()
         task_id = started["task"]["task_id"]
         probe = _launcher()
         probe["stdout"] = (
-            "LoadState=not-found\n"
-            "ActiveState=inactive\n"
-            "SubState=dead\n"
+            "LoadState=loaded\n"
+            "ActiveState=active\n"
+            "SubState=running\n"
             "Result=success\n"
             "ExecMainCode=0\n"
             "ExecMainStatus=0\n"
@@ -2825,7 +2970,7 @@ class TaskTests(unittest.TestCase):
             tasks.operator, "_run", return_value=probe
         ) as run:
             status = tasks.grabowski_task_status(task_id)
-        self.assertEqual(status["state"], "completed")
+        self.assertEqual(status["state"], "running")
         self.assertEqual(
             status["last_observation"]["probe"]["task_host_resolution"],
             {
@@ -3434,7 +3579,7 @@ class TaskTests(unittest.TestCase):
                 "unit": "grabowski-task-0123456789abcdef01234567-a1.service",
                 "launcher_json": json.dumps({tasks.TASK_OUTPUT_REMOTE_TARGET_BINDING_KEY: "remote"}),
             })
-        self.assertEqual(result["state"], "completed")
+        self.assertEqual(result["state"], "outcome_unknown")
         self.assertEqual(result["observer"]["kind"], tasks.fleet.TASK_UNIT_SHOW_OBSERVER)
         self.assertEqual(
             result["observer"]["fallback_from"],
@@ -3779,7 +3924,7 @@ class TaskTests(unittest.TestCase):
         completed = _launcher()
         completed["stdout"] = (
             "LoadState=loaded\nActiveState=inactive\nSubState=dead\n"
-            "Result=success\nExecMainCode=0\nExecMainStatus=0\n"
+            "Result=success\nExecMainCode=1\nExecMainStatus=0\n"
         )
         resource_key = "service:root-task-lifetime-test"
         with patch.object(tasks.fleet, "fleet_host", return_value=LOCAL_HOST), patch.object(
@@ -10835,7 +10980,7 @@ class TaskTests(unittest.TestCase):
         completed = _launcher()
         completed["stdout"] = (
             "LoadState=loaded\nActiveState=inactive\nSubState=dead\n"
-            "Result=success\nExecMainCode=0\nExecMainStatus=0\n"
+            "Result=success\nExecMainCode=1\nExecMainStatus=0\n"
         )
         with patch.object(tasks, "_dispatch", return_value=completed):
             result = tasks.reconcile_tasks_resume(
