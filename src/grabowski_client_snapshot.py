@@ -6198,6 +6198,11 @@ def _snapshot_startup_retryable(error: Exception) -> bool:
     """Only transport availability failures are retryable before a bind."""
     import httpx
 
+    if sys.version_info < (3, 11):
+        from exceptiongroup import ExceptionGroup
+    else:
+        from builtins import ExceptionGroup
+
     if isinstance(error, ExceptionGroup):
         return bool(error.exceptions) and all(
             _snapshot_startup_retryable(child) for child in error.exceptions
@@ -6349,6 +6354,7 @@ async def _observe_and_bind_snapshot(
         raise ClientSnapshotError("snapshot observer timeout is invalid") from exc
     if not 0.1 <= timeout <= 60.0:
         raise ClientSnapshotError("snapshot observer timeout is invalid")
+
     async def observe_when_available() -> dict[str, Any]:
         # PID 1 can report active before the authenticated MCP endpoint is
         # ready. The original observation deadline also bounds these retries.

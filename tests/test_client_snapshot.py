@@ -813,6 +813,11 @@ class ClientSnapshotTests(unittest.TestCase):
 
         import httpx
 
+        if sys.version_info < (3, 11):
+            from exceptiongroup import ExceptionGroup
+        else:
+            from builtins import ExceptionGroup
+
         schemas = {
             item["name"]: item["inputSchema"]
             for item in self.schema_artifact()["tools"]
