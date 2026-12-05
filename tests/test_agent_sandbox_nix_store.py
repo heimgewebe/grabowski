@@ -244,7 +244,9 @@ class NixStoreSandboxTests(unittest.TestCase):
                                 poll.register(fd, select.POLLIN)
                                 try:
                                     exiting = bool(int(Path(f"/proc/{pid}/stat").read_text().split(") ", 1)[1].split()[6]) & 4)
-                                except FileNotFoundError:
+                                except (FileNotFoundError, ProcessLookupError):
+                                    # Linux may return ESRCH if the task exits after
+                                    # opening procfs but before reading its stat.
                                     exiting = True
                                 self.assertTrue(bool(poll.poll(0)) or exiting,
                                                 "lock released before actual native payload exit")
