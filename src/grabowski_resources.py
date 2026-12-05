@@ -34,7 +34,9 @@ BUREAU_TASK_PUBLICATION_AUTHORITY_KIND = (
 SERVER_OWNED_AUTHORITY_METADATA_KINDS = frozenset(
     {"grabowski.work_lane", BUREAU_TASK_PUBLICATION_AUTHORITY_KIND}
 )
-PUBLIC_RESERVED_AUTHORITY_METADATA_FIELDS = frozenset({"unit_file_config_root"})
+PUBLIC_RESERVED_AUTHORITY_METADATA_FIELDS = frozenset({
+    "unit_file_config_root", "executor_unit", "runtime_refresh_executor_prelaunch_acquisition_v1",
+})
 DEFAULT_RESOURCE_LIST_LIMIT = 200
 # Bureau runtime refresh requires 67 exact path/service leases; retain an atomic bound.
 MAX_ATOMIC_RESOURCE_KEYS = 96
@@ -2436,39 +2438,48 @@ def _runtime_refresh_private_directory(directory: Path, label: str) -> None:
         raise PermissionError(f"runtime-refresh {label} directory is not private and owned")
 
 
-def _runtime_refresh_no_effect_executor(
+def _runtime_refresh_terminal_executor(
     result: dict[str, Any], intent: dict[str, Any], binding: dict[str, Any],
 ) -> None:
-    """Authenticate the completed reserved executor, not an invented start receipt."""
+    """Authenticate terminal execution and the native launch binding."""
     import grabowski_tasks as tasks
     import grabowski_task_attention as attention
     import grabowski_bureau_runtime_refresh_executor as executor
 
+    routine = executor.reserved_executor_intent(intent)
     context = result.get("execution_context_preflight")
     scheduler = result.get("scheduler")
     authority = result.get("authority_task_spec")
     target_binding = authority.get("target_binding_receipt") if isinstance(authority, dict) else None
     if (
         not isinstance(context, dict)
-        or not isinstance(scheduler, dict)
-        or scheduler.get("kind") != "bureau_runtime_scheduler_readback"
-        or scheduler.get("source_commit") != intent["main_commit"]
-        or scheduler.get("authoritative") is not True
-        or not isinstance(result.get("manifest_sha256"), str)
-        or SHA256_RE.fullmatch(result["manifest_sha256"]) is None
-        or not isinstance(authority, dict)
-        or authority.get("task_id") != intent.get("approval_task_id")
-        or not isinstance(target_binding, dict)
-        or any(target_binding.get(key) != intent.get(key) for key in ("target_sha256", "intent_sha256"))
-        or target_binding.get("task_id") != intent.get("approval_task_id")
+        or (result.get("status") == "already_current" and (
+            not isinstance(scheduler, dict)
+            or scheduler.get("kind") != "bureau_runtime_scheduler_readback"
+            or scheduler.get("source_commit") != intent["main_commit"]
+            or scheduler.get("authoritative") is not True
+            or not isinstance(result.get("manifest_sha256"), str)
+            or SHA256_RE.fullmatch(result["manifest_sha256"]) is None
+        ))
+        or (routine and "authority_task_spec" in result)
+        or (not routine and (
+            not isinstance(authority, dict)
+            or authority.get("task_id") != intent.get("approval_task_id")
+            or not isinstance(target_binding, dict)
+            or any(target_binding.get(key) != intent.get(key) for key in ("target_sha256", "intent_sha256"))
+            or target_binding.get("task_id") != intent.get("approval_task_id")
+            or binding.get("task_id") != intent.get("approval_task_id")
+        ))
         or binding.get("owner_id") != "runtime-refresh:" + intent["intent_sha256"][:16]
-        or binding.get("task_id") != intent.get("approval_task_id")
     ):
         raise nonconflict.NonConflictDenied(
             "terminal-evidence-invalid", "native no-effect result binding is invalid",
         )
     unit = _runtime_refresh_executor_unit(context.get("systemd_unit"))
-    if binding.get("required_metadata_sha256") != _metadata({"executor_unit": unit})[1]:
+    required_metadata = {"executor_unit": unit}
+    if routine:
+        required_metadata["intent_sha256"] = intent["intent_sha256"]
+    if binding.get("required_metadata_sha256") != _metadata(required_metadata)[1]:
         raise nonconflict.NonConflictDenied(
             "terminal-evidence-invalid", "no-effect executor metadata binding is invalid",
         )
@@ -2486,17 +2497,53 @@ def _runtime_refresh_no_effect_executor(
         or record.get("unit") != unit
         or tasks._authoritative_unit(record) != unit
         or record.get("attempt") != 1
-        or record.get("state") != "completed"
+        or record.get("state") != ("failed" if result.get("status") == "failed" else "completed")
         or record.get("resume_policy") != "never"
         or request.get("expected_intent_sha256") != intent["intent_sha256"]
         or request.get("lease_owner") != binding["owner_id"]
-        or request.get("lease_task_id") != binding["task_id"]
+        or request.get("lease_task_id") != ("" if routine else binding["task_id"])
+        or (routine and binding["task_id"] != executor_id)
         or closeout.get("terminal") is not True
         or closeout.get("lifecycle_evidence_valid") is not True
     ):
         raise nonconflict.NonConflictDenied(
-            "owner-work-nonterminal", "no-effect executor is not proven successfully terminal",
+            "owner-work-nonterminal", "refresh executor is not proven successfully terminal",
         )
+    if routine:
+        _verify_runtime_refresh_digest(context, "execution_context_sha256", label="execution context")
+        if (
+            record.get("host") != "heim-pc"
+            or record.get("cwd") != str(tasks.operator.HOME)
+            or record.get("execution_backend") != "systemd-user"
+            or record.get("systemd_scope") != "user"
+            or record.get("argv_sha256") != tasks._sha256_json(json.loads(record["argv_json"]))
+        ):
+            raise nonconflict.NonConflictDenied(
+                "terminal-evidence-invalid", "routine executor launch identity differs",
+            )
+        launcher = json.loads(record["launcher_json"])
+        evidence = launcher.get("runtime_refresh_executor_lease_binding")
+        keys = binding["resource_keys"]
+        if (
+            not isinstance(evidence, dict)
+            or evidence.get("schema_version") != 1
+            or evidence.get("kind") != "grabowski_bureau_runtime_refresh_prelaunch_lease_binding"
+            or evidence.get("intent_sha256") != intent["intent_sha256"]
+            or evidence.get("executor_unit") != unit
+            or evidence.get("resource_count") != len(keys)
+            or evidence.get("resource_keys_sha256") != tasks._sha256_json(keys)
+            or evidence.get("evidence_sha256") != tasks._sha256_json(
+                {k: v for k, v in evidence.items() if k != "evidence_sha256"}
+            )
+            or _normalize_mutation_lease_snapshots(
+                evidence.get("bound_leases"), expected_owner_id=binding["owner_id"], resource_keys=keys,
+            ) != _normalize_mutation_lease_snapshots(
+                binding["lease_snapshots"], expected_owner_id=binding["owner_id"], resource_keys=keys,
+            )
+        ):
+            raise nonconflict.NonConflictDenied(
+                "terminal-evidence-invalid", "routine executor lease evidence differs from result",
+            )
 
 
 def _runtime_refresh_terminal_material(
@@ -2966,6 +3013,7 @@ def _runtime_refresh_terminal_material(
                 contract_version is None
                 and "runtime_approval" not in intent
                 and "approval_task_id" not in intent
+                and "authority_mode" not in intent
                 and schema_version == "3"
             )
         )
@@ -3024,8 +3072,14 @@ def _runtime_refresh_terminal_material(
             "runtime-refresh lease changed at or after the terminal result",
         )
 
-    if no_effect:
-        _runtime_refresh_no_effect_executor(result, intent, result_binding)
+    import grabowski_bureau_runtime_refresh_executor as executor
+    routine = executor.reserved_executor_intent(intent)
+    if routine and started is not None and "authority_task_spec" in started:
+        raise nonconflict.NonConflictDenied(
+            "terminal-evidence-invalid", "routine attempt includes legacy authority",
+        )
+    if no_effect or routine:
+        _runtime_refresh_terminal_executor(result, intent, result_binding)
 
     if status == "deployed":
         source_identity = result.get("source_identity")
@@ -3231,10 +3285,14 @@ def _runtime_refresh_terminal_pre_effect_material(
         ):
             # Bureau's native main-drift check precedes the attempt and authority
             # consumption. Require the exact original authority to remain current.
-            authority = executor.validate_authority_execution_contract(intent)
+            routine = executor.reserved_executor_intent(intent)
+            authority = (executor.reserved_executor_contract() if routine
+                         else executor.validate_authority_execution_contract(intent))
             if (
-                preflight.get("authority_revision") == authority["revision"]
-                and preflight.get("authority_spec_sha256") == authority["spec_sha256"]
+                (preflight.get("authority_mode") == "reserved_executor" if routine else (
+                    preflight.get("authority_revision") == authority["revision"]
+                    and preflight.get("authority_spec_sha256") == authority["spec_sha256"]
+                ))
                 and preflight.get("execution_contract_sha256") == authority["execution_contract_sha256"]
             ):
                 reason_code = "main-drift"
@@ -7476,7 +7534,7 @@ def prepare_runtime_refresh_executor_lease_binding(
         expected_approval_task_id is not None or expected_intent_sha256 is not None
     )
     if authority_binding_required:
-        if (
+        if expected_approval_task_id is not None and (
             not isinstance(expected_approval_task_id, str)
             or not expected_approval_task_id
             or expected_approval_task_id != expected_approval_task_id.strip()
