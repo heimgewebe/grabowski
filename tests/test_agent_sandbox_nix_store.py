@@ -88,6 +88,38 @@ class NixStoreSandboxTests(unittest.TestCase):
 
 
 
+    def test_codex_payload_refuses_already_dead_launcher_before_native_exec(self) -> None:
+        if not hasattr(os, "pidfd_open"):
+            self.skipTest("Linux pidfd unavailable")
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            lock = root / ".auth.lock"
+            lock.touch(mode=0o600)
+            fd = os.open(lock, os.O_RDONLY)
+            marker = root / "native-ran"
+            parent = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+            parent_fd = os.pidfd_open(parent.pid)
+            try:
+                parent.kill()
+                parent.wait(timeout=5)
+                completed = subprocess.run(
+                    [sys.executable, "-I", "-S", "-c", sandbox._CODEX_AUTH_PAYLOAD_SOURCE,
+                     str(fd), str(parent_fd), sys.executable, "-c",
+                     f"from pathlib import Path; Path({str(marker)!r}).touch()"],
+                    pass_fds=(fd, parent_fd), capture_output=True, timeout=5,
+                )
+                self.assertNotEqual(completed.returncode, 0)
+                self.assertIn(b"launcher already exited", completed.stderr)
+                self.assertFalse(marker.exists())
+                with lock.open("rb+") as contender:
+                    fcntl.lockf(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                if parent.poll() is None:
+                    parent.kill()
+                    parent.wait(timeout=5)
+                os.close(parent_fd)
+                os.close(fd)
+
     def test_codex_serialization_private_lock_survives_child_and_launcher_abort(self) -> None:
         bwrap = shutil.which("bwrap")
         if bwrap is None:
@@ -115,14 +147,18 @@ class NixStoreSandboxTests(unittest.TestCase):
             executable = root / "codex-fixture"
             executable.write_text(
                 "#!" + str(sandbox.sandbox_python_executable()) + "\n"
-                "import fcntl, json, os, time\n"
+                "import ctypes, fcntl, json, os, signal, time\n"
                 "from pathlib import Path\n"
+                "death = ctypes.c_int()\n"
+                "assert ctypes.CDLL(None).prctl(2, ctypes.byref(death), 0, 0, 0) == 0\n"
+                "assert death.value == signal.SIGKILL, death.value\n"
                 "held = None\n"
                 "for name in os.listdir('/proc/self/fd'):\n"
                 "    try: target = os.readlink('/proc/self/fd/' + name)\n"
                 "    except OSError: continue\n"
+                "    assert target != 'anon_inode:[pidfd]', 'launcher pidfd leaked'\n"
                 "    if target.endswith('/.auth.lock'):\n"
-                "        held = int(name); break\n"
+                "        held = int(name)\n"
                 "assert held is not None\n"
                 "assert fcntl.fcntl(held, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY\n"
                 "child = os.fork()\n"
@@ -132,7 +168,7 @@ class NixStoreSandboxTests(unittest.TestCase):
                 "    os.close(held); os._exit(0)\n"
                 "assert os.waitpid(child, 0)[1] == 0\n"
                 "Path('/tmp/.codex/auth.json').write_text(json.dumps("
-                "{'held': True, 'namespace_pid': os.getpid()}))\n"
+                "{'held': True, 'namespace_pid': os.getpid(), 'parent_death_signal': death.value}))\n"
                 "time.sleep(30)\n"
             )
             executable.chmod(0o755)
@@ -169,6 +205,7 @@ class NixStoreSandboxTests(unittest.TestCase):
                             observed = json.loads(auth.read_text())
                             self.assertTrue(observed["held"])
                             self.assertEqual(observed["namespace_pid"], 1)
+                            self.assertEqual(observed["parent_death_signal"], signal.SIGKILL)
                             # The fixture child released the inherited flock.
                             # Independently demonstrate the process-associated lock.
                             with (auth_root / ".auth.lock").open("rb+") as contender:

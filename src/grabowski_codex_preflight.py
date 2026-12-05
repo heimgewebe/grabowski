@@ -509,8 +509,10 @@ def _authenticated_codex_metadata(*, model: str | None, effort: str | None) -> d
             ):
                 raise CodexPreflightDenied("sandbox_unavailable")
             # Runtime resolution pins argv[0] to the verified bwrap binary.
-            # Its --unshare-pid/--die-with-parent gate prevents descendants
-            # outliving the leader even when the launcher is reaped.
+            # The PID namespace and parent-death mechanism bind the payload
+            # lifecycle. The auth wrapper also restores PDEATHSIG after the
+            # sandbox exec and checks the original launcher pidfd; the private
+            # process-associated lock remains authoritative until payload exit.
             # The periodic inventory is a fixed no-model native maintenance
             # call. It may atomically persist the provider's ordinary refresh
             # in the dedicated store, under the same host lock as reviewers.

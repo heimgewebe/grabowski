@@ -71,12 +71,28 @@ _CODEX_WORKSPACE_WRITE_PROTECTED_KEYS = frozenset(
 # The owner-private inode is independent of network namespaces and auth.json
 # replacement. Only a read-only descriptor crosses the sandbox boundary.
 _CODEX_AUTH_PAYLOAD_SOURCE = """\
+import ctypes
 import fcntl
 import os
+import select
+import signal
 import stat
 import sys
 
 fd = int(sys.argv[1])
+parent_fd = int(sys.argv[2])
+# An LSM domain transition during bwrap's exec can clear its PDEATHSIG.
+# Restore it in the trusted payload, after that transition. The launcher
+# pidfd closes the race where the original parent died before prctl.
+prctl = ctypes.CDLL(None, use_errno=True).prctl
+prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong,
+                  ctypes.c_ulong, ctypes.c_ulong]
+if prctl(1, signal.SIGKILL, 0, 0, 0) != 0:  # PR_SET_PDEATHSIG
+    raise OSError(ctypes.get_errno(), "cannot bind dedicated auth payload to launcher")
+poll = select.poll()
+poll.register(parent_fd, select.POLLIN)
+if poll.poll(0):
+    raise SystemExit("dedicated auth launcher already exited")
 st = os.fstat(fd)
 if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1 or st.st_mode & 0o077:
     raise SystemExit("unsafe dedicated auth lock")
@@ -85,8 +101,11 @@ if fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY:
 # Process-associated locks cannot be released by a descendant using its
 # inherited descriptor. The host probes exclusively before the next mount.
 fcntl.lockf(fd, fcntl.LOCK_SH)
+if poll.poll(0):
+    raise SystemExit("dedicated auth launcher exited during admission")
+os.close(parent_fd)
 os.set_inheritable(fd, True)
-os.execv(sys.argv[2], sys.argv[2:])
+os.execv(sys.argv[3], sys.argv[3:])
 """
 _CODEX_AUTH_SERIALIZED_LAUNCH_SOURCE = """\
 import fcntl
@@ -122,12 +141,14 @@ if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1 
 if checked(fd) != (os.stat(lock, follow_symlinks=False).st_dev, os.stat(lock, follow_symlinks=False).st_ino):
     raise SystemExit("dedicated auth lock identity changed")
 os.set_inheritable(fd, True)
+parent_fd = os.pidfd_open(os.getpid())
+os.set_inheritable(parent_fd, True)
 controls = sys.argv[3:]
 boundary = controls.index("--")
 os.execv(controls[0], [
     controls[0], "--as-pid-1", "--sync-fd", str(fd),
     *controls[1:boundary + 1],
-    sys.executable, "-I", "-S", "-c", sys.argv[2], str(fd),
+    sys.executable, "-I", "-S", "-c", sys.argv[2], str(fd), str(parent_fd),
     *controls[boundary + 1:],
 ])
 """
