@@ -11,7 +11,6 @@ import subprocess
 import tempfile
 import time
 from typing import Any
-from dataclasses import dataclass
 import uuid
 
 try:
@@ -2035,14 +2034,17 @@ def grabowski_power_run(
     max_output_bytes: int = 250_000,
 ) -> dict[str, Any]:
     """Run one audited root command through the canonical root-owned broker."""
+    operator._require_operator_mutation("power_execute")
     return _run_power_command(argv, cwd, timeout_seconds, justification, max_output_bytes)
 
 
-@dataclass
 class _PowerDispatchState:
     """Process-local observation of whether a broker request may have been sent."""
 
-    attempted: bool = False
+    __slots__ = ("attempted",)
+
+    def __init__(self) -> None:
+        self.attempted = False
 
 
 def _run_power_command(
@@ -2054,9 +2056,9 @@ def _run_power_command(
     *,
     dispatch_state: _PowerDispatchState | None = None,
 ) -> dict[str, Any]:
-    # The public tool and internal Day2 caller use exactly the same authority.
+    # Private transport: both callers enforce power_execute before dispatch.
+    # The Day2 caller also binds the host and checks the guard before readback.
     state = dispatch_state if dispatch_state is not None else _PowerDispatchState()
-    operator._require_operator_mutation("power_execute")
     requested_command = _normalize_power_argv(argv)
     command, reboot_deferred = _defer_reboot_until_after_tool_response(requested_command)
     working_directory = _normalize_power_cwd(cwd)
