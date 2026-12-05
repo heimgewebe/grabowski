@@ -39,19 +39,18 @@ TASK_UNIT_SHOW_PROPERTIES = (
     "Result",
     "ExecMainCode",
     "ExecMainStatus",
-    "InvocationID",
 )
 
 TASK_OUTPUT_READ_OBSERVER = "task-output-read-v1"
 TASK_OUTPUT_READ_CODE_SHA256 = (
-    "ebe99f8cd9a1f8cf90db9c4ed4f676e9a301f9d8b5dbb078c79869e25226d339"
+    "1865172d0eaeca612e2047b3fa7c689458faba1aed130953324ff91bf47da31c"
 )
 TASK_OUTPUT_READ_PYTHON = "/usr/bin/python3"
 TASK_OUTPUT_DIRECTORY = re.compile(
     re.escape(str(HOME))
     + r"/\.grabowski-task-output-([0-9a-f]{24})-a([1-9][0-9]*)\Z"
 )
-TASK_OUTPUT_STREAM = frozenset({"stdout.log", "stderr.log", "exit"})
+TASK_OUTPUT_STREAM = frozenset({"stdout.log", "stderr.log"})
 TASK_OUTPUT_MAX_READ_LINES = 2000
 TASK_OUTPUT_MAX_READ_BYTES = 60 * 1024
 TASK_OUTPUT_CLEANUP_OBSERVER = "task-output-cleanup-v1"

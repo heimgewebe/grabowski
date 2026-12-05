@@ -4,7 +4,6 @@ import ast
 import asyncio
 from contextlib import closing, contextmanager
 import base64
-import errno
 import hashlib
 import inspect
 import io
@@ -14,7 +13,6 @@ import sqlite3
 import stat
 from pathlib import Path
 import re
-import shlex
 import subprocess
 import sys
 import tempfile
@@ -126,225 +124,62 @@ def _missing_unit_observation(
 
 
 class TaskExitObservationTruthTests(unittest.TestCase):
-    def require_xattrs(self, directory):
-        try:
-            os.setxattr(directory, "user.grabowski.test", b"supported")
-            os.removexattr(directory, "user.grabowski.test")
-        except OSError as exc:
-            if exc.errno in {errno.ENOTSUP, errno.EOPNOTSUPP}:
-                self.skipTest("test filesystem has no user xattrs")
-            raise
+    def retained(self):
+        return {"LoadState": "loaded", "ActiveState": "active", "SubState": "exited",
+                "Result": "success", "ExecMainCode": "1", "ExecMainStatus": "0",
+                "RemainAfterExit": "yes", "ExitType": "cgroup", "MainPID": "0",
+                "ControlGroup": "", "InvocationID": "a"*32,
+                "Id": "grabowski-task-" + "a"*24 + "-a1.service"}
 
     def test_missing_unit_default_is_not_completion(self):
         props = {"LoadState": "not-found", "ActiveState": "inactive",
                  "SubState": "dead", "Result": "success",
                  "ExecMainCode": "0", "ExecMainStatus": "0"}
         for rc in (0, 1, 4):
-            with self.subTest(rc=rc):
-                self.assertEqual(tasks._classify_observation(_launcher(rc), props),
-                                 "outcome_unknown")
+            self.assertEqual(tasks._classify_observation(_launcher(rc), props), "outcome_unknown")
 
-    def test_loaded_explicit_exit_and_transport(self):
-        props = {"LoadState": "loaded", "ActiveState": "inactive",
-                 "SubState": "dead", "Result": "success",
-                 "ExecMainCode": "1", "ExecMainStatus": "0"}
+    def test_native_retained_result_requires_empty_cgroup(self):
+        props = self.retained()
         self.assertEqual(tasks._classify_observation(_launcher(), props), "completed")
-        self.assertEqual(tasks._classify_observation(_launcher(1), props), "outcome_unknown")
+        for changed in ({"ControlGroup": "/still-live"}, {"MainPID": "123"},
+                        {"ExitType": "main"}, {"SubState": "running"},
+                        {"InvocationID": "0"*32}):
+            self.assertEqual(tasks._classify_observation(_launcher(), dict(props, **changed)), "running")
+        self.assertEqual(tasks._classify_observation(_launcher(), dict(props, ExecMainCode="2", ExecMainStatus="15")), "signalled")
         self.assertEqual(tasks._classify_observation(_launcher(), dict(props, ExecMainCode="0")), "outcome_unknown")
-        self.assertEqual(tasks._classify_observation(_launcher(), dict(props, ExecMainStatus="7")), "outcome_unknown")
+        self.assertEqual(tasks._classify_observation(dict(_launcher(), stdout_truncated=True), props), "outcome_unknown")
+        self.assertEqual(tasks._classify_observation(dict(_launcher(), timed_out=True), props), "outcome_unknown")
+        self.assertEqual(tasks._classify_observation(_launcher(1), props), "outcome_unknown")
 
-    def test_running_and_non_success(self):
-        props = {"LoadState": "loaded", "ActiveState": "inactive",
-                 "SubState": "dead", "Result": "success",
-                 "ExecMainCode": "1", "ExecMainStatus": "0"}
-        for active in ("active", "activating", "reloading", "deactivating"):
-            self.assertEqual(tasks._classify_observation(_launcher(), dict(props, ActiveState=active)), "running")
-        for result, state in (("exit-code", "failed"), ("signal", "signalled"), ("timeout", "timed_out")):
-            self.assertEqual(tasks._classify_observation(_launcher(), dict(props, Result=result, ActiveState="failed")), state)
-
-
-    def test_capture_exit_and_reader_survive_unit_loss(self):
-        invocation = "a" * 32
-        with tempfile.TemporaryDirectory() as temp:
-            self.require_xattrs(temp)
-            for index, (command, expected) in enumerate((
-                ([sys.executable, "-c", "pass"], 0),
-                ([sys.executable, "-c", "raise SystemExit(7)"], 7),
-                ([sys.executable, "-c", "import os,signal;os.kill(os.getpid(),signal.SIGTERM)"], -15),
-            ), 1):
-                with self.subTest(expected=expected):
-                    directory = Path(temp) / (".grabowski-task-output-" + "a" * 24 + f"-a{index}")
-                    captured = subprocess.run(
-                        [sys.executable, "-c", tasks.TASK_OUTPUT_CAPTURE_CODE,
-                         str(directory), "4096", "256", *command],
-                        env=dict(os.environ, INVOCATION_ID=invocation),
-                        capture_output=True, check=False,
-                    )
-                    self.assertEqual(captured.returncode, expected, captured.stderr)
-                    self.assertEqual({p.name for p in directory.iterdir()}, {"stdout.log", "stderr.log"})
-                    digest = command_identity.argv_sha256(command)
-                    if expected != 0:
-                        # Simulate a child preplanting a success attribute before StopPost.
-                        os.setxattr(directory, "user.grabowski.service_exit", json.dumps({
-                            "schema_version": 1, "attempt_directory": directory.name,
-                            "argv_sha256": digest, "invocation_id": invocation,
-                            "service_result": "success", "exit_code": "exited", "exit_status": "0",
-                        }).encode("utf-8"))
-                    finalizer = subprocess.run(
-                        [sys.executable, "-c", tasks.TASK_OUTPUT_CAPTURE_CODE,
-                         "--finalize", str(directory), digest],
-                        env=dict(os.environ, INVOCATION_ID=invocation,
-                                 SERVICE_RESULT="success" if expected <= 0 else "exit-code",
-                                 EXIT_CODE="killed" if expected < 0 else "exited",
-                                 EXIT_STATUS="TERM" if expected < 0 else str(expected)),
-                        capture_output=True, check=False,
-                    )
-                    self.assertEqual(finalizer.returncode, 0, finalizer.stderr)
-                    read = subprocess.run(
-                        [sys.executable, "-c", tasks.TASK_OUTPUT_REMOTE_READ_CODE,
-                         str(directory), "exit", "1", "1024"],
-                        capture_output=True, text=True, check=False,
-                    )
-                    self.assertEqual(read.returncode, 0, read.stderr)
-                    proof = json.loads(read.stdout)
-                    self.assertEqual(proof["exit_code"], "killed" if expected < 0 else "exited")
-                    self.assertEqual(proof["exit_status"], "TERM" if expected < 0 else str(expected))
-                    record = {"state": "running", "argv_json": json.dumps(command),
-                              "argv_sha256": command_identity.argv_sha256(command)}
-                    probe = dict(_launcher(), stdout=read.stdout)
-                    with patch.object(tasks, "_task_output_paths", return_value={"directory": directory}), patch.object(tasks.operator, "_run", return_value=probe):
-                        self.assertEqual(tasks._task_exit_evidence(record, bound_local_user=True), ("valid", proof))
-                        self.assertEqual(tasks._task_exit_evidence(dict(record, argv_sha256="b"*64), bound_local_user=True), ("invalid", None))
-                    props = {"LoadState": "not-found", "ActiveState": "inactive",
-                             "SubState": "dead", "Result": "success",
-                             "ExecMainCode": "0", "ExecMainStatus": "0"}
-                    with patch.object(tasks, "_task_exit_evidence", return_value=("valid", proof)):
-                        state, evidence = tasks._resolve_task_exit_observation(record, _launcher(), props)
-                        self.assertEqual(state, "completed" if expected == 0 else ("failed" if expected > 0 else "signalled"))
-                        self.assertEqual(evidence["evidence"], proof)
-                        self.assertEqual(tasks._resolve_task_exit_observation(record, dict(_launcher(), timed_out=True), props), ("outcome_unknown", None))
-
-    def test_successful_child_is_not_success_before_native_finalization(self):
-        invocation = "a" * 32
-        command = [sys.executable, "-c", "pass"]
-        digest = command_identity.argv_sha256(command)
-        with tempfile.TemporaryDirectory() as temp:
-            self.require_xattrs(temp)
-            directory = Path(temp) / (".grabowski-task-output-" + "a" * 24 + "-a1")
-            capture = [sys.executable, "-c", tasks.TASK_OUTPUT_CAPTURE_CODE]
-            result = subprocess.run(
-                [*capture, str(directory), "4096", "256", *command],
-                env=dict(os.environ, INVOCATION_ID=invocation), capture_output=True,
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            read = [sys.executable, "-c", tasks.TASK_OUTPUT_REMOTE_READ_CODE,
-                    str(directory), "exit", "1", "1024"]
-            self.assertEqual(subprocess.run(read, capture_output=True).returncode, 45)
-            # A different invocation cannot finalize a pre-existing attempt.
-            finalize = [*capture, "--finalize", str(directory), digest]
-            foreign = subprocess.run(finalize, env=dict(os.environ,
-                INVOCATION_ID="b"*32, SERVICE_RESULT="success", EXIT_CODE="exited",
-                EXIT_STATUS="0"), capture_output=True)
-            self.assertNotEqual(foreign.returncode, 0)
-            self.assertEqual(subprocess.run(read, capture_output=True).returncode, 45)
-            # The manager calls StopPost after a successful child but a killed wrapper.
-            result = subprocess.run(finalize, env=dict(os.environ,
-                INVOCATION_ID=invocation, SERVICE_RESULT="success", EXIT_CODE="killed",
-                EXIT_STATUS="TERM"), capture_output=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            proof = json.loads(subprocess.check_output(read))
-            props = {"LoadState": "not-found", "ActiveState": "inactive",
-                     "SubState": "dead", "Result": "success",
-                     "ExecMainCode": "0", "ExecMainStatus": "0"}
-            with patch.object(tasks, "_task_exit_evidence", return_value=("valid", proof)):
-                state, _ = tasks._resolve_task_exit_observation({"state": "running"}, _launcher(), props)
-                self.assertEqual(state, "signalled")
-            os.setxattr(directory, "user.grabowski.invocation", b"b"*32)
-            bad = subprocess.run(read, capture_output=True)
-            self.assertEqual(bad.returncode, 46)
-            with patch.object(tasks, "_task_output_paths", return_value={"directory": directory}), patch.object(tasks.operator, "_run", return_value=dict(_launcher(), returncode=46)):
-                self.assertEqual(tasks._task_exit_evidence({"argv_sha256": digest}, bound_local_user=True), ("invalid", None))
-                loaded = dict(props, LoadState="loaded", ExecMainCode="1")
-                self.assertEqual(tasks._resolve_task_exit_observation({"state": "running", "argv_sha256": digest}, _launcher(), loaded, bound_local_user=True)[0], "outcome_unknown")
-
-    def test_real_launcher_finalizer_uses_staged_script(self):
-        command = [sys.executable, "-c", "pass"]
-        digest = command_identity.argv_sha256(command)
-        invocation = "a" * 32
-        with tempfile.TemporaryDirectory() as temp:
-            self.require_xattrs(temp)
-            root = Path(temp)
-            script = root / "capture script.py"
-            script.write_text(tasks.TASK_OUTPUT_CAPTURE_CODE)
-            directory = root / "attempt space % $"
-            record = {"task_id": "a"*24, "attempt": 1,
-                      "unit": "grabowski-task-" + "a"*24 + "-a1.service",
-                      "argv_json": json.dumps(command), "argv_sha256": digest,
-                      "runtime_seconds": 60, "cwd": str(root), "cpu_weight": 100,
-                      "io_weight": 100, "memory_max_bytes": None}
-            with patch.object(tasks, "TASK_OUTPUT_CAPTURE_PYTHON", sys.executable), patch.object(tasks, "_task_output_paths", return_value={"directory": directory}), patch.object(tasks, "_task_output_capture_script_path", return_value=script):
-                launch = tasks._launch_argv(record, include_managed_runtime=False)
-            prefix = "--property=ExecStopPost=-"
-            properties = [item for item in launch if item.startswith(prefix)]
-            self.assertEqual(len(properties), 1)
-            finalizer = [item.replace("$$", "$") for item in shlex.split(properties[0][len(prefix):])]
-            self.assertEqual(finalizer, [sys.executable, str(script), "--finalize", str(directory), digest])
-            start = [item.replace("$$", "$") for item in launch[launch.index("--")+1:]]
-            result = subprocess.run(start, env=dict(os.environ, INVOCATION_ID=invocation), capture_output=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            result = subprocess.run(finalizer, env=dict(os.environ, INVOCATION_ID=invocation,
-                SERVICE_RESULT="success", EXIT_CODE="exited", EXIT_STATUS="0"), capture_output=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            read = [sys.executable, "-c", tasks.TASK_OUTPUT_REMOTE_READ_CODE, str(directory), "exit", "1", "1024"]
-            self.assertEqual(json.loads(subprocess.check_output(read))["argv_sha256"], digest)
-
-    def test_metadata_unavailable_does_not_prevent_user_command(self):
-        # Simulate a host filesystem that rejects user xattrs.
-        wrapper = tasks.TASK_OUTPUT_CAPTURE_CODE.replace(
-            "import json\n", "import json\nimport errno\n", 1)
-        wrapper = wrapper.replace(
-            "import threading\n",
-            "import threading\ndef unavailable(*args): raise OSError(errno.ENOTSUP, 'xattrs unavailable')\nos.setxattr = unavailable\n", 1)
-        with tempfile.TemporaryDirectory() as temp:
-            directory = Path(temp) / "attempt"
-            result = subprocess.run(
-                [sys.executable, "-c", wrapper, str(directory), "4096", "256",
-                 sys.executable, "-c", "print('USER_COMMAND_RAN')"],
-                env=dict(os.environ, INVOCATION_ID="a"*32), capture_output=True)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual((directory/"stdout.log").read_text(), "USER_COMMAND_RAN\n")
-            self.assertIn(b"GRABOWSKI_TASK_EXIT_MARKER_UNAVAILABLE", result.stderr)
-            reader = subprocess.run([sys.executable, "-c", tasks.TASK_OUTPUT_REMOTE_READ_CODE,
-                str(directory), "exit", "1", "1024"], capture_output=True)
-            self.assertEqual(reader.returncode, 45)
-
-    def test_foreign_invocation_or_contradictory_capture_is_unknown(self):
-        record = {"state": "running"}
+    def test_legacy_loaded_terminal_requires_explicit_result(self):
         props = {"LoadState": "loaded", "ActiveState": "inactive", "SubState": "dead",
-                 "Result": "success", "ExecMainCode": "1", "ExecMainStatus": "0",
-                 "InvocationID": "a" * 32}
-        for proof in ({"service_result": "success", "exit_code": "exited", "exit_status": "0", "invocation_id": "b" * 32},
-                      {"service_result": "success", "exit_code": "killed", "exit_status": "TERM", "invocation_id": "a" * 32}):
-            with patch.object(tasks, "_task_exit_evidence", return_value=("valid", proof)):
-                state, evidence = tasks._resolve_task_exit_observation(record, _launcher(), props)
-                self.assertEqual(state, "outcome_unknown")
-                self.assertEqual(evidence["status"], "contradictory")
+                 "Result": "success", "ExecMainCode": "1", "ExecMainStatus": "0"}
+        self.assertEqual(tasks._classify_observation(_launcher(), props), "completed")
+        self.assertEqual(tasks._classify_observation(_launcher(), dict(props, ExecMainCode="0")), "outcome_unknown")
+        for result, state in (("exit-code","failed"), ("signal","signalled"), ("timeout","timed_out")):
+            self.assertEqual(tasks._classify_observation(_launcher(), dict(props, ActiveState="failed", Result=result)), state)
 
-    def test_no_capture_evidence_for_launch_failure(self):
-        with tempfile.TemporaryDirectory() as temp:
-            directory = Path(temp) / (".grabowski-task-output-" + "a" * 24 + "-a1")
-            captured = subprocess.run(
-                [sys.executable, "-c", tasks.TASK_OUTPUT_CAPTURE_CODE,
-                 str(directory), "4096", "256", str(Path(temp) / "missing")],
-                capture_output=True, check=False,
-            )
-            self.assertNotEqual(captured.returncode, 0)
-            read = subprocess.run(
-                [sys.executable, "-c", tasks.TASK_OUTPUT_REMOTE_READ_CODE,
-                 str(directory), "exit", "1", "1024"],
-                capture_output=True, check=False,
-            )
-            self.assertEqual(read.returncode, 45, read.stderr)
+    def test_retirement_reuses_existing_stop_and_recovery(self):
+        props = self.retained()
+        record = {"task_id": "a"*24, "state": "completed", "unit": props["Id"],
+                  "execution_backend": "systemd-user", "systemd_scope": "user"}
+        observation = {"properties": props, "observed_at_unix": tasks._now()}
+        with patch.object(tasks, "_require_task_scoped_mutation"), patch.object(tasks, "_stop_task_user_unit", return_value=_launcher()) as stop:
+            tasks._retire_retained_task_unit(record, observation, recovered=False)
+            stop.assert_called_once_with(record)
+            stop.reset_mock()
+            absent = {"LoadState":"not-found","ActiveState":"inactive","SubState":"dead"}
+            with patch.object(tasks, "_observe", return_value={"properties": absent, "probe": _launcher(), "state":"outcome_unknown"}):
+                tasks._retire_retained_task_unit(record, observation, recovered=True)
+            stop.assert_not_called()
+            foreign = dict(props, InvocationID="b"*32)
+            with patch.object(tasks, "_observe", return_value={"properties":foreign,"probe":_launcher(),"state":"completed"}):
+                with self.assertRaisesRegex(RuntimeError, "identity changed"):
+                    tasks._retire_retained_task_unit(record, observation, recovered=True)
+            stop.assert_not_called()
+            stop.return_value = _launcher(1)
+            with self.assertRaisesRegex(RuntimeError, "cleanup pending"):
+                tasks._retire_retained_task_unit(record, observation, recovered=False)
 
 
 class TaskConsumerProjectionTests(unittest.TestCase):
@@ -661,6 +496,8 @@ class TaskTests(unittest.TestCase):
         self.assertIn("--property=ProtectHome=no", launch)
         self.assertIn("--property=MemoryDenyWriteExecute=no", launch)
         self.assertIn("--property=UMask=0077", launch)
+        self.assertIn("--property=RemainAfterExit=yes", launch)
+        self.assertIn("--property=ExitType=cgroup", launch)
         managed_launch_env = {
             "--setenv=XDG_RUNTIME_DIR=/run/user/1000",
             "--setenv=HEIM_NODE_RUNTIME_ENV_DIR=/run/user/1000/grabowski-node-runtime-env",
@@ -2196,6 +2033,50 @@ class TaskTests(unittest.TestCase):
 
 
 
+    def test_native_retained_unit_cleanup_is_after_receipt_and_replay_safe(self):
+        started = self._start(resource_keys=["component:native-exit-retirement"])
+        task = started["task"]
+        tid = task["task_id"]
+        props = TaskExitObservationTruthTests().retained()
+        props["Id"] = task["unit"]
+        obs = {"state": "completed", "properties": props, "observed_at_unix": tasks._now()}
+        def stop(record):
+            stored = tasks._row_raw(tid)
+            self.assertEqual(stored["state"], "completed")
+            self.assertTrue(stored["lifecycle_receipt_sha256"])
+            self.assertTrue((tasks.TASK_OUTCOMES_DIR / f"{tid}.json").is_file())
+            self.assertIsNone(resources.inspect_resource("component:native-exit-retirement"))
+            return _launcher()
+        with patch.object(tasks, "_stop_task_user_unit", side_effect=stop) as native_stop:
+            first = tasks._set_state(tid, "completed", observation=obs)
+            self.assertEqual(resources.task_terminalization_record(tid)["phase"], "projected")
+            replay = tasks._set_state(tid, "outcome_unknown", observation={"state":"outcome_unknown"})
+            self.assertEqual(replay["state"], "completed")
+            self.assertEqual(first["lifecycle_receipt_sha256"], replay["lifecycle_receipt_sha256"])
+            native_stop.assert_called_once()
+
+    def test_native_retirement_interruption_recovers_without_rerunning_task(self):
+        started = self._start(resource_keys=["component:native-exit-retirement-recovery"])
+        task = started["task"]
+        tid = task["task_id"]
+        props = TaskExitObservationTruthTests().retained()
+        props["Id"] = task["unit"]
+        obs = {"state":"completed","properties":props,"observed_at_unix":tasks._now()}
+        with patch.object(tasks, "_stop_task_user_unit", return_value=_launcher(1)):
+            with self.assertRaisesRegex(RuntimeError, "cleanup pending"):
+                tasks._set_state(tid, "completed", observation=obs)
+        stored = tasks._row_raw(tid)
+        self.assertEqual(stored["state"], "completed")
+        self.assertTrue(stored["lifecycle_receipt_sha256"])
+        self.assertIsNone(resources.inspect_resource("component:native-exit-retirement-recovery"))
+        self.assertEqual(resources.task_terminalization_record(tid)["phase"], "leases_revoked")
+        absent = {"LoadState":"not-found","ActiveState":"inactive","SubState":"dead"}
+        with patch.object(tasks, "_observe", return_value={"properties":absent,"probe":_launcher(),"state":"outcome_unknown"}), patch.object(tasks, "_stop_task_user_unit") as native_stop:
+            recovered = tasks._recover_task_terminalization(tid)
+            native_stop.assert_not_called()
+        self.assertEqual(recovered["state"], "completed")
+        self.assertEqual(resources.task_terminalization_record(tid)["phase"], "projected")
+
     def test_lifecycle_receipt_link_race_with_legacy_primary_uses_lifecycle_path(self) -> None:
         result = self._start(
             resource_keys=["component:test-terminalization-receipt-race"]
@@ -3664,7 +3545,8 @@ class TaskTests(unittest.TestCase):
         show.assert_called_once_with(
             "wg-prod-1",
             "grabowski-task-0123456789abcdef01234567-a1.service",
-            tasks.fleet.TASK_UNIT_SHOW_PROPERTIES,
+            (*tasks.fleet.TASK_UNIT_SHOW_PROPERTIES, "Id", "InvocationID",
+             "RemainAfterExit", "ExitType", "MainPID", "ControlGroup"),
             timeout_seconds=30,
             max_output_bytes=8192,
             expected_target="remote",
