@@ -813,6 +813,8 @@ class NativeStageTests(unittest.TestCase):
 
     def test_staged_not_booted_and_response_loss_not_success(self):
         staging = {
+            "schema_version": 1, "transaction_gc_roots_released": True,
+            "final_activation_receipt_established": False,
             "kind": "heim_pc.nixos_activation_runtime_execution_v1",
             "result": "executed", "operation": "activation", "mode": "next-boot",
             "request_id": self.request_id, "target": "host:heim-pc",
@@ -832,6 +834,36 @@ class NativeStageTests(unittest.TestCase):
             result = native._stage_result(bad, self.authority, self.prepared)
             self.assertFalse(result["success"])
             self.assertEqual("staging_unconfirmed", result["status"])
+
+    def test_uncertain_stage_reads_existing_receipt_never_retries_activation(self):
+        op, priv = Mock(), Mock()
+        priv.grabowski_power_run.side_effect = [RuntimeError("transport lost"), {"success": False}]
+        result = native._dispatch_stage(op, priv, self.prepared, self.authority)
+        self.assertFalse(result["success"])
+        self.assertIsNone(result["effect_started"])
+        self.assertTrue(result["reconciliation_required"])
+        self.assertEqual(result["recovery_binding"]["request_id"], self.request_id)
+        calls = priv.grabowski_power_run.call_args_list
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0].kwargs["argv"], self.prepared["argv"])
+        self.assertEqual(calls[1].kwargs["argv"], self.prepared["readback_argv"])
+
+    def test_successful_stage_does_not_run_redundant_readback(self):
+        op, priv = Mock(), Mock()
+        with patch.object(native, "_stage_result", return_value={"success": True}) as checked:
+            self.assertTrue(native._dispatch_stage(op, priv, self.prepared, self.authority)["success"])
+        checked.assert_called_once()
+        priv.grabowski_power_run.assert_called_once()
+        op._require_operator_mutation.assert_not_called()
+
+    def test_existing_readback_recovers_only_exact_staging_result(self):
+        op, priv = Mock(), Mock()
+        priv.grabowski_power_run.side_effect = [{"success": False}, {"success": True}]
+        with patch.object(native, "_stage_result", side_effect=[{"success": False},
+                                                                {"success": True}]):
+            result = native._dispatch_stage(op, priv, self.prepared, self.authority)
+        self.assertTrue(result["recovered_staging_readback"])
+        self.assertEqual(priv.grabowski_power_run.call_count, 2)
 
     def test_stage_has_no_caller_selected_authority_or_commands(self):
         op, priv = Mock(), Mock()

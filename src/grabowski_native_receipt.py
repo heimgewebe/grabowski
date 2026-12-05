@@ -752,7 +752,8 @@ def _stage_argv(prepared: dict[str, Any], authority: dict[str, Any],
 def _stage_result(response: dict[str, Any], authority: dict[str, Any],
                   prepared: dict[str, Any]) -> dict[str, Any]:
     result = {"operation": STAGE_OPERATION, "status": "staging_unconfirmed",
-              "success": False, "effect_started": True, "activation_authorized": True,
+              "success": False, "effect_started": None, "effect_attempted": True,
+              "activation_authorized": True,
               "request_id": prepared["request_id"], "broker_request_id": response.get("request_id"),
               "boot_proven": False, "promotion_complete": False}
     # A lost response is not a reason to issue another mutation. Root-owned
@@ -766,7 +767,7 @@ def _stage_result(response: dict[str, Any], authority: dict[str, Any],
         body = {key: value for key, value in staging.items() if key != "receipt_sha256"}
         plan = _json_bytes(prepared["argv"][-1].encode())["plan.json"]
         expected = {
-            "kind": "heim_pc.nixos_activation_runtime_execution_v1",
+            "schema_version": 1, "kind": "heim_pc.nixos_activation_runtime_execution_v1",
             "result": "executed", "operation": "activation", "mode": "next-boot",
             "request_id": prepared["request_id"], "target": "host:heim-pc",
             "system_closure": authority["system_closure"], "prior_closure": authority["prior_closure"],
@@ -775,6 +776,8 @@ def _stage_result(response: dict[str, Any], authority: dict[str, Any],
             "authority_sha256": _canonical_digest(authority),
             "plan_sha256": _canonical_digest(plan),
             "next_boot_staged": True, "boot_proven": False,
+            "transaction_gc_roots_released": True,
+            "final_activation_receipt_established": False,
         }
         if digest != _canonical_digest(body) or any(
             staging.get(key) != value for key, value in expected.items()
@@ -783,7 +786,57 @@ def _stage_result(response: dict[str, Any], authority: dict[str, Any],
     except (KeyError, TypeError, ValueError, AttributeError):
         return result
     return {**result, "status": "next_boot_staged", "success": True,
-            "staging_receipt": staging}
+            "effect_started": True, "staging_receipt": staging}
+
+
+def _dispatch_stage(operator: Any, privileged: Any, prepared: dict[str, Any],
+                    authority: dict[str, Any]) -> dict[str, Any]:
+    """One activation attempt; reconcile an uncertain result using the existing executor."""
+    def invoke(argv: list[str], timeout: int, justification: str) -> dict[str, Any]:
+        try:
+            result = privileged.grabowski_power_run(
+                argv=argv, cwd="/", timeout_seconds=timeout, justification=justification,
+            )
+            if isinstance(result, dict):
+                return result
+            return {"success": False, "error_type": "InvalidBrokerResponse"}
+        except Exception as exc:
+            # Transport failure is not proof of no effect. Never retry activation.
+            return {"success": False, "error_type": type(exc).__name__}
+
+    response = invoke(prepared["argv"], 3600,
+                      "Stage independently verified protected-main Heim-PC OneShot boot; retain Approved and Recovery.")
+    result = _stage_result(response, authority, prepared)
+    if result["success"]:
+        return result
+
+    # The immutable compiler supplied this exact command and _stage_argv
+    # already checked its complete binding. Root owns the retained request,
+    # receipt and boot-state readback. No new activation authority is derived.
+    try:
+        operator._require_operator_mutation("power_execute", host="heim-pc")
+        observed = invoke(prepared["readback_argv"], 60,
+                          "Read existing exact Heim-PC Day2 OneShot staging receipt; no activation retry.")
+        reconciled = _stage_result(observed, authority, prepared)
+    except Exception as exc:
+        observed = {"success": False, "error_type": type(exc).__name__}
+        reconciled = result
+    if reconciled["success"]:
+        return {**reconciled, "recovered_staging_readback": True,
+                "initial_broker_request_id": response.get("request_id")}
+    return {**result, "readback_attempted": True,
+            "broker_error_type": response.get("error_type"),
+            "readback_error_type": observed.get("error_type"),
+            "readback_broker_request_id": observed.get("request_id"),
+            "reconciliation_required": True,
+            "recovery_binding": {
+                "request_id": prepared["request_id"],
+                "target": "host:heim-pc",
+                "system_closure": authority["system_closure"],
+                "build_receipt_sha256": authority["build_receipt_sha256"],
+                "authority_sha256": _canonical_digest(authority),
+                "plan_sha256": _canonical_digest(_json_bytes(prepared["argv"][-1].encode())["plan.json"]),
+            }}
 
 
 def stage(operator: Any, privileged: Any, parameters: dict[str, str] | None) -> dict[str, Any]:
@@ -848,7 +901,7 @@ def stage(operator: Any, privileged: Any, parameters: dict[str, str] | None) -> 
             "expires_at": (now + timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
         }
         prepared = _prepare_stage(repo, prior, receipt_raw, authority)
-        argv = _stage_argv(prepared, authority, receipt, receipt_raw)
+        _stage_argv(prepared, authority, receipt, receipt_raw)
         _assert_source(operator, repo, revision)
         if (_read(path) != receipt_raw or not _root_matches(receipt)
                 or str(Path("/run/current-system").resolve(strict=True)) != prior):
@@ -856,12 +909,10 @@ def stage(operator: Any, privileged: Any, parameters: dict[str, str] | None) -> 
         verify_lease()
         operator._require_operator_mutation("power_execute", host="heim-pc")
         effect_unconfirmed = True
-        response = privileged.grabowski_power_run(
-            argv=argv, cwd="/", timeout_seconds=3600,
-            justification="Stage independently verified protected-main Heim-PC OneShot boot; retain Approved and Recovery.",
-        )
-        result = _stage_result(response, authority, prepared)
+        result = _dispatch_stage(operator, privileged, prepared, authority)
         effect_unconfirmed = not result["success"]
+        if effect_unconfirmed:
+            result["lease_owner_id"] = owner
         return result
     finally:
         # Keep the bounded existing lease until reconciliation if the manager
