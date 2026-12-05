@@ -6038,7 +6038,6 @@ def _run_worktree_hygiene_reconcile(
     skipped: list[dict[str, Any]] = []
     github_queries = 0
     candidate_pr_queries = 0
-    review_source_paths: set[str] | None = None
     default_branch: str | None = None
     default_branch_error: dict[str, Any] | None = None
     actions = 0
@@ -6126,9 +6125,6 @@ def _run_worktree_hygiene_reconcile(
                     if not isinstance(original, dict) or original.get("automatic_cleanup_authorized") is not True:
                         skipped.append({"path": path, "reason": "source_automatic_cleanup_not_authorized", "state": state})
                         continue
-                    source_terminal = terminal_sources.source_terminal_evidence(binding)
-                    if lane.get("receipt_sha256") != source_terminal.get("lane_receipt_sha256"):
-                        raise RuntimeError("terminal source receipt changed")
                     physical = original.get("physical_checkout")
                     if (
                         original.get("owner_id") != candidate_owner
@@ -6138,8 +6134,31 @@ def _run_worktree_hygiene_reconcile(
                         or not isinstance(physical, dict)
                     ):
                         raise RuntimeError("original physical receipt binding differs")
-                    grabowski_checkouts._verify_expected_physical_checkout_identity(Path(path), physical)
-                    physical_parameters = {"expected_physical_identity": physical}
+                    # The source receipt is historical; a reboot or mount namespace
+                    # may renumber devices without replacing the filesystem objects.
+                    # Bind the original root before probing and only accept the
+                    # existing witness-backed coherent remap contract. Archive and
+                    # cleanup still perform their own exact live effect checks.
+                    root = physical.get("root")
+                    if not isinstance(root, dict) or root.get("path") != path:
+                        raise RuntimeError("original physical receipt root differs")
+                    import grabowski_physical_checkout as physical_checkout
+
+                    fresh_physical = physical_checkout.verify_physical_checkout_identity(
+                        physical, allow_historical_device_remap=True
+                    )
+                    # Preserve the original witness for exact-device effects.
+                    # Only a verified remap needs the fresh exact-device preimage.
+                    physical_parameters = {"expected_physical_identity": (
+                        physical if fresh_physical["physical_identity_sha256"]
+                        == physical["physical_identity_sha256"] else fresh_physical
+                    )}
+                    # Source-terminal verification searches the historical audit
+                    # chain. Reject invalid original bindings and physical
+                    # identities first, without relaxing any effect precondition.
+                    source_terminal = terminal_sources.source_terminal_evidence(binding)
+                    if lane.get("receipt_sha256") != source_terminal.get("lane_receipt_sha256"):
+                        raise RuntimeError("terminal source receipt changed")
                     # Operator opt-in never overrides the original source permission.
                     # A signed closeout alone can still describe ongoing PR work.
                     reason = None
@@ -6183,14 +6202,8 @@ def _run_worktree_hygiene_reconcile(
                     errors.append({"path": path, "error": str(exc)})
                     continue
 
-            # Existing review verifiers still reopen their original physical
-            # source. Keep those exact paths, not every old checkout or plan.
-            if review_source_paths is None:
-                review_source_paths = grabowski_checkouts._review_source_paths()
-            if str(checkout_path) in review_source_paths:
-                skipped.append({"path": path, "reason": "review_source_dependency", "state": state})
-                continue
-
+            # Archive only preserves refs; the native cleanup plan and effect
+            # own review-source protection. No duplicate scan or proof here.
             if include_terminal_owners and ((state == "cleanup_candidate" and archived)
                     or (state != "cleanup_candidate" and cleanup_plans)):
                 skipped.append({"path": path, "reason": "separate_archive_cleanup_invocations", "state": state})
@@ -6229,7 +6242,10 @@ def _run_worktree_hygiene_reconcile(
                     **physical_parameters,
                 )
                 plan = dry["plan"]
-                if include_terminal_owners and plan["safe_to_apply"] is not True:
+                blockers = plan.get("cleanup_blockers") or []
+                if plan["safe_to_apply"] is not True and blockers == ["review_source_dependency"]:
+                    skipped.append({"path": path, "reason": "review_source_dependency", "state": state})
+                elif include_terminal_owners and plan["safe_to_apply"] is not True:
                     errors.append({"path": path, "error": "cleanup plan is not safe to apply"})
                 actions += 1
                 cleanup_plans.append({

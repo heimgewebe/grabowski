@@ -2742,6 +2742,45 @@ class OperatorEntryLifecycleTests(unittest.TestCase):
                     self.assertFalse(result["effect_started"])
                     self.assertEqual([], observations)
 
+    def test_projection_uses_core_without_importing_packaged_entrypoint(self):
+        # The installed module map names the assembled runtime grabowski_operator
+        # and the actual authority implementation grabowski_operator_core.
+        # Importing the runtime again after python -m reassembles its tool registry.
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            repo, head, digest = self.fixture(home)
+            calls = []
+            core = types.ModuleType("grabowski_operator_core")
+
+            def deny(capability, **scope):
+                calls.append((capability, scope))
+                raise PermissionError("test authority denial")
+
+            core._require_operator_mutation = deny
+            with (
+                patch.object(Path, "home", return_value=home),
+                patch.dict(sys.modules, {
+                    "grabowski_operator": None,
+                    "grabowski_operator_core": core,
+                }),
+                patch.object(sync_apply.resources, "acquire_resources") as acquire,
+                patch.object(sync_apply, "_operator_entry_command") as install,
+            ):
+                result = sync_apply.converge_operator_entry(
+                    repo=repo, expected_remote_head=head,
+                    expected_physical_identity_sha256=digest,
+                    remote_target="https://github.com/heimgewebe/heim-pc.git",
+                    runner=git, remote_head_reader=lambda *_: head,
+                )
+            self.assertEqual([("terminal_execute", {
+                "path": str(repo), "repo": str(repo),
+            })], calls)
+            self.assertEqual("blocked", result["status"])
+            self.assertEqual("PermissionError", result["error_class"])
+            self.assertFalse(result["effect_started"])
+            acquire.assert_not_called()
+            install.assert_not_called()
+
     def test_lifecycle_rejects_noncanonical_checkout_or_remote(self):
         home = Path("/home/lifecycle-test")
         canonical = home / "repos/heim-pc"

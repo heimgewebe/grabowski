@@ -809,6 +809,93 @@ class JunoRuntimeLauncherUnittest(unittest.TestCase):
         self.assertIn(".nix-profile/bin", environment["PATH"])
         self.assertIn("--token-file", service)
 
+    def test_router_cli_reports_its_own_runtime_resolution_failure(self) -> None:
+        from unittest import mock
+
+        with (
+            mock.patch.object(launcher.NIXOS_PYTHON.__class__, "is_file", return_value=True),
+            mock.patch.object(launcher, "_runtime_from_nixos", side_effect=RuntimeError("missing runtime")),
+        ):
+            with self.assertRaisesRegex(SystemExit, "agent-route runtime unavailable:.*missing runtime"):
+                launcher.main(["route", "status"])
+            with self.assertRaisesRegex(SystemExit, "Juno runtime unavailable:.*missing runtime"):
+                launcher.main(["probe"])
+        for args in ([], ["serve", "extra"]):
+            with self.subTest(args=args), self.assertRaisesRegex(SystemExit, "usage:"):
+                launcher.main(args)
+
+    def test_router_cli_follows_current_runtime_and_preserves_args(self) -> None:
+        from unittest import mock
+
+        first = (Path("/nix/store/first/bin/python3"), Path("/nix/store/first/site"))
+        second = (Path("/nix/store/second/bin/python3"), Path("/nix/store/second/site"))
+        with (
+            mock.patch.object(launcher.NIXOS_PYTHON.__class__, "is_file", return_value=True),
+            mock.patch.object(launcher, "_runtime_from_nixos", side_effect=[first, second]),
+            mock.patch.object(launcher.os, "execve") as execute,
+        ):
+            launcher.main(["route", "status"])
+            launcher.main(["route", "recommend", "--task-class", "complex-patch"])
+        calls = execute.call_args_list
+        self.assertEqual(calls[0].args[1][:4], [str(first[0]), "-I", "-B", "-c"])
+        self.assertEqual(calls[0].args[1][5:], [str(first[1]), "status"])
+        self.assertEqual(calls[1].args[1][:4], [str(second[0]), "-I", "-B", "-c"])
+        self.assertEqual(calls[1].args[1][5:], [
+            str(second[1]), "recommend", "--task-class", "complex-patch",
+        ])
+        self.assertEqual(calls[1].args[2], dict(launcher.os.environ))
+
+    def test_route_preserves_caller_harness_search_path(self) -> None:
+        from unittest import mock
+
+        caller_path = "/custom/harness/bin:/home/fixture/bin:/usr/bin"
+        caller_pythonpath = "/custom/harness/python"
+        with mock.patch.dict(launcher.os.environ, {
+            "PATH": caller_path, "PYTHONPATH": caller_pythonpath,
+        }):
+            for mode in ("route", "probe", "serve"):
+                _, environment = launcher._command(
+                    mode, python=Path("/nix/store/example/bin/python3"),
+                    site=Path("/nix/store/example/site"),
+                )
+                if mode == "route":
+                    self.assertEqual(environment, dict(launcher.os.environ))
+                    self.assertEqual(environment["PYTHONPATH"], caller_pythonpath)
+                else:
+                    self.assertNotEqual(environment["PATH"], caller_path)
+                    self.assertIn(".nix-profile/bin", environment["PATH"])
+                    self.assertEqual(environment["PYTHONPATH"], "/nix/store/example/site")
+
+    def test_route_imports_resolved_site_not_caller_workspace(self) -> None:
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            site, cwd = root / "site", root / "cwd"
+            site.mkdir()
+            cwd.mkdir()
+            module = "grabowski_coding_agent_router_cli.py"
+            (site / module).write_text(
+                "import json,sys;print(json.dumps(sys.argv[1:]))\n",
+                encoding="utf-8",
+            )
+            (cwd / module).write_text(
+                "raise SystemExit('unexpected workspace import')\n", encoding="utf-8"
+            )
+            argv, env = launcher._command(
+                "route", python=Path(sys.executable), site=site,
+                route_args=("recommend", "--task-class", "complex-patch"),
+            )
+            env["PYTHONPATH"] = str(cwd)
+            result = subprocess.run(
+                argv, cwd=cwd, env=env, capture_output=True, text=True,
+                timeout=10, check=True,
+            )
+            self.assertEqual(json.loads(result.stdout), [
+                "recommend", "--task-class", "complex-patch",
+            ])
+
     def test_installer_template_uses_dynamic_runtime(self) -> None:
         unit = installer.TEMPLATE_PATH.read_text(encoding="utf-8")
         self.assertIn("grabowski_juno_runtime_launcher.py serve", unit)

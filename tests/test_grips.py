@@ -24216,6 +24216,10 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
         cases = ("archive", "cleanup", "default", "active", "dirty", "lease",
                  "owner_conflict", "head_drift", "branch_drift", "source_error",
                  "physical_drift", "receipt_drift", "archive_error", "cleanup_error",
+                 "device_remap_archive", "device_remap_cleanup", "device_remap_no_witness",
+                 "exact_witness_archive",
+                 "device_remap_replaced_witness", "device_remap_incoherent", "physical_root_drift",
+                 "original_owner_drift",
                  "binding_drift", "unsafe_plan", "opened", "updated", "successor",
                  "followup", "unknown", "no_change", "deployed", "merged_opened",
                  "source_false", "source_absent", "merged_source_false", "owned_opened",
@@ -24225,7 +24229,7 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 path = str(Path(tmp) / "worktree")
                 owner = "lane:" + "b" * 32
-                state = "cleanup_candidate" if case in {"cleanup", "cleanup_error", "unsafe_plan", "cleanup_opened", "owned_legacy_archive"} else "completed_retained"
+                state = "cleanup_candidate" if case in {"cleanup", "cleanup_error", "unsafe_plan", "cleanup_opened", "owned_legacy_archive", "device_remap_cleanup"} else "completed_retained"
                 item = self._owned_item(path, state=state)
                 item["checkout_key"] = "checkout-key"
                 binding = {
@@ -24239,8 +24243,46 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
                 item["lifecycle"]["retention"] = None
                 if state == "cleanup_candidate":
                     item["lifecycle"]["latest_archive"] = {"owner_id": owner, "archive_id": "archive"}
-                physical = {"signed": "original"}
+                import grabowski_physical_checkout as physical_checkout
+
+                fresh = {
+                    "schema_version": physical_checkout.SCHEMA_VERSION,
+                    "kind": physical_checkout.KIND,
+                    "root": {"path": path, "device": 53, "inode": 10},
+                    "git_dir": {"path": str(Path(tmp) / "gitdir"), "device": 53, "inode": 11},
+                    "common_dir": {"path": str(Path(tmp) / "common"), "device": 53, "inode": 12},
+                }
+                fresh["physical_identity_sha256"] = physical_checkout._identity_sha256(fresh)
+                physical = deepcopy(fresh)
+                witness = {"filesystem_uuid": "1" * 32, "handle_type": 77,
+                           "file_handle": "0123456789abcdef"}
+                observed = deepcopy(fresh)
+                if case.startswith("device_remap") or case == "exact_witness_archive":
+                    if case != "exact_witness_archive":
+                        for node in ("root", "git_dir", "common_dir"):
+                            physical[node]["device"] = 52
+                    if case == "device_remap_incoherent":
+                        physical["git_dir"]["device"] = 51
+                    if case != "device_remap_no_witness":
+                        physical["historical_witness"] = {node: dict(witness) for node in ("root", "git_dir", "common_dir")}
+                        observed["historical_witness"] = deepcopy(physical["historical_witness"])
+                        if case == "device_remap_replaced_witness":
+                            observed["historical_witness"]["root"]["file_handle"] = "fedcba9876543210"
+                if case == "physical_root_drift":
+                    physical["root"]["path"] = str(Path(tmp) / "other")
+                if case == "physical_drift":
+                    physical["git_dir"]["inode"] += 1
+                physical["physical_identity_sha256"] = physical_checkout._identity_sha256({
+                    k: v for k, v in physical.items()
+                    if k not in {"physical_identity_sha256", "historical_witness"}
+                })
+                if "historical_witness" in physical:
+                    physical["historical_witness_sha256"] = physical_checkout._historical_witness_digest(
+                        physical["physical_identity_sha256"], physical["historical_witness"]
+                    )
                 original = {**binding, "physical_checkout": physical, "automatic_cleanup_authorized": True}
+                if case == "original_owner_drift":
+                    original["owner_id"] = "lane:" + "e" * 32
                 lane = {"lane_id": "b" * 32, "receipt_sha256": "c" * 64,
                         "worktree_receipt": {"lifecycle": original}}
                 evidence = {"evidence_sha256": "d" * 64, "lane_receipt_sha256": "c" * 64,
@@ -24303,10 +24345,10 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
                           return_value={"consistent": case != "binding_drift"}),
                     patch("grabowski_checkout_terminal_sources.source_terminal_evidence",
                           side_effect=RuntimeError("source unavailable") if case == "source_error" else None,
-                          return_value=evidence),
+                          return_value=evidence) as terminal_evidence,
                     patch("grabowski_work_acquire._read_state", return_value=lane),
-                    patch("grabowski_checkouts._verify_expected_physical_checkout_identity",
-                          side_effect=RuntimeError("physical drift") if case == "physical_drift" else None),
+                    patch("grabowski_physical_checkout.capture_physical_checkout_identity",
+                          return_value=observed) as capture,
                     patch("grabowski_checkouts.grabowski_checkout_archive",
                           side_effect=RuntimeError("archive failed") if case == "archive_error" else None,
                           return_value={"archive": {"archive_id": "archive", "created_at_unix": 100,
@@ -24321,21 +24363,36 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
                                             allow_mutation=True, command_runner=FakeGit(),
                                             github_runner=github_runner)
                 status = result["receipt"]["status"]
-                if case in {"archive", "no_change", "deployed", "merged_opened"}:
+                if case in {"physical_root_drift", "original_owner_drift"}:
+                    capture.assert_not_called()
+                if case in {"physical_root_drift", "original_owner_drift", "physical_drift",
+                            "device_remap_no_witness", "device_remap_replaced_witness",
+                            "device_remap_incoherent", "source_false", "source_absent",
+                            "merged_source_false", "head_drift", "branch_drift", "binding_drift",
+                            "live_retention", "dirty", "lease"}:
+                    terminal_evidence.assert_not_called()
+                if case in {"archive", "cleanup", "device_remap_archive", "device_remap_cleanup",
+                            "exact_witness_archive", "source_error", "receipt_drift"}:
+                    terminal_evidence.assert_called_once_with(binding)
+                if case in {"archive", "no_change", "deployed", "merged_opened", "device_remap_archive",
+                            "exact_witness_archive"}:
                     self.assertEqual("passed", status)
                     archive.assert_called_once()
                     self.assertEqual(owner, archive.call_args.kwargs["owner_id"])
-                    self.assertEqual(physical, archive.call_args.kwargs["expected_physical_identity"])
+                    self.assertEqual(
+                        physical if case == "exact_witness_archive" else fresh,
+                        archive.call_args.kwargs["expected_physical_identity"],
+                    )
                     cleanup.assert_not_called()
-                elif case in {"cleanup", "owned_legacy_archive"}:
+                elif case in {"cleanup", "owned_legacy_archive", "device_remap_cleanup"}:
                     self.assertEqual("passed", status)
                     self.assertEqual(2, cleanup.call_count)
                     for call in cleanup.call_args_list:
                         self.assertEqual(owner, call.kwargs["owner_id"])
                     self.assertEqual("f" * 64, cleanup.call_args.kwargs["expected_plan_sha256"])
-                    if case == "cleanup":
-                        self.assertEqual(physical, cleanup.call_args_list[0].kwargs["expected_physical_identity"])
-                        self.assertEqual(physical, cleanup.call_args_list[1].kwargs["expected_physical_identity"])
+                    if case in {"cleanup", "device_remap_cleanup"}:
+                        self.assertEqual(fresh, cleanup.call_args_list[0].kwargs["expected_physical_identity"])
+                        self.assertEqual(fresh, cleanup.call_args_list[1].kwargs["expected_physical_identity"])
                     archive.assert_not_called()
                 elif case in {"archive_error", "cleanup_error"}:
                     self.assertEqual("failed", status)
@@ -24348,7 +24405,9 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
                     archive.assert_not_called()
                     cleanup.assert_not_called()
                     if case in {"head_drift", "branch_drift", "source_error", "physical_drift", "receipt_drift", "binding_drift",
-                                "unknown", "merged_ambiguous", "github_unavailable"}:
+                                "unknown", "merged_ambiguous", "github_unavailable",
+                                "device_remap_no_witness", "device_remap_replaced_witness",
+                                "device_remap_incoherent", "physical_root_drift", "original_owner_drift"}:
                         self.assertEqual("blocked", status)
                         self.assertTrue(result["output"]["errors"])
                     if case in {"source_false", "source_absent", "merged_source_false", "other_source", "live_retention",
@@ -24507,37 +24566,54 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
             sorted(item["reason"] for item in result["output"]["skipped"]),
         )
 
-    def test_review_source_dependency_skips_archive_and_cleanup(self) -> None:
+    def test_review_source_dependency_blocks_native_cleanup_without_duplicate_scan(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            path = str(Path(tmp) / "review-source")
-            archived = str(Path(tmp) / "archived-review-source")
-            inventory = {
-                "inventory_sha256": "4" * 64,
-                "worktrees": [
-                    self._owned_item(path),
-                    self._owned_item(archived, state="cleanup_candidate",
-                                     archive={"owner_id": self.OWNER, "archive_id": "archive"}),
-                ],
-            }
+            path = str(Path(tmp) / "archived-review-source")
+            item = self._owned_item(path, state="cleanup_candidate",
+                                    archive={"owner_id": self.OWNER, "archive_id": "archive"})
             with (
-                patch("grabowski_checkouts.checkout_inventory", return_value=inventory),
-                patch("grabowski_checkouts._review_source_paths", return_value={path, archived}) as sources,
-                patch("grabowski_checkouts.grabowski_checkout_archive") as archive,
-                patch("grabowski_checkouts.grabowski_checkout_cleanup") as cleanup,
+                patch("grabowski_checkouts.checkout_inventory", return_value={"worktrees": [item]}),
+                patch("grabowski_checkouts._review_source_paths") as sources,
+                patch("grabowski_checkouts.grabowski_checkout_cleanup", return_value={
+                    "plan": {"safe_to_apply": False, "plan_sha256": "f" * 64,
+                             "archive_id": "archive", "cleanup_blockers": ["review_source_dependency"]},
+                    "dry_run_record": {"plan_id": "plan"},
+                }) as cleanup,
             ):
                 result = grips.run_grip(
                     "worktree-hygiene-reconcile", self._parameters(tmp, apply_cleanup=True),
                     allow_mutation=True, command_runner=FakeGit(),
                     github_runner=lambda *_args: (_ for _ in ()).throw(AssertionError("unexpected GitHub")),
                 )
-            sources.assert_called_once()
-            archive.assert_not_called()
-            cleanup.assert_not_called()
-            self.assertEqual(0, result["output"]["actions"])
-            self.assertEqual(
-                ["review_source_dependency"] * 2,
-                [item["reason"] for item in result["output"]["skipped"]],
-            )
+            sources.assert_not_called()
+            self.assertEqual(1, cleanup.call_count)
+            self.assertTrue(cleanup.call_args.kwargs["dry_run"])
+            self.assertEqual(["review_source_dependency"],
+                             [item["reason"] for item in result["output"]["skipped"]])
+            self.assertEqual([], result["output"]["cleaned"])
+
+    def test_review_source_independence_allows_existing_cleanup_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "review-source")
+            item = self._owned_item(path, state="cleanup_candidate",
+                                    archive={"owner_id": self.OWNER, "archive_id": "archive"})
+            with (
+                patch("grabowski_checkouts.checkout_inventory", return_value={"worktrees": [item]}),
+                patch("grabowski_checkouts._review_source_paths") as sources,
+                patch("grabowski_checkouts.grabowski_checkout_cleanup", side_effect=[
+                    {"plan": {"safe_to_apply": True, "plan_sha256": "f" * 64, "archive_id": "archive"},
+                     "dry_run_record": {"plan_id": "plan"}},
+                    {"applied_at_unix": 300},
+                ]) as cleanup,
+            ):
+                result = grips.run_grip(
+                    "worktree-hygiene-reconcile", self._parameters(tmp, apply_cleanup=True),
+                    allow_mutation=True, command_runner=FakeGit(),
+                    github_runner=lambda *_args: (_ for _ in ()).throw(AssertionError("unexpected GitHub")),
+                )
+            self.assertEqual("passed", result["receipt"]["status"])
+            sources.assert_not_called()
+            self.assertEqual(2, cleanup.call_count)
 
     def test_cleanup_candidate_uses_dry_run_hash_before_apply(self) -> None:
         archive_record = {
