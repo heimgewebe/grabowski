@@ -793,8 +793,9 @@ def decision_review_blocking_errors(
     Optional reviewer unavailability is not a semantic review verdict. Ignore
     only three precisely classified infrastructure-only error families when
     every same-slot attempt is a terminal, authentic, result-free infrastructure
-    attempt. A material REJECT, unresolved job, malformed origin, stale diff,
-    or any other error always survives. Do not synthesize a PASS or 'settled'.
+    attempt or a failed job with only its validated native finalization published.
+    A material REJECT, unresolved job, malformed origin, stale diff, or any other
+    error always survives. Do not synthesize a PASS or 'settled'.
     """
     if not isinstance(reconciliation, dict):
         return {
@@ -868,7 +869,7 @@ def decision_review_blocking_errors(
                 or re.fullmatch(r"grabowski-job-[0-9a-f]{12}", row["unit"]) is None
                 or re.fullmatch(r"[0-9a-f]{64}", str(row.get("origin_sha256"))) is None
                 or row.get("terminal") is not True
-                or row.get("classification") != "infrastructure_error"
+                or row.get("classification") not in {"infrastructure_error", "finalized_without_published_review"}
                 or row.get("verdict") is not None
                 or row.get("material_findings") is not None
                 or row.get("result_sha256") is not None
@@ -880,7 +881,8 @@ def decision_review_blocking_errors(
                 # an exact result-free 401 without asserting HTTP origin.
                 or not (
                     (
-                        row.get("terminal_status") == "launch_failed"
+                        row.get("classification") == "infrastructure_error"
+                        and row.get("terminal_status") == "launch_failed"
                         and row.get("stdout_tail_sha256") is None
                         and row.get("review_role_receipt_sha256") is None
                         and row.get("pre_result_quota_failure_verified") is False
@@ -888,7 +890,18 @@ def decision_review_blocking_errors(
                         and row.get("pre_result_unattributed_failure_verified") is not True
                     )
                     or (
-                        row.get("terminal_status") == "failed"
+                        row.get("classification") == "finalized_without_published_review"
+                        and row.get("terminal_status") == "failed"
+                        and isinstance(row.get("stdout_tail_sha256"), str)
+                        and _SHA256_RE.fullmatch(row["stdout_tail_sha256"]) is not None
+                        and row.get("review_role_receipt_sha256") is None
+                        and row.get("review_role_verified") is False
+                        and row.get("review_route_verified") is False
+                        and row.get("independence_verified") is False
+                    )
+                    or (
+                        row.get("classification") == "infrastructure_error"
+                        and row.get("terminal_status") == "failed"
                         and (
                             row.get("pre_result_quota_failure_verified") is True
                             or row.get("pre_result_auth_failure_verified") is True
