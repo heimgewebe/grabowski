@@ -427,6 +427,36 @@ class InstallCodingAgentRouterCliTests(unittest.TestCase):
         with self.assertRaisesRegex(INSTALLER.InstallError, "must be absolute"):
             INSTALLER._run_json(["python3", "-c", "print('{}')"])
 
+    def test_missing_native_shebang_interpreter_rolls_back_install(self) -> None:
+        self._install_exact_files()
+        previous = [
+            (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+            for path in (self.target, self.pin, self.scheduler)
+        ]
+        native = Path("/nix/store/" + "a" * 32 + "-grabowski-operator-11111111/bin/python3")
+        wrapper, _, _, scheduler, scheduler_digest = INSTALLER._expected(native)
+        # Keep the actual rendered native wrapper; substitute only a missing
+        # interpreter to exercise real kernel exec failure on any CI host.
+        missing = self.root / "missing-python3"
+        wrapper = wrapper.replace(
+            b"#!/run/current-system/sw/bin/python3 -I",
+            f"#!{missing} -I".encode(), 1,
+        )
+        self.assertTrue(wrapper.startswith(f"#!{missing} -I".encode()))
+        digest = INSTALLER._sha256(wrapper)
+        with (
+            mock.patch.object(INSTALLER, "_expected", return_value=(
+                wrapper, (digest + "\n").encode(), digest, scheduler, scheduler_digest,
+            )),
+            mock.patch.object(INSTALLER, "_verify_runtime", return_value=self.validation),
+        ):
+            with self.assertRaisesRegex(INSTALLER.InstallError, "failed to execute"):
+                INSTALLER.apply(self.target, self.pin, native, self.scheduler)
+        self.assertEqual(previous, [
+            (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+            for path in (self.target, self.pin, self.scheduler)
+        ])
+
     def test_nixos_wrapper_is_identical_across_runtime_generations(self) -> None:
         first = Path("/nix/store/" + "a" * 32 + "-grabowski-operator-11111111/bin/python3")
         second = Path("/nix/store/" + "b" * 32 + "-grabowski-operator-22222222/bin/python3")

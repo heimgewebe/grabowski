@@ -112,7 +112,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         os.execve(command[0], command, environment)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-        raise SystemExit(f"Juno runtime unavailable: {type(error).__name__}: {error}") from error
+        component = "agent-route" if args[0] == "route" else "Juno"
+        raise SystemExit(f"{component} runtime unavailable: {type(error).__name__}: {error}") from error
 
 
 if __name__ == "__main__":

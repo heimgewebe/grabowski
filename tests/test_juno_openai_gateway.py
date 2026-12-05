@@ -809,6 +809,21 @@ class JunoRuntimeLauncherUnittest(unittest.TestCase):
         self.assertIn(".nix-profile/bin", environment["PATH"])
         self.assertIn("--token-file", service)
 
+    def test_router_cli_reports_its_own_runtime_resolution_failure(self) -> None:
+        from unittest import mock
+
+        with (
+            mock.patch.object(launcher.NIXOS_PYTHON.__class__, "is_file", return_value=True),
+            mock.patch.object(launcher, "_runtime_from_nixos", side_effect=RuntimeError("missing runtime")),
+        ):
+            with self.assertRaisesRegex(SystemExit, "agent-route runtime unavailable:.*missing runtime"):
+                launcher.main(["route", "status"])
+            with self.assertRaisesRegex(SystemExit, "Juno runtime unavailable:.*missing runtime"):
+                launcher.main(["probe"])
+        for args in ([], ["serve", "extra"]):
+            with self.subTest(args=args), self.assertRaisesRegex(SystemExit, "usage:"):
+                launcher.main(args)
+
     def test_router_cli_follows_current_runtime_and_preserves_args(self) -> None:
         from unittest import mock
 
