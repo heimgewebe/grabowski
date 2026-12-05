@@ -224,6 +224,14 @@ if (
 invocation_id = os.environ.get("INVOCATION_ID")
 if finalizing:
     try:
+        # A child in the same user context must not win a race against StopPost.
+        # Discard any earlier exit attribute before checking the invocation.
+        try:
+            os.removexattr(directory_fd, "user.grabowski.service_exit")
+        except OSError as exc:
+            import errno
+            if exc.errno != errno.ENODATA:
+                raise
         if not invocation_id or os.getxattr(directory_fd, "user.grabowski.invocation") != invocation_id.encode("ascii"):
             raise RuntimeError("task invocation identity changed")
         evidence = {

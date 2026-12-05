@@ -183,6 +183,13 @@ class TaskExitObservationTruthTests(unittest.TestCase):
                     self.assertEqual(captured.returncode, expected, captured.stderr)
                     self.assertEqual({p.name for p in directory.iterdir()}, {"stdout.log", "stderr.log"})
                     digest = command_identity.argv_sha256(command)
+                    if expected != 0:
+                        # Simulate a child preplanting a success attribute before StopPost.
+                        os.setxattr(directory, "user.grabowski.service_exit", json.dumps({
+                            "schema_version": 1, "attempt_directory": directory.name,
+                            "argv_sha256": digest, "invocation_id": invocation,
+                            "service_result": "success", "exit_code": "exited", "exit_status": "0",
+                        }).encode("utf-8"))
                     finalizer = subprocess.run(
                         [sys.executable, "-c", tasks.TASK_OUTPUT_CAPTURE_CODE,
                          "--finalize", str(directory), digest],
