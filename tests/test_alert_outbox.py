@@ -45,6 +45,36 @@ class AlertOutboxTests(unittest.TestCase):
         parameters.update(overrides)
         return outbox.enqueue_alert(**parameters)
 
+    def test_valid_alert_detail_outside_token_contract_delivers_without_rewrite(self) -> None:
+        cases = (
+            ("blocked_operation", "outcome", "review needed before merge", "blocked"),
+            ("long_run_completed", "outcome", "x" * 65, "completed"),
+            ("recovery", "operation", "probe / recovery", "completed"),
+            ("service_failure", "error_type", "connection failed", "failed"),
+            ("service_failure", "error_type", "token=supersecret", "failed"),
+            ("recovery", "operation", "server_probe", "server_probe"),
+        )
+        receipts = {}
+        for i, (kind, field, value, expected) in enumerate(cases):
+            alert = self._enqueue(event_class=kind, deduplication_key=f"render-{i}",
+                                  fields={field: value})["alert"]
+            path = self.root / f"{alert['alert_id']}.json"
+            receipts[alert["alert_id"]] = (path, path.read_bytes(), expected)
+
+        def publisher(_topic, row):
+            rendered = ntfy.render_alert_notification(row)
+            self.assertTrue(rendered["body"].endswith(": " + receipts[row["alert_id"]][2]))
+            self.assertNotIn("supersecret", rendered["body"])
+            return 204
+
+        result = ntfy.dispatch_alerts(topic="test", publisher=publisher)
+        self.assertEqual("ok", result["status"])
+        self.assertEqual(len(cases), result["delivered"])
+        for alert_id, (path, original, _) in receipts.items():
+            self.assertEqual(original, path.read_bytes())
+            self.assertTrue((self.root / f"{alert_id}.ack.json").exists())
+        self.assertEqual([], outbox.list_alerts(state="queued")["alerts"])
+
     def test_receipt_is_private_create_only_and_identity_is_deterministic(self) -> None:
         first = self._enqueue()
         second = self._enqueue()

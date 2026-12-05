@@ -687,6 +687,15 @@ class FakeGh:
                 value = self.existing
             else:
                 value = [self.existing]
+            if "--json" in argv and isinstance(value, list):
+                fields = argv[argv.index("--json") + 1].split(",")
+                value = [
+                    {**({"body": ""} if "body" in fields else {}),
+                     **({"title": ""} if "title" in fields else {}),
+                     **({"labels": []} if "labels" in fields else {}), **item}
+                    if isinstance(item, dict) else item
+                    for item in value
+                ]
             return {"returncode": 0, "stdout": json.dumps(value), "stderr": ""}
         if argv[:2] == ["api", "graphql"] and not self.is_native_enqueue(argv):
             query = next(
@@ -894,7 +903,14 @@ class FakeGh:
             if self.merged and self.post_merge_view_failures > 0:
                 self.post_merge_view_failures -= 1
                 return {"returncode": 1, "stdout": "", "stderr": "transient PR view failure"}
-            return {"returncode": 0, "stdout": json.dumps(self.view), "stderr": ""}
+            fields = argv[argv.index("--json") + 1].split(",") if "--json" in argv else []
+            view = {
+                **({"body": ""} if "body" in fields else {}),
+                **({"title": ""} if "title" in fields else {}),
+                **({"labels": []} if "labels" in fields else {}),
+                **self.view,
+            }
+            return {"returncode": 0, "stdout": json.dumps(view), "stderr": ""}
         return {"returncode": 1, "stdout": "", "stderr": f"unexpected gh command: {argv}"}
 
 
@@ -9193,6 +9209,231 @@ class GripFoundationTests(unittest.TestCase):
                 command_runner=case["fake_git"],
                 github_runner=case["fake_gh"],
             )
+
+    def test_verified_lane_publication_body_binds_only_current_exact_bureau_task(self) -> None:
+        task_id = "BUREAU-TEST-T001"
+        source = {"kind": "bureau_task", "id": task_id}
+        manifest = {"binding": source, "repository": "/repo"}
+        inputs = {"source": source, "repo": "/repo"}
+        runner = Mock(return_value={"returncode": 0, "stdout": "git@github.com:heimgewebe/grabowski.git", "stderr": ""})
+        observed = {"status": "ok", "matching_count": 1, "tasks": [{"task_id": task_id, "effective_state": "ready"}]}
+        with patch("grabowski_bureau_intake.grabowski_bureau_task_find", return_value=observed) as find:
+            body = grips._verified_lane_publication_body(manifest, inputs, "Details", runner)
+            self.assertEqual("Details\n\nBureau-Task: " + task_id, body)
+            self.assertEqual(body, grips._verified_lane_publication_body(manifest, inputs, body, runner))
+            find.assert_called_with("heimgewebe/grabowski", task_id=task_id, limit=1)
+            with self.assertRaises(grips.GripPreflightError):
+                grips._verified_lane_publication_body(manifest, inputs, "Bureau-Task: OTHER-TASK", runner)
+            with self.assertRaises(grips.GripPreflightError):
+                grips._verified_lane_publication_body(manifest, {"source": {"kind": "github_issue", "id": "42"}}, "Details", runner)
+        for state in ("verified", "cancelled", "superseded"):
+            terminal = deepcopy(observed)
+            terminal["tasks"][0]["effective_state"] = state
+            with patch("grabowski_bureau_intake.grabowski_bureau_task_find", return_value=terminal):
+                with self.assertRaises(grips.GripPreflightError):
+                    grips._verified_lane_publication_body(manifest, inputs, "Details", runner)
+        with patch("grabowski_bureau_intake.grabowski_bureau_task_find") as find:
+            external = {"kind": "github_issue", "id": "42"}
+            self.assertEqual("Details", grips._verified_lane_publication_body({"binding": external}, {"source": external}, "Details", runner))
+            find.assert_not_called()
+
+    def test_external_lane_cannot_supply_unverified_bureau_task_marker(self) -> None:
+        for kind in ("github_issue", "direct", "thread_focus"):
+            source = {"kind": kind, "id": "42"}
+            manifest = {"binding": source}
+            inputs = {"source": source}
+            with self.subTest(kind=kind), patch(
+                "grabowski_bureau_intake.grabowski_bureau_task_find"
+            ) as find:
+                with self.assertRaises(grips.GripPreflightError):
+                    grips._verified_lane_publication_body(
+                        manifest, inputs, "Details\n\nBureau-Task: BUREAU-TEST-T001", Mock()
+                    )
+                find.assert_not_called()
+
+    def test_pr_publication_rejects_multiple_task_markers_before_github_effect(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for body in (
+                "Bureau-Tasks: BUREAU-TEST-T001, BUREAU-TEST-T002",
+                "Bureau-Task: BUREAU-TEST-T001\nBureau-Task: BUREAU-TEST-T001",
+                "Bureau-Task: BUREAU-TEST-T001\nBureau-Task-Binding-Exception: legacy",
+                "Bureau-Task: BUREAU-TEST-T001\nBureau-PR-Task-Binding-Exception: legacy",
+                "Existing provenance Bureau-Task: BUREAU-TEST-T002\nBureau-Task: BUREAU-TEST-T001",
+                "Bureau-Task: BUREAU-TEST-T002 # old marker\nBureau-Task: BUREAU-TEST-T001",
+            ):
+                fake_gh = FakeGh()
+                with self.subTest(body=body):
+                    result = grips.run_grip(
+                        "pr-create-or-update",
+                        {"repo": tmp, "branch": "feat/work", "base": "main",
+                         "expected_head": "a" * 40, "title": "Test", "body": body},
+                        allow_mutation=True,
+                        command_runner=FakeGit(branch="feat/work", head="a" * 40),
+                        github_runner=fake_gh,
+                    )
+                    self.assertNotEqual("passed", result["receipt"]["status"])
+                    self.assertFalse(any(c[:2] in (
+                        ("pr", "create"), ("pr", "edit"), ("pr", "ready")
+                    ) for c in fake_gh.calls))
+
+    def test_unbound_publication_cannot_remove_existing_bureau_identity(self) -> None:
+        existing = {
+            "number": 7, "baseRefName": "main", "headRefName": "feat/work",
+            "headRefOid": "a" * 40, "isDraft": False, "body": "", "labels": [],
+        }
+        for change in (
+            {"body": "Bureau-Task: BUREAU-TEST-T001"},
+            {"labels": [{"name": "Bureau-Task: BUREAU-TEST-T001"}]},
+            {"body": "Bureau-Task-Binding-Exception: legacy"},
+            {"labels": None},
+        ):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
+                fake_gh = FakeGh(existing={**existing, **change})
+                result = grips.run_grip(
+                    "pr-create-or-update",
+                    {"repo": tmp, "branch": "feat/work", "base": "main",
+                     "expected_head": "a" * 40, "title": "Test", "body": "Details"},
+                    allow_mutation=True,
+                    command_runner=FakeGit(branch="feat/work", head="a" * 40),
+                    github_runner=fake_gh,
+                )
+                self.assertNotEqual("passed", result["receipt"]["status"])
+                self.assertFalse(any(c[:2] == ("pr", "edit") for c in fake_gh.calls))
+
+    def test_unbound_replay_does_not_adopt_pr_bound_to_another_task(self) -> None:
+        pr = {"number": 7, "baseRefName": "main", "headRefName": "feat/work",
+              "headRefOid": "a" * 40, "isDraft": False, "title": "Title",
+              "body": "Details", "labels": []}
+        for change in (
+            {}, {"body": "Bureau-Task: BUREAU-TEST-T001"},
+            {"labels": [{"name": "Bureau-Task: BUREAU-TEST-T001"}]},
+            {"labels": None},
+        ):
+            with self.subTest(change=change):
+                observed = {**pr, **change}
+                result = grips._candidate_open_pr_readback(
+                    Path("/repo"), FakeGh(existing=observed), branch="feat/work",
+                    base="main", expected_head="a" * 40, expected_body="Details",
+                )
+                self.assertEqual(not change, result is not None)
+                delivery = grips._delivery_pr_readback(
+                    Path("/repo"), FakeGh(existing=observed), branch="feat/work",
+                    base="main", expected_head="a" * 40, title="Title",
+                    body="Details", draft=False,
+                )
+                self.assertEqual("drifted" if change else "exact", delivery["state"])
+
+    def test_existing_task_binding_cannot_acquire_unverified_run_marker(self) -> None:
+        task = "BUREAU-TEST-T001"
+        marker = f"Bureau-Task: {task}"
+        run = "Bureau-Run: BUR-RUN-EXISTING"
+        foreign = "Bureau-Run: BUR-RUN-FOREIGN"
+        existing = {
+            "number": 77, "url": "https://github.com/heimgewebe/grabowski/pull/77",
+            "state": "OPEN", "baseRefName": "main", "headRefName": "feat/work",
+            "headRefOid": "a" * 40, "isDraft": False, "title": "Title",
+            "body": marker, "labels": [],
+        }
+        cases = (
+            ({}, marker + "\n" + foreign, False),
+            ({"body": "", "title": marker}, marker + "\n" + foreign, False),
+            ({"body": "", "labels": [{"name": marker}]}, marker + "\n" + foreign, False),
+            ({"body": marker + "\n" + run}, marker + "\n" + foreign, False),
+            ({"body": marker + "\n" + run}, marker + "\n" + run, True),
+            ({"title": run}, marker + "\n" + run, True),
+            ({"body": ""}, marker, True),
+            ({"body": ""}, run, True),
+        )
+        for change, requested, accepted in cases:
+            with self.subTest(change=change, requested=requested), tempfile.TemporaryDirectory() as tmp:
+                fake = FakeGh(
+                    existing={**existing, **change},
+                    view={**existing, "body": requested, "mergeable": "MERGEABLE"},
+                )
+                result = grips.run_grip(
+                    "pr-create-or-update",
+                    {"repo": tmp, "branch": "feat/work", "base": "main",
+                     "expected_head": "a" * 40, "title": "Title", "body": requested},
+                    allow_mutation=True,
+                    command_runner=FakeGit(branch="feat/work", head="a" * 40),
+                    github_runner=fake,
+                )
+                self.assertEqual(accepted, result["receipt"]["status"] == "passed")
+                self.assertEqual(accepted, any(c[:2] == ("pr", "edit") for c in fake.calls))
+
+    def test_candidate_pr_readback_requires_exact_bureau_body_and_compatible_labels(self) -> None:
+        body = "Bureau-Task: BUREAU-TEST-T001"
+        pr = {"number": 7, "baseRefName": "main", "headRefName": "feat/work", "headRefOid": "a" * 40, "isDraft": False, "body": body, "labels": []}
+        for change in ({}, {"body": ""}, {"labels": [{"name": "Bureau-Task: OTHER-TASK"}]}, {"labels": [{"name": "Bureau-Task-Binding-Exception: legacy"}]}):
+            observed = {**pr, **change}
+            result = grips._candidate_open_pr_readback(Path("/repo"), FakeGh(existing=observed), branch="feat/work", base="main", expected_head="a" * 40, expected_body=body)
+            self.assertEqual(not change, result is not None)
+
+    def test_publication_legacy_metadata_cannot_change_bound_identity(self) -> None:
+        task = "BUREAU-TEST-T001"
+        other = "BUREAU-TEST-T002"
+        body = f"Bureau-Task: {task}"
+        self.assertEqual([task], grips._publication_task_ids(body))
+        self.assertEqual([task, task], grips._publication_task_ids(body + "\n" + body))
+        self.assertEqual([task, other], grips._publication_task_ids(
+            body + f"\nOld provenance Bureau-Task: {other}"))
+        self.assertTrue(grips._publication_binding_exception(
+            body + "\nBureau-PR-Task-Binding-Exception: legacy"))
+        self.assertFalse(grips._publication_binding_labels_compatible(
+            {"labels": [{"name": "Bureau-PR-Task-Binding-Exception: legacy"}]}, task))
+        self.assertTrue(grips._publication_title_compatible("Ordinary title", task, body))
+        self.assertFalse(grips._publication_title_compatible(
+            f"Previous Bureau-Task: {other}", task, body))
+        self.assertFalse(grips._publication_title_compatible(
+            f"Previous Bureau-Task: {task}", None, "Details"))
+        self.assertFalse(grips._publication_title_compatible(
+            "Bureau-PR-Task-Binding-Exception: legacy", task, body))
+        self.assertFalse(grips._publication_title_compatible(
+            "Bureau-Run: BUR-RUN-FOREIGN", task, body))
+        self.assertTrue(grips._publication_title_compatible(
+            "Bureau-Run: BUR-RUN-EXPLICIT", task,
+            body + "\nBureau-Run: BUR-RUN-EXPLICIT"))
+        for candidate_binding in ({}, {"kind": "bureau_task", "id": task}):
+            with self.assertRaisesRegex(grips.GripPreflightError, "unverified Bureau run"):
+                grips._verified_lane_publication_body(
+                    {"binding": candidate_binding}, {"source": candidate_binding},
+                    body + "\nBureau-Run: BUR-RUN-FOREIGN", FakeGit())
+
+    def test_publication_title_conflict_prevents_github_mutation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = FakeGh()
+            result = grips.run_grip(
+                "pr-create-or-update",
+                {"repo": tmp, "branch": "feat/work", "base": "main",
+                 "expected_head": "a" * 40, "title": "Bureau-Task: OTHER",
+                 "body": "Bureau-Task: BUREAU-TEST-T001"},
+                allow_mutation=True, command_runner=FakeGit(branch="feat/work", head="a" * 40),
+                github_runner=fake,
+            )
+            self.assertNotEqual("passed", result["receipt"]["status"])
+            self.assertFalse(any(c[:2] in (
+                ("pr", "create"), ("pr", "edit"), ("pr", "ready")) for c in fake.calls))
+
+    def test_legacy_replay_refuses_unexpected_exception_and_title_binding(self) -> None:
+        pr = {"number": 7, "baseRefName": "main", "headRefName": "feat/work",
+              "headRefOid": "a" * 40, "isDraft": False, "title": "Title",
+              "body": "Details", "labels": []}
+        for change in (
+            {"body": "Bureau-PR-Task-Binding-Exception: legacy"},
+            {"title": "Bureau-Task: OTHER"},
+            {"body": "Old provenance Bureau-Task: OTHER"},
+            {"title": "Bureau-Run: BUR-RUN-FOREIGN"},
+            {"body": "Bureau-Run: BUR-RUN-FOREIGN"},
+        ):
+            with self.subTest(change=change):
+                observed = {**pr, **change}
+                self.assertIsNone(grips._candidate_open_pr_readback(
+                    Path("/repo"), FakeGh(existing=observed), branch="feat/work",
+                    base="main", expected_head="a" * 40, expected_body="Details"))
+                self.assertEqual("drifted", grips._delivery_pr_readback(
+                    Path("/repo"), FakeGh(existing=observed), branch="feat/work",
+                    base="main", expected_head="a" * 40, title="Title",
+                    body="Details", draft=False)["state"])
 
     def test_candidate_integration_ready_composes_exact_happy_path(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -23975,6 +24216,10 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
         cases = ("archive", "cleanup", "default", "active", "dirty", "lease",
                  "owner_conflict", "head_drift", "branch_drift", "source_error",
                  "physical_drift", "receipt_drift", "archive_error", "cleanup_error",
+                 "device_remap_archive", "device_remap_cleanup", "device_remap_no_witness",
+                 "exact_witness_archive",
+                 "device_remap_replaced_witness", "device_remap_incoherent", "physical_root_drift",
+                 "original_owner_drift",
                  "binding_drift", "unsafe_plan", "opened", "updated", "successor",
                  "followup", "unknown", "no_change", "deployed", "merged_opened",
                  "source_false", "source_absent", "merged_source_false", "owned_opened",
@@ -23984,7 +24229,7 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 path = str(Path(tmp) / "worktree")
                 owner = "lane:" + "b" * 32
-                state = "cleanup_candidate" if case in {"cleanup", "cleanup_error", "unsafe_plan", "cleanup_opened", "owned_legacy_archive"} else "completed_retained"
+                state = "cleanup_candidate" if case in {"cleanup", "cleanup_error", "unsafe_plan", "cleanup_opened", "owned_legacy_archive", "device_remap_cleanup"} else "completed_retained"
                 item = self._owned_item(path, state=state)
                 item["checkout_key"] = "checkout-key"
                 binding = {
@@ -23998,8 +24243,46 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
                 item["lifecycle"]["retention"] = None
                 if state == "cleanup_candidate":
                     item["lifecycle"]["latest_archive"] = {"owner_id": owner, "archive_id": "archive"}
-                physical = {"signed": "original"}
+                import grabowski_physical_checkout as physical_checkout
+
+                fresh = {
+                    "schema_version": physical_checkout.SCHEMA_VERSION,
+                    "kind": physical_checkout.KIND,
+                    "root": {"path": path, "device": 53, "inode": 10},
+                    "git_dir": {"path": str(Path(tmp) / "gitdir"), "device": 53, "inode": 11},
+                    "common_dir": {"path": str(Path(tmp) / "common"), "device": 53, "inode": 12},
+                }
+                fresh["physical_identity_sha256"] = physical_checkout._identity_sha256(fresh)
+                physical = deepcopy(fresh)
+                witness = {"filesystem_uuid": "1" * 32, "handle_type": 77,
+                           "file_handle": "0123456789abcdef"}
+                observed = deepcopy(fresh)
+                if case.startswith("device_remap") or case == "exact_witness_archive":
+                    if case != "exact_witness_archive":
+                        for node in ("root", "git_dir", "common_dir"):
+                            physical[node]["device"] = 52
+                    if case == "device_remap_incoherent":
+                        physical["git_dir"]["device"] = 51
+                    if case != "device_remap_no_witness":
+                        physical["historical_witness"] = {node: dict(witness) for node in ("root", "git_dir", "common_dir")}
+                        observed["historical_witness"] = deepcopy(physical["historical_witness"])
+                        if case == "device_remap_replaced_witness":
+                            observed["historical_witness"]["root"]["file_handle"] = "fedcba9876543210"
+                if case == "physical_root_drift":
+                    physical["root"]["path"] = str(Path(tmp) / "other")
+                if case == "physical_drift":
+                    physical["git_dir"]["inode"] += 1
+                physical["physical_identity_sha256"] = physical_checkout._identity_sha256({
+                    k: v for k, v in physical.items()
+                    if k not in {"physical_identity_sha256", "historical_witness"}
+                })
+                if "historical_witness" in physical:
+                    physical["historical_witness_sha256"] = physical_checkout._historical_witness_digest(
+                        physical["physical_identity_sha256"], physical["historical_witness"]
+                    )
                 original = {**binding, "physical_checkout": physical, "automatic_cleanup_authorized": True}
+                if case == "original_owner_drift":
+                    original["owner_id"] = "lane:" + "e" * 32
                 lane = {"lane_id": "b" * 32, "receipt_sha256": "c" * 64,
                         "worktree_receipt": {"lifecycle": original}}
                 evidence = {"evidence_sha256": "d" * 64, "lane_receipt_sha256": "c" * 64,
@@ -24064,8 +24347,8 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
                           side_effect=RuntimeError("source unavailable") if case == "source_error" else None,
                           return_value=evidence),
                     patch("grabowski_work_acquire._read_state", return_value=lane),
-                    patch("grabowski_checkouts._verify_expected_physical_checkout_identity",
-                          side_effect=RuntimeError("physical drift") if case == "physical_drift" else None),
+                    patch("grabowski_physical_checkout.capture_physical_checkout_identity",
+                          return_value=observed) as capture,
                     patch("grabowski_checkouts.grabowski_checkout_archive",
                           side_effect=RuntimeError("archive failed") if case == "archive_error" else None,
                           return_value={"archive": {"archive_id": "archive", "created_at_unix": 100,
@@ -24080,21 +24363,27 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
                                             allow_mutation=True, command_runner=FakeGit(),
                                             github_runner=github_runner)
                 status = result["receipt"]["status"]
-                if case in {"archive", "no_change", "deployed", "merged_opened"}:
+                if case in {"physical_root_drift", "original_owner_drift"}:
+                    capture.assert_not_called()
+                if case in {"archive", "no_change", "deployed", "merged_opened", "device_remap_archive",
+                            "exact_witness_archive"}:
                     self.assertEqual("passed", status)
                     archive.assert_called_once()
                     self.assertEqual(owner, archive.call_args.kwargs["owner_id"])
-                    self.assertEqual(physical, archive.call_args.kwargs["expected_physical_identity"])
+                    self.assertEqual(
+                        physical if case == "exact_witness_archive" else fresh,
+                        archive.call_args.kwargs["expected_physical_identity"],
+                    )
                     cleanup.assert_not_called()
-                elif case in {"cleanup", "owned_legacy_archive"}:
+                elif case in {"cleanup", "owned_legacy_archive", "device_remap_cleanup"}:
                     self.assertEqual("passed", status)
                     self.assertEqual(2, cleanup.call_count)
                     for call in cleanup.call_args_list:
                         self.assertEqual(owner, call.kwargs["owner_id"])
                     self.assertEqual("f" * 64, cleanup.call_args.kwargs["expected_plan_sha256"])
-                    if case == "cleanup":
-                        self.assertEqual(physical, cleanup.call_args_list[0].kwargs["expected_physical_identity"])
-                        self.assertEqual(physical, cleanup.call_args_list[1].kwargs["expected_physical_identity"])
+                    if case in {"cleanup", "device_remap_cleanup"}:
+                        self.assertEqual(fresh, cleanup.call_args_list[0].kwargs["expected_physical_identity"])
+                        self.assertEqual(fresh, cleanup.call_args_list[1].kwargs["expected_physical_identity"])
                     archive.assert_not_called()
                 elif case in {"archive_error", "cleanup_error"}:
                     self.assertEqual("failed", status)
@@ -24107,7 +24396,9 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
                     archive.assert_not_called()
                     cleanup.assert_not_called()
                     if case in {"head_drift", "branch_drift", "source_error", "physical_drift", "receipt_drift", "binding_drift",
-                                "unknown", "merged_ambiguous", "github_unavailable"}:
+                                "unknown", "merged_ambiguous", "github_unavailable",
+                                "device_remap_no_witness", "device_remap_replaced_witness",
+                                "device_remap_incoherent", "physical_root_drift", "original_owner_drift"}:
                         self.assertEqual("blocked", status)
                         self.assertTrue(result["output"]["errors"])
                     if case in {"source_false", "source_absent", "merged_source_false", "other_source", "live_retention",

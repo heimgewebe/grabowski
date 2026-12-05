@@ -2623,6 +2623,7 @@ class _ScriptedPrHeadCasGit:
         push_raises: bool = False,
         import_returncode: int = 0,
         import_verify: bool = True,
+        shallow_state: str = "false",
         base_before: str = _CAS_BASE,
         base_after: str | None = None,
         head_after: str | None = None,
@@ -2636,6 +2637,7 @@ class _ScriptedPrHeadCasGit:
         self.push_raises = push_raises
         self.import_returncode = import_returncode
         self.import_verify = import_verify
+        self.shallow_state = shallow_state
         self.base_before = base_before
         self.base_after = base_after
         self.head_after = head_after
@@ -2677,18 +2679,17 @@ class _ScriptedPrHeadCasGit:
         ):
             return {"returncode": 0, "stdout": "", "stderr": ""}
         if args == ["rev-parse", "--is-shallow-repository"]:
-            return {"returncode": 0, "stdout": "false\n", "stderr": ""}
+            return {"returncode": 0, "stdout": self.shallow_state + "\n", "stderr": ""}
         if "fetch" in args and "--no-write-fetch-head" in args:
             self.imported = self.import_returncode == 0
             return {"returncode": self.import_returncode, "stdout": "", "stderr": ""}
-        if args == ["--no-replace-objects", "rev-list", "--parents", "-n", "1", _CAS_MERGE]:
+        if args == ["--no-replace-objects", "cat-file", "commit", _CAS_MERGE]:
             return {
                 "returncode": 0 if self.imported and self.import_verify else 1,
-                "stdout": f"{_CAS_MERGE} {_CAS_HEAD} {_CAS_BASE}\n" if self.imported and self.import_verify else "",
+                "stdout": (f"tree {_CAS_TREE}\nparent {_CAS_HEAD}\nparent {_CAS_BASE}\n\nfixture\n"
+                           if self.imported and self.import_verify else ""),
                 "stderr": "",
             }
-        if args == ["--no-replace-objects", "rev-parse", f"{_CAS_MERGE}^{{tree}}"]:
-            return {"returncode": 0, "stdout": _CAS_TREE + "\n", "stderr": ""}
         if args == ["rev-parse", "refs/converge/base^{commit}"]:
             return {"returncode": 0, "stdout": _CAS_BASE + "\n", "stderr": ""}
         if args == ["rev-parse", "refs/converge/head-branch^{commit}"] or args == [
@@ -2845,6 +2846,8 @@ class ExactPrHeadConvergenceCasTests(unittest.TestCase):
         self.assertIn("--refmap=", call)
         self.assertIn("--no-tags", call)
         self.assertIn("--no-prune", call)
+        self.assertIn("--no-update-shallow", call)
+        self.assertNotIn("--unshallow", call)
         self.assertIn("--no-recurse-submodules", call)
         self.assertTrue(call[-2].startswith("grabowski-pinned-"))
         self.assertGreater(git.calls.index(call), next(i for i, c in enumerate(git.calls) if c[:2] == ("push", "--porcelain")))
@@ -2864,6 +2867,44 @@ class ExactPrHeadConvergenceCasTests(unittest.TestCase):
                 self.assertIn("local object import", result["stderr"])
                 self.assertEqual(1, sum(c[:2] == ("push", "--porcelain") for c in git.calls))
 
+    def test_unknown_shallow_state_never_imports_or_repeats_push(self) -> None:
+        for state in ("unknown", "true"):
+            with self.subTest(state=state):
+                git = _ScriptedPrHeadCasGit(shallow_state=state)
+                result, evidence = self.run_cas(git)
+                self.assertEqual(0, result["returncode"])
+                self.assertTrue(evidence["effect_proven"])
+                self.assertEqual("failed", evidence["local_object_import"]["status"])
+                self.assertFalse(any("--no-write-fetch-head" in c for c in git.calls))
+                self.assertEqual(1, sum(c[:2] == ("push", "--porcelain") for c in git.calls))
+
+    def test_shallow_boundary_drift_does_not_claim_verified_import(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            boundary = Path(directory) / "shallow"
+            boundary.write_text(_CAS_BASE + "\n")
+
+            class BoundaryDriftGit(_ScriptedPrHeadCasGit):
+                def __call__(self, repo, args, *, timeout=60):
+                    if args == ["rev-parse", "--path-format=absolute", "--git-path", "shallow"]:
+                        self.calls.append(tuple(args))
+                        return {"returncode": 0, "stdout": str(boundary), "stderr": ""}
+                    result = super().__call__(repo, args, timeout=timeout)
+                    if "--no-write-fetch-head" in args:
+                        # Simulate another actor moving the shallow boundary.
+                        # The import must neither accept nor overwrite it.
+                        boundary.write_text(_CAS_HEAD + "\n")
+                    return result
+
+            git = BoundaryDriftGit(shallow_state="true")
+            result, evidence = self.run_cas(git)
+            self.assertEqual(0, result["returncode"])
+            self.assertTrue(evidence["effect_proven"])
+            self.assertEqual("failed", evidence["local_object_import"]["status"])
+            self.assertEqual("shallow_boundary_unverified", evidence["local_object_import"]["reason"])
+            self.assertEqual(_CAS_HEAD + "\n", boundary.read_text())
+            self.assertEqual(1, sum(c[:2] == ("push", "--porcelain") for c in git.calls))
+            self.assertEqual(1, sum("--no-write-fetch-head" in c for c in git.calls))
+
     def test_failed_or_unknown_push_never_imports(self) -> None:
         for git in (
             _ScriptedPrHeadCasGit(push_returncode=1, push_applies=False),
@@ -2875,6 +2916,32 @@ class ExactPrHeadConvergenceCasTests(unittest.TestCase):
                 self.assertFalse(any("--no-write-fetch-head" in c for c in git.calls))
 
     def test_real_git_import_preserves_refs_index_and_foreign_worktree(self) -> None:
+        for shallow in (False, True):
+            with self.subTest(shallow=shallow):
+                self._assert_real_git_import_preserves_checkout(shallow)
+
+    def test_already_converged_head_import_recovers_without_push(self) -> None:
+        for shallow in (False, True):
+            with self.subTest(shallow=shallow):
+                self._assert_real_git_import_preserves_checkout(shallow, already_published=True)
+
+    def test_already_converged_shallow_head_present_recovers_missing_base(self) -> None:
+        self._assert_real_git_import_preserves_checkout(
+            True, already_published=True, head_present=True,
+        )
+
+    def test_already_converged_rejects_unbound_provider_metadata_and_drift(self) -> None:
+        for case in ("wrong_commit", "wrong_tree", "base_drift"):
+            with self.subTest(case=case):
+                self._assert_real_git_import_preserves_checkout(
+                    True, already_published=True, recovery_case=case,
+                )
+
+    def _assert_real_git_import_preserves_checkout(
+        self, shallow: bool, *, already_published: bool = False,
+        recovery_case: str = "normal", head_present: bool = False,
+    ) -> None:
+        assert not head_present or (shallow and already_published)
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             source = root / "source"
@@ -2895,26 +2962,54 @@ class ExactPrHeadConvergenceCasTests(unittest.TestCase):
             _git(source, "commit", "-qm", "feature")
             head = _git(source, "rev-parse", "HEAD")
             _git(source, "checkout", "-qb", "fixture-base", initial)
-            (source / "base.txt").write_text("base\n")
-            _git(source, "add", "base.txt")
-            _git(source, "commit", "-qm", "base")
+            if not already_published or head_present:
+                (source / "base.txt").write_text("base\n")
+                _git(source, "add", "base.txt")
+                _git(source, "commit", "-qm", "base")
             base = _git(source, "rev-parse", "HEAD")
-            _git(root, "clone", "--quiet", "--no-local", str(source), str(local))
-            _git(local, "worktree", "add", "--quiet", "--detach", str(foreign), head)
+            if head_present:
+                _git(source, "checkout", "-q", "pr-head")
+                _git(source, "merge", "--no-ff", "-m", "published", base)
+                published = _git(source, "rev-parse", "HEAD")
+            clone_options = (["--depth=1", "--single-branch", "--branch", "pr-head"]
+                             if head_present else ["--depth=1", "--no-single-branch"] if shallow else [])
+            _git(root, "clone", "--quiet", "--no-local", *clone_options, source.as_uri(), str(local))
+            self.assertEqual(str(shallow).lower(), _git(local, "rev-parse", "--is-shallow-repository"))
+            _git(local, "worktree", "add", "--quiet", "--detach", str(foreign), published if head_present else head)
             (foreign / "shared.txt").write_text("foreign dirty content\n")
             fetch_head = Path(_git(
                 local, "rev-parse", "--path-format=absolute", "--git-path", "FETCH_HEAD"
             ))
             fetch_head.write_bytes(b"fixture FETCH_HEAD sentinel\n")
-            _git(source, "checkout", "-q", "pr-head")
-            _git(source, "merge", "--no-ff", "-m", "published", base)
-            published = _git(source, "rev-parse", "HEAD")
+            if already_published and not head_present:
+                (source / "base.txt").write_text("base\n")
+                _git(source, "add", "base.txt")
+                _git(source, "commit", "-qm", "base")
+                base = _git(source, "rev-parse", "HEAD")
+                self.assertNotEqual(0, subprocess.run(
+                    ["git", "-C", str(local), "cat-file", "-t", base],
+                    capture_output=True,
+                ).returncode)
+            if not head_present:
+                _git(source, "checkout", "-q", "pr-head")
+                _git(source, "merge", "--no-ff", "-m", "published", base)
+                published = _git(source, "rev-parse", "HEAD")
             tree = _git(source, "rev-parse", "HEAD^{tree}")
             missing = subprocess.run(
                 ["git", "-C", str(local), "cat-file", "-t", published],
                 capture_output=True,
             )
-            self.assertNotEqual(0, missing.returncode)
+            if head_present:
+                self.assertEqual(0, missing.returncode)
+                self.assertNotEqual(0, subprocess.run(
+                    ["git", "-C", str(local), "cat-file", "-t", base],
+                    capture_output=True,
+                ).returncode)
+                self.assertEqual(published, _git(local, "rev-list", "--parents", "-n", "1", published))
+                raw = _git(local, "cat-file", "commit", published)
+                self.assertIn("parent " + base, raw.split("\n"))
+            else:
+                self.assertNotEqual(0, missing.returncode)
 
             def snapshot():
                 def git_path(repo, name):
@@ -2929,6 +3024,8 @@ class ExactPrHeadConvergenceCasTests(unittest.TestCase):
                     git_path(foreign, "HEAD"),
                     git_path(foreign, "index"),
                     fetch_head.read_bytes(),
+                    git_path(local, "shallow") if shallow else None,
+                    _git(local, "rev-parse", "--is-shallow-repository"),
                     (foreign / "shared.txt").read_bytes(),
                 )
 
@@ -2938,6 +3035,7 @@ class ExactPrHeadConvergenceCasTests(unittest.TestCase):
                 def __call__(self, repo, args, *, timeout=60):
                     if repo == local and (
                         args == ["rev-parse", "--is-shallow-repository"]
+                        or args == ["rev-parse", "--path-format=absolute", "--git-path", "shallow"]
                         or "--no-write-fetch-head" in args
                         or args[0] == "--no-replace-objects"
                     ):
@@ -2964,16 +3062,85 @@ class ExactPrHeadConvergenceCasTests(unittest.TestCase):
                 _CAS_BASE=base, _CAS_HEAD=head, _CAS_MERGE=published, _CAS_TREE=tree,
             ):
                 runner = RealImportGit(base_before=base)
-                result, evidence = merge_guard._exact_base_content_git_head_cas_update_pr_head(
-                    local,
-                    base_branch="main",
-                    base_sha=base,
-                    head_sha=head,
-                    head_branch=_CAS_HEAD_BRANCH,
-                    pr_number=153,
-                    github_runner=_AuthenticatedUserGh(),
-                    git_runner=runner,
-                )
+                if already_published:
+                    import grabowski_grips as grips
+
+                    base_reads = 0
+
+                    def gh(_repo, args):
+                        nonlocal base_reads
+                        if args[:2] == ["pr", "view"]:
+                            value = {
+                                "number": 153,
+                                "url": "https://github.com/heimgewebe/infra/pull/153",
+                                "state": "OPEN", "baseRefName": "main",
+                                "baseRefOid": base, "headRefName": _CAS_HEAD_BRANCH,
+                                "headRefOid": published, "isCrossRepository": False,
+                                "mergeable": "MERGEABLE",
+                            }
+                        elif any("/git/ref/heads/main" in v for v in args):
+                            base_reads += 1
+                            observed = initial if recovery_case == "base_drift" and base_reads > 1 else base
+                            return {"returncode": 0, "stdout": observed + "\n", "stderr": ""}
+                        elif any("/compare/" in v for v in args):
+                            return {"returncode": 0, "stdout": "ahead\n", "stderr": ""}
+                        elif any("/git/commits/" + published in v for v in args):
+                            self.assertEqual(
+                                ["api", f"repos/heimgewebe/infra/git/commits/{published}"],
+                                args,
+                            )
+                            value = {
+                                "sha": initial if recovery_case == "wrong_commit" else published,
+                                "tree": {"sha": initial if recovery_case == "wrong_tree" else tree},
+                                "parents": [{"sha": head}, {"sha": base}],
+                            }
+                        else:
+                            raise AssertionError(args)
+                        return {"returncode": 0, "stdout": json.dumps(value), "stderr": ""}
+
+                    def recover():
+                        return grips._run_pr_base_converge(
+                            None, {"repo": str(local), "pr_number": 153, "base": "main",
+                                   "expected_head": published, "expected_base_sha": base},
+                            {"checks": []}, runner, gh,
+                        )
+
+                    if recovery_case == "base_drift":
+                        with self.assertRaisesRegex(grips.GripPreflightError, "live base advanced"):
+                            recover()
+                        self.assertEqual(1, sum("--no-write-fetch-head" in c for c in runner.calls))
+                        self.assertFalse(any(c[:1] == ("push",) for c in runner.calls))
+                        self.assertEqual(before, snapshot())
+                        return
+                    evidence = recover()
+                    result = {"returncode": 0}
+                    self.assertEqual("unchanged", evidence["action"])
+                    self.assertFalse(any(c[:1] == ("push",) for c in runner.calls))
+                    if recovery_case in {"wrong_commit", "wrong_tree"}:
+                        self.assertEqual("failed", evidence["local_object_import"]["status"])
+                        self.assertEqual(int(recovery_case == "wrong_tree"),
+                                         sum("--no-write-fetch-head" in c for c in runner.calls))
+                        self.assertEqual(before, snapshot())
+                        return
+                    self.assertEqual("commit", _git(local, "cat-file", "-t", base))
+                    self.assertEqual(1, sum("--no-write-fetch-head" in c for c in runner.calls))
+                    if head_present:
+                        self.assertEqual([base], [c[-1] for c in runner.calls if "--no-write-fetch-head" in c])
+                    again = recover()
+                    self.assertEqual("verified", again["local_object_import"]["status"])
+                    self.assertEqual(1, sum("--no-write-fetch-head" in c for c in runner.calls))
+                    self.assertFalse(any(c[:1] == ("push",) for c in runner.calls))
+                else:
+                    result, evidence = merge_guard._exact_base_content_git_head_cas_update_pr_head(
+                        local,
+                        base_branch="main",
+                        base_sha=base,
+                        head_sha=head,
+                        head_branch=_CAS_HEAD_BRANCH,
+                        pr_number=153,
+                        github_runner=_AuthenticatedUserGh(),
+                        git_runner=runner,
+                    )
             self.assertEqual(0, result["returncode"])
             self.assertEqual("verified", evidence["local_object_import"]["status"])
             self.assertEqual("commit", _git(local, "cat-file", "-t", published))

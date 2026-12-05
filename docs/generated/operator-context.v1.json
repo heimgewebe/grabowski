@@ -2165,7 +2165,7 @@
     },
     {
       "category": "resource",
-      "description": "Release one terminal runtime-refresh attempt's exact unchanged resource leases.",
+      "description": "Release exact native result-bound or proven terminal pre-effect executor leases.",
       "effects": [
         "lease-remove",
         "audit-append",
@@ -2368,7 +2368,7 @@
     },
     {
       "category": "browser-worker",
-      "description": "Observe or act through semantic snapshot and element handles only.\n\n``operation`` is either ``observe`` or ``act``. Element observations expose\nonly opaque element ids plus bounded Accessibility roles and names. Navigate\naccepts one conservatively validated ``navigation_target`` but never echoes it\ninto the outcome or audit. Origins, titles, selectors, browser backend\nidentifiers and protocol method names stay private. Effect class and\nretry/readback authority come from the server-owned semantic catalog.",
+      "description": "Observe or act through semantic snapshot and element handles only.\n\n``operation`` is either ``observe`` or ``act``. Element observations expose\nonly opaque element ids plus bounded Accessibility roles and names. Navigate\naccepts one conservatively validated ``navigation_target`` but never echoes it\ninto the outcome or audit. Origins, titles, selectors, browser backend\nidentifiers and protocol method names stay private. Effect class and\nretry/readback authority come from the server-owned semantic catalog.\nOptional CDP observation_filter selects by role and/or bounded name_contains;\npass the same filter on act to revalidate the scoped snapshot. It never\naccepts raw selectors, DOM values or protocol requests.",
       "effects": [
         "audit-create",
         "browser-read",
@@ -3281,6 +3281,10 @@
         "source": "src/grabowski_bureau_runtime_refresh_executor.py"
       },
       {
+        "module": "grabowski_bureau_runtime_refresh_reconcile",
+        "source": "src/grabowski_bureau_runtime_refresh_reconcile.py"
+      },
+      {
         "module": "grabowski_effect_receipt",
         "source": "src/grabowski_effect_receipt.py"
       },
@@ -3569,6 +3573,10 @@
         "source": "src/grabowski_operations.py"
       },
       {
+        "module": "grabowski_native_receipt",
+        "source": "src/grabowski_native_receipt.py"
+      },
+      {
         "module": "grabowski_privileged",
         "source": "src/grabowski_privileged.py"
       },
@@ -3834,7 +3842,7 @@
     },
     "runtime_contract": {
       "path": "config/runtime-entrypoint.json",
-      "sha256": "ec6d5b625cf5dafee8ab8470f47caf19944b31a615b8a8213987d340d1250116"
+      "sha256": "68f334e7af2d24fa0dd2f44cb12f7342219d0d12c567407f73adacb6cefc0115"
     },
     "runtime_source_digest_contract": "mcp-tool-surface-v1",
     "runtime_sources": {
@@ -3860,6 +3868,7 @@
       "src/grabowski_bureau_leases.py": "b47ca45533721975b2c6d31f74811a3e75ce93e9ad8dbe4e1fb6498d90b02b7c",
       "src/grabowski_bureau_pickup.py": "3b313231401a72af8aa9dbd360a1978190696961ecc190260775911ef6cefc7f",
       "src/grabowski_bureau_runtime_refresh_executor.py": "e72a5dfcfc45d1b682e96c59cd2c0550594ca2775a8c573748cacaa47e655371",
+      "src/grabowski_bureau_runtime_refresh_reconcile.py": "7e6f040bde8f6d5c701fa242f0c32b0664d589dad985a1081de6d01686902065",
       "src/grabowski_candidate_adoption.py": "e45e958c1a52a0bbc50e459572c101dba1f2c16cae8e68bc68aaf596a40c3563",
       "src/grabowski_candidate_verification.py": "7bad671d686f5581930f1c764d8fb3d45c28a2dd456f7d8925149c0ac4edeaeb",
       "src/grabowski_capabilities.py": "b4636b55b018da17db05faccc470729283cf7f4b5d3b2f3e9f92bf816a13860c",
@@ -3921,6 +3930,7 @@
       "src/grabowski_midcutover_resume.py": "63c85c3133c83417d66454ca95eba1358626f1412a74eb3b37608fb93d86a803",
       "src/grabowski_n8n_provider.py": "6ee33f84ef9e63df05116b5fa264c7a782061c46aac14ef8c5f14183545687bd",
       "src/grabowski_n8n_runtime.py": "14d4eaf3b4a68901577a63a005e8ef045321b843af89a13e2c5590f033f3dc9f",
+      "src/grabowski_native_receipt.py": "1487c42c1ad0d1e2ac01d00b812925b7b8ce2d1d946242ab4b8422b7dff3a200",
       "src/grabowski_nonconflict.py": "ea52f020e073a6417bc699edf031db40fb201faee217803e1502529ddc4f0bf2",
       "src/grabowski_ntfy_dispatch.py": "baf5c167603f442fb2672dd108611aa448d9414c59a8a97fad27ab3bc4aea363",
       "src/grabowski_operations.py": "dbefeb9b7623d5ef8e42025b9b9afe604e0c2378fcbb7dcde45eb30ef3fff232",
@@ -3950,7 +3960,7 @@
       "src/grabowski_repobrief.py": "1e842a9f310c967012914afbaf2dbbc4af3a29c222734f14f902421773713ded",
       "src/grabowski_repoground_catalog.py": "b8ea8d611a37bb287ae8836790c6aa7abf29c08dcccf252492fb355c9f9ba58f",
       "src/grabowski_repoground_post_merge.py": "6907ea6de2a66209975d3b835fe4bf70683a35bffdcbe479182e9ae010954a5a",
-      "src/grabowski_resources.py": "28fee9a0fe8f04c0d99e218ee64ef536f30db9a525d6efe5859cd0184fe81a43",
+      "src/grabowski_resources.py": "8a176e6d1a5b47744ab644c182a01593bbd0bf4ec98156f98b24e8eed56f1c05",
       "src/grabowski_runtime.py": "d3c1aa17cd080c22ad5dfe412a5ff99099a6c79fa47f6d06c059f726bc0b3dfb",
       "src/grabowski_runtime_contract.py": "4528ec08c1019a2b773a7e05250f4842ca2403d1c9171b19ef98a63c6e588054",
       "src/grabowski_runtime_extensions.py": "4bbaabe4120acc6879297e85d3664c69193fe0a9850e48522d1839b7844b2297",
@@ -3971,7 +3981,7 @@
       "src/grabowski_work_acquire.py": "9d71c5a5a78560f3a87ddc51327632b8ab293110e19701d1bf7e915641a8c663",
       "src/grabowski_work_admission.py": "5c7529ac26df8ae698d59dbac8267dc1065711b9579274267e9a661e55748c2a",
       "src/grabowski_worker_process.py": "36b8bef1785e9e41c4a8a041b95cc69f3686c881680a89ac6680f2074f5919c0",
-      "src/grabowski_workers.py": "a8fa8f49e6030a88acc270840be3cba4a1a39682ba8fbad933b7ce3c28eda1ad",
+      "src/grabowski_workers.py": "899aa39f87aee06b623d3647669db056d2c212636981e9b8dc0c49d2f406275f",
       "src/grabowski_worktree_ensure.py": "4b16010a5209e0b1ca02633eee2ce14da9fe1ff989fc04110995a3bc62abaff0",
       "tools/external_review_plain.py": "f3cf39a64328c958e8bbeaca57418743f8568874ba97eebf0423567fe075b6d9",
       "tools/plain_llm_review_contract.py": "82fbae2fd73188e957938a2cd6733e8ddbd77f23293cee1ce66a3ebfc950eb05",

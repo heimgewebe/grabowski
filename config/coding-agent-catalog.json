@@ -728,6 +728,26 @@
         "speed": 6
       },
       "quality_prior_class": "C"
+    },
+    "gpt-6.2-sol": {
+      "availability": "live-verified-via-chatgpt-pro",
+      "base_quality_rank": 100,
+      "evidence": "authenticated-codex-inventory-and-native-chatgpt-subscription-smoke-2026-12-05; quality prior inherited from GPT-5.6 Sol",
+      "family": "openai-gpt-6.2",
+      "identity_kind": "model",
+      "name": "GPT-6.2 Sol",
+      "provider_family": "openai",
+      "quality": {
+        "architecture": 10,
+        "autonomy": 9,
+        "coding": 10,
+        "context": 10,
+        "debugging": 10,
+        "reliability": 10,
+        "review": 10,
+        "speed": 6
+      },
+      "quality_prior_class": "S"
     }
   },
   "nonclaims": [
@@ -905,7 +925,8 @@
         "models": [
           "gpt-5.6-sol",
           "gpt-6-astra",
-          "claude-fable-5"
+          "claude-fable-5",
+          "gpt-6.2-sol"
         ]
       }
     },
@@ -3284,6 +3305,183 @@
         "security-review"
       ],
       "tier": "deep"
+    },
+    {
+      "argv_prefix": [
+        "codex",
+        "--model",
+        "gpt-6.2-sol",
+        "-c",
+        "model_reasoning_effort=\"high\""
+      ],
+      "base_quality_rank": 100,
+      "burn_weight": 2.0,
+      "delegation_overhead_minutes": 6,
+      "effort": "high",
+      "enabled": true,
+      "harness": "codex",
+      "harness_quality": 10,
+      "id": "codex-sol-v62-high",
+      "independence_group": "openai-gpt-6.2",
+      "min_duration_minutes": 20,
+      "model": "gpt-6.2-sol",
+      "priority": 108,
+      "quality_class": "S",
+      "quota_pools": [
+        "openai-agentic"
+      ],
+      "risk_affinity": {
+        "security-sensitive": 6,
+        "terminal-heavy": 8,
+        "tool-heavy": 8
+      },
+      "task_affinity": {
+        "architecture": 16,
+        "complex-patch": 18,
+        "deep-debug": 18,
+        "long-agent": 18,
+        "migration": 22,
+        "refactor": 8
+      },
+      "task_classes": [
+        "refactor",
+        "complex-patch",
+        "deep-debug",
+        "architecture",
+        "long-agent",
+        "migration"
+      ],
+      "tier": "critical",
+      "contrast_only": true,
+      "requires_live_model_inventory": true
+    },
+    {
+      "argv_prefix": [
+        "codex",
+        "--model",
+        "gpt-6.2-sol",
+        "-c",
+        "model_reasoning_effort=\"high\"",
+        "--sandbox",
+        "read-only",
+        "--ask-for-approval",
+        "never"
+      ],
+      "base_quality_rank": 100,
+      "burn_weight": 2.0,
+      "critical_eligible": true,
+      "delegation_overhead_minutes": 6,
+      "effort": "high",
+      "enabled": true,
+      "harness": "codex",
+      "harness_quality": 10,
+      "id": "codex-sol-v62-review-high",
+      "independence_group": "openai-gpt-6.2",
+      "min_duration_minutes": 10,
+      "model": "gpt-6.2-sol",
+      "priority": 108,
+      "quality_class": "S",
+      "quota_pools": [
+        "openai-agentic"
+      ],
+      "review_only": true,
+      "task_affinity": {
+        "critical-review": 20,
+        "independent-review": 20,
+        "security-review": 18
+      },
+      "task_classes": [
+        "independent-review",
+        "critical-review",
+        "security-review"
+      ],
+      "tier": "critical",
+      "requires_live_model_inventory": true
+    },
+    {
+      "argv_prefix": [
+        "codex",
+        "--model",
+        "gpt-6.2-sol",
+        "-c",
+        "model_reasoning_effort=\"medium\""
+      ],
+      "base_quality_rank": 88,
+      "burn_weight": 1.25,
+      "delegation_overhead_minutes": 5,
+      "effort": "medium",
+      "enabled": true,
+      "harness": "codex",
+      "harness_quality": 10,
+      "id": "codex-sol-v62-medium",
+      "independence_group": "openai-gpt-6.2",
+      "min_duration_minutes": 12,
+      "model": "gpt-6.2-sol",
+      "priority": 104,
+      "quality_class": "A",
+      "quota_pools": [
+        "openai-agentic"
+      ],
+      "risk_affinity": {
+        "tool-heavy": 5
+      },
+      "task_affinity": {
+        "complex-patch": 10,
+        "deep-debug": 10,
+        "refactor": 10,
+        "tests": 8
+      },
+      "task_classes": [
+        "complex-patch",
+        "deep-debug",
+        "refactor",
+        "tests"
+      ],
+      "tier": "deep",
+      "contrast_only": true,
+      "requires_live_model_inventory": true
+    },
+    {
+      "argv_prefix": [
+        "codex",
+        "--model",
+        "gpt-6.2-sol",
+        "-c",
+        "model_reasoning_effort=\"xhigh\""
+      ],
+      "base_quality_rank": 100,
+      "burn_weight": 3.2,
+      "delegation_overhead_minutes": 8,
+      "effort": "xhigh",
+      "enabled": true,
+      "escalation_only": true,
+      "harness": "codex",
+      "harness_quality": 10,
+      "id": "codex-sol-v62-xhigh",
+      "independence_group": "openai-gpt-6.2",
+      "min_duration_minutes": 30,
+      "model": "gpt-6.2-sol",
+      "priority": 108,
+      "quality_class": "S",
+      "quota_pools": [
+        "openai-agentic"
+      ],
+      "risk_affinity": {
+        "high-risk": 10,
+        "prior-attempt-failed": 12,
+        "security-sensitive": 14
+      },
+      "task_affinity": {
+        "architecture": 16,
+        "deep-debug": 20
+      },
+      "task_classes": [
+        "architecture",
+        "deep-debug"
+      ],
+      "tier": "critical",
+      "contrast_only": true,
+      "requires_live_model_inventory": true
     }
   ],
   "schema_version": 2,

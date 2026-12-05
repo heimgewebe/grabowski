@@ -187,6 +187,30 @@ class CodingAgentRouterTests(unittest.TestCase):
             json.dumps(self.state, sort_keys=True, indent=2) + "\n", encoding="utf-8"
         )
 
+    def test_current_codex_sol_routes_require_exact_authenticated_inventory(self) -> None:
+        routes = [r for r in self.catalog["routes"] if r["model"] == "gpt-6.2-sol"]
+        self.assertEqual(len(routes), 4)
+        provider = self.state["catalog"]["providers"]["codex"]
+        for route in routes:
+            with self.subTest(route=route["id"]):
+                self.assertFalse(router._route_available(route, self.catalog, self.state)[0])
+        provider["review_model_inventory"] = {
+            "status": "observed",
+            "remote_usage_authenticated": True,
+            "models": {"gpt-6.2-sol": ["medium", "high", "xhigh"]},
+        }
+        for route in routes:
+            with self.subTest(route=route["id"]):
+                self.assertTrue(router._route_available(route, self.catalog, self.state)[0])
+                self.assertIn("gpt-6.2-sol", route["argv_prefix"])
+        provider["review_model_inventory"]["models"]["gpt-6.2-sol"] = ["low"]
+        for route in routes:
+            self.assertFalse(router._route_available(route, self.catalog, self.state)[0])
+        provider["review_model_inventory"]["models"]["gpt-6.2-sol"] = ["medium", "high", "xhigh"]
+        provider["review_model_inventory"]["remote_usage_authenticated"] = False
+        for route in routes:
+            self.assertFalse(router._route_available(route, self.catalog, self.state)[0])
+
     def test_codex_only_juno_does_not_require_unrelated_grok_auth(self) -> None:
         self.grok_auth_identity_mock.return_value = None
         self.assertFalse(router._state_catalog_fresh(self.state))

@@ -367,3 +367,40 @@ Der Repository-PR selbst erzeugt keine Runtime-Wirkung. Die Slice ist erst nach 
 7. gesunden Runtime-/Contract-Readback ohne Änderung des Chrome/CDP-Defaults und ohne Firefox-Promotion.
 
 Deployment und Live-Abnahme laufen ausschließlich über die dafür vorgesehenen typisierten Grabowski-Operatorpfade. Die Slice autorisiert keinen automatischen Router, keinen Backendwechsel innerhalb eines Workers, keinen Retry nach `outcome_unknown`, keine Änderung des Desktop-Default-Browsers, keine Nutzung des menschlichen Standardprofils und keine Exposition von CDP/WebDriver/BiDi über Loopback hinaus.
+
+### Bounded selection on large CDP pages
+
+The semantic MCP operation accepts an optional `observation_filter` object
+with `role` and/or `name_contains`. This is a selection of the existing
+bounded, public semantic names, not a CSS selector, DOM query, JavaScript
+expression or protocol method. For example, observe with
+`{"role":"textbox","name_contains":"Quellen"}` or
+`{"role":"link","name_contains":"Titan"}`. The output is still at most 80
+elements. The adapter checks at most 8192 eligible candidates in a selected
+observation; a scan-limit or transport failure is not an authoritative empty
+result. Native CDP AX `searchbox` maps to the existing `textbox` role, with
+unchanged DOM input type and effect checks.
+
+The selected slice, normalized filter and navigation identity are bound by
+the same worker-private snapshot MAC. Pass the same filter when acting on
+the returned snapshot/element handles. Both the gateway and the adapter
+freshly revalidate the selected observation, followed by immediate exact
+element revalidation. A scoped observation is not a statement about all
+other page elements. Default observations and their handle bindings remain
+unchanged apart from recognition of native search inputs. No field value,
+raw selector or filter text is added to the public result or audit. A
+selected WebDriver-BiDi observation is explicitly unsupported until that
+adapter has an equivalent independently tested implementation; there is
+no silent fallback to a different or unfiltered scope.
+
+An action can change an element outside the selected slice without changing
+that slice's snapshot. For example, `press_enter` on a textbox can produce
+search results while the textbox-only projection remains identical. Such an
+uncorrelated outcome stays `outcome_unknown`, not a successful dispatch ACK.
+Perform a fresh read-only observation with the appropriate result filter
+(e.g. `{"role":"link","name_contains":"Titan"}`) before forming a new
+explicit intent. Do not repeat Enter merely because the previous action is
+uncorrelated; the new observation does not grant retry authority or
+retroactively certify the earlier action. The Node and gateway regression
+tests cover this distinction, including the exactly-once dispatch and
+independent result snapshot.
