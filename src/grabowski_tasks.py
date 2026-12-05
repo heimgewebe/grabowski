@@ -1262,7 +1262,11 @@ def _write_outcome_receipt(
     raise RuntimeError("Task lifecycle receipt could not be persisted")
 
 def _native_retained_terminal(properties: dict[str, str]) -> bool:
-    """An exited user service is quiescent only after its whole cgroup is gone."""
+    """With ExitType=cgroup, systemd enters exited only after the cgroup is empty.
+
+    The manager may retain the cgroup path after the processes have gone.
+    A nonempty ControlGroup property is not evidence of a live process.
+    """
     invocation = properties.get("InvocationID", "")
     return (
         properties.get("LoadState") == "loaded"
@@ -1271,7 +1275,6 @@ def _native_retained_terminal(properties: dict[str, str]) -> bool:
         and properties.get("RemainAfterExit") == "yes"
         and properties.get("ExitType") == "cgroup"
         and properties.get("MainPID") == "0"
-        and properties.get("ControlGroup") == ""
         and re.fullmatch(r"[0-9a-fA-F]{32}", invocation) is not None
         and invocation != "0" * 32
     )
@@ -7176,11 +7179,7 @@ def _retire_retained_task_unit(
         ):
             raise RuntimeError("Native task outcome persisted; retained unit cleanup pending: probe unavailable")
         if (
-            probe.get("returncode") in {0, 1, 3, 4}
-            and not probe.get("timed_out")
-            and not probe.get("outcome_unknown")
-            and not probe.get("stdout_truncated")
-            and live.get("LoadState") in {"not-found", "loaded"}
+            live.get("LoadState") in {"not-found", "loaded"}
             and live.get("ActiveState") == "inactive"
             and live.get("SubState") == "dead"
             and live.get("MainPID") in {None, "", "0"}
@@ -8968,10 +8967,16 @@ def _observe(
         # Current systemd-run includes the invocation ID in the launch result.
         # Older launchers do not; the attempt-specific unit remains the identity.
         raw = record.get("launcher_json")
-        launcher = json.loads(raw) if raw else {}
-        match = re.search(r"invocation ID: ([0-9a-fA-F]{32})\b", str(launcher.get("stderr", "")))
-        if match and match.group(1).lower() != properties["InvocationID"].lower():
+        try:
+            launcher = json.loads(raw) if raw else {}
+        except (ValueError, TypeError):
+            launcher = None
+        if not isinstance(launcher, dict):
             state = "outcome_unknown"
+        else:
+            match = re.search(r"invocation ID: ([0-9a-fA-F]{32})\b", str(launcher.get("stderr", "")))
+            if match and match.group(1).lower() != properties["InvocationID"].lower():
+                state = "outcome_unknown"
     return {
         "state": state,
         "properties": properties,

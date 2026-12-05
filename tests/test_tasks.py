@@ -159,7 +159,10 @@ class TaskExitObservationTruthTests(unittest.TestCase):
     def test_native_retained_result_requires_empty_cgroup(self):
         props = self.retained()
         self.assertEqual(tasks._classify_observation(_launcher(), props), "completed")
-        for changed in ({"ControlGroup": "/still-live"}, {"MainPID": "123"},
+        self.assertEqual(tasks._classify_observation(
+            _launcher(), dict(props, ControlGroup="/user.slice/user@1000.service/app.slice/task.service")
+        ), "completed")
+        for changed in ({"MainPID": "123"},
                         {"ExitType": "main"}, {"SubState": "running"},
                         {"InvocationID": "0"*32}):
             self.assertEqual(tasks._classify_observation(_launcher(), dict(props, **changed)), "running")
@@ -176,6 +179,15 @@ class TaskExitObservationTruthTests(unittest.TestCase):
         self.assertEqual(tasks._classify_observation(_launcher(), dict(props, ExecMainCode="0")), "outcome_unknown")
         for result, state in (("exit-code","failed"), ("signal","signalled"), ("timeout","timed_out")):
             self.assertEqual(tasks._classify_observation(_launcher(), dict(props, ActiveState="failed", Result=result)), state)
+
+    def test_malformed_launcher_does_not_invent_retained_outcome(self):
+        props = self.retained()
+        record = {"task_id": "a"*24, "unit": props["Id"], "host": "heim-pc",
+                  "execution_backend": "systemd-user", "systemd_scope": "user"}
+        probe = dict(_launcher(), stdout="".join(f"{key}={value}\n" for key,value in props.items()))
+        with patch.object(tasks, "_resolve_task_dispatch_host", return_value=("heim-pc", {"transport":"local"}, False)), patch.object(tasks, "_task_output_remote_target", return_value=None), patch.object(tasks, "_dispatch", return_value=probe):
+            for raw in ("[]", "{broken", "null"):
+                self.assertEqual(tasks._observe(dict(record, launcher_json=raw))["state"], "outcome_unknown")
 
     def test_retirement_reuses_existing_stop_and_recovery(self):
         props = self.retained()
