@@ -8675,6 +8675,68 @@ def _run_pr_base_converge(
         if conflict_plan is not None:
             raise GripPreflightError("conflict resolution refused: head already contains exact base")
         _check(receipt, "base_contained_before", "pass", ancestry_before)
+        # A previous CAS can be remotely complete while its local object
+        # import failed. Reconcile only the missing immutable object here;
+        # never repeat the push or alter the checkout or shallow boundary.
+        local_import: dict[str, Any] = {
+            "status": "failed", "head_sha": expected_head,
+            "reason": "not_verified",
+        }
+
+        def object_present(sha: str) -> bool:
+            return _git_optional(repo, runner, [
+                "--no-replace-objects", "cat-file", "-e", f"{sha}^{{commit}}",
+            ]).get("returncode") == 0
+
+        try:
+            if object_present(expected_head) and object_present(expected_base_sha):
+                local_import.update(status="verified", reason=None)
+            else:
+                remote_url = str(_git(repo, runner, [
+                    "remote", "get-url", "origin",
+                ]).get("stdout", "")).strip()
+                repo_slug = grabowski_merge_guard._merge_guard_github_repository_identity(remote_url)
+                if (
+                    grabowski_merge_guard._pr_head_cas_github_ssh_login(remote_url, repo_slug) is None
+                    or str(before.get("url", "")).casefold()
+                    != f"https://github.com/{repo_slug}/pull/{pr_number}".casefold()
+                ):
+                    raise RuntimeError("converged PR origin identity mismatch")
+                commit = _json_stdout(_github(repo, github_runner, [
+                    "api", f"repos/{repo_slug}/git/commits/{expected_head}",
+                ]))
+                if not isinstance(commit, dict) or commit.get("sha") != expected_head:
+                    raise RuntimeError("converged PR commit identity mismatch")
+                parents = commit.get("parents")
+                tree = commit.get("tree")
+                if (
+                    not isinstance(parents, list)
+                    or not all(isinstance(p, dict) and isinstance(p.get("sha"), str)
+                               and re.fullmatch(r"[a-f0-9]{40}", p["sha"]) for p in parents)
+                    or not isinstance(tree, dict)
+                    or not isinstance(tree.get("sha"), str)
+                    or re.fullmatch(r"[a-f0-9]{40}", tree["sha"]) is None
+                ):
+                    raise RuntimeError("converged PR commit metadata invalid")
+
+                def run_import(stage, root, args, *, timeout=60):
+                    # The existing grip runner bounds every Git command to 30s.
+                    del stage, timeout
+                    return _git_optional(root, runner, args)
+
+                local_import = grabowski_merge_guard._import_published_head_object(
+                    repo, remote_url=remote_url, merge_sha=expected_head,
+                    parent_fields=[expected_head, *(p["sha"] for p in parents)],
+                    merge_tree_sha=tree["sha"], run=run_import,
+                    required_base_sha=expected_base_sha,
+                )
+        except Exception as exc:
+            local_import.update(status="failed", reason=f"import_exception:{type(exc).__name__}")
+        _check(
+            receipt, "local_object_import",
+            "pass" if local_import["status"] == "verified" else "warn",
+            str(local_import["reason"] or "verified"),
+        )
         current = read_pr()
         if current.get("number") != pr_number or current.get("state") != "OPEN":
             _check(
@@ -8736,6 +8798,7 @@ def _run_pr_base_converge(
         _check(receipt, "base_contained_after", "pass", ancestry_before)
         return {
             "action": "unchanged",
+            "local_object_import": local_import,
             "pr_number": pr_number,
             "base": base,
             "base_sha": expected_base_sha,
