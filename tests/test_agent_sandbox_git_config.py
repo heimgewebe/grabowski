@@ -25,6 +25,41 @@ def _sandbox_environment(argv: list[str]) -> dict[str, str]:
 
 
 class AgentSandboxGitConfigTests(unittest.TestCase):
+    def test_claude_dedicated_headless_native_settings_are_isolated(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            private = root / "dedicated"
+            private.mkdir(mode=0o700)
+            settings = private / "settings.json"
+            settings.write_text('{"env":{"CLAUDE_CODE_OAUTH_TOKEN":"synthetic-fixture-only"}}')
+            settings.chmod(0o600)
+            executable = root / "claude-bin"
+            executable.write_text("#!/bin/sh\nexit 0\n")
+            executable.chmod(0o755)
+            with mock.patch.dict(os.environ, {
+                "GRABOWSKI_CLAUDE_BIN": str(executable),
+                "GRABOWSKI_CLAUDE_HEADLESS_SETTINGS": str(settings),
+            }):
+                prepared = sandbox.prepare_external_agent_command(["claude", "auth", "status"])
+                self.assertEqual(prepared.profile, sandbox.CLAUDE_HEADLESS_PROFILE)
+                self.assertEqual(prepared.extra_read_only, (
+                    (executable.resolve(), sandbox.CLAUDE_SANDBOX_EXECUTABLE),
+                    (settings.resolve(), sandbox.CLAUDE_HEADLESS_SETTINGS),
+                ))
+                self.assertEqual(prepared.extra_read_write, ())
+                with self.assertRaises(sandbox.AgentSandboxError):
+                    sandbox.prepare_external_agent_command(["claude", "--bare", "-p"])
+                settings.write_text('{"env":{"UNRELATED":"fixture"}}')
+                with self.assertRaises(sandbox.AgentSandboxError):
+                    sandbox.prepare_external_agent_command(["claude", "auth", "status"])
+                settings.write_text('{"env":{"CLAUDE_CODE_OAUTH_TOKEN":"synthetic-fixture-only"}}')
+                settings.chmod(0o644)
+                with self.assertRaises(sandbox.AgentSandboxError):
+                    sandbox.prepare_external_agent_command(["claude", "auth", "status"])
+
+
     def sandbox_environment(self, workspace: Path, *, writable: bool) -> dict[str, str]:
         writable_paths: tuple[Path, ...] = ()
         if writable:
