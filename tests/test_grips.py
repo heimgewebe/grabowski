@@ -24580,7 +24580,12 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
                     allow_mutation=True, command_runner=FakeGit(),
                     github_runner=lambda *_args: (_ for _ in ()).throw(AssertionError("unexpected GitHub")),
                 )
-            sources.assert_called_once()
+            self.assertEqual(3, sources.call_count)
+            self.assertEqual({}, sources.call_args_list[0].kwargs)
+            self.assertEqual(
+                {path, archived},
+                {str(call.kwargs["checkout_path"]) for call in sources.call_args_list[1:]},
+            )
             archive.assert_not_called()
             cleanup.assert_not_called()
             self.assertEqual(0, result["output"]["actions"])
@@ -24588,6 +24593,31 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
                 ["review_source_dependency"] * 2,
                 [item["reason"] for item in result["output"]["skipped"]],
             )
+
+    def test_review_source_independence_allows_existing_cleanup_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "review-source")
+            item = self._owned_item(path, state="cleanup_candidate",
+                                    archive={"owner_id": self.OWNER, "archive_id": "archive"})
+            with (
+                patch("grabowski_checkouts.checkout_inventory", return_value={"worktrees": [item]}),
+                patch("grabowski_checkouts._review_source_paths", side_effect=[{path}, set()]) as sources,
+                patch("grabowski_checkouts.grabowski_checkout_cleanup", side_effect=[
+                    {"plan": {"safe_to_apply": True, "plan_sha256": "f" * 64, "archive_id": "archive"},
+                     "dry_run_record": {"plan_id": "plan"}},
+                    {"applied_at_unix": 300},
+                ]) as cleanup,
+            ):
+                result = grips.run_grip(
+                    "worktree-hygiene-reconcile", self._parameters(tmp, apply_cleanup=True),
+                    allow_mutation=True, command_runner=FakeGit(),
+                    github_runner=lambda *_args: (_ for _ in ()).throw(AssertionError("unexpected GitHub")),
+                )
+            self.assertEqual("passed", result["receipt"]["status"])
+            self.assertEqual(2, sources.call_count)
+            self.assertEqual(path, str(sources.call_args.kwargs["checkout_path"]))
+            self.assertEqual(self.HEAD, sources.call_args.kwargs["expected_head"])
+            self.assertEqual(2, cleanup.call_count)
 
     def test_cleanup_candidate_uses_dry_run_hash_before_apply(self) -> None:
         archive_record = {

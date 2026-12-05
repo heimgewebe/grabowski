@@ -6200,11 +6200,14 @@ def _run_worktree_hygiene_reconcile(
                     errors.append({"path": path, "error": str(exc)})
                     continue
 
-            # Existing review verifiers still reopen their original physical
-            # source. Keep those exact paths, not every old checkout or plan.
+            # Inventory remains cheap; only prove independence for a
+            # concrete candidate that actually has a review dependency.
             if review_source_paths is None:
                 review_source_paths = grabowski_checkouts._review_source_paths()
-            if str(checkout_path) in review_source_paths:
+            if (str(checkout_path) in review_source_paths
+                    and str(checkout_path) in grabowski_checkouts._review_source_paths(
+                        checkout_path=checkout_path, repo=repo, expected_head=head,
+                    )):
                 skipped.append({"path": path, "reason": "review_source_dependency", "state": state})
                 continue
 

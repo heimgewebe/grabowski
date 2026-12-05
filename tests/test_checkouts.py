@@ -3869,6 +3869,104 @@ class CheckoutLifecycleTests(unittest.TestCase):
         # Bypass only this class's isolation mock to exercise the real scanner.
         self.assertEqual(_review_source_paths_real(root), {str(self.checkout), str(legacy)})
 
+    def test_review_source_independence_is_targeted_and_requires_exact_recoverable_proof(self) -> None:
+        import grabowski_self_review_execution as review
+
+        root = self.root / "review-state"
+        session_id = "a" * 32
+        batch_id = "b" * 32
+        session_root = root / "first-party-self-reviews" / "sessions" / session_id
+        session_root.mkdir(parents=True)
+        audits = root / "self-review-executions" / "batches"
+        audits.mkdir(parents=True)
+        plans = root / "self-review-executions" / "plans"
+        plans.mkdir()
+        (self.checkout / "reviewed.txt").write_text("reviewed change")
+        self._git("add", "reviewed.txt", cwd=self.checkout)
+        self._git("commit", "-m", "reviewed change", cwd=self.checkout)
+        reviewed_head = self._git("rev-parse", "HEAD", cwd=self.checkout).stdout.strip()
+        (self.repo / "main.txt").write_text("divergent")
+        self._git("add", "main.txt")
+        self._git("commit", "-m", "divergent main")
+        divergent = self._git("rev-parse", "HEAD").stdout.strip()
+        binding = {
+            "repo": "heimgewebe/repo", "pr": 1, "base_sha": self.head,
+            "head_sha": reviewed_head, "diff_sha256": "c" * 64,
+            "review_batch_id": batch_id, "review_purpose": "pull_request",
+        }
+        original = {
+            "kind": review.FIRST_PARTY_SESSION_KIND,
+            "worktree": str(self.checkout), "binding": binding,
+            "expires_at_unix": int(time.time()) - 10,
+        }
+        original_audit = {
+            **binding, "kind": "grabowski_self_review_audit",
+            "review_origin": review.FIRST_PARTY_AUDIT_ORIGIN, "gate_verdict": "PASS",
+            "review_pass_receipts": [{"session_id": session_id} for _ in review.REQUIRED_AXES],
+        }
+        unrelated = root / "first-party-self-reviews" / "sessions" / ("d" * 32)
+        unrelated.mkdir()
+        (unrelated / "session.json").write_text(json.dumps({
+            "kind": review.FIRST_PARTY_SESSION_KIND, "worktree": str(self.root / "unrelated"),
+        }))
+        cases = ("valid", "active", "frozen", "missing_audit", "wrong_session",
+                 "binding_drift", "rejected", "unreachable", "bad_signature",
+                 "signed_record_drift", "verification_failed", "legacy")
+        for case in cases:
+            with self.subTest(case=case):
+                value = json.loads(json.dumps(original))
+                audit = json.loads(json.dumps(original_audit))
+                if case == "active":
+                    value["expires_at_unix"] = int(time.time()) + 3600
+                if case == "frozen":
+                    value["binding"]["review_purpose"] = "post_merge_release"
+                if case == "wrong_session":
+                    audit["review_pass_receipts"][0]["session_id"] = "e" * 32
+                if case == "binding_drift":
+                    audit["diff_sha256"] = "0" * 64
+                if case == "rejected":
+                    audit["gate_verdict"] = "REJECT"
+                if case == "unreachable":
+                    value["binding"]["head_sha"] = audit["head_sha"] = divergent
+                (session_root / "session.json").write_text(json.dumps(value))
+                audit_path = audits / (batch_id + ".json")
+                if case == "missing_audit":
+                    audit_path.unlink(missing_ok=True)
+                else:
+                    audit_path.write_text(json.dumps(audit))
+                legacy = plans / ("f" * 32 + ".json")
+                if case == "legacy":
+                    legacy.write_text(json.dumps({
+                        "kind": "grabowski_self_review_execution_plan", "worktree": str(self.checkout),
+                    }))
+                else:
+                    legacy.unlink(missing_ok=True)
+                signed = {**value, "worktree": str(self.root / "different")} if case == "signed_record_drift" else value
+                with (
+                    patch.object(review, "_load_first_party_session_record",
+                                 return_value=(signed, session_root),
+                                 side_effect=ValueError("invalid signature") if case == "bad_signature" else None) as load,
+                    patch.object(review, "review_receipt_errors",
+                                 return_value=["invalid"] if case == "verification_failed" else []) as verify,
+                ):
+                    # The broad inventory never verifies the whole review history.
+                    self.assertIn(str(self.checkout), _review_source_paths_real(root))
+                    load.assert_not_called()
+                    verify.assert_not_called()
+                    result = _review_source_paths_real(
+                        root, checkout_path=self.checkout, repo=self.repo,
+                        expected_head=reviewed_head,
+                    )
+                    self.assertEqual(set() if case == "valid" else {str(self.checkout)}, result)
+                    if case in {"valid", "verification_failed"}:
+                        verify.assert_called_once()
+                        self.assertEqual(self.repo, verify.call_args.kwargs["_repository"])
+                        self.assertEqual(audit, verify.call_args.args[0])
+                    else:
+                        verify.assert_not_called()
+                    if case not in {"valid", "verification_failed", "bad_signature", "signed_record_drift"}:
+                        load.assert_not_called()
+
     def test_review_source_dependency_blocks_cleanup_and_late_dependency(self) -> None:
         self._publish_remote()
         archive = self._archive()["archive"]
