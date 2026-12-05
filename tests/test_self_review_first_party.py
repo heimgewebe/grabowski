@@ -2108,6 +2108,28 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
             for item in accepted.values()
         ))
 
+    def test_exact_pr_seal_replay_preserves_existing_audit(self) -> None:
+        plan = self._first_party_plan()
+        started = self._start_plan(plan)
+        for number, axis in enumerate(review.REQUIRED_AXES, start=1):
+            self._submit_axis(started, axis, number)
+        audit, receipts = self._seal_direct(plan)
+        replay, replay_receipts = self._seal_direct(plan)
+        self.assertEqual(receipts, replay_receipts)
+        self.assertEqual(audit, replay)
+        self.assertEqual([], self._receipt_errors(replay, receipts))
+
+        audit_path = receipts / "batches" / f"{audit['review_batch_id']}.json"
+        original = audit_path.read_bytes()
+        for field, value in (("finding_count", False), ("gate_verdict", "BLOCK")):
+            altered = {**audit, field: value}
+            raw = review._canonical(altered)
+            audit_path.write_bytes(raw)
+            with self.assertRaisesRegex(review.ReviewExecutionRejected, "existing PR audit differs"):
+                self._seal_direct(plan)
+            self.assertEqual(raw, audit_path.read_bytes())
+        audit_path.write_bytes(original)
+
     def test_first_party_direct_audit_passes_public_receipt_verifier(self) -> None:
         plan = self._first_party_plan()
         started = self._start_plan(plan)

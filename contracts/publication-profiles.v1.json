@@ -5,7 +5,7 @@
   },
   "capability_catalog": {
     "path": "contracts/capability-catalog.v1.json",
-    "sha256": "b569255617f47d5bb26146947374f030253a9ceb5d389437a864853f729c0e3e"
+    "sha256": "14bb9fbf1423d3786389def6384821177478b90a136698d0f8d7c17b7d73eb4f"
   },
   "counts": {
     "core": 25,
