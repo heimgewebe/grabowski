@@ -3909,9 +3909,15 @@ class CheckoutLifecycleTests(unittest.TestCase):
         (unrelated / "session.json").write_text(json.dumps({
             "kind": review.FIRST_PARTY_SESSION_KIND, "worktree": str(self.root / "unrelated"),
         }))
+        recovery_ref = checkouts.ARCHIVE_REF_ROOT + "/test/recovery/head"
+        self._git("update-ref", recovery_ref, reviewed_head)
+        verified_refs = checkouts._verify_recovery_refs(
+            self.repo, [{"ref": recovery_ref, "target": reviewed_head}],
+        )
         cases = ("valid", "active", "frozen", "missing_audit", "wrong_session",
                  "binding_drift", "rejected", "unreachable", "bad_signature",
-                 "signed_record_drift", "verification_failed", "legacy")
+                 "signed_record_drift", "verification_failed", "legacy",
+                 "missing_recovery", "mismatched_recovery")
         for case in cases:
             with self.subTest(case=case):
                 value = json.loads(json.dumps(original))
@@ -3956,6 +3962,11 @@ class CheckoutLifecycleTests(unittest.TestCase):
                     result = _review_source_paths_real(
                         root, checkout_path=self.checkout, repo=self.repo,
                         expected_head=reviewed_head,
+                        verified_recovery_refs=(
+                            [] if case == "missing_recovery" else
+                            [{**verified_refs[0], "present": False}]
+                            if case == "mismatched_recovery" else verified_refs
+                        ),
                     )
                     self.assertEqual(set() if case == "valid" else {str(self.checkout)}, result)
                     if case in {"valid", "verification_failed"}:
@@ -4004,20 +4015,31 @@ class CheckoutLifecycleTests(unittest.TestCase):
             patch.object(checkouts, "_now", return_value=f.now),
         ):
             self.assertIn(str(target), _review_source_paths_real(state_root))
-            self.assertEqual(set(), _review_source_paths_real(
+            self.assertEqual({str(target)}, _review_source_paths_real(
                 state_root, checkout_path=target, repo=canonical, expected_head=f.head,
             ))
             f.repo = canonical
-            f._git("update-ref", "refs/heads/recovery-reviewed", f.head)
+            recovery_ref = checkouts.ARCHIVE_REF_ROOT + "/test/recovery/head"
+            recovery_refs = [{"ref": recovery_ref, "target": f.head}]
+            self.assertEqual({str(target)}, _review_source_paths_real(
+                state_root, checkout_path=target, repo=canonical, expected_head=f.head,
+                verified_recovery_refs=checkouts._verify_recovery_refs(canonical, recovery_refs),
+            ))
+            f._git("update-ref", recovery_ref, f.head)
+            self.assertEqual(set(), _review_source_paths_real(
+                state_root, checkout_path=target, repo=canonical, expected_head=f.head,
+                verified_recovery_refs=checkouts._verify_recovery_refs(canonical, recovery_refs),
+            ))
             f._git("worktree", "remove", str(target))
             self.assertFalse(target.exists())
-            self.assertEqual(f.head, f._git("rev-parse", "refs/heads/recovery-reviewed").strip())
+            self.assertEqual(f.head, f._git("rev-parse", recovery_ref).strip())
             self.assertEqual([], review.review_receipt_errors(
                 audit, _receipts=archive, _first_party_root=f.state,
                 _repository=canonical, _now_unix=f.now,
             ))
             self.assertEqual(set(), _review_source_paths_real(
                 state_root, checkout_path=target, repo=canonical, expected_head=f.head,
+                verified_recovery_refs=checkouts._verify_recovery_refs(canonical, recovery_refs),
             ))
 
     def test_review_source_dependency_blocks_cleanup_and_late_dependency(self) -> None:

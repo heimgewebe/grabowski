@@ -8432,6 +8432,7 @@ def _cleanup_plan_sha256(body: dict[str, Any]) -> str:
 def _review_source_paths(
     state_root: Path | None = None, *, checkout_path: Path | None = None,
     repo: Path | None = None, expected_head: str | None = None,
+    verified_recovery_refs: list[dict[str, Any]] | None = None,
 ) -> set[str]:
     """Observe review dependencies; prove independence only for one candidate.
 
@@ -8476,6 +8477,17 @@ def _review_source_paths(
         target is not None and repo is not None
         and isinstance(expected_head, str)
         and re.fullmatch(r"[0-9a-f]{40}", expected_head) is not None
+    )
+    # Only the native cleanup plan/effect supplies verified archive refs.
+    # An object ID alone (including a detached HEAD) is not durable retention.
+    precise = precise and any(
+        item.get("present") is True
+        and item.get("target") == expected_head
+        and item.get("observed_target") == expected_head
+        and isinstance(item.get("ref"), str)
+        and item["ref"].startswith(ARCHIVE_REF_ROOT + "/")
+        and item["ref"].endswith("/head")
+        for item in (verified_recovery_refs or [])
     )
     now = _now() if precise else 0
     matching_sessions: list[tuple[str, dict[str, Any]]] = []
@@ -8640,6 +8652,7 @@ def _cleanup_plan(
     dirty = status.get("dirty") is not False
     review_source_required = str(checkout) in _review_source_paths(
         checkout_path=checkout, repo=top_level, expected_head=record.get("head"),
+        verified_recovery_refs=verified_refs,
     )
     command = ["git", "-C", str(top_level), "worktree", "remove", str(checkout)]
     body = {
@@ -8852,9 +8865,15 @@ def grabowski_checkout_cleanup(
         },
     )
     try:
+        # Refresh the existing recovery invariant under the effect lease.
+        verified_refs = _verify_recovery_refs(
+            Path(current_plan["repo"]), current_plan["recovery_refs"],
+        )
+        if not verified_refs or not all(item["present"] for item in verified_refs):
+            raise RuntimeError("Checkout recovery refs are missing or mismatched")
         if str(checkout) in _review_source_paths(
             checkout_path=checkout, repo=Path(current_plan["repo"]),
-            expected_head=current_plan["head"],
+            expected_head=current_plan["head"], verified_recovery_refs=verified_refs,
         ):
             raise RuntimeError("Checkout is required by existing review source evidence")
         uncertainty_fence = _persist_checkout_operation_uncertainty(
