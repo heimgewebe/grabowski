@@ -188,6 +188,37 @@ class JobFinalizerTests(unittest.TestCase):
         self.assertEqual(receipt["contract_sha256"], contract["contract_sha256"])
         self.assertTrue((self.directory / "finalization.json").is_file())
 
+    def test_success_requires_explicit_normal_zero_exit(self) -> None:
+        for code, status in (
+            ("", "0"),
+            ("exited", ""),
+            ("exited", "7"),
+            ("killed", "TERM"),
+            ("dumped", "SEGV"),
+            ("killed", "0"),
+            ("unknown", "0"),
+        ):
+            with self.subTest(exit_code=code, exit_status=status):
+                self.assertEqual(
+                    finalizer._terminal_status({
+                        "SERVICE_RESULT": "success",
+                        "EXIT_CODE": code,
+                        "EXIT_STATUS": status,
+                    }),
+                    "terminated_unclear",
+                )
+
+    def test_generic_incomplete_success_cannot_publish_success(self) -> None:
+        self._install_generic_contract()
+        result = finalizer.finalize(
+            self.directory, self._environment("success", "")
+        )
+        receipt = result["finalization"]["receipt"]
+        self.assertEqual(receipt["final_status"], "terminated_unclear")
+        self.assertEqual(receipt["completion_status"], "failed")
+        self.assertEqual(receipt["failure_type"], "terminated_unclear")
+        self.assertEqual(result["receipt"]["terminal_status"], "terminated_unclear")
+
     def test_generic_failed_command_writes_failed_receipt(self) -> None:
         self.metadata["notify_on_done"]["requested"] = False
         self._install_generic_contract()

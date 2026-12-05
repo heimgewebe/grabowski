@@ -145,8 +145,10 @@ def _read_metadata(directory: Path) -> dict[str, Any]:
 def _terminal_status(environment: dict[str, str]) -> str:
     service_result = environment.get("SERVICE_RESULT", "")
     exit_status = environment.get("EXIT_STATUS", "")
-    if service_result == "success" and exit_status in {"", "0"}:
-        return "succeeded"
+    if service_result == "success":
+        if environment.get("EXIT_CODE") == "exited" and exit_status == "0":
+            return "succeeded"
+        return "terminated_unclear"
     if service_result == "timeout":
         return "timed_out"
     if service_result in {"signal", "core-dump", "watchdog"}:
