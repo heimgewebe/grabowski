@@ -809,6 +809,28 @@ class JunoRuntimeLauncherUnittest(unittest.TestCase):
         self.assertIn(".nix-profile/bin", environment["PATH"])
         self.assertIn("--token-file", service)
 
+    def test_router_cli_follows_current_runtime_and_preserves_args(self) -> None:
+        from unittest import mock
+
+        first = (Path("/nix/store/first/bin/python3"), Path("/nix/store/first/site"))
+        second = (Path("/nix/store/second/bin/python3"), Path("/nix/store/second/site"))
+        with (
+            mock.patch.object(launcher.NIXOS_PYTHON.__class__, "is_file", return_value=True),
+            mock.patch.object(launcher, "_runtime_from_nixos", side_effect=[first, second]),
+            mock.patch.object(launcher.os, "execve") as execute,
+        ):
+            launcher.main(["route", "status"])
+            launcher.main(["route", "recommend", "--task-class", "complex-patch"])
+        calls = execute.call_args_list
+        self.assertEqual(calls[0].args[1], [
+            str(first[0]), "-I", "-B", "-m", "grabowski_coding_agent_router_cli", "status",
+        ])
+        self.assertEqual(calls[1].args[1], [
+            str(second[0]), "-I", "-B", "-m", "grabowski_coding_agent_router_cli",
+            "recommend", "--task-class", "complex-patch",
+        ])
+        self.assertEqual(calls[1].args[2]["PYTHONPATH"], str(second[1]))
+
     def test_installer_template_uses_dynamic_runtime(self) -> None:
         unit = installer.TEMPLATE_PATH.read_text(encoding="utf-8")
         self.assertIn("grabowski_juno_runtime_launcher.py serve", unit)

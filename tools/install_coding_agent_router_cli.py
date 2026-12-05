@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import selectors
 import shlex
 import signal
@@ -21,6 +22,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "tools" / "agent-route"
+NATIVE_LAUNCHER_SOURCE = ROOT / "tools" / "grabowski_juno_runtime_launcher.py"
 SCHEDULER_SOURCE = ROOT / "tools" / "coding_agent_probe_scheduler.py"
 DEFAULT_TARGET = Path.home() / "bin" / "agent-route"
 DEFAULT_SCHEDULER_TARGET = (
@@ -415,13 +417,31 @@ def _expected(
 ) -> tuple[bytes, bytes, str, bytes, str]:
     if not runtime_python.is_absolute():
         raise InstallError("runtime Python path must be absolute")
-    template = SOURCE.read_text(encoding="utf-8")
-    marker = 'runtime_python="$HOME/.local/share/grabowski-mcp/.venv/bin/python"'
-    if template.count(marker) != 1:
-        raise InstallError("versioned router wrapper runtime marker is invalid")
-    rendered = template.replace(
-        marker, f"runtime_python={shlex.quote(str(runtime_python))}", 1
-    )
+    if re.fullmatch(
+        r"/nix/store/[a-z0-9]{32}-grabowski-operator-[A-Za-z0-9._+-]+/bin/python3",
+        str(runtime_python),
+    ):
+        # The existing Juno/probe resolver already follows the canonical
+        # NixOS system service. Render that same source as agent-route,
+        # without pinning a generation or depending on a second home install.
+        template = NATIVE_LAUNCHER_SOURCE.read_text(encoding="utf-8")
+        shebang = "#!/usr/bin/env python3"
+        entrypoint = "    raise SystemExit(main())"
+        if not template.startswith(shebang + "\n") or template.count(entrypoint) != 1:
+            raise InstallError("versioned native launcher entrypoint is invalid")
+        rendered = template.replace(
+            shebang, "#!/run/current-system/sw/bin/python3 -I", 1
+        ).replace(
+            entrypoint, '    raise SystemExit(main(["route", *sys.argv[1:]]))', 1
+        )
+    else:
+        template = SOURCE.read_text(encoding="utf-8")
+        marker = 'runtime_python="$HOME/.local/share/grabowski-mcp/.venv/bin/python"'
+        if template.count(marker) != 1:
+            raise InstallError("versioned router wrapper runtime marker is invalid")
+        rendered = template.replace(
+            marker, f"runtime_python={shlex.quote(str(runtime_python))}", 1
+        )
     wrapper = rendered.encode("utf-8")
     scheduler = SCHEDULER_SOURCE.read_bytes()
     if (

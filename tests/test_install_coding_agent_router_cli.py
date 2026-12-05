@@ -427,6 +427,19 @@ class InstallCodingAgentRouterCliTests(unittest.TestCase):
         with self.assertRaisesRegex(INSTALLER.InstallError, "must be absolute"):
             INSTALLER._run_json(["python3", "-c", "print('{}')"])
 
+    def test_nixos_wrapper_is_identical_across_runtime_generations(self) -> None:
+        first = Path("/nix/store/" + "a" * 32 + "-grabowski-operator-11111111/bin/python3")
+        second = Path("/nix/store/" + "b" * 32 + "-grabowski-operator-22222222/bin/python3")
+        before = INSTALLER._expected(first)
+        after = INSTALLER._expected(second)
+        self.assertEqual(before, after)
+        source = before[0].decode("utf-8")
+        self.assertTrue(source.startswith("#!/run/current-system/sw/bin/python3 -I\n"))
+        self.assertIn('main(["route", *sys.argv[1:]])', source)
+        self.assertNotIn(str(first), source)
+        self.assertNotIn(str(second), source)
+        compile(source, "agent-route", "exec")
+
     def test_wrapper_only_executes_current_runtime_cli(self) -> None:
         wrapper = INSTALLER.SOURCE.read_text(encoding="utf-8")
         self.assertIn("grabowski_coding_agent_router_cli", wrapper)

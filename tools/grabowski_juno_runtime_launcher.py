@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Launch Juno against the current canonical Grabowski runtime, not an old Pop!_OS venv."""
+"""Launch Juno and router CLI against the current canonical Grabowski runtime."""
 
 from __future__ import annotations
 
@@ -60,9 +60,11 @@ def _runtime_from_legacy() -> tuple[Path, Path]:
     return python, site
 
 
-def _command(mode: str, *, python: Path, site: Path) -> tuple[list[str], dict[str, str]]:
-    if mode not in {"serve", "probe"}:
-        raise ValueError("supported modes are serve and probe")
+def _command(
+    mode: str, *, python: Path, site: Path, route_args: tuple[str, ...] = ()
+) -> tuple[list[str], dict[str, str]]:
+    if mode not in {"serve", "probe", "route"} or (mode != "route" and route_args):
+        raise ValueError("supported modes are serve, probe and route")
     home = Path.home()
     environment = os.environ.copy()
     environment["PYTHONPATH"] = str(site)
@@ -70,8 +72,12 @@ def _command(mode: str, *, python: Path, site: Path) -> tuple[list[str], dict[st
         [str(home / ".nix-profile/bin"), str(home / ".local/bin"),
          "/run/current-system/sw/bin", "/usr/local/bin", "/usr/bin", "/bin"]
     )
-    if mode == "probe":
-        argv = [str(python), "-m", "grabowski_coding_agent_router_cli", "probe"]
+    if mode in {"probe", "route"}:
+        # The installed Nix Python already owns its site-packages. Do not
+        # import an identically named module from a caller's workspace.
+        isolated = ("-I", "-B") if mode == "route" and python.is_relative_to(Path("/nix/store")) else ()
+        argv = [str(python), *isolated, "-m", "grabowski_coding_agent_router_cli",
+                *(("probe",) if mode == "probe" else route_args)]
     else:
         gateway = home / ".local/libexec/grabowski" / SERVICE_SCRIPT
         argv = [str(python), str(gateway), "--host", "127.0.0.1",
@@ -82,14 +88,18 @@ def _command(mode: str, *, python: Path, site: Path) -> tuple[list[str], dict[st
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    if len(args) != 1 or args[0] not in {"serve", "probe"}:
-        raise SystemExit("usage: grabowski_juno_runtime_launcher.py {serve|probe}")
+    if not args or args[0] not in {"serve", "probe", "route"} or (
+        args[0] != "route" and len(args) != 1
+    ):
+        raise SystemExit("usage: grabowski_juno_runtime_launcher.py {serve|probe|route [args...]}")
     try:
         if NIXOS_PYTHON.is_file():
             python, site = _runtime_from_nixos()
         else:
             python, site = _runtime_from_legacy()
-        command, environment = _command(args[0], python=python, site=site)
+        command, environment = _command(
+            args[0], python=python, site=site, route_args=tuple(args[1:])
+        )
         os.execve(command[0], command, environment)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         raise SystemExit(f"Juno runtime unavailable: {type(error).__name__}: {error}") from error
