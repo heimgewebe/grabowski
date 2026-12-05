@@ -5963,6 +5963,12 @@ def _run_worktree_hygiene_reconcile(
             f"confirmation must be exactly {WORKTREE_HYGIENE_CONFIRMATION!r}"
         )
     max_actions = parameters.get("max_actions", WORKTREE_HYGIENE_MAX_ACTIONS)
+    max_candidates = parameters.get("max_candidates", WORKTREE_HYGIENE_MAX_CANDIDATES)
+    scan_epoch = parameters.get("scan_epoch")
+    if type(max_candidates) is not int or not 1 <= max_candidates <= WORKTREE_HYGIENE_MAX_CANDIDATES:
+        raise GripPreflightError("max_candidates must be within the existing candidate bound")
+    if scan_epoch is not None and (type(scan_epoch) is not int or scan_epoch < 0):
+        raise GripPreflightError("scan_epoch must be a non-negative integer")
     archive_new_candidates = parameters.get("archive_new_candidates", True)
     include_terminal_owners = parameters.get("include_terminal_owners", False)
     if not isinstance(include_terminal_owners, bool):
@@ -6032,16 +6038,89 @@ def _run_worktree_hygiene_reconcile(
         str(item.get("path")),
     ))
 
+    # The periodic caller rotates the start point even if failed candidates
+    # consume the entire budget. No persistent cursor or new queue is needed.
+    if scan_epoch is not None and len(candidates) > 1:
+        import math
+
+        stride = min(max_candidates, len(candidates) - 1)
+        while math.gcd(stride, len(candidates)) != 1:
+            stride -= 1
+        offset = (scan_epoch * stride) % len(candidates)
+        candidates = candidates[offset:] + candidates[:offset]
+    deferred = candidates[max_candidates:]
+    candidates = candidates[:max_candidates]
+
     archived: list[dict[str, Any]] = []
     cleanup_plans: list[dict[str, Any]] = []
     cleaned: list[dict[str, Any]] = []
-    skipped: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = [
+        {"path": str(item.get("path")), "reason": "candidate_budget_deferred",
+         "state": str(item.get("lifecycle_state"))}
+        for item in deferred
+    ]
     github_queries = 0
     candidate_pr_queries = 0
+    candidate_attempts = 0
     default_branch: str | None = None
     default_branch_error: dict[str, Any] | None = None
     actions = 0
     errors: list[dict[str, str]] = []
+
+    # Lazy, invocation-local batch: only bounded selected lane events, no
+    # audit scan if all candidates fail the cheap identity checks. Effects
+    # still revalidate their exact source against the current audit chain.
+    audit_lookup: Callable[[dict[str, Any]], str | None] | None = None
+    audit_lookup_error: str | None = None
+
+    def batch_audit_lookup(event: dict[str, Any]) -> str | None:
+        nonlocal audit_lookup, audit_lookup_error
+        if audit_lookup_error is not None:
+            raise RuntimeError(audit_lookup_error)
+        if audit_lookup is None:
+            import grabowski_work_acquire as work_acquire
+
+            events = [event]
+            for pending in candidates:
+                lifecycle = pending.get("lifecycle")
+                binding = lifecycle.get("binding") if isinstance(lifecycle, dict) else None
+                source = binding.get("source") if isinstance(binding, dict) else None
+                if not isinstance(source, dict) or source.get("kind") != "work_lane":
+                    continue
+                source_id = source.get("id")
+                if not isinstance(source_id, str) or re.fullmatch(r"[0-9a-f]{32}", source_id) is None:
+                    continue
+                if source_id == event.get("lane_id"):
+                    continue
+                try:
+                    lane = work_acquire._read_state(work_acquire._state_root() / f"{source_id}.json")
+                    if not isinstance(lane, dict) or lane.get("lane_id") != source_id:
+                        continue
+                    assessment = work_acquire._terminal_closeout_assessment(lane)
+                    if assessment is not None:
+                        events.append(work_acquire._terminal_closeout_audit_event(lane, assessment))
+                except (ValueError, RuntimeError, OSError, KeyError, TypeError):
+                    # Prefetch is not admission. The individual candidate
+                    # still validates its own live source and fails closed.
+                    continue
+            try:
+                audit_lookup = work_acquire._terminal_closeout_audit_lookup(events)
+            except (ValueError, RuntimeError, OSError) as exc:
+                audit_lookup_error = f"verified hygiene audit batch unavailable: {exc}"
+                raise RuntimeError(audit_lookup_error) from exc
+        return audit_lookup(event)
+
+    def refresh_effect_source(binding: dict[str, Any], evidence: dict[str, Any]) -> None:
+        if audit_lookup is None:
+            return
+        import grabowski_checkout_terminal_sources as terminal_sources
+
+        fresh = terminal_sources.source_terminal_evidence(binding)
+        if (
+            fresh.get("evidence_sha256") != evidence.get("evidence_sha256")
+            or fresh.get("lane_receipt_sha256") != evidence.get("lane_receipt_sha256")
+        ):
+            raise RuntimeError("terminal source changed after hygiene batch observation")
 
     for item in candidates:
         try:
@@ -6058,6 +6137,7 @@ def _run_worktree_hygiene_reconcile(
             if actions >= max_actions:
                 skipped.append({"path": path, "reason": "max_actions_reached", "state": state})
                 continue
+            candidate_attempts += 1
             checkout_path = Path(path).expanduser().resolve(strict=False)
             if allowed_checkout_roots and not any(
                 checkout_path == root or checkout_path.is_relative_to(root)
@@ -6156,7 +6236,13 @@ def _run_worktree_hygiene_reconcile(
                     # Source-terminal verification searches the historical audit
                     # chain. Reject invalid original bindings and physical
                     # identities first, without relaxing any effect precondition.
-                    source_terminal = terminal_sources.source_terminal_evidence(binding)
+                    source_terminal = (
+                        terminal_sources.source_terminal_evidence(
+                            binding, _audit_lookup_fn=batch_audit_lookup
+                        )
+                        if len(candidates) > 1
+                        else terminal_sources.source_terminal_evidence(binding)
+                    )
                     if lane.get("receipt_sha256") != source_terminal.get("lane_receipt_sha256"):
                         raise RuntimeError("terminal source receipt changed")
                     # Operator opt-in never overrides the original source permission.
@@ -6231,6 +6317,12 @@ def _run_worktree_hygiene_reconcile(
                         "retention_until_unix": retention_until_unix,
                     })
                     continue
+                if terminal_owner_scope:
+                    try:
+                        refresh_effect_source(binding, source_terminal)
+                    except (ValueError, RuntimeError, OSError) as exc:
+                        errors.append({"path": path, "error": str(exc)})
+                        continue
                 dry = grabowski_checkouts.grabowski_checkout_cleanup(
                     repo=str(repo),
                     checkout_path=path,
@@ -6337,6 +6429,12 @@ def _run_worktree_hygiene_reconcile(
                         "terminal_evidence": terminal,
                     })
                     continue
+            if terminal_owner_scope:
+                try:
+                    refresh_effect_source(binding, source_terminal)
+                except (ValueError, RuntimeError, OSError) as exc:
+                    errors.append({"path": path, "error": str(exc)})
+                    continue
             if owner_mode == "adopt_unowned_after_terminal_proof":
                 adopted_unowned_count += 1
             retention = lifecycle.get("retention") if isinstance(lifecycle.get("retention"), dict) else {}
@@ -6424,6 +6522,9 @@ def _run_worktree_hygiene_reconcile(
         "actions": actions,
         "github_queries": github_queries,
         "candidate_pr_queries": candidate_pr_queries,
+        "candidate_attempts": candidate_attempts,
+        "candidate_budget": max_candidates,
+        "candidate_budget_deferred": len(deferred),
         "default_branch": default_branch,
         "archived": archived,
         "cleanup_plans": cleanup_plans,

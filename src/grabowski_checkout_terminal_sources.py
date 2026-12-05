@@ -685,7 +685,8 @@ def bureau_task_terminal_evidence(source_id: str) -> dict[str, Any]:
 
 
 def work_lane_terminal_evidence(
-    source_id: str, *, expected_checkout_key: str | None = None
+    source_id: str, *, expected_checkout_key: str | None = None,
+    _audit_lookup_fn: Callable[[dict[str, Any]], str | None] | None = None,
 ) -> dict[str, Any]:
     if not isinstance(source_id, str) or re.fullmatch(r"[0-9a-f]{32}", source_id) is None:
         raise ValueError("work lane source id must be a 32-character lowercase hex lane id")
@@ -704,7 +705,8 @@ def work_lane_terminal_evidence(
     closeout_state = assessment["closeout_state"]
     assessment_sha256 = assessment["assessment_sha256"]
     audit_event = work_acquire._terminal_closeout_audit_event(record, assessment)
-    audit_record_sha256 = work_acquire._find_terminal_closeout_audit(audit_event)
+    audit_lookup = _audit_lookup_fn or work_acquire._find_terminal_closeout_audit
+    audit_record_sha256 = audit_lookup(audit_event)
     if audit_record_sha256 is None:
         raise RuntimeError("work lane terminal closeout audit is missing")
 
@@ -1179,7 +1181,10 @@ _LEGACY_SOURCE_KIND_ALIASES = {
 }
 
 
-def source_terminal_evidence(binding: dict[str, Any]) -> dict[str, Any]:
+def source_terminal_evidence(
+    binding: dict[str, Any], *,
+    _audit_lookup_fn: Callable[[dict[str, Any]], str | None] | None = None,
+) -> dict[str, Any]:
     source = binding.get("source")
     if not isinstance(source, dict):
         raise RuntimeError("checkout lifecycle source binding is missing")
@@ -1199,10 +1204,10 @@ def source_terminal_evidence(binding: dict[str, Any]) -> dict[str, Any]:
             )
         raise RuntimeError(f"unsupported checkout lifecycle source kind: {kind}")
     if canonical_kind == "work_lane" and observer is work_lane_terminal_evidence:
-        evidence = work_lane_terminal_evidence(
-            source_id,
-            expected_checkout_key=binding.get("checkout_key"),
-        )
+        kwargs: dict[str, Any] = {"expected_checkout_key": binding.get("checkout_key")}
+        if _audit_lookup_fn is not None:
+            kwargs["_audit_lookup_fn"] = _audit_lookup_fn
+        evidence = work_lane_terminal_evidence(source_id, **kwargs)
     else:
         evidence = observer(source_id)
     if evidence.get("kind") != canonical_kind or evidence.get("source_id") != source_id:

@@ -657,34 +657,65 @@ def _terminal_closeout_audit_event(
     return {**material, "terminal_transition_sha256": _sha(material)}
 
 
-def _find_terminal_closeout_audit(event: dict[str, Any]) -> str | None:
-    # Keep only one verified segment in memory. The audit chain grows across
-    # rotations; materializing all segment bytes and decoded records here
-    # stalls both terminal closeout and periodic worktree hygiene.
+def _terminal_closeout_audit_lookup(
+    events: list[dict[str, Any]],
+) -> Callable[[dict[str, Any]], str | None]:
+    """Resolve only exact requested events from one verified immutable view.
+
+    Memory is bounded by the requested events and one audit segment, not
+    the historical chain. A changed request cannot reuse this observation.
+    """
     import grabowski_audit_query as audit_query
 
-    snapshot = audit_query.capture_verified_audit_snapshot()
-    found: str | None = None
-    for segment in snapshot.segments:
-        data = audit_query._load_snapshot_segment(segment)
-        lines = data.splitlines()
-        if len(lines) != segment.records:
-            raise RuntimeError("verified audit segment record count changed")
-        for line in lines:
-            record = json.loads(line.decode("utf-8"))
-            if not isinstance(record, dict):
-                raise RuntimeError("verified audit chain yielded a non-object record")
-            if not all(record.get(key) == value for key, value in event.items()):
-                continue
-            if found is not None:
-                raise RuntimeError("terminal closeout audit contains duplicate transition records")
-            digest = record.get("record_sha256")
-            if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
-                raise RuntimeError("terminal closeout audit record digest is invalid")
-            found = digest
-        # Do not retain the previous segment while loading the next one.
-        del lines, data
-    return found
+    expected = {_sha(event): dict(event) for event in events}
+    by_transition: dict[str, list[str]] = {}
+    for key, event in expected.items():
+        transition = event.get("terminal_transition_sha256")
+        if not isinstance(transition, str) or re.fullmatch(r"[0-9a-f]{64}", transition) is None:
+            raise ValueError("terminal closeout audit transition digest is invalid")
+        by_transition.setdefault(transition, []).append(key)
+    found: dict[str, str] = {}
+    errors: dict[str, str] = {}
+    if expected:
+        snapshot = audit_query.capture_verified_audit_snapshot()
+        for segment in snapshot.segments:
+            data = audit_query._load_snapshot_segment(segment)
+            lines = data.splitlines()
+            if len(lines) != segment.records:
+                raise RuntimeError("verified audit segment record count changed")
+            for line in lines:
+                record = json.loads(line.decode("utf-8"))
+                if not isinstance(record, dict):
+                    raise RuntimeError("verified audit chain yielded a non-object record")
+                transition = record.get("terminal_transition_sha256")
+                if not isinstance(transition, str):
+                    continue
+                for key in by_transition.get(transition, ()):
+                    if not all(record.get(k) == v for k, v in expected[key].items()):
+                        continue
+                    if key in found or key in errors:
+                        errors[key] = "terminal closeout audit contains duplicate transition records"
+                        continue
+                    digest = record.get("record_sha256")
+                    if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+                        errors[key] = "terminal closeout audit record digest is invalid"
+                    else:
+                        found[key] = digest
+            del lines, data
+
+    def lookup(event: dict[str, Any]) -> str | None:
+        key = _sha(event)
+        if expected.get(key) != event:
+            raise RuntimeError("terminal closeout audit event changed after batch selection")
+        if key in errors:
+            raise RuntimeError(errors[key])
+        return found.get(key)
+
+    return lookup
+
+
+def _find_terminal_closeout_audit(event: dict[str, Any]) -> str | None:
+    return _terminal_closeout_audit_lookup([event])(event)
 
 
 def _ensure_terminal_closeout_audit(
