@@ -1468,13 +1468,39 @@ def grabowski_bureau_task_find(
         claim_reasons = row.get("claim_reasons", row.get("reasons", []))
         if not isinstance(claim_reasons, list):
             claim_reasons = ["upstream-reasons-invalid"]
-        reason_text = " ".join(str(item).casefold() for item in claim_reasons)
+        normalized_reasons = [str(item).casefold() for item in claim_reasons]
+        reason_text = " ".join(normalized_reasons)
+        pr_guard_reasons = [
+            reason for reason in normalized_reasons
+            if reason.startswith("repo write blocked by open pr guard failure:")
+        ]
+        # Bounded advisory deliberately skips live PR observations. That is
+        # neither a provider failure nor a known repository conflict.
+        if any("open pr state unobserved in bounded advisory" not in reason
+               for reason in pr_guard_reasons):
+            pr_observation = "unavailable"
+        elif pr_guard_reasons:
+            pr_observation = "not_observed"
+        else:
+            pr_observation = "not_established"
+        reported_contention = any(
+            reason.startswith((
+                "initiative parallel limit ",
+                "repo write blocked by open pr:",
+                "repo write blocked by open pr task binding violation:",
+            )) or (" conflicts with " in reason and " held by " in reason)
+            for reason in normalized_reasons
+        )
         if effective_state in {"verified", "cancelled", "superseded"}:
             next_action = "terminal; do not claim"
         elif "invalid acceptance contract" in reason_text:
             next_action = "repair or retire the invalid acceptance contract before claim"
         elif "active run for task" in reason_text:
             next_action = "inspect the existing task-bound run"
+        elif effective_state == "ready" and reported_contention:
+            next_action = "inspect reported contention before atomic pickup"
+        elif effective_state == "ready" and pr_observation == "unavailable":
+            next_action = "inspect reported PR observation failure before atomic pickup"
         elif effective_state == "ready":
             next_action = "attempt task-bound atomic pickup with fresh PR/lease checks"
         else:
@@ -1495,11 +1521,7 @@ def grabowski_bureau_task_find(
                         else []
                     ),
                     "next_action": next_action,
-                    "advisory_pr_observation": (
-                        "unavailable"
-                        if "open pr guard failure" in reason_text
-                        else "not_established"
-                    ),
+                    "advisory_pr_observation": pr_observation,
                 },
             )
         )

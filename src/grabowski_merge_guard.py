@@ -3448,9 +3448,37 @@ def _exact_base_content_git_head_cas_update_pr_head(
                     repo_path,
                     ["rev-parse", "--is-shallow-repository"],
                 )
-                if shallow["returncode"] != 0 or shallow["stdout"].strip() != "false":
-                    local_import["reason"] = "shallow_or_unknown_repository"
+                shallow_state = shallow["stdout"].strip()
+                if shallow["returncode"] != 0 or shallow_state not in {"false", "true"}:
+                    local_import["reason"] = "unknown_shallow_state"
                 else:
+                    # Object availability is not a full-ancestry assertion.
+                    # A ref-free fetch from a full remote can populate a shallow
+                    # checkout without moving its existing shallow boundary.
+                    # Never deepen, unshallow or allow Git to update that boundary.
+                    def shallow_boundary() -> tuple[Path, bytes]:
+                        observed = run(
+                            "read-local-import-shallow-path", repo_path,
+                            ["rev-parse", "--path-format=absolute", "--git-path", "shallow"],
+                        )
+                        path = Path(observed["stdout"].strip())
+                        if (
+                            observed["returncode"] != 0
+                            or not path.is_absolute()
+                            or path.is_symlink()
+                            or not path.is_file()
+                        ):
+                            raise RuntimeError("shallow boundary unavailable")
+                        with path.open("rb") as stream:
+                            content = stream.read(1024 * 1024 + 1)
+                        if not content or len(content) > 1024 * 1024 or any(
+                            _SHA40_RE.fullmatch(line.decode("ascii")) is None
+                            for line in content.splitlines()
+                        ):
+                            raise RuntimeError("shallow boundary invalid")
+                        return path, content
+
+                    boundary_before = shallow_boundary() if shallow_state == "true" else None
                     # Reuse the existing remote-head-materialize SSH pin
                     # primitive; do not invoke its checkout/lane transitions.
                     from grabowski_grips import _remote_materialization_pinned_target
@@ -3473,6 +3501,7 @@ def _exact_base_content_git_head_cas_update_pr_head(
                             "--no-recurse-submodules",
                             "--no-prune",
                             "--no-prune-tags",
+                            "--no-update-shallow",
                             "--refmap=",
                             "--upload-pack=git-upload-pack",
                             pinned_remote,
@@ -3480,7 +3509,17 @@ def _exact_base_content_git_head_cas_update_pr_head(
                         ],
                         timeout=120,
                     )
-                    if fetched["returncode"] != 0:
+                    shallow_after = run(
+                        "local-import-shallow-readback", repo_path,
+                        ["rev-parse", "--is-shallow-repository"],
+                    )
+                    if (
+                        shallow_after["returncode"] != 0
+                        or shallow_after["stdout"].strip() != shallow_state
+                        or (boundary_before is not None and shallow_boundary() != boundary_before)
+                    ):
+                        local_import["reason"] = "shallow_boundary_unverified"
+                    elif fetched["returncode"] != 0:
                         local_import["reason"] = "fetch_failed"
                     else:
                         imported_parents = run(
@@ -3923,6 +3962,287 @@ def required_pr_checks_probe(
         probe["errors"] = ["required_pr_checks_not_green"]
     else:
         probe["status"] = "green"
+    return probe
+
+
+REPOSITORY_POLICY_CI_SOURCE = "github repository policy check runs"
+
+
+def _repository_policy_expected_checks(
+    repo_path: Path, *, repo_slug: str, base_sha: str, head_sha: str,
+) -> tuple[str, ...]:
+    # The installed gate owns policy derivation. Never import proposed PR code.
+    import pr_review_gate as gate
+
+    names = gate.expected_check_names_for_repo(
+        repo_path, repo_name=repo_slug, head_repo_name=repo_slug,
+        base_sha=base_sha, head_sha=head_sha,
+    )
+    if set(names) & gate.BASE_BOUND_REQUIRED_CHECK_NAMES:
+        # Specialized checks have additional provenance requirements; do not
+        # replace those with generic CheckRun metadata.
+        raise ValueError("specialized base-bound checks require their native gate")
+    return names
+
+
+def _current_retry_check(
+    repo_path: Path, github_runner: Any, *, repo_slug: str, head_sha: str,
+    name: str, matches: list[dict[str, Any]], queries: list[Any],
+) -> dict[str, Any] | None:
+    """Resolve duplicates only when authoritative Actions attempts explain all of them."""
+    repo_url = f"https://api.github.com/repos/{repo_slug}"
+    run_ids = set()
+    suite_ids = set()
+    check_ids = set()
+    for item in matches:
+        check_id = item.get("id")
+        app = item.get("app")
+        suite = item.get("check_suite")
+        url = item.get("details_url")
+        if (
+            type(check_id) is not int or check_id < 1 or check_id in check_ids
+            or item.get("head_sha") != head_sha
+            or not isinstance(app, dict) or app.get("slug") != "github-actions"
+            or not isinstance(app.get("owner"), dict) or app["owner"].get("login") != "github"
+            or not isinstance(suite, dict) or type(suite.get("id")) is not int or suite["id"] < 1
+            or not isinstance(url, str)
+        ):
+            return None
+        match = re.fullmatch(
+            rf"https://github\.com/{re.escape(repo_slug)}/actions/runs/([1-9][0-9]*)/job/{check_id}",
+            url,
+        )
+        if match is None:
+            return None
+        run_ids.add(int(match.group(1)))
+        suite_ids.add(suite["id"])
+        check_ids.add(check_id)
+    if len(run_ids) != 1 or len(suite_ids) != 1:
+        return None
+    run_id = next(iter(run_ids))
+    suite_id = next(iter(suite_ids))
+    run_endpoint = f"repos/{repo_slug}/actions/runs/{run_id}"
+    jobs, query, errors = _github_json_call(
+        repo_path, github_runner, ["api", run_endpoint + "/jobs?filter=all&per_page=100"],
+        label="repository_policy_ci_retry_jobs",
+    )
+    queries.append(query)
+    if (
+        errors or not isinstance(jobs, dict)
+        or type(jobs.get("total_count")) is not int
+        or not isinstance(jobs.get("jobs"), list)
+        or not 1 <= jobs["total_count"] <= 100
+        or jobs["total_count"] != len(jobs["jobs"])
+        or any(not isinstance(job, dict) for job in jobs["jobs"])
+    ):
+        return None
+    named_jobs = [job for job in jobs["jobs"] if job.get("name") == name]
+    if (
+        len(named_jobs) != len(matches)
+        or any(type(job.get("id")) is not int for job in named_jobs)
+        or {job["id"] for job in named_jobs} != check_ids
+    ):
+        return None
+    jobs_by_id = {job["id"]: job for job in named_jobs}
+    attempts = {}
+    for item in matches:
+        job = jobs_by_id[item["id"]]
+        attempt = job.get("run_attempt")
+        if (
+            type(attempt) is not int or attempt < 1 or attempt in attempts
+            or job.get("run_id") != run_id or job.get("head_sha") != head_sha
+            or job.get("check_run_url") != f"{repo_url}/check-runs/{item['id']}"
+            or job.get("html_url") != item["details_url"]
+            or job.get("status") != item.get("status")
+            or job.get("conclusion") != item.get("conclusion")
+        ):
+            return None
+        attempts[attempt] = item
+    newest = max(attempts)
+    if any(item.get("status") != "completed" for n, item in attempts.items() if n != newest):
+        return None
+    run, query, errors = _github_json_call(
+        repo_path, github_runner, ["api", run_endpoint],
+        label="repository_policy_ci_retry_run",
+    )
+    queries.append(query)
+    # Check after reading jobs: a newly started rerun must never be hidden
+    # by an earlier complete CheckRun listing.
+    if (
+        errors or not isinstance(run, dict)
+        or run.get("id") != run_id or run.get("check_suite_id") != suite_id
+        or run.get("head_sha") != head_sha or run.get("run_attempt") != newest
+        or run.get("status") != "completed"
+        or not isinstance(run.get("repository"), dict)
+        or run["repository"].get("full_name") != repo_slug
+        or not isinstance(run.get("head_repository"), dict)
+        or run["head_repository"].get("full_name") != repo_slug
+    ):
+        return None
+    return attempts[newest]
+
+
+def repository_policy_ci_probe(
+    repo_path: Path,
+    github_runner: Any,
+    *,
+    repo_slug: str,
+    pr_number: int,
+    base_branch: str,
+    base_sha: str,
+    head_branch: str,
+    head_sha: str,
+    is_cross_repository: bool,
+    merge_state: str,
+    base_update_guard: dict[str, Any] | None,
+    required_checks: dict[str, Any],
+) -> dict[str, Any]:
+    """Prove non-server-enforced CI only on the existing private CAS route.
+
+    Callers must supply the live verified guard and bracket this observation
+    with exact PR identity checks. An empty required-check set is never green
+    repository CI by itself. Provider failure is not an empty set.
+    """
+    probe: dict[str, Any] = {
+        "schema_version": 1,
+        "kind": "grabowski_repository_policy_ci_probe",
+        "source": REPOSITORY_POLICY_CI_SOURCE,
+        "repository": repo_slug,
+        "pull_request": pr_number,
+        "base_sha": base_sha,
+        "head_sha": head_sha,
+        "status": "blocked",
+        "required_check_count": None,
+        "required_check_names": [],
+        "errors": [],
+    }
+
+    def block(reason: str) -> dict[str, Any]:
+        probe["errors"] = [reason]
+        return probe
+
+    if (
+        not isinstance(base_update_guard, dict)
+        or base_update_guard.get("mode") != "exact_base_git_cas"
+        or base_update_guard.get("github_rules_api_plan_limited") is not True
+        or base_update_guard.get("private_repository") is not True
+        or base_update_guard.get("merge_commit_allowed") is not True
+        or base_update_guard.get("repository") != repo_slug
+        or base_update_guard.get("base_branch") != base_branch
+        or is_cross_repository is not False
+        or merge_state != "CLEAN"
+        or not isinstance(repo_slug, str)
+        or re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo_slug) is None
+        or type(pr_number) is not int or pr_number < 1
+        or not all(
+            isinstance(sha, str) and _SHA40_RE.fullmatch(sha) is not None
+            for sha in (head_sha, base_sha)
+        )
+        or not all(isinstance(branch, str) and branch for branch in (head_branch, base_branch))
+        or required_checks.get("status") != "green"
+        or type(required_checks.get("required_check_count")) is not int
+        or required_checks.get("required_check_count") != 0
+        or required_checks.get("required_check_names") != []
+    ):
+        return block("repository_policy_ci_route_not_eligible")
+
+    try:
+        names = _repository_policy_expected_checks(
+            repo_path, repo_slug=repo_slug, base_sha=base_sha, head_sha=head_sha,
+        )
+    except Exception:
+        return block("repository_policy_ci_expected_checks_unavailable")
+    if (
+        not isinstance(names, tuple) or not names
+        or any(not isinstance(name, str) or not name.strip() for name in names)
+        or len(set(names)) != len(names)
+    ):
+        return block("repository_policy_ci_expected_checks_invalid")
+
+    endpoint = f"repos/{repo_slug}/commits/{head_sha}/check-runs?filter=all&per_page=100"
+    value, query, errors = _github_json_call(
+        repo_path, github_runner, ["api", endpoint],
+        label="repository_policy_ci_check_runs",
+    )
+    probe["query"] = query
+    if errors:
+        return block("repository_policy_ci_check_runs_unavailable")
+    if (
+        not isinstance(value, dict)
+        or type(value.get("total_count")) is not int
+        or not isinstance(value.get("check_runs"), list)
+        or not 1 <= value["total_count"] <= 100
+        or value["total_count"] != len(value["check_runs"])
+        or any(not isinstance(item, dict) for item in value["check_runs"])
+    ):
+        return block("repository_policy_ci_check_runs_incomplete")
+    expected = set(names)
+    by_name = {name: [] for name in names}
+    for item in value["check_runs"]:
+        name = item.get("name")
+        if not isinstance(name, str):
+            return block("repository_policy_ci_check_run_invalid")
+        if name in expected:
+            by_name[name].append(item)
+    repo_url = f"https://api.github.com/repos/{repo_slug}"
+    observations = []
+    for name in sorted(names):
+        matches = by_name[name]
+        if not matches:
+            return block("repository_policy_ci_required_check_missing_or_ambiguous")
+        item = matches[0] if len(matches) == 1 else _current_retry_check(
+            repo_path, github_runner, repo_slug=repo_slug, head_sha=head_sha,
+            name=name, matches=matches, queries=probe.setdefault("retry_queries", []),
+        )
+        if item is None:
+            return block("repository_policy_ci_required_check_missing_or_ambiguous")
+        app = item.get("app")
+        pulls = item.get("pull_requests")
+        if (
+            type(item.get("id")) is not int or item["id"] < 1
+            or item.get("head_sha") != head_sha
+            or item.get("status") != "completed"
+            or item.get("conclusion") != "success"
+            or not isinstance(app, dict)
+            or app.get("slug") != "github-actions"
+            or not isinstance(app.get("owner"), dict)
+            or app["owner"].get("login") != "github"
+            or not isinstance(pulls, list)
+        ):
+            return block("repository_policy_ci_required_check_not_exact_success")
+        bound = []
+        for pull in pulls:
+            if not isinstance(pull, dict) or pull.get("number") != pr_number:
+                continue
+            if pull.get("url") != f"{repo_url}/pulls/{pr_number}":
+                continue
+            sides = (("base", base_branch, base_sha), ("head", head_branch, head_sha))
+            if all(
+                isinstance(pull.get(side), dict)
+                and pull[side].get("ref") == ref
+                and pull[side].get("sha") == sha
+                and isinstance(pull[side].get("repo"), dict)
+                and pull[side]["repo"].get("url") == repo_url
+                for side, ref, sha in sides
+            ):
+                bound.append(pull)
+        if len(bound) != 1:
+            return block("repository_policy_ci_required_check_pr_binding_invalid")
+        observations.append({"name": name, "id": item["id"]})
+    if len({item["id"] for item in observations}) != len(observations):
+        return block("repository_policy_ci_check_run_identity_ambiguous")
+    binding = {
+        "repository": repo_slug, "pull_request": pr_number,
+        "base_branch": base_branch, "base_sha": base_sha,
+        "head_branch": head_branch, "head_sha": head_sha,
+        "required_checks": observations,
+    }
+    probe.update({
+        "status": "green", "required_check_count": len(names),
+        "required_check_names": sorted(names),
+        "binding_sha256": _sha256_json(binding),
+        "binding": binding,
+    })
     return probe
 
 
@@ -6645,6 +6965,40 @@ class CaptainMergeGuardRunner:
         base_update_guard_evidence["policy"] = base_update_guard
         self.receipt["dispatch_base_update_guard"] = base_update_guard_evidence
         errors.extend(base_update_guard_errors)
+        ci = self.parameters.get("ci_evidence")
+        if (
+            not errors
+            and isinstance(ci, dict)
+            and ci.get("source") == REPOSITORY_POLICY_CI_SOURCE
+        ):
+            required = required_pr_checks_probe(
+                self.repo_path, self.github_runner,
+                repo_slug=str(bindings["repository"]),
+                pr_number=int(bindings["pull_request"]),
+            )
+            observed_ci = repository_policy_ci_probe(
+                self.repo_path, self.github_runner,
+                repo_slug=str(bindings["repository"]),
+                pr_number=int(bindings["pull_request"]),
+                base_branch=str(bindings["base_branch"]),
+                base_sha=str(bindings["base_sha"]),
+                head_branch=str(bindings["head_branch"]),
+                head_sha=str(bindings["head_sha"]),
+                is_cross_repository=viewed.get("isCrossRepository"),
+                merge_state=dispatch_merge_state,
+                base_update_guard=base_update_guard,
+                required_checks=required,
+            )
+            self.receipt["dispatch_repository_policy_ci"] = observed_ci
+            if (
+                observed_ci.get("status") != "green"
+                or observed_ci.get("binding_sha256") != ci.get("binding_sha256")
+                or observed_ci.get("required_check_names") != ci.get("required_check_names")
+                or observed_ci.get("required_check_count") != ci.get("required_check_count")
+                or ci.get("base_sha") != bindings["base_sha"]
+                or ci.get("head_sha") != bindings["head_sha"]
+            ):
+                errors.append("merge_guard_dispatch_repository_policy_ci_not_exact_green")
         if not errors:
             errors.extend(
                 self._revalidate_codex_review(bindings, phase="dispatch")
@@ -7082,6 +7436,23 @@ class CaptainMergeGuardRunner:
                     )
 
                 def mark_dispatch() -> None:
+                    # CAS construction can take time. Revalidate the exact
+                    # repository-policy CI and live PR again at the actual
+                    # push boundary, not just before constructing the merge.
+                    ci = self.parameters.get("ci_evidence")
+                    if (
+                        isinstance(ci, dict)
+                        and ci.get("source") == REPOSITORY_POLICY_CI_SOURCE
+                    ):
+                        final_errors = self._revalidate_dispatch_bindings(bindings)
+                        if final_errors:
+                            self.receipt["status"] = "blocked_after_guard_revalidation"
+                            self.receipt["contract_satisfied"] = False
+                            self.receipt["errors"] = final_errors
+                            raise RuntimeError(
+                                "repository-policy CI changed before CAS dispatch: "
+                                + "; ".join(final_errors)
+                            )
                     self._require_live_bureau_run_binding(
                         phase="pre-dispatch",
                         blocked_status="blocked_after_guard_revalidation",

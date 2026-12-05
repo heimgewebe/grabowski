@@ -1327,11 +1327,11 @@
       ],
       "exception_detail": {
         "claim": "The tool owns only terminal Bureau runtime-refresh lease release and cannot select arbitrary owners, paths or snapshots.",
-        "evidence": "Canonical private observation, intent, start and result receipts derive exactly five path leases; tamper, unclear state, drift and foreign ownership fail closed."
+        "evidence": "Canonical private result receipts or exact reserved-executor terminal pre-effect evidence derive the owner, resource keys and original lease snapshots; tamper, unclear effects, drift and foreign ownership fail closed."
       },
       "justification_kind": "distinct_authority_boundary",
       "operation_alternative_considered": "A typed generic operation was rejected because reusing the caller-parameterized resource reconciler would expose owner, resource and snapshot selection instead of enforcing the fixed Bureau runtime-refresh receipt contract.",
-      "rationale": "Runtime-refresh cleanup requires a narrower authority boundary that accepts only two receipt digests and derives the exact owner, five paths and lease snapshots from private Bureau evidence.",
+      "rationale": "Runtime-refresh cleanup requires a narrower authority boundary that accepts exact native receipt selectors and derives the owner, resource keys and lease snapshots from private result or reserved-executor evidence, never arbitrary caller-selected leases.",
       "tool_contract": {
         "authority_class": "mutation",
         "category": "resource",
