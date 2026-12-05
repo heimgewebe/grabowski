@@ -88,7 +88,18 @@ green tests nor pending implies approval.
 
 The high-critical minimum is always five distinct, ordered semantic axes; no technical PASS task substitutes for any of them. Further genuinely distinct phases may be added as needed, but open material findings block independently of the number of iterations.
 
-Each iteration must re-read the current diff from a distinct angle. Recommended order:
+Each iteration must re-examine the current diff from a distinct angle. In an
+authenticated first-party session, an axis report may set
+`"reuse_session_reads": true` when the controller actually has the previously
+returned source content available for the new analysis. The server binds the
+exact pre-submission signed read IDs from that same session; no new read receipt
+is fabricated. Read new or missing source ranges as needed, and re-read when
+context is unavailable. This does not reduce required semantic axes, distinct
+observations, canonical diff coverage, or the obligation to resolve material
+findings. Without the explicit reuse field, axis-local read requirements remain
+unchanged. Existing signed receipts retain their original semantics.
+
+Recommended order:
 
 1. correctness and contract changes;
 2. regression paths and compatibility;

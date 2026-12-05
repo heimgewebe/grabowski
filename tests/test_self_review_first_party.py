@@ -2303,6 +2303,49 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
             for item in accepted.values()
         ))
 
+    def test_shared_session_reads_preserve_five_distinct_signed_axes(self) -> None:
+        plan = self._first_party_plan()
+        started = self._start_plan(plan)
+        self._submit_axis(started, review.REQUIRED_AXES[0], 1)
+        refs = [f"{self.source_path}:L1-L8", f"{self.source_path}:L9-L16"]
+        for number, axis in enumerate(review.REQUIRED_AXES[1:], start=2):
+            report = self._report(axis, number, refs)
+            report["reuse_session_reads"] = True
+            self.assertEqual("axis_accepted", self._submit(started, report)["status"])
+        session_root = self.state / "sessions" / started["review_session_id"]
+        self.assertEqual(3, len(list((session_root / "reads").glob("*.json"))))
+        audit, receipts = self._seal_direct(plan)
+        self.assertEqual([], self._receipt_errors(audit, receipts))
+        self.assertEqual(5, len(audit["review_pass_receipts"]))
+        self.assertEqual(1, len({
+            item["source_reads_sha256"] for item in audit["review_pass_receipts"]
+        }))
+        self._read(started, review.REQUIRED_AXES[0], "source", self.source_path,
+                   "head", 1, 7, now_unix=self.now)
+        self.assertEqual([], self._receipt_errors(audit, receipts))
+
+    def test_shared_session_reads_require_observed_evidence_and_explicit_reuse(self) -> None:
+        _, started = self._start()
+        axis = review.REQUIRED_AXES[1]
+        refs = [f"{self.source_path}:L1-L8", f"{self.source_path}:L9-L16"]
+        report = self._report(axis, 2, refs)
+        with self.assertRaisesRegex(review.ReviewExecutionRejected, "observed source"):
+            self._submit(started, {**report, "reuse_session_reads": True})
+        self._submit_axis(started, review.REQUIRED_AXES[0], 1)
+        with self.assertRaisesRegex(review.ReviewExecutionRejected, "observed source"):
+            self._submit(started, report)
+        with self.assertRaisesRegex(review.ReviewExecutionRejected, "observed source"):
+            self._submit(started, {
+                **self._report(axis, 2, [refs[0], f"{self.source_path}:L17-L18"]),
+                "reuse_session_reads": True,
+            })
+        with self.assertRaisesRegex(review.ReviewExecutionRejected, "reuse selector"):
+            self._submit(started, {**report, "reuse_session_reads": 1})
+        self.assertEqual("axis_accepted", self._submit(
+            started, {**report, "reuse_session_reads": True},
+            reason="Submit a fresh signed request after authenticated source reads.",
+        )["status"])
+
     def test_exact_pr_seal_replay_preserves_existing_audit(self) -> None:
         plan = self._first_party_plan()
         started = self._start_plan(plan)
