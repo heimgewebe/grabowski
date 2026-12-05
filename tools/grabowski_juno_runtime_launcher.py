@@ -67,10 +67,11 @@ def _command(
         raise ValueError("supported modes are serve, probe and route")
     home = Path.home()
     environment = os.environ.copy()
-    environment["PYTHONPATH"] = str(site)
-    # Gateway and timer retain their controlled search path; an interactive
-    # router invocation must keep the caller's configured harness locations.
+    # Gateway and timer retain their existing environment. Route's own
+    # imports use the explicit isolated site, so child harnesses retain
+    # the caller's complete environment, as with the previous wrapper.
     if mode != "route":
+        environment["PYTHONPATH"] = str(site)
         environment["PATH"] = os.pathsep.join(
             [str(home / ".nix-profile/bin"), str(home / ".local/bin"),
              "/run/current-system/sw/bin", "/usr/local/bin", "/usr/bin", "/bin"]
