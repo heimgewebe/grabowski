@@ -6613,7 +6613,22 @@ def _reconcile_stopped_record(
     terminalization = observation.get("terminalization")
     if isinstance(terminalization, dict):
         unit_reset = terminalization.get("unit_reset")
-        if isinstance(unit_reset, dict) and _terminalization_settled(observation):
+        # A legacy "not-required" without a native probe did not establish
+        # that a successful stop also cleared the unit's failed marker.
+        reset_unobserved = (
+            isinstance(unit_reset, dict)
+            and unit_reset.get("status") == "not-required"
+            and not any(
+                isinstance(unit_reset.get(key), dict)
+                and unit_reset[key].get("status") == "not-failed"
+                for key in ("probe", "readback")
+            )
+        )
+        if (
+            isinstance(unit_reset, dict)
+            and _terminalization_settled(observation)
+            and not reset_unobserved
+        ):
             if not _browser_private_cleanup_pending(record):
                 return record, observation
             terminalization = dict(terminalization)
@@ -6637,7 +6652,7 @@ def _reconcile_stopped_record(
             terminalization["unit_reset"] = _reset_failed_unit(
                 record,
                 observation,
-                probe_current=not isinstance(unit_reset, dict),
+                probe_current=True,
             )
             stored = _update(
                 record["worker_id"], "stopped", observation=observation
@@ -6738,7 +6753,7 @@ def worker_stop(worker_id: str, *, expected_kind: str | None = None) -> dict[str
         observation["terminalization"] = terminalization
         if _terminalization_core_complete(terminalization):
             terminalization["unit_reset"] = _reset_failed_unit(
-                stored, observation
+                stored, observation, probe_current=True
             )
         stored = _update(worker_id, state, observation=observation)
     return {"worker": _public(stored), "result": result}

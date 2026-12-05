@@ -56,6 +56,10 @@ def result(returncode: int = 0, stdout: str = "") -> dict[str, object]:
         "stderr_truncated": False,
     }
 
+def inactive_unit_result() -> dict[str, object]:
+    return result(stdout="LoadState=loaded\nActiveState=inactive\nSubState=dead\n")
+
+
 class WorkerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
@@ -3384,7 +3388,7 @@ globalThis.fetch = async () => ({
         config_path = Path(workers._row(worker["worker_id"])["config_path"])
         handle_key = config_path.parent / ".semantic-handle-key"
         self.assertTrue(handle_key.is_file())
-        with patch.object(workers.operator, "_run", return_value=result()):
+        with patch.object(workers.operator, "_run", side_effect=[result(), inactive_unit_result()]):
             stopped = workers.worker_stop(worker["worker_id"], expected_kind="browser")
         self.assertEqual(stopped["worker"]["state"], "stopped")
         self.assertTrue(config_path.exists())
@@ -3394,6 +3398,45 @@ globalThis.fetch = async () => ({
         self.assertEqual(terminalization["release"]["status"], "released")
         self.assertEqual(terminalization["cleanup"]["status"], "completed")
         self.assertIn(str(handle_key), terminalization["cleanup"]["removed"])
+
+    def test_stop_probes_and_resets_native_failed_marker_without_prior_failure(self) -> None:
+        with patch.object(workers, "_executable", return_value=self.binary.resolve()), patch.object(
+            workers.operator, "_run", return_value=result()
+        ):
+            worker = workers.browser_start(str(self.binary), port=9388, runtime_seconds=60)["worker"]
+        failed_probe = result(stdout="LoadState=loaded\nActiveState=failed\nSubState=failed\n")
+        with patch.object(
+            workers.operator, "_run", side_effect=[result(), failed_probe, result()]
+        ) as run:
+            stopped = workers.worker_stop(worker["worker_id"], expected_kind="browser")
+        terminalization = stopped["worker"]["last_observation"]["terminalization"]
+        self.assertEqual(stopped["worker"]["state"], "stopped")
+        self.assertEqual(terminalization["release"]["status"], "released")
+        self.assertEqual(terminalization["cleanup"]["status"], "completed")
+        self.assertEqual(terminalization["unit_reset"]["status"], "reset")
+        self.assertEqual(terminalization["unit_reset"]["probe"]["status"], "failed")
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(run.call_args_list[0].args[0], ["systemctl", "--user", "stop", worker["unit"]])
+        self.assertEqual(run.call_args_list[1].args[0][:4], ["systemctl", "--user", "show", worker["unit"]])
+        self.assertEqual(run.call_args_list[2].args[0], ["systemctl", "--user", "reset-failed", worker["unit"]])
+
+    def test_stop_unknown_native_probe_remains_incomplete_until_reobserved(self) -> None:
+        with patch.object(workers, "_executable", return_value=self.binary.resolve()), patch.object(
+            workers.operator, "_run", return_value=result()
+        ):
+            worker = workers.browser_start(str(self.binary), port=9389, runtime_seconds=60)["worker"]
+        with patch.object(
+            workers.operator, "_run", side_effect=[result(), result(returncode=1)]
+        ) as run:
+            stopped = workers.worker_stop(worker["worker_id"], expected_kind="browser")
+        self.assertEqual(stopped["worker"]["last_observation"]["terminalization"]["unit_reset"]["status"], "incomplete")
+        self.assertEqual(run.call_count, 2)
+        with patch.object(workers.operator, "_run", return_value=inactive_unit_result()) as run:
+            reconciled = workers.worker_status(worker["worker_id"], expected_kind="browser")
+        self.assertEqual(reconciled["last_observation"]["terminalization"]["unit_reset"]["status"], "not-required")
+        self.assertEqual(run.call_count, 1)
+        with patch.object(workers.operator, "_run", side_effect=AssertionError("verified stopped state must not reprobe")):
+            workers.worker_status(worker["worker_id"], expected_kind="browser")
 
     def test_stop_unlinks_semantic_handle_key_symlink_without_following_target(self) -> None:
         with patch.object(workers, "_executable", return_value=self.binary.resolve()), patch.object(
@@ -3408,7 +3451,7 @@ globalThis.fetch = async () => ({
         handle_key.unlink()
         handle_key.symlink_to(target)
 
-        with patch.object(workers.operator, "_run", return_value=result()):
+        with patch.object(workers.operator, "_run", side_effect=[result(), inactive_unit_result()]):
             stopped = workers.worker_stop(worker["worker_id"], expected_kind="browser")
 
         self.assertFalse(handle_key.exists())
@@ -3431,7 +3474,7 @@ globalThis.fetch = async () => ({
         )
         self.assertTrue(session_path.is_file())
 
-        with patch.object(workers.operator, "_run", return_value=result()):
+        with patch.object(workers.operator, "_run", side_effect=[result(), inactive_unit_result()]):
             stopped = workers.worker_stop(worker["worker_id"], expected_kind="browser")
 
         self.assertFalse(session_path.exists())
@@ -3445,7 +3488,7 @@ globalThis.fetch = async () => ({
         ):
             started = workers.browser_start(str(self.binary), port=9384, runtime_seconds=60)
         worker = started["worker"]
-        with patch.object(workers.operator, "_run", return_value=result()):
+        with patch.object(workers.operator, "_run", side_effect=[result(), inactive_unit_result()]):
             stopped = workers.worker_stop(worker["worker_id"], expected_kind="browser")
         self.assertEqual(stopped["worker"]["state"], "stopped")
         record = workers._row(worker["worker_id"])
@@ -3472,7 +3515,7 @@ globalThis.fetch = async () => ({
         ):
             started = workers.browser_start(str(self.binary), port=9385, runtime_seconds=60)
         worker = started["worker"]
-        with patch.object(workers.operator, "_run", return_value=result()):
+        with patch.object(workers.operator, "_run", side_effect=[result(), inactive_unit_result()]):
             stopped = workers.worker_stop(worker["worker_id"], expected_kind="browser")
         record = workers._row(worker["worker_id"])
         terminal_observation = json.loads(record["last_observation_json"])
@@ -3501,7 +3544,7 @@ globalThis.fetch = async () => ({
         ):
             started = workers.browser_start(str(self.binary), port=9387, runtime_seconds=60)
         worker = started["worker"]
-        with patch.object(workers.operator, "_run", return_value=result()):
+        with patch.object(workers.operator, "_run", side_effect=[result(), inactive_unit_result()]):
             workers.worker_stop(worker["worker_id"], expected_kind="browser")
         record = workers._row(worker["worker_id"])
         terminal_observation = json.loads(record["last_observation_json"])
@@ -3540,7 +3583,7 @@ globalThis.fetch = async () => ({
         target.write_text("preserve-me", encoding="utf-8")
         session_path.symlink_to(target)
 
-        with patch.object(workers.operator, "_run", return_value=result()):
+        with patch.object(workers.operator, "_run", side_effect=[result(), inactive_unit_result()]):
             stopped = workers.worker_stop(worker["worker_id"], expected_kind="browser")
 
         self.assertFalse(session_path.exists())
@@ -3575,7 +3618,7 @@ globalThis.fetch = async () => ({
         workers._write_private_action_file(group_readable, "not-ours")
         group_readable.chmod(0o644)
 
-        with patch.object(workers.operator, "_run", return_value=result()):
+        with patch.object(workers.operator, "_run", side_effect=[result(), inactive_unit_result()]):
             stopped = workers.worker_stop(
                 worker["worker_id"], expected_kind="browser"
             )
@@ -3611,7 +3654,7 @@ globalThis.fetch = async () => ({
         instance_directory = Path(record["config_path"]).parent
         shutil.rmtree(instance_directory)
 
-        with patch.object(workers.operator, "_run", return_value=result()):
+        with patch.object(workers.operator, "_run", side_effect=[result(), inactive_unit_result()]):
             stopped = workers.worker_stop(
                 worker["worker_id"], expected_kind="browser"
             )
@@ -3710,7 +3753,7 @@ globalThis.fetch = async () => ({
         self.assertIsNone(workers.resources.inspect_resource("port:9353"))
         self.assertEqual(workers.worker_list("browser", limit=10)["count"], 0)
 
-    def test_stopped_status_migrates_legacy_failed_unit_with_exact_probe(self) -> None:
+    def test_stopped_status_migrates_legacy_unprobed_not_required_with_exact_probe(self) -> None:
         with patch.object(workers, "_executable", return_value=self.binary.resolve()), patch.object(
             workers.operator, "_run", return_value=result()
         ):
@@ -3720,6 +3763,7 @@ globalThis.fetch = async () => ({
         terminalization = {
             "release": workers._release(record),
             "cleanup": workers._cleanup(record),
+            "unit_reset": {"status": "not-required"},
         }
         workers._update(
             worker["worker_id"],
@@ -3781,7 +3825,7 @@ globalThis.fetch = async () => ({
             purpose="foreign replacement",
             ttl_seconds=60,
         )
-        with patch.object(workers.operator, "_run", return_value=result()):
+        with patch.object(workers.operator, "_run", side_effect=[result(), inactive_unit_result()]):
             stopped = workers.worker_stop(worker["worker_id"], expected_kind="browser")
         self.assertEqual(stopped["worker"]["state"], "stopped")
         self.assertEqual(
