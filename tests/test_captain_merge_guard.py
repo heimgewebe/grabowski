@@ -3064,6 +3064,10 @@ class ExactPrHeadConvergenceCasTests(unittest.TestCase):
                         elif any("/compare/" in v for v in args):
                             return {"returncode": 0, "stdout": "ahead\n", "stderr": ""}
                         elif any("/git/commits/" + published in v for v in args):
+                            self.assertEqual(
+                                ["api", f"repos/heimgewebe/infra/git/commits/{published}"],
+                                args,
+                            )
                             value = {
                                 "sha": initial if recovery_case == "wrong_commit" else published,
                                 "tree": {"sha": initial if recovery_case == "wrong_tree" else tree},

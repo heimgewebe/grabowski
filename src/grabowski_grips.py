@@ -8703,7 +8703,7 @@ def _run_pr_base_converge(
                 ):
                     raise RuntimeError("converged PR origin identity mismatch")
                 commit = _json_stdout(_github(repo, github_runner, [
-                    "api", f"repos/{{owner}}/{{repo}}/git/commits/{expected_head}",
+                    "api", f"repos/{repo_slug}/git/commits/{expected_head}",
                 ]))
                 if not isinstance(commit, dict) or commit.get("sha") != expected_head:
                     raise RuntimeError("converged PR commit identity mismatch")
@@ -8720,6 +8720,7 @@ def _run_pr_base_converge(
                     raise RuntimeError("converged PR commit metadata invalid")
 
                 def run_import(stage, root, args, *, timeout=60):
+                    # The existing grip runner bounds every Git command to 30s.
                     del stage, timeout
                     return _git_optional(root, runner, args)
 
