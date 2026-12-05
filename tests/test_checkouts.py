@@ -3967,6 +3967,59 @@ class CheckoutLifecycleTests(unittest.TestCase):
                     if case not in {"valid", "verification_failed", "bad_signature", "signed_record_drift"}:
                         load.assert_not_called()
 
+    def test_signed_review_source_independence_survives_native_worktree_removal(self) -> None:
+        # Reuse the real signed-review fixture, not a mocked PASS verifier.
+        import test_self_review_first_party as fixture
+
+        f = fixture.FirstPartySemanticReviewTests()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        review = fixture.review
+        canonical = f.repo
+        state_root = f.root / "hygiene-state"
+        state_root.mkdir(mode=0o700)
+        f.state = state_root / "first-party-self-reviews"
+        pool = f.root / ".grabowski-worktrees"
+        pool.mkdir()
+        target = pool / "historical-review"
+        f._git("worktree", "add", "--detach", str(target), f.head)
+        f.repo = target
+        plan = f._first_party_plan()
+        started = f._start_plan(plan)
+        for number, axis in enumerate(review.REQUIRED_AXES, 1):
+            f._submit_axis(started, axis, number)
+        audit, receipts = f._seal_direct(plan)
+        self.assertEqual("PASS", audit["gate_verdict"])
+        archive = state_root / "self-review-executions"
+        receipts.rename(archive)
+        f.now += review.FIRST_PARTY_SESSION_TTL_SECONDS + 1
+        allowed_signers = review._allowed_signers
+
+        # Substitute only the temporary test trust configuration. All actual
+        # signature, signed-record, Git and audit verification remains real.
+        with (
+            patch.object(review, "_allowed_signers",
+                         side_effect=lambda *args, **kwargs: allowed_signers(
+                             f.signers, root_owned=False)),
+            patch.object(checkouts, "_now", return_value=f.now),
+        ):
+            self.assertIn(str(target), _review_source_paths_real(state_root))
+            self.assertEqual(set(), _review_source_paths_real(
+                state_root, checkout_path=target, repo=canonical, expected_head=f.head,
+            ))
+            f.repo = canonical
+            f._git("update-ref", "refs/heads/recovery-reviewed", f.head)
+            f._git("worktree", "remove", str(target))
+            self.assertFalse(target.exists())
+            self.assertEqual(f.head, f._git("rev-parse", "refs/heads/recovery-reviewed").strip())
+            self.assertEqual([], review.review_receipt_errors(
+                audit, _receipts=archive, _first_party_root=f.state,
+                _repository=canonical, _now_unix=f.now,
+            ))
+            self.assertEqual(set(), _review_source_paths_real(
+                state_root, checkout_path=target, repo=canonical, expected_head=f.head,
+            ))
+
     def test_review_source_dependency_blocks_cleanup_and_late_dependency(self) -> None:
         self._publish_remote()
         archive = self._archive()["archive"]

@@ -8541,6 +8541,9 @@ def _review_source_paths(
             )
             if signed != value:
                 return False
+            # The existing public verifier selects historical_objects for a
+            # first-party PR audit and reads the canonical repository, not
+            # the signed worktree path (which may already be absent).
             return not review.review_receipt_errors(
                 audit, _receipts=root / "self-review-executions",
                 _first_party_root=root / "first-party-self-reviews",
