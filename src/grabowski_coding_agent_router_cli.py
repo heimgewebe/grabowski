@@ -267,7 +267,10 @@ def _binary_versions(catalog: dict[str, Any]) -> dict[str, Any]:
     }
     result: dict[str, Any] = {}
     for harness, specification in catalog["harnesses"].items():
-        path = _resolve_executable(specification.get("binary"))
+        binary = specification.get("binary")
+        if harness == "claude":
+            binary = os.environ.get("GRABOWSKI_CLAUDE_BIN") or binary
+        path = _resolve_executable(binary)
         record: dict[str, Any] = {
             "binary": path,
             "available": harness == "grabowski" or path is not None,
@@ -379,7 +382,10 @@ def _claude_auth_metadata(
         )
         if claude_headless_settings_path() is None:
             return _run_harness_metadata(harnesses, "claude", arguments, catalog)
-        prepared = prepare_external_agent_command(["claude", *arguments])
+        executable = harnesses.get("claude", {}).get("binary")
+        if not isinstance(executable, str) or not Path(executable).is_absolute():
+            return {"ok": False, "error_type": "binary_unavailable"}
+        prepared = prepare_external_agent_command(["claude", *arguments], claude_executable=executable)
         with tempfile.TemporaryDirectory(prefix="grabowski-claude-auth-metadata-") as directory:
             argv = runtime_sandbox_argv(minimal_sandbox_argv(
                 workspace=Path(directory),
@@ -1011,6 +1017,7 @@ def _claude_picker_projection(stdout: str, catalog: dict[str, Any]) -> dict[str,
 
 def _claude_review_inventory(
     catalog: dict[str, Any], *, available: bool, auth: dict[str, Any],
+    executable: str | None = None,
 ) -> dict[str, Any]:
     def unavailable(reason: str) -> dict[str, Any]:
         return {"status": "unavailable", "reason": reason, "models": {},
@@ -1021,6 +1028,8 @@ def _claude_review_inventory(
         return unavailable("binary_unavailable")
     if not router._claude_subscription_route_authenticated(auth):
         return unavailable("subscription_auth_unavailable")
+    if not isinstance(executable, str) or not Path(executable).is_absolute():
+        return unavailable("binary_unavailable")
     try:
         from grabowski_agent_sandbox import (
             prepare_external_agent_command, minimal_sandbox_argv, runtime_sandbox_argv,
@@ -1031,7 +1040,7 @@ def _claude_review_inventory(
             "claude", "-p", "--safe-mode", "--strict-mcp-config", "--tools=",
             "--permission-mode", "plan", "--no-session-persistence", "--model", "opus",
             "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-        ])
+        ], claude_executable=executable)
         request = {
             "type": "control_request",
             "request_id": _CLAUDE_PICKER_REQUEST_ID,
@@ -1103,6 +1112,7 @@ def _probe(catalog: dict[str, Any]) -> dict[str, Any]:
             catalog,
             available=harnesses.get("claude", {}).get("available") is True,
             auth=claude_auth,
+            executable=harnesses.get("claude", {}).get("binary"),
         ),
     }
 
@@ -1859,7 +1869,9 @@ def main(argv: list[str] | None = None) -> int:
         elif arguments.command == "codex-review-inventory":
             output = _codex_review_inventory(catalog, available=True)
         elif arguments.command == "claude-review-inventory":
-            executable = _resolve_executable(catalog["harnesses"]["claude"]["binary"])
+            executable = _resolve_executable(
+                os.environ.get("GRABOWSKI_CLAUDE_BIN") or catalog["harnesses"]["claude"]["binary"]
+            )
             auth_result = (_claude_auth_metadata(
                 {"claude": {"binary": executable}}, catalog, ["auth", "status"])
                 if executable is not None else {})
@@ -1869,7 +1881,9 @@ def main(argv: list[str] | None = None) -> int:
                     auth = _claude_auth_summary(json.loads(str(auth_result.get("stdout", ""))))
                 except json.JSONDecodeError:
                     pass
-            output = _claude_review_inventory(catalog, available=executable is not None, auth=auth)
+            output = _claude_review_inventory(
+                catalog, available=executable is not None, auth=auth, executable=executable,
+            )
         elif arguments.command == "inventory":
             output = router.grabowski_coding_agent_catalog(include_disabled=True)
         elif arguments.command == "status":

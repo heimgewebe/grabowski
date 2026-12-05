@@ -159,18 +159,18 @@ class CodexPreflightProtocolTests(unittest.TestCase):
         )
 
     def test_inventory_defers_when_existing_reviewer_auth_lock_is_held(self):
-        import socket
+        import fcntl
         import tempfile
         from types import SimpleNamespace
-        from grabowski_agent_sandbox import CODEX_SANDBOX_CONFIG_DIR, _codex_auth_socket_name
+        from grabowski_agent_sandbox import CODEX_SANDBOX_CONFIG_DIR
 
         with tempfile.TemporaryDirectory() as directory:
             auth = pathlib.Path(directory) / "auth.json"
             auth.touch(mode=0o600)
             prepared = SimpleNamespace(extra_read_write=((auth, CODEX_SANDBOX_CONFIG_DIR / "auth.json"),))
             self.assertFalse(preflight._inventory_auth_lock_busy(prepared))
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as held:
-                held.bind(bytes(1) + _codex_auth_socket_name(auth).encode("ascii"))
+            with (auth.parent / ".auth.lock").open("rb+") as held:
+                fcntl.flock(held, fcntl.LOCK_EX)
                 self.assertTrue(preflight._inventory_auth_lock_busy(prepared))
                 with mock.patch("grabowski_agent_sandbox.prepare_external_agent_command",
                                 return_value=prepared), mock.patch.object(

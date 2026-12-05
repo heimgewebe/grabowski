@@ -690,6 +690,34 @@ class CodingAgentRouterCliTests(unittest.TestCase):
         self.assertEqual("subscription_auth_unavailable", result["reason"])
         self.assertFalse(result["model_execution_verified"])
 
+    def test_claude_probe_pins_same_override_for_version_auth_and_picker(self) -> None:
+        catalog, _ = router._load_catalog()
+        binary = "/opt/tools/claude-pinned"
+        auth = {"logged_in": True, "auth_method": "claude.ai", "subscription_type": "pro"}
+        with (
+            mock.patch.dict(os.environ, {"GRABOWSKI_CLAUDE_BIN": binary}),
+            mock.patch.object(cli, "_resolve_executable", side_effect=lambda value: value if value == binary else None),
+            mock.patch.object(cli, "_run_metadata", return_value={"ok": True, "stdout": "2.1.318"}) as run,
+        ):
+            harnesses = cli._binary_versions(catalog)
+        self.assertEqual(binary, harnesses["claude"]["binary"])
+        run.assert_called_once_with([binary, "--version"], catalog)
+        import grabowski_agent_sandbox as sandbox
+        with (
+            mock.patch.object(sandbox, "claude_headless_settings_path", return_value=Path("/fixture/settings.json")),
+            mock.patch.object(sandbox, "prepare_external_agent_command", side_effect=RuntimeError("stop after pin")) as prepare,
+        ):
+            cli._claude_auth_metadata(harnesses, catalog, ["auth", "status"])
+            self.assertEqual(binary, prepare.call_args.kwargs["claude_executable"])
+            cli._claude_review_inventory(catalog, available=True, auth=auth, executable=binary)
+            self.assertEqual(binary, prepare.call_args.kwargs["claude_executable"])
+        with (
+            mock.patch.object(sandbox, "claude_headless_settings_path", return_value=None),
+            mock.patch.object(cli, "_run_metadata", return_value={"ok": True}) as run,
+        ):
+            cli._claude_auth_metadata(harnesses, catalog, ["auth", "status"])
+            run.assert_called_once_with([binary, "auth", "status"], catalog)
+
     def test_metadata_bounded_stdin_delivers_exact_bytes_and_eof(self) -> None:
         catalog, _ = router._load_catalog()
         argv = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"]

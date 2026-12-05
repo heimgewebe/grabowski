@@ -11,7 +11,6 @@ from pathlib import Path
 import selectors
 import shutil
 import signal
-import socket
 import stat
 import subprocess
 import sys
@@ -69,63 +68,91 @@ _CODEX_WORKSPACE_WRITE_PROTECTED_KEYS = frozenset(
         "cli_auth_credentials_store",
     }
 )
-# The kernel owns this per-auth-home reservation. No writable host file
-# descriptor or persistent lock inode crosses into a model sandbox.
-_CODEX_AUTH_SERIALIZED_LAUNCH_SOURCE = """\
-import errno
+# The owner-private inode is independent of network namespaces and auth.json
+# replacement. Only a read-only descriptor crosses the sandbox boundary.
+_CODEX_AUTH_PAYLOAD_SOURCE = """\
+import fcntl
 import os
-import socket
 import stat
 import sys
-import time
 
-lock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-address = bytes(1) + sys.argv[1].encode("ascii")
-while True:
-    try:
-        lock.bind(address)
-        break
-    except OSError as exc:
-        if exc.errno != errno.EADDRINUSE:
-            raise
-        time.sleep(0.05)
-# Validate the current inode after acquisition: native metadata maintenance
-# may have atomically replaced it while this launcher was waiting.
-auth = sys.argv[2]
-st = os.stat(auth, follow_symlinks=False)
+fd = int(sys.argv[1])
+st = os.fstat(fd)
 if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1 or st.st_mode & 0o077:
-    raise SystemExit("unsafe dedicated auth file")
+    raise SystemExit("unsafe dedicated auth lock")
+if fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY:
+    raise SystemExit("dedicated auth lock must be read-only")
+# Process-associated locks cannot be released by a descendant using its
+# inherited descriptor. The host probes exclusively before the next mount.
+fcntl.lockf(fd, fcntl.LOCK_SH)
+os.set_inheritable(fd, True)
+os.execv(sys.argv[2], sys.argv[2:])
+"""
+_CODEX_AUTH_SERIALIZED_LAUNCH_SOURCE = """\
+import fcntl
+import os
+import stat
+import sys
+
+def checked(fd):
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1 or st.st_mode & 0o077:
+        raise SystemExit("unsafe dedicated auth lock")
+    return st.st_dev, st.st_ino
+
+auth = sys.argv[1]
+lock = os.path.join(os.path.dirname(auth), ".auth.lock")
+flags = os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
 root = os.stat(os.path.dirname(auth), follow_symlinks=False)
 if not stat.S_ISDIR(root.st_mode) or root.st_uid != os.getuid() or root.st_mode & 0o077:
     raise SystemExit("unsafe dedicated auth directory")
-fd = lock.fileno()
+probe = os.open(lock, os.O_RDWR | os.O_CREAT | flags, 0o600)
+fd = os.open(lock, os.O_RDONLY | flags)
+if checked(probe) != checked(fd):
+    raise SystemExit("dedicated auth lock identity mismatch")
+fcntl.flock(fd, fcntl.LOCK_EX)
+# A child of a preceding payload could have unlocked its shared flock
+# description. Wait for the process-associated native lock as well.
+fcntl.lockf(probe, fcntl.LOCK_EX)
+fcntl.lockf(probe, fcntl.LOCK_UN)
+os.close(probe)
+st = os.stat(auth, follow_symlinks=False)
+if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1 or st.st_mode & 0o077:
+    raise SystemExit("unsafe dedicated auth file")
+if checked(fd) != (os.stat(lock, follow_symlinks=False).st_dev, os.stat(lock, follow_symlinks=False).st_ino):
+    raise SystemExit("dedicated auth lock identity changed")
 os.set_inheritable(fd, True)
 controls = sys.argv[3:]
-# Retain the bound name through namespace setup and native payload exit.
-# Descendants can close their own socket reference but not release the
-# parent's reservation by unlocking an inherited open file description.
+boundary = controls.index("--")
 os.execv(controls[0], [
-    controls[0], "--as-pid-1", "--sync-fd", str(fd), *controls[1:],
+    controls[0], "--as-pid-1", "--sync-fd", str(fd),
+    *controls[1:boundary + 1],
+    sys.executable, "-I", "-S", "-c", sys.argv[2], str(fd),
+    *controls[boundary + 1:],
 ])
 """
 
 
-def _codex_auth_socket_name(auth_file: Path) -> str:
-    """Stable across auth.json replacement and runtime generations."""
-    identity = str(os.getuid()).encode("ascii") + bytes(1) + os.fsencode(auth_file.parent)
-    return "grabowski-codex-auth-" + hashlib.sha256(identity).hexdigest()
-
-
 def codex_auth_lock_busy(auth_file: Path) -> bool:
-    """Advisory only: the launcher performs the actual atomic reservation."""
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as lock:
+    """Advisory only; the launcher checks both locks before mounting."""
+    root = _private_directory(auth_file.parent, "Codex dedicated auth root")
+    lock = root / ".auth.lock"
+    flags = os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(lock, flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1 or st.st_mode & 0o077:
+            raise AgentSandboxError("unsafe dedicated auth lock")
         try:
-            lock.bind(bytes(1) + _codex_auth_socket_name(auth_file).encode("ascii"))
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
-            if exc.errno == errno.EADDRINUSE:
+            if exc.errno in (errno.EACCES, errno.EAGAIN):
                 return True
             raise
-    return False
+        return False
+    finally:
+        os.close(fd)
 
 
 def _private_regular_file(path: Path, field: str) -> Path:
@@ -353,11 +380,15 @@ def claude_headless_settings_path() -> Path | None:
     return settings
 
 
-def prepare_external_agent_command(command: list[str]) -> PreparedSandboxCommand:
+def prepare_external_agent_command(
+    command: list[str], *, claude_executable: str | None = None,
+) -> PreparedSandboxCommand:
     """Resolve supported external agents into explicit sandbox bindings."""
     if not command:
         raise AgentSandboxError("sandbox command must be non-empty")
     executable_name = Path(command[0]).name
+    if claude_executable is not None and executable_name != "claude":
+        raise AgentSandboxError("Claude executable pin requires Claude command")
     if executable_name not in {"agy", "claude", "codex", "grok"}:
         return PreparedSandboxCommand(tuple(command))
     if executable_name == "agy":
@@ -464,7 +495,7 @@ def prepare_external_agent_command(command: list[str]) -> PreparedSandboxCommand
             probe_executable=str(CODEX_SANDBOX_EXECUTABLE),
         )
     executable_override = os.environ.get("GRABOWSKI_CLAUDE_BIN")
-    executable = _resolved_executable(executable_override or command[0], "Claude executable")
+    executable = _resolved_executable(claude_executable or executable_override or command[0], "Claude executable")
     headless_settings = claude_headless_settings_path()
     if headless_settings is not None:
         # The provider reads its own user settings in the isolated HOME. The
@@ -787,8 +818,8 @@ def runtime_sandbox_argv(
     native = [native[0], "-c", 'cli_auth_credentials_store="file"', *native[1:]]
     return [
         str(sandbox_python_executable()), "-I", "-S", "-c",
-        _CODEX_AUTH_SERIALIZED_LAUNCH_SOURCE, _codex_auth_socket_name(auth),
-        str(auth), *controls, "--", *native,
+        _CODEX_AUTH_SERIALIZED_LAUNCH_SOURCE, str(auth),
+        _CODEX_AUTH_PAYLOAD_SOURCE, *controls, "--", *native,
     ]
 
 

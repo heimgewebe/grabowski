@@ -3,7 +3,7 @@ from __future__ import annotations
 import errno
 import select
 import signal
-import socket
+import fcntl
 import json
 import os
 import time
@@ -68,8 +68,8 @@ class NixStoreSandboxTests(unittest.TestCase):
                 self.assertNotIn(str(auth_root), model)
                 maintenance = sandbox.runtime_sandbox_argv(arguments, codex_metadata_maintenance=True)
                 self.assertIn(str(auth_root), maintenance)
-                self.assertEqual(maintenance[5], sandbox._codex_auth_socket_name(auth))
-                self.assertEqual(maintenance[6], str(auth))
+                self.assertEqual(maintenance[5], str(auth))
+                self.assertEqual(maintenance[6], sandbox._CODEX_AUTH_PAYLOAD_SOURCE)
                 self.assertFalse((auth_root / ".auth.lock").exists())
                 subprocess.run(maintenance, check=True, timeout=20)
                 self.assertEqual(auth.read_text(), "synthetic-renewed")
@@ -88,7 +88,7 @@ class NixStoreSandboxTests(unittest.TestCase):
 
 
 
-    def test_codex_serialization_socket_survives_child_and_launcher_abort(self) -> None:
+    def test_codex_serialization_private_lock_survives_child_and_launcher_abort(self) -> None:
         bwrap = shutil.which("bwrap")
         if bwrap is None:
             self.skipTest("bubblewrap unavailable")
@@ -115,23 +115,21 @@ class NixStoreSandboxTests(unittest.TestCase):
             executable = root / "codex-fixture"
             executable.write_text(
                 "#!" + str(sandbox.sandbox_python_executable()) + "\n"
-                "import json, os, socket, time\n"
+                "import fcntl, json, os, time\n"
                 "from pathlib import Path\n"
                 "held = None\n"
                 "for name in os.listdir('/proc/self/fd'):\n"
-                "    try: candidate = socket.socket(fileno=int(name))\n"
+                "    try: target = os.readlink('/proc/self/fd/' + name)\n"
                 "    except OSError: continue\n"
-                "    address = candidate.getsockname()\n"
-                "    if isinstance(address, bytes) and address.startswith(bytes(1) + b'grabowski-codex-auth-'):\n"
-                "        held = candidate; break\n"
-                "    candidate.detach()\n"
+                "    if target.endswith('/.auth.lock'):\n"
+                "        held = int(name); break\n"
                 "assert held is not None\n"
+                "assert fcntl.fcntl(held, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY\n"
                 "child = os.fork()\n"
                 "if child == 0:\n"
-                "    for action in (lambda: held.shutdown(socket.SHUT_RDWR), lambda: held.listen(1), lambda: held.shutdown(socket.SHUT_RDWR)):\n"
-                "        try: action()\n"
-                "        except OSError: pass\n"
-                "    held.close(); os._exit(0)\n"
+                "    fcntl.flock(held, fcntl.LOCK_UN)\n"
+                "    fcntl.lockf(held, fcntl.LOCK_UN)\n"
+                "    os.close(held); os._exit(0)\n"
                 "assert os.waitpid(child, 0)[1] == 0\n"
                 "Path('/tmp/.codex/auth.json').write_text(json.dumps("
                 "{'held': True, 'namespace_pid': os.getpid()}))\n"
@@ -171,6 +169,12 @@ class NixStoreSandboxTests(unittest.TestCase):
                             observed = json.loads(auth.read_text())
                             self.assertTrue(observed["held"])
                             self.assertEqual(observed["namespace_pid"], 1)
+                            # The fixture child released the inherited flock.
+                            # Independently demonstrate the process-associated lock.
+                            with (auth_root / ".auth.lock").open("rb+") as contender:
+                                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                with self.assertRaises(BlockingIOError):
+                                    fcntl.lockf(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
                             self.assertTrue(sandbox.codex_auth_lock_busy(auth))
                             payloads = []
                             for candidate in descendants(process.pid):
@@ -189,13 +193,14 @@ class NixStoreSandboxTests(unittest.TestCase):
                             process.kill()
                             process.wait(timeout=5)
                             deadline = time.monotonic() + 5
-                            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as contender:
+                            with (auth_root / ".auth.lock").open("rb+") as contender:
                                 while True:
                                     try:
-                                        contender.bind(bytes(1) + sandbox._codex_auth_socket_name(auth).encode("ascii"))
+                                        fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                        fcntl.lockf(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
                                         break
                                     except OSError as exc:
-                                        self.assertEqual(exc.errno, errno.EADDRINUSE)
+                                        self.assertIn(exc.errno, (errno.EACCES, errno.EAGAIN))
                                         self.assertLess(time.monotonic(), deadline)
                                         time.sleep(0.001)
                                 poll = select.poll()
@@ -205,7 +210,7 @@ class NixStoreSandboxTests(unittest.TestCase):
                                 except FileNotFoundError:
                                     exiting = True
                                 self.assertTrue(bool(poll.poll(0)) or exiting,
-                                                "socket released before actual native payload exit")
+                                                "lock released before actual native payload exit")
                         finally:
                             if process.poll() is None:
                                 process.kill()
@@ -219,7 +224,7 @@ class NixStoreSandboxTests(unittest.TestCase):
                             if process.stderr is not None:
                                 process.stderr.close()
                         self.assertFalse(sandbox.codex_auth_lock_busy(auth))
-                        self.assertFalse((auth_root / ".auth.lock").exists())
+                        self.assertEqual(stat.S_IMODE((auth_root / ".auth.lock").stat().st_mode), 0o600)
 
     def test_missing_nix_store_preserves_legacy_linux_bindings(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
