@@ -822,14 +822,43 @@ class JunoRuntimeLauncherUnittest(unittest.TestCase):
             launcher.main(["route", "status"])
             launcher.main(["route", "recommend", "--task-class", "complex-patch"])
         calls = execute.call_args_list
-        self.assertEqual(calls[0].args[1], [
-            str(first[0]), "-I", "-B", "-m", "grabowski_coding_agent_router_cli", "status",
-        ])
-        self.assertEqual(calls[1].args[1], [
-            str(second[0]), "-I", "-B", "-m", "grabowski_coding_agent_router_cli",
-            "recommend", "--task-class", "complex-patch",
+        self.assertEqual(calls[0].args[1][:4], [str(first[0]), "-I", "-B", "-c"])
+        self.assertEqual(calls[0].args[1][5:], [str(first[1]), "status"])
+        self.assertEqual(calls[1].args[1][:4], [str(second[0]), "-I", "-B", "-c"])
+        self.assertEqual(calls[1].args[1][5:], [
+            str(second[1]), "recommend", "--task-class", "complex-patch",
         ])
         self.assertEqual(calls[1].args[2]["PYTHONPATH"], str(second[1]))
+
+    def test_route_imports_resolved_site_not_caller_workspace(self) -> None:
+        import subprocess
+        import sys
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            site, cwd = root / "site", root / "cwd"
+            site.mkdir()
+            cwd.mkdir()
+            module = "grabowski_coding_agent_router_cli.py"
+            (site / module).write_text(
+                "import json,sys;print(json.dumps(sys.argv[1:]))\n",
+                encoding="utf-8",
+            )
+            (cwd / module).write_text(
+                "raise SystemExit('unexpected workspace import')\n", encoding="utf-8"
+            )
+            argv, env = launcher._command(
+                "route", python=Path(sys.executable), site=site,
+                route_args=("recommend", "--task-class", "complex-patch"),
+            )
+            env["PYTHONPATH"] = str(cwd)
+            result = subprocess.run(
+                argv, cwd=cwd, env=env, capture_output=True, text=True,
+                timeout=10, check=True,
+            )
+            self.assertEqual(json.loads(result.stdout), [
+                "recommend", "--task-class", "complex-patch",
+            ])
 
     def test_installer_template_uses_dynamic_runtime(self) -> None:
         unit = installer.TEMPLATE_PATH.read_text(encoding="utf-8")

@@ -72,12 +72,18 @@ def _command(
         [str(home / ".nix-profile/bin"), str(home / ".local/bin"),
          "/run/current-system/sw/bin", "/usr/local/bin", "/usr/bin", "/bin"]
     )
-    if mode in {"probe", "route"}:
-        # The installed Nix Python already owns its site-packages. Do not
-        # import an identically named module from a caller's workspace.
-        isolated = ("-I", "-B") if mode == "route" and python.is_relative_to(Path("/nix/store")) else ()
-        argv = [str(python), *isolated, "-m", "grabowski_coding_agent_router_cli",
-                *(("probe",) if mode == "probe" else route_args)]
+    if mode == "route":
+        # Import only from the resolved runtime, never the caller's cwd or
+        # PYTHONPATH. Explicitly include site for both native and legacy
+        # interpreters, independently of their own site-packages layout.
+        bootstrap = (
+            'import runpy,sys;sys.path.insert(0,sys.argv.pop(1));'
+            'runpy.run_module("grabowski_coding_agent_router_cli",'
+            'run_name="__main__",alter_sys=True)'
+        )
+        argv = [str(python), "-I", "-B", "-c", bootstrap, str(site), *route_args]
+    elif mode == "probe":
+        argv = [str(python), "-m", "grabowski_coding_agent_router_cli", "probe"]
     else:
         gateway = home / ".local/libexec/grabowski" / SERVICE_SCRIPT
         argv = [str(python), str(gateway), "--host", "127.0.0.1",
