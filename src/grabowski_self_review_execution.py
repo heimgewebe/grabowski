@@ -1967,7 +1967,7 @@ def _first_party_report_reads(
 
 
 def _read_covers_reference(
-    reference: Any, *, reads: list[dict[str, Any]],
+    reference: Any, *, axis: str | None, reads: list[dict[str, Any]],
     binding: dict[str, Any],
 ) -> bool:
     match = REF.fullmatch(reference) if isinstance(reference, str) else None
@@ -1977,7 +1977,8 @@ def _read_covers_reference(
     first = int(match["start"])
     last = int(match["end"] or match["start"])
     return any(
-        item["read_kind"] == "source"
+        (axis is None or item["axis"] == axis)
+        and item["read_kind"] == "source"
         and item["path"] == match["path"]
         and (
             binding.get("review_purpose") != "frozen_candidate"
@@ -2012,6 +2013,7 @@ def _validate_first_party_report(
     if "reuse_session_reads" in report and report["reuse_session_reads"] is not True:
         raise ReviewExecutionRejected("first-party session read reuse selector invalid")
     reads = _first_party_report_reads(report, axis, reads)
+    read_axis = None if report.get("reuse_session_reads") is True else axis
     if "coverage_reuse_batch_id" in report:
         prior = report["coverage_reuse_batch_id"]
         if (
@@ -2048,7 +2050,7 @@ def _validate_first_party_report(
         not isinstance(refs, list) or not 2 <= len(refs) <= MAX_REFERENCES
         or len(refs) != len(set(refs))
         or any(not _read_covers_reference(
-            item, reads=reads, binding=binding,
+            item, axis=read_axis, reads=reads, binding=binding,
         ) for item in refs)
     ):
         raise ReviewExecutionRejected("first-party report lacks observed source references")
@@ -2072,7 +2074,7 @@ def _validate_first_party_report(
             or not isinstance(risk.get("evidence_refs"), list)
             or not 1 <= len(risk["evidence_refs"]) <= MAX_REFERENCES
             or any(not _read_covers_reference(
-                item, reads=reads, binding=binding,
+                item, axis=read_axis, reads=reads, binding=binding,
             ) for item in risk["evidence_refs"])
         ):
             raise ReviewExecutionRejected("first-party reviewed risk inadequate")
@@ -2099,7 +2101,7 @@ def _validate_first_party_report(
             or not isinstance(finding.get("evidence_refs"), list)
             or not 1 <= len(finding["evidence_refs"]) <= MAX_REFERENCES
             or any(not _read_covers_reference(
-                item, reads=reads, binding=binding,
+                item, axis=read_axis, reads=reads, binding=binding,
             ) for item in finding["evidence_refs"])
         ):
             raise ReviewExecutionRejected("first-party finding invalid")
