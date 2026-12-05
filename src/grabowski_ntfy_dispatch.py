@@ -174,15 +174,24 @@ def _alert_render_row(row: dict[str, Any]) -> dict[str, Any]:
         raise NotificationContractError("invalid_alert_fields")
     kind = str(candidate.get("event_class") or "")
     status_by_class = {
-        "blocked_operation": fields.get("outcome") or "blocked",
-        "recovery": fields.get("operation") or "completed",
-        "service_failure": fields.get("error_type") or "failed",
-        "long_run_completed": fields.get("outcome") or "completed",
+        "blocked_operation": ("outcome", "blocked"),
+        "recovery": ("operation", "completed"),
+        "service_failure": ("error_type", "failed"),
+        "long_run_completed": ("outcome", "completed"),
     }
+    field, fallback = status_by_class.get(kind, ("", "recorded"))
+    # Valid outbox fields may contain bounded prose, not only tokens.
+    # Preserve the receipt and use a fixed class status for presentation;
+    # never forward non-token details into the stricter job renderer.
+    try:
+        status = _safe_token(fields.get(field), field="status", fallback=fallback,
+                             max_length=MAX_STATUS_CHARS)
+    except NotificationContractError:
+        status = fallback
     return {
         "event_class": kind,
         "correlation_id": candidate.get("correlation_id"),
-        "status": status_by_class.get(kind, "recorded"),
+        "status": status,
         "service": candidate.get("subject") or "grabowski",
     }
 
