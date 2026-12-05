@@ -6038,7 +6038,6 @@ def _run_worktree_hygiene_reconcile(
     skipped: list[dict[str, Any]] = []
     github_queries = 0
     candidate_pr_queries = 0
-    review_source_paths: set[str] | None = None
     default_branch: str | None = None
     default_branch_error: dict[str, Any] | None = None
     actions = 0
@@ -6200,14 +6199,8 @@ def _run_worktree_hygiene_reconcile(
                     errors.append({"path": path, "error": str(exc)})
                     continue
 
-            # Existing review verifiers still reopen their original physical
-            # source. Keep those exact paths, not every old checkout or plan.
-            if review_source_paths is None:
-                review_source_paths = grabowski_checkouts._review_source_paths()
-            if str(checkout_path) in review_source_paths:
-                skipped.append({"path": path, "reason": "review_source_dependency", "state": state})
-                continue
-
+            # Archive only preserves refs; the native cleanup plan and effect
+            # own review-source protection. No duplicate scan or proof here.
             if include_terminal_owners and ((state == "cleanup_candidate" and archived)
                     or (state != "cleanup_candidate" and cleanup_plans)):
                 skipped.append({"path": path, "reason": "separate_archive_cleanup_invocations", "state": state})
@@ -6246,7 +6239,10 @@ def _run_worktree_hygiene_reconcile(
                     **physical_parameters,
                 )
                 plan = dry["plan"]
-                if include_terminal_owners and plan["safe_to_apply"] is not True:
+                blockers = plan.get("cleanup_blockers") or []
+                if plan["safe_to_apply"] is not True and blockers == ["review_source_dependency"]:
+                    skipped.append({"path": path, "reason": "review_source_dependency", "state": state})
+                elif include_terminal_owners and plan["safe_to_apply"] is not True:
                     errors.append({"path": path, "error": "cleanup plan is not safe to apply"})
                 actions += 1
                 cleanup_plans.append({
