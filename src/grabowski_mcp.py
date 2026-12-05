@@ -15392,6 +15392,32 @@ def _grip_run_core(
                 raw_parameters,
                 "server runtime actor identity is unavailable",
             )
+        if "prepare_pr_settlement" in dispatch_parameters:
+            if not allow_mutation:
+                return grabowski_grips._blocked_surface_receipt(
+                    name, raw_parameters, "settlement execution requires allow_mutation",
+                )
+            # Resolve the existing read-only selector inside the authorized
+            # Captain ingress. The ordinary intent audit, actor/lease binding
+            # and atomic execution guard below see the exact derived request,
+            # never a caller-relayed evidence blob.
+            preparation = grabowski_grips.grip_run(
+                "captain-settlement-prepare", dispatch_parameters,
+                profile=profile, allow_mutation=False,
+            )
+            if preparation.get("status") != "passed":
+                return preparation
+            output = preparation.get("output")
+            prepared = output.get("prepared_parameters") if isinstance(output, dict) else None
+            if (
+                not isinstance(prepared, dict)
+                or output.get("decision") != "prepared"
+                or "prepare_pr_settlement" in prepared
+            ):
+                return grabowski_grips._blocked_surface_receipt(
+                    name, raw_parameters, "settlement preparation returned invalid request",
+                )
+            dispatch_parameters = dict(prepared)
         session_profile = decision.get("session_profile")
         actor_profile = (
             session_profile.get("profile")
