@@ -7,7 +7,6 @@ No provider output, account ID, token or raw error is retained.
 """
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
@@ -464,24 +463,15 @@ def _inventory_auth_lock_busy(prepared: Any) -> bool:
     launcher still takes the same serialized lock under its RPC deadline,
     including if a reviewer wins the lock after this check.
     """
-    from grabowski_agent_sandbox import CODEX_SANDBOX_AUTH_LOCK, _private_lock_descriptor
+    from grabowski_agent_sandbox import CODEX_SANDBOX_CONFIG_DIR, codex_auth_lock_busy
 
     matches = [
         source for source, target in prepared.extra_read_write
-        if target == CODEX_SANDBOX_AUTH_LOCK
+        if target == CODEX_SANDBOX_CONFIG_DIR / "auth.json"
     ]
     if len(matches) != 1:
         raise CodexPreflightDenied("sandbox_unavailable")
-    fd = _private_lock_descriptor(matches[0], "Codex dedicated auth lock")
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        return False
-    finally:
-        os.close(fd)
+    return codex_auth_lock_busy(matches[0])
 
 
 def _authenticated_codex_metadata(*, model: str | None, effort: str | None) -> dict[str, Any]:

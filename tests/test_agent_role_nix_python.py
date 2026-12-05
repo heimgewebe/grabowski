@@ -48,8 +48,8 @@ class NixPythonProbeTests(unittest.TestCase):
         with (
             mock.patch.object(sandbox, "sandbox_python_executable", return_value=interpreter),
             mock.patch.object(sandbox, "_resolved_executable", return_value=Path("/tmp/codex")),
-            mock.patch.object(sandbox, "_codex_sandbox_auth_files",
-                              return_value=(Path("/tmp/codex-auth.json"), Path("/tmp/codex-auth.lock"))),
+            mock.patch.object(sandbox, "_codex_sandbox_auth_file",
+                              return_value=Path("/tmp/codex-auth.json")),
         ):
             prepared = sandbox.prepare_external_agent_command(["codex"])
         self.assertEqual(prepared.command[:3], (str(interpreter), "-I", "-S"))

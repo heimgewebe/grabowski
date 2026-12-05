@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+import errno
 import fcntl
 import hashlib
 import json
@@ -10,6 +11,7 @@ from pathlib import Path
 import selectors
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -52,7 +54,6 @@ CODEX_PROFILE = "codex-cli-dedicated-durable-auth-v1"
 CODEX_SANDBOX_EXECUTABLE = Path("/opt/grabowski-external/codex")
 CODEX_SANDBOX_CONFIG_DIR = Path("/tmp/.codex")
 CODEX_SANDBOX_CODE_MODE_HOST = Path("/opt/grabowski-external/codex-code-mode-host")
-CODEX_SANDBOX_AUTH_LOCK = Path("/tmp/.grabowski-codex-auth.lock")
 GROK_PROFILE = "grok-cli-readonly-auth-v1"
 GROK_SANDBOX_EXECUTABLE = Path("/opt/grabowski-external/grok")
 GROK_SANDBOX_CONFIG_DIR = Path("/tmp/.grok")
@@ -68,52 +69,63 @@ _CODEX_WORKSPACE_WRITE_PROTECTED_KEYS = frozenset(
         "cli_auth_credentials_store",
     }
 )
-_CODEX_AUTH_PAYLOAD_SOURCE = """\
-import fcntl
-import os
-import stat
-import sys
-
-fd = int(sys.argv[1])
-st = os.fstat(fd)
-if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1 or st.st_mode & 0o077:
-    raise SystemExit("unsafe dedicated auth lock")
-# POSIX record locks belong to the process, not its inherited open file
-# description. A descendant cannot release this lock on behalf of Codex.
-fcntl.lockf(fd, fcntl.LOCK_EX)
-os.set_inheritable(fd, True)
-os.execv(sys.argv[2], sys.argv[2:])
-"""
+# The kernel owns this per-auth-home reservation. No writable host file
+# descriptor or persistent lock inode crosses into a model sandbox.
 _CODEX_AUTH_SERIALIZED_LAUNCH_SOURCE = """\
-import fcntl
+import errno
 import os
+import socket
 import stat
 import sys
+import time
 
-fd = os.open(sys.argv[1], os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
-try:
-    st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1 or st.st_mode & 0o077:
-        raise SystemExit("unsafe dedicated auth lock")
-    fcntl.flock(fd, fcntl.LOCK_EX)
-    # Wait for the preceding native payload, even if its shared flock was
-    # released by an inherited descriptor. Both locks use the same inode.
-    fcntl.lockf(fd, fcntl.LOCK_EX)
-    fcntl.lockf(fd, fcntl.LOCK_UN)
-    os.set_inheritable(fd, True)
-    controls = sys.argv[3:]
-    boundary = controls.index("--")
-    # Keep the open description through namespace setup and transfer the
-    # process-associated lock to the trusted native payload before exec.
-    os.execv(controls[0], [
-        controls[0], "--as-pid-1", "--sync-fd", str(fd),
-        *controls[1:boundary + 1],
-        sys.executable, "-I", "-S", "-c", sys.argv[2], str(fd),
-        *controls[boundary + 1:],
-    ])
-finally:
-    os.close(fd)
+lock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+address = bytes(1) + sys.argv[1].encode("ascii")
+while True:
+    try:
+        lock.bind(address)
+        break
+    except OSError as exc:
+        if exc.errno != errno.EADDRINUSE:
+            raise
+        time.sleep(0.05)
+# Validate the current inode after acquisition: native metadata maintenance
+# may have atomically replaced it while this launcher was waiting.
+auth = sys.argv[2]
+st = os.stat(auth, follow_symlinks=False)
+if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1 or st.st_mode & 0o077:
+    raise SystemExit("unsafe dedicated auth file")
+root = os.stat(os.path.dirname(auth), follow_symlinks=False)
+if not stat.S_ISDIR(root.st_mode) or root.st_uid != os.getuid() or root.st_mode & 0o077:
+    raise SystemExit("unsafe dedicated auth directory")
+fd = lock.fileno()
+os.set_inheritable(fd, True)
+controls = sys.argv[3:]
+# Retain the bound name through namespace setup and native payload exit.
+# Descendants can close their own socket reference but not release the
+# parent's reservation by unlocking an inherited open file description.
+os.execv(controls[0], [
+    controls[0], "--as-pid-1", "--sync-fd", str(fd), *controls[1:],
+])
 """
+
+
+def _codex_auth_socket_name(auth_file: Path) -> str:
+    """Stable across auth.json replacement and runtime generations."""
+    identity = str(os.getuid()).encode("ascii") + bytes(1) + os.fsencode(auth_file.parent)
+    return "grabowski-codex-auth-" + hashlib.sha256(identity).hexdigest()
+
+
+def codex_auth_lock_busy(auth_file: Path) -> bool:
+    """Advisory only: the launcher performs the actual atomic reservation."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as lock:
+        try:
+            lock.bind(bytes(1) + _codex_auth_socket_name(auth_file).encode("ascii"))
+        except OSError as exc:
+            if exc.errno == errno.EADDRINUSE:
+                return True
+            raise
+    return False
 
 
 def _private_regular_file(path: Path, field: str) -> Path:
@@ -140,27 +152,7 @@ def _private_directory(path: Path, field: str, *, create: bool = False) -> Path:
     return resolved
 
 
-def _private_lock_descriptor(path: Path, field: str) -> int:
-    flags = os.O_RDWR | os.O_CREAT | os.O_CLOEXEC
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    try:
-        descriptor = os.open(path, flags, 0o600)
-    except OSError as exc:
-        raise AgentSandboxError(f"{field} is not safely openable") from exc
-    metadata = os.fstat(descriptor)
-    if (
-        not stat.S_ISREG(metadata.st_mode)
-        or metadata.st_uid != os.getuid()
-        or metadata.st_nlink != 1
-        or stat.S_IMODE(metadata.st_mode) & 0o077
-    ):
-        os.close(descriptor)
-        raise AgentSandboxError(f"{field} must be one owner-private regular file")
-    return descriptor
-
-
-def _codex_sandbox_auth_files(auth_root: Path) -> tuple[Path, Path]:
+def _codex_sandbox_auth_file(auth_root: Path) -> Path:
     candidate = auth_root.expanduser()
     normal_host_root = (Path.home() / ".codex").absolute()
     candidate_absolute = candidate.absolute()
@@ -200,10 +192,7 @@ def _codex_sandbox_auth_files(auth_root: Path) -> tuple[Path, Path]:
             "Codex dedicated auth matches the normal host credential; provision an "
             "independent login instead of copying or linking ~/.codex/auth.json"
         )
-    lock_path = dedicated_root / ".auth.lock"
-    lock_descriptor = _private_lock_descriptor(lock_path, "Codex dedicated auth lock")
-    os.close(lock_descriptor)
-    return auth_file, lock_path
+    return auth_file
 
 
 def _resolved_executable(value: str, field: str) -> Path:
@@ -440,7 +429,7 @@ def prepare_external_agent_command(command: list[str]) -> PreparedSandboxCommand
                 str(Path.home() / ".local/state/grabowski/codex-auth"),
             )
         ).expanduser()
-        sandbox_auth_file, sandbox_auth_lock = _codex_sandbox_auth_files(auth_root)
+        sandbox_auth_file = _codex_sandbox_auth_file(auth_root)
         bindings: list[tuple[Path, Path]] = [
             (executable, CODEX_SANDBOX_EXECUTABLE),
         ]
@@ -459,14 +448,12 @@ def prepare_external_agent_command(command: list[str]) -> PreparedSandboxCommand
                 "-S",
                 "-c",
                 _CODEX_AUTH_SERIALIZED_LAUNCH_SOURCE,
-                str(CODEX_SANDBOX_AUTH_LOCK),
                 str(CODEX_SANDBOX_EXECUTABLE),
                 *codex_command[1:],
             ),
             extra_read_only=tuple(bindings),
             extra_read_write=(
                 (sandbox_auth_file, CODEX_SANDBOX_CONFIG_DIR / "auth.json"),
-                (sandbox_auth_lock, CODEX_SANDBOX_AUTH_LOCK),
             ),
             extra_directories=(
                 Path("/opt"),
@@ -762,33 +749,22 @@ def runtime_sandbox_argv(
             raise AgentSandboxError("Codex metadata sandbox is missing")
         return result
     controls, inner = result[:boundary], result[boundary + 1:]
-    locks = [
-        i for i in range(1, len(controls) - 2)
-        if controls[i] == "--bind" and controls[i + 2] == str(CODEX_SANDBOX_AUTH_LOCK)
-    ]
-    if not locks:
-        if codex_metadata_maintenance:
-            raise AgentSandboxError("Codex metadata auth lock is missing")
-        return result
-    prefix = [
-        str(sandbox_python_executable()), "-I", "-S", "-c",
-        _CODEX_AUTH_SERIALIZED_LAUNCH_SOURCE, str(CODEX_SANDBOX_AUTH_LOCK),
-        str(CODEX_SANDBOX_EXECUTABLE),
-    ]
-    if len(locks) != 1 or inner[:len(prefix)] != prefix:
-        raise AgentSandboxError("Codex serialized sandbox identity mismatch")
-    lock_index = locks[0]
-    lock = _private_regular_file(Path(controls[lock_index + 1]), "Codex dedicated auth lock")
     auth_target = str(CODEX_SANDBOX_CONFIG_DIR / "auth.json")
     auth_mounts = [
         i for i in range(1, len(controls) - 2)
         if controls[i] == "--bind" and controls[i + 2] == auth_target
     ]
-    if len(auth_mounts) != 1:
-        raise AgentSandboxError("Codex dedicated auth mount is missing or ambiguous")
+    if not auth_mounts:
+        if codex_metadata_maintenance or _CODEX_AUTH_SERIALIZED_LAUNCH_SOURCE in inner:
+            raise AgentSandboxError("Codex dedicated auth mount is missing")
+        return result
+    prefix = [
+        str(sandbox_python_executable()), "-I", "-S", "-c",
+        _CODEX_AUTH_SERIALIZED_LAUNCH_SOURCE, str(CODEX_SANDBOX_EXECUTABLE),
+    ]
+    if len(auth_mounts) != 1 or inner[:len(prefix)] != prefix:
+        raise AgentSandboxError("Codex serialized sandbox identity mismatch")
     auth = _private_regular_file(Path(controls[auth_mounts[0] + 1]), "Codex dedicated auth")
-    if auth.parent != lock.parent or lock.name != ".auth.lock":
-        raise AgentSandboxError("Codex dedicated auth lock does not bind the same store")
     native = inner[len(prefix) - 1:]
     expected_metadata = [str(CODEX_SANDBOX_EXECUTABLE)]
     for assignment in _CODEX_WORKSPACE_WRITE_PROTECTED_CONFIG:
@@ -808,13 +784,11 @@ def runtime_sandbox_argv(
             if os.path.lexists(source):
                 _owner_controlled_directory(source, f"Codex metadata {name}")
                 controls.extend(["--tmpfs", str(CODEX_SANDBOX_CONFIG_DIR / name)])
-        controls.extend(["--ro-bind", str(lock), str(CODEX_SANDBOX_CONFIG_DIR / lock.name)])
-    del controls[lock_index:lock_index + 3]
     native = [native[0], "-c", 'cli_auth_credentials_store="file"', *native[1:]]
     return [
         str(sandbox_python_executable()), "-I", "-S", "-c",
-        _CODEX_AUTH_SERIALIZED_LAUNCH_SOURCE, str(lock),
-        _CODEX_AUTH_PAYLOAD_SOURCE, *controls, "--", *native,
+        _CODEX_AUTH_SERIALIZED_LAUNCH_SOURCE, _codex_auth_socket_name(auth),
+        str(auth), *controls, "--", *native,
     ]
 
 

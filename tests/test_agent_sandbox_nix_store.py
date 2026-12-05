@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-import fcntl
+import errno
+import select
+import signal
+import socket
 import json
 import os
 import time
@@ -65,7 +68,9 @@ class NixStoreSandboxTests(unittest.TestCase):
                 self.assertNotIn(str(auth_root), model)
                 maintenance = sandbox.runtime_sandbox_argv(arguments, codex_metadata_maintenance=True)
                 self.assertIn(str(auth_root), maintenance)
-                self.assertEqual(maintenance[5], str(auth_root / ".auth.lock"))
+                self.assertEqual(maintenance[5], sandbox._codex_auth_socket_name(auth))
+                self.assertEqual(maintenance[6], str(auth))
+                self.assertFalse((auth_root / ".auth.lock").exists())
                 subprocess.run(maintenance, check=True, timeout=20)
                 self.assertEqual(auth.read_text(), "synthetic-renewed")
                 self.assertEqual(stat.S_IMODE(auth.stat().st_mode), 0o600)
@@ -83,10 +88,21 @@ class NixStoreSandboxTests(unittest.TestCase):
 
 
 
-    def test_codex_serialization_lock_belongs_to_native_payload(self) -> None:
+    def test_codex_serialization_socket_survives_child_and_launcher_abort(self) -> None:
         bwrap = shutil.which("bwrap")
         if bwrap is None:
             self.skipTest("bubblewrap unavailable")
+        if not hasattr(os, "pidfd_open"):
+            self.skipTest("Linux pidfd unavailable")
+
+        def descendants(pid):
+            try:
+                children = [int(x) for x in Path(
+                    f"/proc/{pid}/task/{pid}/children").read_text().split()]
+            except OSError:
+                return []
+            return children + sum((descendants(child) for child in children), [])
+
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
             auth_root = root / "dedicated"
@@ -94,33 +110,31 @@ class NixStoreSandboxTests(unittest.TestCase):
             auth = auth_root / "auth.json"
             auth.write_text("synthetic-original")
             auth.chmod(0o600)
-            lock = auth_root / ".auth.lock"
-            lock.touch(mode=0o600)
-            identity = (lock.stat().st_dev, lock.stat().st_ino)
             workspace = root / "workspace"
             workspace.mkdir()
             executable = root / "codex-fixture"
             executable.write_text(
                 "#!" + str(sandbox.sandbox_python_executable()) + "\n"
-                "import fcntl, json, os, time\n"
+                "import json, os, socket, time\n"
                 "from pathlib import Path\n"
-                "held_fd = None\n"
+                "held = None\n"
                 "for name in os.listdir('/proc/self/fd'):\n"
-                "    try:\n"
-                "        st = os.fstat(int(name))\n"
-                "    except OSError:\n"
-                "        continue\n"
-                f"    if (st.st_dev, st.st_ino) == {identity!r}:\n"
-                "        held_fd = int(name)\n"
-                "if held_fd is not None:\n"
-                "    child = os.fork()\n"
-                "    if child == 0:\n"
-                "        fcntl.flock(held_fd, fcntl.LOCK_UN)\n"
-                "        fcntl.lockf(held_fd, fcntl.LOCK_UN)\n"
-                "        os._exit(0)\n"
-                "    assert os.waitpid(child, 0)[1] == 0\n"
+                "    try: candidate = socket.socket(fileno=int(name))\n"
+                "    except OSError: continue\n"
+                "    address = candidate.getsockname()\n"
+                "    if isinstance(address, bytes) and address.startswith(bytes(1) + b'grabowski-codex-auth-'):\n"
+                "        held = candidate; break\n"
+                "    candidate.detach()\n"
+                "assert held is not None\n"
+                "child = os.fork()\n"
+                "if child == 0:\n"
+                "    for action in (lambda: held.shutdown(socket.SHUT_RDWR), lambda: held.listen(1), lambda: held.shutdown(socket.SHUT_RDWR)):\n"
+                "        try: action()\n"
+                "        except OSError: pass\n"
+                "    held.close(); os._exit(0)\n"
+                "assert os.waitpid(child, 0)[1] == 0\n"
                 "Path('/tmp/.codex/auth.json').write_text(json.dumps("
-                "{'held': held_fd is not None, 'namespace_pid': os.getpid()}))\n"
+                "{'held': True, 'namespace_pid': os.getpid()}))\n"
                 "time.sleep(30)\n"
             )
             executable.chmod(0o755)
@@ -146,6 +160,7 @@ class NixStoreSandboxTests(unittest.TestCase):
                             argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.PIPE, start_new_session=True,
                         )
+                        fd = None
                         try:
                             deadline = time.monotonic() + 10
                             while time.monotonic() < deadline and process.poll() is None:
@@ -154,42 +169,57 @@ class NixStoreSandboxTests(unittest.TestCase):
                                 time.sleep(0.01)
                             self.assertIsNone(process.poll(), "fixture exited before observation")
                             observed = json.loads(auth.read_text())
-                            self.assertTrue(observed["held"], "payload must inherit the actual host flock")
+                            self.assertTrue(observed["held"])
                             self.assertEqual(observed["namespace_pid"], 1)
-                            with lock.open("r+") as contender:
-                                # The inherited open-description flock was
-                                # released by the fixture child. Its parent
-                                # still owns the process-associated lock.
-                                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                                with self.assertRaises(BlockingIOError):
-                                    fcntl.lockf(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                                fcntl.flock(contender, fcntl.LOCK_UN)
+                            self.assertTrue(sandbox.codex_auth_lock_busy(auth))
+                            payloads = []
+                            for candidate in descendants(process.pid):
+                                try:
+                                    status = Path(f"/proc/{candidate}/status").read_text()
+                                    namespace = next(line.split()[1:] for line in status.splitlines()
+                                                     if line.startswith("NSpid:"))
+                                except (OSError, StopIteration):
+                                    continue
+                                if len(namespace) > 1 and namespace[-1] == "1":
+                                    payloads.append(candidate)
+                            self.assertEqual(len(payloads), 1)
+                            pid = payloads[0]
+                            fd = os.pidfd_open(pid)
+                            signal.pidfd_send_signal(fd, signal.SIGSTOP)
+                            process.kill()
+                            process.wait(timeout=5)
+                            deadline = time.monotonic() + 5
+                            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as contender:
+                                while True:
+                                    try:
+                                        contender.bind(bytes(1) + sandbox._codex_auth_socket_name(auth).encode("ascii"))
+                                        break
+                                    except OSError as exc:
+                                        self.assertEqual(exc.errno, errno.EADDRINUSE)
+                                        self.assertLess(time.monotonic(), deadline)
+                                        time.sleep(0.001)
+                                poll = select.poll()
+                                poll.register(fd, select.POLLIN)
+                                try:
+                                    exiting = bool(int(Path(f"/proc/{pid}/stat").read_text().split(") ", 1)[1].split()[6]) & 4)
+                                except FileNotFoundError:
+                                    exiting = True
+                                self.assertTrue(bool(poll.poll(0)) or exiting,
+                                                "socket released before actual native payload exit")
                         finally:
                             if process.poll() is None:
                                 process.kill()
-                            process.wait(timeout=5)
+                                process.wait(timeout=5)
+                            if fd is not None:
+                                try:
+                                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+                                except ProcessLookupError:
+                                    pass
+                                os.close(fd)
                             if process.stderr is not None:
                                 process.stderr.close()
-                        # A contender can proceed only after the actual holder
-                        # has released its open file description, not merely
-                        # because the launcher's Python process disappeared.
-                        with lock.open("r+") as contender:
-                            deadline = time.monotonic() + 5
-                            while True:
-                                try:
-                                    fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                                    try:
-                                        fcntl.lockf(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                                    except BlockingIOError:
-                                        fcntl.flock(contender, fcntl.LOCK_UN)
-                                        raise
-                                    break
-                                except BlockingIOError:
-                                    if time.monotonic() >= deadline:
-                                        self.fail("terminated sandbox retained the lock")
-                                    time.sleep(0.01)
-                            fcntl.lockf(contender, fcntl.LOCK_UN)
-                            fcntl.flock(contender, fcntl.LOCK_UN)
+                        self.assertFalse(sandbox.codex_auth_lock_busy(auth))
+                        self.assertFalse((auth_root / ".auth.lock").exists())
 
     def test_missing_nix_store_preserves_legacy_linux_bindings(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
