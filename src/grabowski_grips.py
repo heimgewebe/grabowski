@@ -6138,8 +6138,25 @@ def _run_worktree_hygiene_reconcile(
                         or not isinstance(physical, dict)
                     ):
                         raise RuntimeError("original physical receipt binding differs")
-                    grabowski_checkouts._verify_expected_physical_checkout_identity(Path(path), physical)
-                    physical_parameters = {"expected_physical_identity": physical}
+                    # The source receipt is historical; a reboot or mount namespace
+                    # may renumber devices without replacing the filesystem objects.
+                    # Bind the original root before probing and only accept the
+                    # existing witness-backed coherent remap contract. Archive and
+                    # cleanup still perform their own exact live effect checks.
+                    root = physical.get("root")
+                    if not isinstance(root, dict) or root.get("path") != path:
+                        raise RuntimeError("original physical receipt root differs")
+                    import grabowski_physical_checkout as physical_checkout
+
+                    fresh_physical = physical_checkout.verify_physical_checkout_identity(
+                        physical, allow_historical_device_remap=True
+                    )
+                    # Preserve the original witness for exact-device effects.
+                    # Only a verified remap needs the fresh exact-device preimage.
+                    physical_parameters = {"expected_physical_identity": (
+                        physical if fresh_physical["physical_identity_sha256"]
+                        == physical["physical_identity_sha256"] else fresh_physical
+                    )}
                     # Operator opt-in never overrides the original source permission.
                     # A signed closeout alone can still describe ongoing PR work.
                     reason = None
