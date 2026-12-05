@@ -1068,6 +1068,32 @@ def _validated_finalization(
     return receipt
 
 
+def _finalized_without_published_review(
+    directory: Path, finalization: dict[str, Any], stdout_text: str, *, parent_fd: int,
+) -> bool:
+    """A failed, result-free job is not a semantic review decision.
+
+    Only the complete native finalizer-only transcript is admissible here.
+    Missing/invalid evidence, extra output and successful jobs remain unresolved.
+    This establishes absence of a *published* review, not provider non-execution.
+    """
+    if finalization.get("final_status") != "failed":
+        return False
+    try:
+        log = json.loads(stdout_text)
+        stderr = _read_private_bytes(directory / "stderr.log", 1, parent_fd=parent_fd)
+    except (ValueError, OSError):
+        return False
+    return (
+        not stderr
+        and log == {
+            "created": False,
+            "reason": "notification_not_requested",
+            "finalization": {"created": True, "receipt": finalization},
+        }
+    )
+
+
 def _parse_result_marker(stdout_text: str, binding: dict[str, Any]) -> dict[str, Any] | None:
     marker_lines = [
         line[len(RESULT_PREFIX) :]
@@ -3284,6 +3310,18 @@ def _reconcile_once(
                     attempt["classification"] = "binding_drift"
                     attempts.append(attempt)
                     continue
+                if (
+                    provenance is not None
+                    and provenance.get("schema_version") == 2
+                    and _finalized_without_published_review(
+                        directory, finalization, stdout_text, parent_fd=directory_fd,
+                    )
+                ):
+                    # The optional policy may ignore absence of a published
+                    # decision, never a material REJECT or malformed receipt.
+                    attempt["classification"] = "finalized_without_published_review"
+                    attempts.append(attempt)
+                    continue
                 # A non-success terminal provenance-bound reviewer whose role
                 # receipt was never created has no semantic review result. Treat
                 # only the known pre-result termination states like the existing
@@ -3425,12 +3463,12 @@ def _reconcile_once(
             item
             for item in slot_attempts
             if item["classification"]
-            not in {"pass", "material_reject", "infrastructure_error"}
+            not in {"pass", "material_reject", "infrastructure_error", "finalized_without_published_review"}
         ]
         infrastructure = [
             item
             for item in slot_attempts
-            if item["classification"] == "infrastructure_error"
+            if item["classification"] in {"infrastructure_error", "finalized_without_published_review"}
         ]
         unsuperseded_infrastructure = []
         for infrastructure_attempt in infrastructure:

@@ -544,6 +544,30 @@ class RiskScaledIndependentReviewContractTests(unittest.TestCase):
         self.assertEqual(len(info["ignored_unavailable"]), 2)
         self.assertEqual(info["status"], "optional_unavailable")
 
+    def test_optional_finalizer_only_is_no_review_not_pass(self) -> None:
+        proof = self._infra_only_reconciliation()
+        attempt = proof["attempts"][0]
+        attempt.update({
+            "classification": "finalized_without_published_review",
+            "terminal_status": "failed",
+            "stdout_tail_sha256": "c" * 64,
+        })
+        optional = merge_guard.decision_review_blocking_errors(proof, independent_required=False)
+        self.assertEqual(optional["status"], "optional_unavailable")
+        self.assertEqual(optional["errors"], [])
+        self.assertEqual(merge_guard.decision_review_blocking_errors(
+            proof, independent_required=True
+        )["errors"], proof["errors"])
+        for key, value in (("terminal_status", "succeeded"), ("stdout_tail_sha256", None),
+                           ("review_role_receipt_sha256", "d" * 64), ("verdict", "REJECT_THIS_REVISION")):
+            with self.subTest(key=key):
+                prior = attempt[key]
+                attempt[key] = value
+                self.assertEqual(merge_guard.decision_review_blocking_errors(
+                    proof, independent_required=False
+                )["errors"], proof["errors"])
+                attempt[key] = prior
+
     def test_legacy_successful_job_without_result_cannot_be_ignored(self) -> None:
         proof = self._infra_only_reconciliation()
         attempt = proof["attempts"][0]
