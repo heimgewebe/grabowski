@@ -1275,7 +1275,30 @@ def _seal_first_party_review(
     destination, name = _review_audit_destination(binding, receipts)
     descriptor = _ensure_private_root(destination)
     try:
-        _create_only(descriptor, name, provenance._canonical(audit))
+        try:
+            _create_only(descriptor, name, provenance._canonical(audit))
+        except FileExistsError:
+            if binding["review_purpose"] != "pull_request":
+                raise
+            # A lost response must not require another semantic review.
+            # Accept only the exact, already verified evidence; never overwrite it.
+            raw = provenance._private_read(descriptor, name, limit=MAX_PLAN_BYTES)
+            try:
+                existing = json.loads(raw)
+                stamp = datetime.fromisoformat(existing["generated_at"])
+                if (
+                    stamp.tzinfo is None
+                    or stamp > datetime.now(timezone.utc)
+                    or provenance._canonical(existing) != raw
+                    or provenance._canonical({**existing, "generated_at": audit["generated_at"]})
+                    != provenance._canonical(audit)
+                ):
+                    raise ValueError("nonidentical audit")
+            except (TypeError, KeyError, ValueError, UnicodeError) as exc:
+                raise provenance.ReviewExecutionRejected(
+                    "existing PR audit differs from verified seal"
+                ) from exc
+            audit = existing
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
