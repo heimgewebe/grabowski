@@ -1668,7 +1668,8 @@ def _resolve_root_task_systemd_action(
             "--unit",
             unit,
             "--slice=grabowski-root-tasks.slice",
-            command_identity.task_terminal_post_property(command_identity.argv_sha256(payload["argv"])),
+            "--property=StandardOutput=journal",
+            command_identity.task_terminal_post_property(command_identity.argv_sha256(payload["argv"]), root=True),
             "--property=Type=exec",
             "--property=KillMode=control-group",
             # The current catalog contains only the sleep-heim* handoff

@@ -131,16 +131,16 @@ class TaskExitObservationTruthTests(unittest.TestCase):
                 "execution_backend":"systemd-root-broker" if root else "systemd-user",
                 "systemd_scope":"system" if root else "user",
                 "argv_json":json.dumps(command),"argv_sha256":command_identity.argv_sha256(command),
-                "launcher_json":"{}"}
+                "launcher_json":json.dumps({command_identity.TASK_TERMINAL_JOURNAL_BINDING:True})}
 
     def journal(self, record, *, result="success", code="exited", status="0", inv="a"*32):
         root=tasks._is_root_systemd_backend(record)
         return dict(_launcher(), stdout=json.dumps({
             "_SYSTEMD_UNIT" if root else "_SYSTEMD_USER_UNIT": record["unit"],
-            "SYSLOG_IDENTIFIER":command_identity.TASK_TERMINAL_IDENTIFIER,
+            "SYSLOG_IDENTIFIER":"env",
             "_TRANSPORT":"stdout","_UID":"0" if root else "1000",
             "_SYSTEMD_INVOCATION_ID":inv,"__REALTIME_TIMESTAMP":"11000000",
-            "MESSAGE":f"argv_sha256={record['argv_sha256']} service_result={result} exit_code={code} exit_status={status} invocation={inv}",
+            "MESSAGE":command_identity.TASK_TERMINAL_MESSAGE_PREFIX+f"argv_sha256={record['argv_sha256']} service_result={result} exit_code={code} exit_status={status} invocation={inv}",
         })+"\n")
 
     def absent(self):
@@ -186,7 +186,8 @@ class TaskExitObservationTruthTests(unittest.TestCase):
         native=self.journal(record)
         raw=json.loads(native["stdout"])
         for bad in (
-            dict(native,stdout=""),dict(native,stdout_truncated=True),
+            dict(native,stdout=""),dict(native,stdout=None),dict(native,stdout_truncated=True),
+            dict(native,stdout=json.dumps({key:value for key,value in raw.items() if key!="_SYSTEMD_USER_UNIT"})),
             dict(native,stdout=native["stdout"]+self.journal(record,result="exit-code",status="17")["stdout"]),
             dict(native,stdout=json.dumps(dict(raw,_SYSTEMD_USER_UNIT="wrong.service"))),
             dict(native,stdout=json.dumps(dict(raw,_SYSTEMD_INVOCATION_ID="b"*32))),
@@ -196,6 +197,12 @@ class TaskExitObservationTruthTests(unittest.TestCase):
             self.assertIsNone(tasks._task_terminal_journal_evidence(record,bad))
         for launcher in ("[]","{broken","null",json.dumps({"stderr":"invocation ID: "+"b"*32})):
             self.assertIsNone(tasks._task_terminal_journal_evidence(dict(record,launcher_json=launcher),native))
+
+    def test_legacy_attempt_does_not_query_journal(self):
+        record = dict(self.record(), launcher_json="{}")
+        with patch.object(tasks.operator,"_run") as run:
+            self.assertEqual(tasks._resolve_collected_task_outcome(record,self.absent(),bound_local_user=True),self.absent())
+            run.assert_not_called()
 
     def test_only_acknowledged_launch_can_stop_renewing_on_absence(self):
         record = self.record()
@@ -540,7 +547,7 @@ class TaskTests(unittest.TestCase):
         self.assertIn("--property=UMask=0077", launch)
         self.assertNotIn("--property=RemainAfterExit=yes", launch)
         self.assertNotIn("--property=ExitType=cgroup", launch)
-        self.assertTrue(any(x.startswith("--property=ExecStopPost=-systemd-cat ") for x in launch))
+        self.assertTrue(any(x.startswith("--property=ExecStopPost=-/usr/bin/env printf ") for x in launch))
         managed_launch_env = {
             "--setenv=XDG_RUNTIME_DIR=/run/user/1000",
             "--setenv=HEIM_NODE_RUNTIME_ENV_DIR=/run/user/1000/grabowski-node-runtime-env",
@@ -550,7 +557,7 @@ class TaskTests(unittest.TestCase):
             self.assertTrue(managed_launch_env.issubset(set(launch)))
         else:
             self.assertTrue(managed_launch_env.isdisjoint(set(launch)))
-        self.assertEqual(launch.count("--property=StandardOutput=null"), 1)
+        self.assertEqual(launch.count("--property=StandardOutput=journal"), 1)
         self.assertEqual(launch.count("--property=StandardError=journal"), 1)
         self.assertEqual(tasks.TASK_LOG_RATE_LIMIT_INTERVAL_SECONDS, 30)
         self.assertEqual(tasks.TASK_LOG_RATE_LIMIT_BURST, 200)

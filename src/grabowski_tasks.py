@@ -6930,7 +6930,9 @@ def _launch_argv(
         "--property=PrivateTmp=no",
         "--property=MemoryDenyWriteExecute=no",
         "--property=UMask=0077",
-        "--property=StandardOutput=null",
+        # User stdout/stderr are still captured by the existing wrapper;
+        # only the native post-hook needs the manager-owned journal stream.
+        "--property=StandardOutput=journal",
         "--property=StandardError=journal",
         command_identity.task_terminal_post_property(record["argv_sha256"]),
         f"--property=LogRateLimitIntervalSec={TASK_LOG_RATE_LIMIT_INTERVAL_SECONDS}s",
@@ -8767,7 +8769,10 @@ def _task_terminal_journal_evidence(
         or result.get("outcome_unknown") or result.get("stdout_truncated")
     ):
         return None
-    lines = result.get("stdout", "").splitlines()
+    stdout = result.get("stdout")
+    if not isinstance(stdout, str):
+        return None
+    lines = stdout.splitlines()
     if not 0 < len(lines) < command_identity.TASK_TERMINAL_JOURNAL_LINES:
         return None
     unit = _authoritative_unit(record)
@@ -8784,7 +8789,6 @@ def _task_terminal_journal_evidence(
                 return None
             if (
                 entry.get(unit_field) != unit
-                or entry.get("SYSLOG_IDENTIFIER") != command_identity.TASK_TERMINAL_IDENTIFIER
                 or entry.get("_TRANSPORT") != "stdout"
                 or (_is_root_systemd_backend(record) and entry.get("_UID") != "0")
             ):
@@ -8804,7 +8808,8 @@ def _task_terminal_journal_evidence(
             if not isinstance(message, str):
                 return None
             parsed = re.fullmatch(
-                r"argv_sha256=([0-9a-f]{64}) service_result=([a-z-]+) "
+                re.escape(command_identity.TASK_TERMINAL_MESSAGE_PREFIX)
+                + r"argv_sha256=([0-9a-f]{64}) service_result=([a-z-]+) "
                 r"exit_code=([a-z-]*) exit_status=([A-Za-z0-9_-]*) invocation=([0-9a-f]{32})",
                 message,
             )
@@ -8833,6 +8838,15 @@ def _resolve_collected_task_outcome(
     ):
         return observation
     try:
+        launcher = json.loads(record.get("launcher_json") or "{}")
+        if (
+            not isinstance(launcher, dict)
+            or launcher.get(command_identity.TASK_TERMINAL_JOURNAL_BINDING) is not True
+        ):
+            # Legacy attempts cannot have this terminal marker. Do not query
+            # their journal indefinitely. New pending launches carry the same
+            # binding before dispatch, so crash recovery can still observe them.
+            return observation
         unit = _authoritative_unit(record)
         if _is_root_systemd_backend(record):
             result = privileged.root_task_systemd_request(
@@ -10060,6 +10074,7 @@ def grabowski_task_start(
         "launcher_json": _canonical_json(
             {
                 "pending": True,
+                command_identity.TASK_TERMINAL_JOURNAL_BINDING: True,
                 **(
                     {TASK_OUTPUT_LAUNCHER_BINDING_KEY: task_output_managed_from_attempt}
                     if task_output_managed_from_attempt is not None
@@ -10383,6 +10398,7 @@ def grabowski_task_start(
         raise
     launcher = {
         **_launch(record),
+        command_identity.TASK_TERMINAL_JOURNAL_BINDING: True,
         **(
             {
                 TASK_OUTPUT_REMOTE_TARGET_BINDING_KEY: task_output_remote_target,
@@ -10983,6 +10999,7 @@ def grabowski_task_resume(
             "launching",
             launcher={
                 "pending": True,
+                command_identity.TASK_TERMINAL_JOURNAL_BINDING: True,
                 **(
                     {
                         "coding_agent_pre_dispatch_admission": dict(
@@ -11037,7 +11054,7 @@ def grabowski_task_resume(
             lease_mode = (
                 "reconciled" if lease_result.get("preserved") else "reacquired"
             )
-    launcher = _launch(candidate)
+    launcher = {**_launch(candidate), command_identity.TASK_TERMINAL_JOURNAL_BINDING: True}
     if task_output_remote_target is not None:
         launcher = {
             **launcher,
