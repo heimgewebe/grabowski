@@ -1934,6 +1934,7 @@ def grabowski_mcp_liveness() -> dict[str, Any]:
         "service": runtime_extensions.LOGICAL_RUNTIME_SERVICE,
         "health_scope": "mcp_tool_dispatch",
         "dispatch_healthy": True,
+        "bureau_runtime_refresh_routine_supported": True,
         "integrity_evaluated": False,
         "does_not_establish": [
             "deployment_integrity",

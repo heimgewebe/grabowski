@@ -7054,15 +7054,18 @@ class ResourceTests(unittest.TestCase):
             "already_current", result["terminal_evidence"]["status"]
         )
 
-    def _native_no_effect_fixture(self):
-        fixture = self._runtime_refresh_fixture(status="already_current", effect_started=False)
+    def _native_no_effect_fixture(self, *, routine=False, status="already_current"):
+        fixture = self._runtime_refresh_fixture(status=status, effect_started=status == "deployed")
         root = fixture["state_root"]
         old_path = fixture["result_path"]
         result = json.loads(old_path.read_text())
         old_intent_path = root / "intents" / (result["intent_sha256"] + ".json")
         intent = json.loads(old_intent_path.read_text())
         binding = result["lease_binding"]
-        intent["approval_task_id"] = binding["task_id"]
+        if routine:
+            intent["authority_mode"] = "reserved_executor"
+        else:
+            intent["approval_task_id"] = binding["task_id"]
         intent["intent_sha256"] = resources._runtime_refresh_payload_digest(intent, "intent_sha256")
         intent_path = root / "intents" / (intent["intent_sha256"] + ".json")
         old_intent_path.unlink()
@@ -7077,17 +7080,21 @@ class ResourceTests(unittest.TestCase):
         with patch.object(resources, "_now", return_value=binding["observed_at_unix"]):
             resources.acquire_resources(
                 owner, fixture["resource_keys"], purpose="native no-effect fixture", ttl_seconds=360,
-                metadata={"approval_task_id": binding["task_id"],
+                metadata={**({} if routine else {"approval_task_id": binding["task_id"]}),
                           "intent_sha256": intent["intent_sha256"], "executor_unit": unit},
             )
         snapshots = [
             {field: resources.inspect_resource(key)[field] for field in resources.LEASE_SNAPSHOT_KEYS}
             for key in fixture["resource_keys"]
         ]
+        required_metadata = {"executor_unit": unit}
+        if routine:
+            required_metadata["intent_sha256"] = intent["intent_sha256"]
         binding.update(
             owner_id=owner, lease_snapshots=snapshots,
+            task_id=executor_id if routine else binding["task_id"],
             min_expires_at_unix=min(row["expires_at_unix"] for row in snapshots),
-            required_metadata_sha256=resources._metadata({"executor_unit": unit})[1],
+            required_metadata_sha256=resources._metadata(required_metadata)[1],
         )
         binding["lease_binding_sha256"] = resources._runtime_refresh_payload_digest(binding, "lease_binding_sha256")
         result.update(
@@ -7101,23 +7108,56 @@ class ResourceTests(unittest.TestCase):
                 "target_sha256": intent["target_sha256"],
             }},
         )
+        if routine:
+            result.pop("authority_task_spec")
+            context = result["execution_context_preflight"]
+            context["execution_context_sha256"] = resources._runtime_refresh_payload_digest(
+                context, "execution_context_sha256",
+            )
         result["result_sha256"] = resources._runtime_refresh_payload_digest(result, "result_sha256")
-        old_path.unlink()
-        (old_path.parent / "started.json").unlink()
-        no_effect_root = root / "no-effect-results"
-        no_effect_root.mkdir(mode=0o700)
-        path = no_effect_root / (intent["intent_sha256"] + ".json")
+        started_path = old_path.parent / "started.json"
+        if status == "already_current":
+            old_path.unlink()
+            started_path.unlink()
+            no_effect_root = root / "no-effect-results"
+            no_effect_root.mkdir(mode=0o700)
+            path = no_effect_root / (intent["intent_sha256"] + ".json")
+        else:
+            started = json.loads(started_path.read_text())
+            started.update(intent_sha256=intent["intent_sha256"], lease_binding=binding,
+                           execution_context_preflight=result["execution_context_preflight"])
+            started["start_sha256"] = resources._runtime_refresh_payload_digest(started, "start_sha256")
+            started_path.write_text(json.dumps(started))
+            path = old_path
         path.write_text(json.dumps(result))
         path.chmod(0o600)
         record = {
             "task_id": executor_id, "unit": unit, "authoritative_unit": unit,
-            "state": "completed", "attempt": 1, "resume_policy": "never",
+            "state": "failed" if status == "failed" else "completed",
+            "attempt": 1, "resume_policy": "never",
             "argv_json": json.dumps([
                 sys.executable, "-m", "grabowski_bureau_runtime_refresh_executor",
                 "--intent", str(intent_path), "--expected-intent-sha256", intent["intent_sha256"],
-                "--lease-owner", owner, "--lease-task-id", binding["task_id"],
+                "--lease-owner", owner,
+                *([] if routine else ["--lease-task-id", binding["task_id"]]),
             ]),
         }
+        if routine:
+            import grabowski_tasks as tasks
+            launch_binding = {
+                "schema_version": 1,
+                "kind": "grabowski_bureau_runtime_refresh_prelaunch_lease_binding",
+                "intent_sha256": intent["intent_sha256"],
+                "executor_unit": unit,
+                "resource_count": len(fixture["resource_keys"]),
+                "resource_keys_sha256": tasks._sha256_json(fixture["resource_keys"]),
+                "bound_leases": snapshots,
+            }
+            launch_binding["evidence_sha256"] = tasks._sha256_json(launch_binding)
+            record.update(host="heim-pc", cwd=str(tasks.operator.HOME),
+                          execution_backend="systemd-user", systemd_scope="user",
+                          argv_sha256=tasks._sha256_json(json.loads(record["argv_json"])),
+                          launcher_json=json.dumps({"runtime_refresh_executor_lease_binding": launch_binding}))
         fixture.update(owner=owner, snapshots=snapshots, result_path=path,
                        result_sha256=result["result_sha256"], intent_sha256=intent["intent_sha256"],
                        record=record, attempt_dir=old_path.parent)
@@ -7153,6 +7193,74 @@ class ResourceTests(unittest.TestCase):
             replay = self._release_native_no_effect(fixture)
             self.assertEqual("no_change", replay["state"])
         self.assertTrue(all(resources.inspect_resource(key) is None for key in fixture["resource_keys"]))
+
+    def test_runtime_refresh_routine_no_effect_releases_native_binding(self):
+        fixture = self._native_no_effect_fixture(routine=True)
+        with self._native_no_effect_context(fixture):
+            released = self._release_native_no_effect(fixture)
+            self.assertEqual("complete", released["state"])
+            self.assertEqual(fixture["record"]["task_id"], released["terminal_evidence"]["task_id"])
+            self.assertEqual("no_change", self._release_native_no_effect(fixture)["state"])
+
+    def test_runtime_refresh_routine_deployed_releases_native_binding(self):
+        fixture = self._native_no_effect_fixture(routine=True, status="deployed")
+        with self._native_no_effect_context(fixture):
+            released = resources.release_runtime_refresh_terminal_leases(
+                target_sha256=fixture["target_sha256"], result_sha256=fixture["result_sha256"],
+            )
+            self.assertEqual("complete", released["state"])
+            self.assertEqual("deployed", released["terminal_evidence"]["status"])
+            self.assertEqual(fixture["record"]["task_id"], released["terminal_evidence"]["task_id"])
+
+    def test_runtime_refresh_routine_failed_receipt_releases_native_binding(self):
+        fixture = self._native_no_effect_fixture(routine=True, status="failed")
+        with self._native_no_effect_context(fixture):
+            released = resources.release_runtime_refresh_terminal_leases(
+                target_sha256=fixture["target_sha256"], result_sha256=fixture["result_sha256"],
+            )
+            self.assertEqual("complete", released["state"])
+            self.assertEqual("failed", released["terminal_evidence"]["status"])
+
+    def test_runtime_refresh_routine_interrupted_after_valid_result_can_release(self):
+        fixture = self._native_no_effect_fixture(routine=True, status="deployed")
+        fixture["record"]["state"] = "timed_out"
+        with self._native_no_effect_context(fixture):
+            released = resources.release_runtime_refresh_terminal_leases(
+                target_sha256=fixture["target_sha256"], result_sha256=fixture["result_sha256"],
+            )
+            self.assertEqual("complete", released["state"])
+
+    def test_runtime_refresh_routine_failed_receipt_refuses_completed_executor(self):
+        fixture = self._native_no_effect_fixture(routine=True, status="failed")
+        fixture["record"]["state"] = "completed"
+        with self._native_no_effect_context(fixture):
+            with self.assertRaisesRegex(resources.nonconflict.NonConflictDenied, "not proven successfully terminal"):
+                resources.release_runtime_refresh_terminal_leases(
+                    target_sha256=fixture["target_sha256"], result_sha256=fixture["result_sha256"],
+                )
+        self.assertTrue(all(resources.inspect_resource(key) is not None for key in fixture["resource_keys"]))
+
+    def test_runtime_refresh_routine_malformed_launcher_denies_structurally(self):
+        fixture = self._native_no_effect_fixture(routine=True)
+        for value in (None, "not-json", "[]"):
+            with self.subTest(value=value):
+                fixture["record"]["launcher_json"] = value
+                with self._native_no_effect_context(fixture):
+                    with self.assertRaisesRegex(resources.nonconflict.NonConflictDenied, "lifecycle is unavailable"):
+                        self._release_native_no_effect(fixture)
+                self.assertTrue(all(resources.inspect_resource(key) is not None for key in fixture["resource_keys"]))
+        fixture["record"].pop("launcher_json")
+        with self._native_no_effect_context(fixture):
+            with self.assertRaisesRegex(resources.nonconflict.NonConflictDenied, "lifecycle is unavailable"):
+                self._release_native_no_effect(fixture)
+
+    def test_runtime_refresh_routine_refuses_unbound_launch(self):
+        fixture = self._native_no_effect_fixture(routine=True)
+        fixture["record"]["launcher_json"] = "{}"
+        with self._native_no_effect_context(fixture):
+            with self.assertRaisesRegex(resources.nonconflict.NonConflictDenied, "lease evidence differs"):
+                self._release_native_no_effect(fixture)
+        self.assertTrue(all(resources.inspect_resource(key) is not None for key in fixture["resource_keys"]))
 
     def test_runtime_refresh_native_no_effect_refuses_conflicting_start(self):
         fixture = self._native_no_effect_fixture()

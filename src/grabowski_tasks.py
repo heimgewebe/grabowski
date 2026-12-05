@@ -2291,31 +2291,41 @@ def _runtime_refresh_prelaunch_lease_binding_request(
         raise ValueError(
             "Bureau runtime-refresh prelaunch intent digest no longer matches its payload"
         )
-    lease_task_id = request.get("lease_task_id")
-    if not isinstance(lease_task_id, str) or intent.get("approval_task_id") != lease_task_id:
-        raise ValueError(
-            "Bureau runtime-refresh prelaunch authority task differs from the intent"
-        )
-    intent_authority = intent.get("authority_task_spec")
-    authority_task_id = authority_contract.get("task_id")
-    authority_revision = authority_contract.get("revision")
-    authority_spec_sha256 = authority_contract.get("spec_sha256")
-    if (
-        not isinstance(intent_authority, dict)
-        or authority_task_id != lease_task_id
-        or intent_authority.get("task_id") != lease_task_id
-        or isinstance(authority_revision, bool)
-        or not isinstance(authority_revision, int)
-        or authority_revision < 1
-        or intent_authority.get("revision") != authority_revision
-        or not isinstance(authority_spec_sha256, str)
-        or bureau_runtime_refresh_executor.SHA256_RE.fullmatch(authority_spec_sha256) is None
-        or intent_authority.get("spec_sha256") != authority_spec_sha256
-        or intent_authority.get("state") not in {"ready", "active"}
-    ):
-        raise ValueError(
-            "Bureau runtime-refresh prelaunch authority binding is invalid"
-        )
+    routine = bureau_runtime_refresh_executor.reserved_executor_intent(intent)
+    if routine:
+        if request.get("lease_task_id") != "" or authority_contract != (
+            bureau_runtime_refresh_executor.reserved_executor_contract()
+        ):
+            raise ValueError("routine refresh execution contract is invalid")
+        lease_task_id = None
+        authority_revision = None
+        authority_spec_sha256 = None
+    else:
+        lease_task_id = request.get("lease_task_id")
+        if not isinstance(lease_task_id, str) or intent.get("approval_task_id") != lease_task_id:
+            raise ValueError(
+                "Bureau runtime-refresh prelaunch authority task differs from the intent"
+            )
+        intent_authority = intent.get("authority_task_spec")
+        authority_task_id = authority_contract.get("task_id")
+        authority_revision = authority_contract.get("revision")
+        authority_spec_sha256 = authority_contract.get("spec_sha256")
+        if (
+            not isinstance(intent_authority, dict)
+            or authority_task_id != lease_task_id
+            or intent_authority.get("task_id") != lease_task_id
+            or isinstance(authority_revision, bool)
+            or not isinstance(authority_revision, int)
+            or authority_revision < 1
+            or intent_authority.get("revision") != authority_revision
+            or not isinstance(authority_spec_sha256, str)
+            or bureau_runtime_refresh_executor.SHA256_RE.fullmatch(authority_spec_sha256) is None
+            or intent_authority.get("spec_sha256") != authority_spec_sha256
+            or intent_authority.get("state") not in {"ready", "active"}
+        ):
+            raise ValueError(
+                "Bureau runtime-refresh prelaunch authority binding is invalid"
+            )
     target_sha256 = intent.get("target_sha256")
     if (
         not isinstance(target_sha256, str)
@@ -2377,8 +2387,10 @@ def _runtime_refresh_prelaunch_lease_binding_request(
         "target_sha256": target_sha256,
         "lease_owner": lease_owner,
         "lease_task_id": lease_task_id,
-        "authority_revision": authority_revision,
-        "authority_spec_sha256": authority_spec_sha256,
+        **({} if routine else {
+            "authority_revision": authority_revision,
+            "authority_spec_sha256": authority_spec_sha256,
+        }),
         "task_id": task_id,
         "executor_unit": unit,
         "resource_keys": canonical_keys,
@@ -2437,7 +2449,8 @@ def _acquire_missing_runtime_refresh_prelaunch_leases(
             purpose=f"Bureau runtime-refresh prelaunch {request['intent_sha256'][:16]}",
             ttl_seconds=min(resources.MAX_TTL_SECONDS, remaining_seconds),
             metadata={
-                "approval_task_id": request["lease_task_id"],
+                **({"approval_task_id": request["lease_task_id"]}
+                   if request["lease_task_id"] is not None else {}),
                 "intent_sha256": request["intent_sha256"],
                 BUREAU_RUNTIME_REFRESH_PRELAUNCH_ACQUISITION_METADATA_KEY: acquisition_marker,
             },
@@ -2525,8 +2538,7 @@ def _runtime_refresh_prelaunch_acquisition_journal(
         or not isinstance(lease_owner, str)
         or bureau_runtime_refresh_executor.OWNER_RE.fullmatch(lease_owner) is None
         or lease_owner != f"runtime-refresh:{intent_sha256[:16]}"
-        or not isinstance(lease_task_id, str)
-        or not lease_task_id
+        or (lease_task_id is not None and (not isinstance(lease_task_id, str) or not lease_task_id))
         or not isinstance(raw_keys, list)
         or any(not isinstance(item, str) for item in raw_keys)
     ):
@@ -2600,8 +2612,7 @@ def _normalize_runtime_refresh_prelaunch_acquisition_journal(
         or not isinstance(owner, str)
         or bureau_runtime_refresh_executor.OWNER_RE.fullmatch(owner) is None
         or owner != f"runtime-refresh:{intent_sha256[:16]}"
-        or not isinstance(lease_task_id, str)
-        or not lease_task_id
+        or (lease_task_id is not None and (not isinstance(lease_task_id, str) or not lease_task_id))
         or not isinstance(raw_keys, list)
         or any(not isinstance(item, str) for item in raw_keys)
     ):
@@ -9988,6 +9999,22 @@ def grabowski_task_start(
                     executor_lease_binding_request, executor_intent
                 )
             )
+            if bureau_runtime_refresh_executor.reserved_executor_intent(executor_intent):
+                # Exact operation reuse was already resolved above. With the
+                # resource set now exclusively owned, never launch a second
+                # executor for a previously recorded target attempt.
+                refresh_root = Path(executor_intent["state_root"])
+                attempt_root = refresh_root / "attempts" / executor_intent["target_sha256"]
+                no_effect = refresh_root / "no-effect-results" / (
+                    executor_intent["intent_sha256"] + ".json"
+                )
+                if any(os.path.lexists(path) for path in (
+                    attempt_root / "started.json", attempt_root / "result.json", no_effect,
+                )):
+                    raise _RuntimeRefreshPrelaunchDenied(
+                        "target_attempt_exists",
+                        "Bureau runtime-refresh already has an attempt or no-effect result",
+                    )
             executor_lease_binding_plan = (
                 resources.prepare_runtime_refresh_executor_lease_binding(
                     executor_lease_binding_request["lease_owner"],
@@ -10198,7 +10225,8 @@ def grabowski_task_start(
             and executor_request is not None
             and executor_intent is not None
             and executor_lease_binding is None
-            and executor_prelaunch_acquisition is None
+            and safe_acquisition_cleanup
+            and executor_acquisition_compensation_error is None
             and executor_lease_binding_journal is None
             and not task_resources
         ):
