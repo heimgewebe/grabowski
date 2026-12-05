@@ -792,10 +792,12 @@ def _stage_result(response: dict[str, Any], authority: dict[str, Any],
 def _dispatch_stage(operator: Any, privileged: Any, prepared: dict[str, Any],
                     authority: dict[str, Any]) -> dict[str, Any]:
     """One activation attempt; reconcile an uncertain result using the existing executor."""
-    def invoke(argv: list[str], timeout: int, justification: str) -> dict[str, Any]:
+    def invoke(argv: list[str], timeout: int, justification: str,
+               dispatch_state: Any = None) -> dict[str, Any]:
         try:
-            result = privileged.grabowski_power_run(
+            result = privileged._run_power_command(
                 argv=argv, cwd="/", timeout_seconds=timeout, justification=justification,
+                dispatch_state=dispatch_state,
             )
             if isinstance(result, dict):
                 return result
@@ -804,8 +806,20 @@ def _dispatch_stage(operator: Any, privileged: Any, prepared: dict[str, Any],
             # Transport failure is not proof of no effect. Never retry activation.
             return {"success": False, "error_type": type(exc).__name__}
 
+    # Only the actual client observes whether its socket send was attempted.
+    # No exception class or negative broker response alone proves no effect.
+    dispatch = privileged._PowerDispatchState()
     response = invoke(prepared["argv"], 3600,
-                      "Stage independently verified protected-main Heim-PC OneShot boot; retain Approved and Recovery.")
+                      "Stage independently verified protected-main Heim-PC OneShot boot; retain Approved and Recovery.",
+                      dispatch)
+    if dispatch.attempted is False:
+        return {"operation": STAGE_OPERATION, "status": "staging_not_started",
+                "success": False, "effect_started": False, "effect_attempted": False,
+                "activation_authorized": True, "request_id": prepared["request_id"],
+                "broker_request_id": response.get("request_id"),
+                "broker_error_type": response.get("error_type"),
+                "boot_proven": False, "promotion_complete": False,
+                "reconciliation_required": False}
     result = _stage_result(response, authority, prepared)
     if result["success"]:
         return result
@@ -910,7 +924,7 @@ def stage(operator: Any, privileged: Any, parameters: dict[str, str] | None) -> 
         operator._require_operator_mutation("power_execute", host="heim-pc")
         effect_unconfirmed = True
         result = _dispatch_stage(operator, privileged, prepared, authority)
-        effect_unconfirmed = not result["success"]
+        effect_unconfirmed = not result["success"] and result.get("effect_started") is not False
         if effect_unconfirmed:
             result["lease_owner_id"] = owner
         return result

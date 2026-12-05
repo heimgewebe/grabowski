@@ -6,7 +6,8 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from contextlib import ExitStack
+from unittest.mock import MagicMock, Mock, patch
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 if str(SRC) not in sys.path:
@@ -14,6 +15,7 @@ if str(SRC) not in sys.path:
 
 import grabowski_native_receipt as native
 import grabowski_operations as operations
+import grabowski_privileged as privileged
 
 
 REV = "a" * 40
@@ -835,35 +837,130 @@ class NativeStageTests(unittest.TestCase):
             self.assertFalse(result["success"])
             self.assertEqual("staging_unconfirmed", result["status"])
 
+    def _dispatched_mock(self, responses):
+        priv = Mock()
+        priv._PowerDispatchState.side_effect = privileged._PowerDispatchState
+        outcomes = iter(responses)
+
+        def call(**kwargs):
+            if kwargs["dispatch_state"] is not None:
+                kwargs["dispatch_state"].attempted = True
+            response = next(outcomes)
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+        priv._run_power_command.side_effect = call
+        return priv
+
     def test_uncertain_stage_reads_existing_receipt_never_retries_activation(self):
-        op, priv = Mock(), Mock()
-        priv.grabowski_power_run.side_effect = [RuntimeError("transport lost"), {"success": False}]
+        op = Mock()
+        priv = self._dispatched_mock([RuntimeError("transport lost"), {"success": False}])
         result = native._dispatch_stage(op, priv, self.prepared, self.authority)
         self.assertFalse(result["success"])
         self.assertIsNone(result["effect_started"])
         self.assertTrue(result["reconciliation_required"])
         self.assertEqual(result["recovery_binding"]["request_id"], self.request_id)
-        calls = priv.grabowski_power_run.call_args_list
+        calls = priv._run_power_command.call_args_list
         self.assertEqual(len(calls), 2)
         self.assertEqual(calls[0].kwargs["argv"], self.prepared["argv"])
         self.assertEqual(calls[1].kwargs["argv"], self.prepared["readback_argv"])
 
     def test_successful_stage_does_not_run_redundant_readback(self):
-        op, priv = Mock(), Mock()
+        op = Mock()
+        priv = self._dispatched_mock([{"success": True}])
         with patch.object(native, "_stage_result", return_value={"success": True}) as checked:
             self.assertTrue(native._dispatch_stage(op, priv, self.prepared, self.authority)["success"])
         checked.assert_called_once()
-        priv.grabowski_power_run.assert_called_once()
+        priv._run_power_command.assert_called_once()
         op._require_operator_mutation.assert_not_called()
 
     def test_existing_readback_recovers_only_exact_staging_result(self):
-        op, priv = Mock(), Mock()
-        priv.grabowski_power_run.side_effect = [{"success": False}, {"success": True}]
+        op = Mock()
+        priv = self._dispatched_mock([{"success": False}, {"success": True}])
         with patch.object(native, "_stage_result", side_effect=[{"success": False},
                                                                 {"success": True}]):
             result = native._dispatch_stage(op, priv, self.prepared, self.authority)
         self.assertTrue(result["recovered_staging_readback"])
-        self.assertEqual(priv.grabowski_power_run.call_count, 2)
+        self.assertEqual(priv._run_power_command.call_count, 2)
+
+    def _stage_with_real_client(self, *, broker_ready, socket_failure=None):
+        # Exercise stage all the way through the real client and lease
+        # closeout. Only live host observations and the socket are fixtures.
+        op = Mock(HOME=Path(self.temp.name))
+        prior = "/nix/store/" + "a" * 32 + "-nixos-system-heim-pc-prior"
+        target = "/nix/store/" + "b" * 32 + "-nixos-system-heim-pc-target"
+        receipt = {"source_revision": REV, "system_closure": target}
+        receipt_bytes = raw(receipt)
+        snapshots = []
+        def acquire(owner, keys, **kwargs):
+            snapshots.extend({"resource_key": key, "owner_id": owner} for key in keys)
+            return {"leases": snapshots}
+        fake = MagicMock()
+        fake.__enter__.return_value = fake
+        if socket_failure == "connect":
+            fake.connect.side_effect = OSError("connection refused")
+        elif socket_failure == "send":
+            fake.sendall.side_effect = OSError("send outcome unknown")
+        elif socket_failure == "recv":
+            fake.recv.side_effect = OSError("response lost")
+        # No real socket or root effect: preparer and its separately tested
+        # exact argument validation are fixtures, not a bypass in production.
+        prepared = {**self.prepared, "argv": self.prepared["argv"],
+                    "readback_argv": self.prepared["readback_argv"]}
+        with ExitStack() as stack:
+            for name, result in (
+                ("_protected_revision", REV), ("_checkout_matches", True),
+                ("_existing", (Path(self.temp.name) / "receipt.json", receipt,
+                               hashlib.sha256(receipt_bytes).hexdigest())),
+                ("_read", receipt_bytes), ("_root_matches", True),
+                ("_prepare_stage", prepared), ("_stage_argv", prepared["argv"]),
+                ("_assert_source", None),
+            ):
+                stack.enter_context(patch.object(native, name, return_value=result))
+            path = stack.enter_context(patch.object(native, "Path"))
+            path.return_value.resolve.return_value = Path(prior)
+            stack.enter_context(patch.object(native.resources, "acquire_resources", side_effect=acquire))
+            stack.enter_context(patch.object(native.resources, "inspect_resources",
+                side_effect=lambda keys: {x["resource_key"]: x for x in snapshots}))
+            release = stack.enter_context(patch.object(native.resources, "release_resources",
+                side_effect=lambda *a, **k: {"snapshot_guarded": True, "released": snapshots}))
+            stack.enter_context(patch.object(privileged.operator, "_require_operator_mutation"))
+            stack.enter_context(patch.object(privileged, "grabowski_privileged_broker_status",
+                return_value={"ready": broker_ready}))
+            socket_factory = stack.enter_context(patch.object(privileged.socket, "socket", return_value=fake))
+            stack.enter_context(patch.object(privileged, "_append_operator_audit"))
+            result = native.stage(op, privileged, None)
+        return result, release, snapshots, socket_factory, fake
+
+    def test_real_broker_pre_dispatch_failure_releases_exact_leases(self):
+        for ready, failure in ((False, None), (True, "connect")):
+            with self.subTest(ready=ready, failure=failure):
+                result, release, snapshots, factory, fake = self._stage_with_real_client(
+                    broker_ready=ready, socket_failure=failure)
+                self.assertEqual(result["status"], "staging_not_started")
+                self.assertIs(result["effect_started"], False)
+                self.assertFalse(result["reconciliation_required"])
+                release.assert_called_once()
+                self.assertEqual(release.call_args.kwargs["expected_leases"], snapshots)
+                fake.sendall.assert_not_called()
+                self.assertEqual(factory.call_count, int(ready))
+
+    def test_real_broker_send_or_response_loss_retains_exact_leases(self):
+        for failure in ("send", "recv"):
+            with self.subTest(failure=failure):
+                result, release, snapshots, factory, fake = self._stage_with_real_client(
+                    broker_ready=True, socket_failure=failure)
+                self.assertEqual(result["status"], "staging_unconfirmed")
+                self.assertIsNone(result["effect_started"])
+                self.assertTrue(result["reconciliation_required"])
+                self.assertEqual(result["lease_owner_id"], snapshots[0]["owner_id"])
+                release.assert_not_called()
+                self.assertEqual(factory.call_count, 2)
+                self.assertEqual(fake.sendall.call_count, 2)
+                sent_commands = [json.loads(json.loads(call.args[0])["target"])["argv"]
+                                 for call in fake.sendall.call_args_list]
+                self.assertEqual(sent_commands, [self.prepared["argv"], self.prepared["readback_argv"]])
 
     def test_stage_has_no_caller_selected_authority_or_commands(self):
         op, priv = Mock(), Mock()
@@ -875,7 +972,7 @@ class NativeStageTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 native.stage(op, priv, None)
         acquire.assert_not_called()
-        priv.grabowski_power_run.assert_not_called()
+        priv._run_power_command.assert_not_called()
 
     def test_stage_operation_routes_existing_power_broker(self):
         self.assertIn(native.STAGE_OPERATION, operations.RESERVED_TYPED_OPERATIONS)

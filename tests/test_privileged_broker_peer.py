@@ -589,6 +589,30 @@ class PrivilegedBrokerPeerTests(unittest.TestCase):
         self.assertEqual(fake.connected, str(privileged_client.BROKER_SOCKET))
         sent = json.loads(fake.sent.decode("utf-8"))
         self.assertEqual(sent["action"], privileged_client.POWER_ACTION)
+        self.assertIs(result["dispatch_attempted"], True)
+
+    def test_power_dispatch_observation_is_false_before_send_and_unknown_after(self) -> None:
+        for failure in ("connect", "sendall", "recv"):
+            with self.subTest(failure=failure):
+                fake = mock.MagicMock()
+                fake.__enter__.return_value = fake
+                getattr(fake, failure).side_effect = OSError(failure)
+                state = privileged_client._PowerDispatchState()
+                with (
+                    mock.patch.object(privileged_client, "grabowski_privileged_broker_status",
+                                      return_value={"ready": True}),
+                    mock.patch.object(privileged_client.socket, "socket", return_value=fake),
+                    mock.patch.object(privileged_client, "_append_operator_audit") as audit,
+                    mock.patch.object(privileged_client.operator, "_require_operator_mutation"),
+                ):
+                    result = privileged_client._run_power_command(
+                        ["/usr/bin/true"], justification="dispatch observation test",
+                        dispatch_state=state,
+                    )
+                self.assertFalse(result["success"])
+                self.assertIs(state.attempted, failure != "connect")
+                self.assertIs(result["dispatch_attempted"], state.attempted)
+                self.assertIs(audit.call_args.args[0]["dispatch_attempted"], state.attempted)
 
     def test_nixos_reboot_is_deferred_without_changing_other_root_commands(self) -> None:
         systemctl = "/run/current-system/sw/bin/systemctl"

@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import time
 from typing import Any
+from dataclasses import dataclass
 import uuid
 
 try:
@@ -2034,6 +2035,27 @@ def grabowski_power_run(
     max_output_bytes: int = 250_000,
 ) -> dict[str, Any]:
     """Run one audited root command through the canonical root-owned broker."""
+    return _run_power_command(argv, cwd, timeout_seconds, justification, max_output_bytes)
+
+
+@dataclass
+class _PowerDispatchState:
+    """Process-local observation of whether a broker request may have been sent."""
+
+    attempted: bool = False
+
+
+def _run_power_command(
+    argv: list[str],
+    cwd: str | None = None,
+    timeout_seconds: int = 300,
+    justification: str = "",
+    max_output_bytes: int = 250_000,
+    *,
+    dispatch_state: _PowerDispatchState | None = None,
+) -> dict[str, Any]:
+    # The public tool and internal Day2 caller use exactly the same authority.
+    state = dispatch_state if dispatch_state is not None else _PowerDispatchState()
     operator._require_operator_mutation("power_execute")
     requested_command = _normalize_power_argv(argv)
     command, reboot_deferred = _defer_reboot_until_after_tool_response(requested_command)
@@ -2067,6 +2089,9 @@ def grabowski_power_run(
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.settimeout(timeout + 15)
             client.connect(str(BROKER_SOCKET))
+            # A send failure may have transmitted part or all of the request.
+            # Do not interpret that failure as proof of no root effect.
+            state.attempted = True
             client.sendall(reference_bytes)
             client.shutdown(socket.SHUT_WR)
             chunks: list[bytes] = []
@@ -2124,6 +2149,7 @@ def grabowski_power_run(
         "reference_sha256": reference["reference_sha256"],
         "argv_sha256": getattr(operator, "_argv_hash", lambda value: _canonical_sha256(value))(command),
         "requested_argv_sha256": _canonical_sha256(requested_command),
+        "dispatch_attempted": state.attempted,
         "reboot_deferred": reboot_deferred,
         "cwd_sha256": hashlib.sha256(working_directory.encode("utf-8")).hexdigest(),
         "broker_client_returncode": broker_client_returncode,
@@ -2144,6 +2170,7 @@ def grabowski_power_run(
         "broker_client_returncode": broker_client_returncode,
         "broker_client_timed_out": client_timed_out,
         "broker_response": parsed,
+        "dispatch_attempted": state.attempted,
         "reboot_scheduled": reboot_deferred and success,
         "reboot_schedule_delay_seconds": 30 if reboot_deferred and success else None,
         "reboot_completed": False if reboot_deferred else None,
