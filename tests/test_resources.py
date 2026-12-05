@@ -7133,7 +7133,8 @@ class ResourceTests(unittest.TestCase):
         path.chmod(0o600)
         record = {
             "task_id": executor_id, "unit": unit, "authoritative_unit": unit,
-            "state": "completed", "attempt": 1, "resume_policy": "never",
+            "state": "failed" if status == "failed" else "completed",
+            "attempt": 1, "resume_policy": "never",
             "argv_json": json.dumps([
                 sys.executable, "-m", "grabowski_bureau_runtime_refresh_executor",
                 "--intent", str(intent_path), "--expected-intent-sha256", intent["intent_sha256"],
@@ -7210,6 +7211,48 @@ class ResourceTests(unittest.TestCase):
             self.assertEqual("complete", released["state"])
             self.assertEqual("deployed", released["terminal_evidence"]["status"])
             self.assertEqual(fixture["record"]["task_id"], released["terminal_evidence"]["task_id"])
+
+    def test_runtime_refresh_routine_failed_receipt_releases_native_binding(self):
+        fixture = self._native_no_effect_fixture(routine=True, status="failed")
+        with self._native_no_effect_context(fixture):
+            released = resources.release_runtime_refresh_terminal_leases(
+                target_sha256=fixture["target_sha256"], result_sha256=fixture["result_sha256"],
+            )
+            self.assertEqual("complete", released["state"])
+            self.assertEqual("failed", released["terminal_evidence"]["status"])
+
+    def test_runtime_refresh_routine_interrupted_after_valid_result_can_release(self):
+        fixture = self._native_no_effect_fixture(routine=True, status="deployed")
+        fixture["record"]["state"] = "timed_out"
+        with self._native_no_effect_context(fixture):
+            released = resources.release_runtime_refresh_terminal_leases(
+                target_sha256=fixture["target_sha256"], result_sha256=fixture["result_sha256"],
+            )
+            self.assertEqual("complete", released["state"])
+
+    def test_runtime_refresh_routine_failed_receipt_refuses_completed_executor(self):
+        fixture = self._native_no_effect_fixture(routine=True, status="failed")
+        fixture["record"]["state"] = "completed"
+        with self._native_no_effect_context(fixture):
+            with self.assertRaisesRegex(resources.nonconflict.NonConflictDenied, "not proven successfully terminal"):
+                resources.release_runtime_refresh_terminal_leases(
+                    target_sha256=fixture["target_sha256"], result_sha256=fixture["result_sha256"],
+                )
+        self.assertTrue(all(resources.inspect_resource(key) is not None for key in fixture["resource_keys"]))
+
+    def test_runtime_refresh_routine_malformed_launcher_denies_structurally(self):
+        fixture = self._native_no_effect_fixture(routine=True)
+        for value in (None, "not-json", "[]"):
+            with self.subTest(value=value):
+                fixture["record"]["launcher_json"] = value
+                with self._native_no_effect_context(fixture):
+                    with self.assertRaisesRegex(resources.nonconflict.NonConflictDenied, "lifecycle is unavailable"):
+                        self._release_native_no_effect(fixture)
+                self.assertTrue(all(resources.inspect_resource(key) is not None for key in fixture["resource_keys"]))
+        fixture["record"].pop("launcher_json")
+        with self._native_no_effect_context(fixture):
+            with self.assertRaisesRegex(resources.nonconflict.NonConflictDenied, "lifecycle is unavailable"):
+                self._release_native_no_effect(fixture)
 
     def test_runtime_refresh_routine_refuses_unbound_launch(self):
         fixture = self._native_no_effect_fixture(routine=True)

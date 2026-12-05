@@ -103,9 +103,16 @@ BUREAU_RUNTIME_REFRESH_STATE_ROOT = Path(
 BUREAU_RUNTIME_REFRESH_RESULT_KIND = "bureau_runtime_refresh_result"
 BUREAU_RUNTIME_REFRESH_START_KIND = "bureau_runtime_refresh_attempt_start"
 BUREAU_RUNTIME_REFRESH_INTENT_KIND = "bureau_runtime_refresh_intent"
-RUNTIME_REFRESH_RELEASABLE_STATUSES = frozenset(
-    {"deployed", "already_current", "failed"}
-)
+# Bureau apply exits 0 for successful deployed/already_current receipts and
+# 2 for an explicit pre-effect failed receipt. A native interruption after
+# writing an exact terminal result is safe to release only with valid lifecycle
+# evidence and all the same bound snapshots; it is not permission to retry.
+RUNTIME_REFRESH_RESULT_TASK_STATES = {
+    "deployed": frozenset({"completed", "cancelled", "timed_out", "signalled"}),
+    "already_current": frozenset({"completed", "cancelled", "timed_out", "signalled"}),
+    "failed": frozenset({"failed", "cancelled", "timed_out", "signalled"}),
+}
+RUNTIME_REFRESH_RELEASABLE_STATUSES = frozenset(RUNTIME_REFRESH_RESULT_TASK_STATES)
 OBSOLETE_PATH_RELEASE_SCHEMA_VERSION = 1
 OBSOLETE_PATH_RELEASE_KIND = "grabowski_obsolete_path_lease_release"
 LEASE_SNAPSHOT_KEYS = frozenset({
@@ -2486,7 +2493,19 @@ def _runtime_refresh_terminal_executor(
     executor_id = unit.removeprefix("grabowski-task-").removesuffix("-a1.service")
     try:
         record = tasks._row_raw(executor_id)
-        request = executor.parse_executor_module_request(json.loads(record["argv_json"]))
+        argv_json = record.get("argv_json")
+        if not isinstance(argv_json, str):
+            raise ValueError("executor argv is missing or malformed")
+        argv = json.loads(argv_json)
+        request = executor.parse_executor_module_request(argv)
+        launcher = None
+        if routine:
+            launcher_json = record.get("launcher_json")
+            if not isinstance(launcher_json, str):
+                raise ValueError("executor launcher evidence is missing or malformed")
+            launcher = json.loads(launcher_json)
+            if not isinstance(launcher, dict):
+                raise ValueError("executor launcher evidence is not an object")
         closeout = attention.terminal_closeout_plan(record)
     except (OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
         raise nonconflict.NonConflictDenied(
@@ -2497,7 +2516,10 @@ def _runtime_refresh_terminal_executor(
         or record.get("unit") != unit
         or tasks._authoritative_unit(record) != unit
         or record.get("attempt") != 1
-        or record.get("state") != ("failed" if result.get("status") == "failed" else "completed")
+        or record.get("state") not in (
+            RUNTIME_REFRESH_RESULT_TASK_STATES.get(result.get("status"), frozenset())
+            if routine else frozenset({"completed"})
+        )
         or record.get("resume_policy") != "never"
         or request.get("expected_intent_sha256") != intent["intent_sha256"]
         or request.get("lease_owner") != binding["owner_id"]
@@ -2516,12 +2538,11 @@ def _runtime_refresh_terminal_executor(
             or record.get("cwd") != str(tasks.operator.HOME)
             or record.get("execution_backend") != "systemd-user"
             or record.get("systemd_scope") != "user"
-            or record.get("argv_sha256") != tasks._sha256_json(json.loads(record["argv_json"]))
+            or record.get("argv_sha256") != tasks._sha256_json(argv)
         ):
             raise nonconflict.NonConflictDenied(
                 "terminal-evidence-invalid", "routine executor launch identity differs",
             )
-        launcher = json.loads(record["launcher_json"])
         evidence = launcher.get("runtime_refresh_executor_lease_binding")
         keys = binding["resource_keys"]
         if (

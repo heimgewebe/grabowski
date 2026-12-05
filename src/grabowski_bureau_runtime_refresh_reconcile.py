@@ -232,7 +232,12 @@ class Native:
         )
         if result.returncode != 0:
             raise ReconcileError("installed Bureau CLI capability unavailable")
-        return "validate-intent" in re.findall(r"[a-z][a-z-]+", result.stdout)
+        if "validate-intent" not in re.findall(r"[a-z][a-z-]+", result.stdout):
+            return False
+        # The running MCP server can still be an older generation during a
+        # rollout/rollback. This is capability discovery, not admission.
+        live = await self.call("grabowski_mcp_liveness", {})
+        return live.get("bureau_runtime_refresh_routine_supported") is True
 
     async def prepare(self, observation: dict[str, Any], authority: str | None) -> dict[str, Any]:
         path = observation.get("observation_path")
@@ -275,6 +280,10 @@ class Native:
     def attempt_started(self, intent: dict[str, Any]) -> bool:
         path = CANONICAL_STATE_ROOT / "attempts" / digest(intent["target_sha256"]) / "started.json"
         return os.path.lexists(path)
+
+    def target_attempt_exists(self, target_sha256: str) -> bool:
+        root = CANONICAL_STATE_ROOT / "attempts" / digest(target_sha256)
+        return any(os.path.lexists(root / name) for name in ("started.json", "result.json"))
 
     async def conflict(self, intent: dict[str, Any]) -> bool:
         # Positive observations defer work; absence is never admission.
@@ -494,7 +503,10 @@ async def resume(native: Any, checkpoint: Checkpoint, pointer: dict[str, Any]) -
                               reason_code=terminal["reason_code"])
     deployed = result is not None and result.get("status") == "deployed" and result.get("effect_started") is True
     no_effect = result is not None and result.get("status") == "already_current" and result.get("effect_started") is False
-    if not (deployed or no_effect):
+    routine = reserved_executor_intent(intent)
+    failed = (routine and result is not None and result.get("status") == "failed"
+              and result.get("effect_started") is False)
+    if not (deployed or no_effect or failed):
         return report("terminal_without_proven_deploy", degraded=True, task_id=task_id)
     if any(result.get(key) != intent.get(key) for key in ("target_sha256", "intent_sha256", "main_commit")):
         raise ReconcileError("native result binding mismatch")
@@ -504,8 +516,13 @@ async def resume(native: Any, checkpoint: Checkpoint, pointer: dict[str, Any]) -
     released = await native.release(result)
     if not release_complete(released, intent):
         return report("lease_release_pending", degraded=True, task_id=task_id)
-    if reserved_executor_intent(intent):
+    if routine:
         checkpoint.clear()
+        if failed:
+            # Positive terminal pre-effect receipt and lease release; the
+            # target ledger prevents any repeated launch on unchanged main.
+            return report("target_has_existing_attempt", degraded=True, task_id=task_id,
+                          intent_sha256=intent["intent_sha256"], result_sha256=result["result_sha256"])
         return report("deployed" if deployed else "already_current", task_id=task_id,
                       main_commit=intent["main_commit"], result_sha256=result["result_sha256"])
     closed = await native.closeout(intent, result)
@@ -545,6 +562,13 @@ async def reconcile(native: Any, checkpoint: Checkpoint) -> dict[str, Any]:
         if pointer is not None:
             checkpoint.clear()  # prepared only, never launched
         return report("already_current", main_commit=source)
+    if routine and native.target_attempt_exists(digest(observation.get("target_sha256"))):
+        # The native target ledger already records the blockade; no new
+        # checkpoint state, intent, lease acquisition or retry is needed.
+        if pointer is not None:
+            checkpoint.clear()
+        return report("target_has_existing_attempt", degraded=True,
+                      target_sha256=observation["target_sha256"])
     intent = None
     if pointer is not None:
         previous = native.intent(pointer["intent_sha256"])
