@@ -185,12 +185,15 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(self.native.launches, [])
         self.assertIsNone(self.cp.load())
 
-    def test_missing_standby_blocks_even_if_current(self):
+    def test_current_does_not_depend_on_standby_or_capability_probe(self):
         self.native.obs["status"] = "already_current"
         self.native.ready.clear()
+        self.native.supports_routine = AsyncMock(side_effect=RuntimeError("help unavailable"))
         result = self.tick()
-        self.assertEqual(result["status"], "standby_unavailable")
-        self.assertTrue(result["degraded"])
+        self.assertEqual(result["status"], "already_current")
+        self.assertFalse(result["degraded"])
+        self.native.supports_routine.assert_not_awaited()
+        self.assertEqual(self.native.standby_reads, [])
         self.assertEqual(self.native.launches, [])
 
     def test_routine_current_is_healthy_without_any_standby(self):

@@ -984,6 +984,25 @@ class ResourceTests(unittest.TestCase):
                 )
         self.assertEqual(0, resources.count_resources())
 
+    def test_public_resource_acquire_rejects_forged_refresh_executor_metadata(self):
+        # The existing executor_unit is the server-owned reserved-operation
+        # attestation consumed by Bureau. Neither it nor the acquisition
+        # journal marker can be supplied through the generic lease API.
+        for field, value in (
+            ("executor_unit", "grabowski-task-" + "a" * 24 + "-a1.service"),
+            ("runtime_refresh_executor_prelaunch_acquisition_v1", {"task_id": "a" * 24}),
+        ):
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(ValueError, "server-owned authority surface"):
+                    resources.grabowski_resource_acquire(
+                        "runtime-refresh:" + "b" * 16,
+                        [f"path:{self.root / 'refresh'}"],
+                        "forged reserved executor metadata",
+                        60,
+                        {"intent_sha256": "b" * 64, field: value},
+                    )
+                self.assertEqual(0, resources.count_resources())
+
     def test_public_resource_acquire_rejects_spoofed_bureau_publication_authority_metadata(
         self,
     ) -> None:
@@ -7081,12 +7100,27 @@ class ResourceTests(unittest.TestCase):
             resources.acquire_resources(
                 owner, fixture["resource_keys"], purpose="native no-effect fixture", ttl_seconds=360,
                 metadata={**({} if routine else {"approval_task_id": binding["task_id"]}),
-                          "intent_sha256": intent["intent_sha256"], "executor_unit": unit},
+                          "intent_sha256": intent["intent_sha256"]},
+            )
+            plan = resources.prepare_runtime_refresh_executor_lease_binding(
+                owner, fixture["resource_keys"], unit,
+                minimum_remaining_seconds=30,
+                expected_approval_task_id=None if routine else binding["task_id"],
+                expected_intent_sha256=intent["intent_sha256"],
+            )
+            bound = resources.bind_runtime_refresh_executor_leases(
+                owner, fixture["resource_keys"], unit, minimum_remaining_seconds=30,
+                prepared_binding=plan,
             )
         snapshots = [
             {field: resources.inspect_resource(key)[field] for field in resources.LEASE_SNAPSHOT_KEYS}
             for key in fixture["resource_keys"]
         ]
+        self.assertEqual(plan["bound_leases"], bound["bound_leases"])
+        self.assertEqual(
+            [{field: row[field] for field in resources.LEASE_SNAPSHOT_KEYS}
+             for row in bound["bound_leases"]], snapshots,
+        )
         required_metadata = {"executor_unit": unit}
         if routine:
             required_metadata["intent_sha256"] = intent["intent_sha256"]

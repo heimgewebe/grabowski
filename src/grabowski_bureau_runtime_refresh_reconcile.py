@@ -554,14 +554,14 @@ async def reconcile(native: Any, checkpoint: Checkpoint) -> dict[str, Any]:
     if status not in {"already_current", "candidate", "alert"}:
         return report("observation_blocked", degraded=True)
     source = digest(observation.get("deployed_source_commit"), SHA40)
-    routine = await native.supports_routine()
-    authority = None if routine else standby(source)
-    if authority is not None and not await native.standby_ready(authority):
-        return report("standby_unavailable", degraded=True, authority=authority)
     if status == "already_current":
         if pointer is not None:
             checkpoint.clear()  # prepared only, never launched
         return report("already_current", main_commit=source)
+    routine = await native.supports_routine()
+    authority = None if routine else standby(source)
+    if authority is not None and not await native.standby_ready(authority):
+        return report("standby_unavailable", degraded=True, authority=authority)
     if routine and native.target_attempt_exists(digest(observation.get("target_sha256"))):
         # The native target ledger already records the blockade; no new
         # checkpoint state, intent, lease acquisition or retry is needed.
