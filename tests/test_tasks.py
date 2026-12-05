@@ -16424,6 +16424,45 @@ class TaskTests(unittest.TestCase):
         ):
             yield dispatch_mock, audit_mock
 
+    def test_runtime_refresh_prelaunch_routine_has_no_approval_authority(self) -> None:
+        fixture = self._runtime_refresh_prelaunch_fixture()
+        payload = {key: value for key, value in fixture["intent"].items()
+                   if key not in {"approval_task_id", "authority_task_spec", "intent_sha256"}}
+        payload["authority_mode"] = "reserved_executor"
+        digest = hashlib.sha256(
+            (tasks._canonical_json(payload) + "\n").encode("utf-8")
+        ).hexdigest()
+        intent = {**payload, "intent_sha256": digest}
+        request = {**fixture["request"], "expected_intent_sha256": digest,
+                   "lease_owner": f"runtime-refresh:{digest[:16]}", "lease_task_id": ""}
+        contract = tasks.bureau_runtime_refresh_executor.reserved_executor_contract()
+        task_id = "7" * 24
+        unit = f"grabowski-task-{task_id}-a1.service"
+        material = tasks._runtime_refresh_prelaunch_lease_binding_request(
+            request, intent, contract, task_id, unit,
+        )
+        self.assertIsNone(material["lease_task_id"])
+        self.assertNotIn("authority_revision", material)
+        self.assertNotIn("authority_spec_sha256", material)
+        journal = tasks._runtime_refresh_prelaunch_acquisition_journal(material)
+        self.assertEqual(journal, tasks._normalize_runtime_refresh_prelaunch_acquisition_journal(journal))
+        acquired = tasks._acquire_missing_runtime_refresh_prelaunch_leases(material, intent)
+        self.assertIsNotNone(acquired)
+        metadata = self._runtime_refresh_lease_metadata(material["resource_keys"])
+        for entry in metadata.values():
+            self.assertNotIn("approval_task_id", entry)
+            self.assertEqual(digest, entry["intent_sha256"])
+        plan = tasks.resources.prepare_runtime_refresh_executor_lease_binding(
+            request["lease_owner"], material["resource_keys"], unit,
+            expected_intent_sha256=digest,
+        )
+        self.assertEqual(unit, plan["executor_unit"])
+        with self.assertRaises(PermissionError):
+            tasks.resources.prepare_runtime_refresh_executor_lease_binding(
+                request["lease_owner"], material["resource_keys"], unit,
+                expected_approval_task_id="OTHER", expected_intent_sha256=digest,
+            )
+
     def test_runtime_refresh_prelaunch_request_binds_real_task_identity(self) -> None:
         fixture = self._runtime_refresh_prelaunch_fixture()
         task_id = "7" * 24
@@ -16960,6 +16999,36 @@ class TaskTests(unittest.TestCase):
             "runtime-refresh:foreignowner",
             tasks.resources.inspect_resource(first)["owner_id"],
         )
+
+    def test_runtime_refresh_routine_existing_attempt_never_dispatches_again(self) -> None:
+        fixture = self._runtime_refresh_prelaunch_fixture()
+        root = self.root / "runtime-refresh"
+        payload = {key: value for key, value in fixture["intent"].items()
+                   if key not in {"approval_task_id", "authority_task_spec", "intent_sha256"}}
+        payload.update(authority_mode="reserved_executor", state_root=str(root))
+        digest = hashlib.sha256(
+            (tasks._canonical_json(payload) + "\n").encode("utf-8")
+        ).hexdigest()
+        attempt = root / "attempts" / payload["target_sha256"]
+        attempt.mkdir(parents=True)
+        (attempt / "started.json").write_text("{}")
+        intent = {**payload, "intent_sha256": digest}
+        request = {**fixture["request"], "expected_intent_sha256": digest,
+                   "lease_owner": f"runtime-refresh:{digest[:16]}", "lease_task_id": ""}
+        fixture.update(intent=intent, request=request, intent_sha256=digest,
+                       lease_owner=request["lease_owner"],
+                       authority=tasks.bureau_runtime_refresh_executor.reserved_executor_contract())
+        with self._runtime_refresh_start_environment(fixture) as (dispatch_mock, _audit):
+            denied = tasks.grabowski_task_start(
+                "local", fixture["argv"], cwd=str(tasks.operator.HOME),
+                runtime_seconds=60, resume_policy="never",
+            )
+        dispatch_mock.assert_not_called()
+        self.assertIsNone(denied["task"])
+        self.assertEqual("target_attempt_exists",
+                         denied["runtime_refresh_prelaunch_denial"]["reason_code"])
+        for key in fixture["resource_keys"]:
+            self.assertIsNone(tasks.resources.inspect_resource(key))
 
     def test_runtime_refresh_atomic_conflict_returns_denial_and_recovers(self) -> None:
         fixture = self._runtime_refresh_prelaunch_fixture()

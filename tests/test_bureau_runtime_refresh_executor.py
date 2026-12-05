@@ -122,6 +122,32 @@ def _reserved_argv() -> list[str]:
 
 
 class BureauRuntimeRefreshExecutorTests(unittest.TestCase):
+    def test_reserved_routine_request_uses_installed_validator_without_task_spec(self) -> None:
+        payload = _intent_payload()
+        for field in ("approval_task_id", "authority_state_store", "authority_task_spec"):
+            payload.pop(field)
+        payload["authority_mode"] = "reserved_executor"
+        argv = _reserved_argv()[:5]
+        request = executor.parse_reserved_task_request(argv)
+        self.assertEqual("", request["lease_task_id"])
+        self.assertEqual(f"runtime-refresh:{INTENT_SHA[:16]}", request["lease_owner"])
+        with (
+            patch.object(executor, "_validate_bureau_launcher", return_value=Path("/installed/bureau")),
+            patch.object(executor.subprocess, "run", return_value=SimpleNamespace(
+                returncode=0, stdout=json.dumps(payload),
+            )) as validate,
+        ):
+            self.assertEqual(executor.reserved_executor_contract(),
+                             executor.validate_authority_execution_contract(payload))
+            self.assertIn("validate-intent", validate.call_args.args[0])
+            self.assertNotIn(executor.AUTHORITY_MUTATION_ROOT_FIELD,
+                             executor.reserved_executor_contract()["contract"]["required_writable_intent_roots"])
+            validate.return_value.stdout = "{}"
+            with self.assertRaises(executor.BureauRuntimeRefreshExecutorError):
+                executor.validate_authority_execution_contract(payload)
+        with self.assertRaises(executor.BureauRuntimeRefreshExecutorError):
+            executor.reserved_executor_intent({**payload, "approval_task_id": TASK_ID})
+
     def test_findmnt_resolves_nixos_profile_before_standard_linux(self) -> None:
         with tempfile.TemporaryDirectory() as temp_root:
             root = Path(temp_root)
