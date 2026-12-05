@@ -8728,9 +8728,8 @@ def _run_pr_base_converge(
                     repo, remote_url=remote_url, merge_sha=expected_head,
                     parent_fields=[expected_head, *(p["sha"] for p in parents)],
                     merge_tree_sha=tree["sha"], run=run_import,
+                    required_base_sha=expected_base_sha,
                 )
-                if local_import["status"] == "verified" and not object_present(expected_base_sha):
-                    local_import.update(status="failed", reason="base_object_unavailable")
         except Exception as exc:
             local_import.update(status="failed", reason=f"import_exception:{type(exc).__name__}")
         _check(

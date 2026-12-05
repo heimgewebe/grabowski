@@ -3057,8 +3057,9 @@ def _pr_head_conflict_review_patch(
 def _import_published_head_object(
     repo_path: Path, *, remote_url: str, merge_sha: str,
     parent_fields: list[str], merge_tree_sha: str, run: Any,
+    required_base_sha: str | None = None,
 ) -> dict[str, Any]:
-    """Import an exact proven object without moving refs or shallow boundaries."""
+    """Import exact proven objects without moving refs or shallow boundaries."""
     local_import: dict[str, Any] = {
         "status": "failed",
         "head_sha": merge_sha,
@@ -3108,63 +3109,69 @@ def _import_published_head_object(
             pinned_remote, pin_config = _remote_materialization_pinned_target(
                 remote_url
             )
-            fetched = run(
-                "import-published-head-object",
-                repo_path,
-                [
-                    "-c", pin_config,
-                    "-c", "protocol.ext.allow=never",
-                    "-c", "fetch.writeCommitGraph=false",
-                    "-c", "gc.auto=0",
-                    "-c", "maintenance.auto=false",
-                    "fetch",
-                    "--no-tags",
-                    "--no-write-fetch-head",
-                    "--no-recurse-submodules",
-                    "--no-prune",
-                    "--no-prune-tags",
-                    "--no-update-shallow",
-                    "--refmap=",
-                    "--upload-pack=git-upload-pack",
-                    pinned_remote,
-                    merge_sha,
-                ],
-                timeout=120,
-            )
-            shallow_after = run(
-                "local-import-shallow-readback", repo_path,
-                ["rev-parse", "--is-shallow-repository"],
-            )
-            if (
-                shallow_after["returncode"] != 0
-                or shallow_after["stdout"].strip() != shallow_state
-                or (boundary_before is not None and shallow_boundary() != boundary_before)
-            ):
-                local_import["reason"] = "shallow_boundary_unverified"
-            elif fetched["returncode"] != 0:
-                local_import["reason"] = "fetch_failed"
-            else:
-                imported_parents = run(
-                    "verify-imported-head-parents",
-                    repo_path,
+            def object_present(sha: str) -> bool:
+                return run(
+                    "verify-local-import-object", repo_path,
+                    ["--no-replace-objects", "cat-file", "-e", f"{sha}^{{commit}}"],
+                )["returncode"] == 0
+
+            def fetch_object(sha: str) -> str | None:
+                fetched = run(
+                    "import-published-head-object", repo_path,
                     [
-                        "--no-replace-objects", "rev-list",
-                        "--parents", "-n", "1", merge_sha,
+                        "-c", pin_config,
+                        "-c", "protocol.ext.allow=never",
+                        "-c", "fetch.writeCommitGraph=false",
+                        "-c", "gc.auto=0",
+                        "-c", "maintenance.auto=false",
+                        "fetch", "--no-tags", "--no-write-fetch-head",
+                        "--no-recurse-submodules", "--no-prune", "--no-prune-tags",
+                        "--no-update-shallow", "--refmap=",
+                        "--upload-pack=git-upload-pack", pinned_remote, sha,
                     ],
+                    timeout=120,
                 )
-                imported_tree = run(
-                    "verify-imported-head-tree",
-                    repo_path,
-                    [
-                        "--no-replace-objects", "rev-parse",
-                        f"{merge_sha}^{{tree}}",
-                    ],
+                shallow_after = run(
+                    "local-import-shallow-readback", repo_path,
+                    ["rev-parse", "--is-shallow-repository"],
                 )
                 if (
-                    imported_parents["returncode"] == 0
-                    and imported_parents["stdout"].strip().split() == parent_fields
-                    and imported_tree["returncode"] == 0
-                    and imported_tree["stdout"].strip() == merge_tree_sha
+                    shallow_after["returncode"] != 0
+                    or shallow_after["stdout"].strip() != shallow_state
+                    or (boundary_before is not None and shallow_boundary() != boundary_before)
+                ):
+                    return "shallow_boundary_unverified"
+                return "fetch_failed" if fetched["returncode"] != 0 else None
+
+            # An already-present shallow head can negotiate away all its
+            # missing ancestors. Fetch the independently proven base itself
+            # if necessary; never move the shallow boundary to expose it.
+            error = None
+            if required_base_sha is None or not object_present(merge_sha):
+                error = fetch_object(merge_sha)
+            if error is None and required_base_sha is not None and not object_present(required_base_sha):
+                error = fetch_object(required_base_sha)
+                if error is None and not object_present(required_base_sha):
+                    error = "base_object_unavailable"
+            if error is not None:
+                local_import["reason"] = error
+            else:
+                # Read raw commit headers. rev-list suppresses parent edges
+                # at the shallow boundary even when those objects exist.
+                imported_commit = run(
+                    "verify-imported-head-commit",
+                    repo_path,
+                    ["--no-replace-objects", "cat-file", "commit", merge_sha],
+                )
+                header, separator, _ = imported_commit["stdout"].partition("\n\n")
+                lines = header.splitlines()
+                trees = [line[5:] for line in lines if line.startswith("tree ")]
+                parents = [line[7:] for line in lines if line.startswith("parent ")]
+                if (
+                    imported_commit["returncode"] == 0
+                    and separator
+                    and [merge_sha, *parents] == parent_fields
+                    and trees == [merge_tree_sha]
                 ):
                     local_import.update(status="verified", reason=None)
                 else:
