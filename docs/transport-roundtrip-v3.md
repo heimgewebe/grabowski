@@ -32,7 +32,12 @@ und hält den Eintrag bis einschließlich der signierten Gültigkeitsgrenze
 Ein persistiertes Zeitmaximum verhindert Wiederzulassung nach Ablauf und
 Uhr-Rücksprung. Beschädigter oder fehlender Zustand in einem initialisierten
 Verzeichnis sperrt; die erste vollständige Datei und ihr Verzeichnis werden
-atomar veröffentlicht.
+atomar veröffentlicht. Vor einer erfolgreichen Consumption-Quittung wird der
+Initialisierungsanker im bereits vorhandenen privaten Lock-Inode synchron
+persistiert. Ist der Exact-State danach verschwunden, bleibt der Aufruf gesperrt.
+Ein vollständiger Verlust von Exact-State UND Lock-Anker ist eine separate
+Wiederherstellungsgrenze; fachliche Reuse-Semantik allein garantiert insbesondere
+bei abgebrochenen Tasks keine Einmaligkeit des alten Pakets.
 
 Die alte Runtime und ihr Replay-Zustand werden nicht umgeschrieben. Ein
 signiertes Paket kann die revisionsgebundene Runtime-Grenze nicht überschreiten;

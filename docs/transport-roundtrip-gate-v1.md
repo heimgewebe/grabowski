@@ -43,7 +43,9 @@ itself reconcile repetition safely.
   keyed by stable connector scope, authenticated runtime generation and request
   ID. Body identity and MCP session are not quarantine keys. Entries expire
   only after the signed assertion's inclusive freshness window; persisted
-  time high-water prevents a wall-clock rollback from reviving a pruned packet. A newly signed logical retry therefore
+  time high-water prevents a wall-clock rollback from reviving a pruned packet.
+  The existing lock inode records initialization before a consumption receipt;
+  loss of the initialized exact state fails closed while the anchor survives. A newly signed logical retry therefore
   reaches task semantics. Its replay policy is domain_delegated.
 - The durable task layer is authoritative for repeated task starts. Task
   mutations are serialized, the task row is committed before _launch() can

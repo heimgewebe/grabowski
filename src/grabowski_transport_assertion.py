@@ -327,7 +327,7 @@ def _validate_private_file(meta: os.stat_result, label: str) -> None:
 
 
 @contextmanager
-def _state_lock() -> Iterator[None]:
+def _state_lock() -> Iterator[int]:
     _ensure_private_directory(STATE_ROOT)
     flags = os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
     created = False
@@ -342,7 +342,7 @@ def _state_lock() -> Iterator[None]:
             os.fsync(fd)
             _fsync_directory(STATE_ROOT)
         fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        yield fd
     finally:
         try:
             fcntl.flock(fd, fcntl.LOCK_UN)
@@ -1089,6 +1089,7 @@ def _consume_replay_filter(
 # includes the immutable release and repository head.
 EXACT_REPLAY_MAX_BYTES = 16 * 1024 * 1024
 EXACT_REPLAY_STATE_NAME = "requests.json"
+EXACT_REPLAY_LOCK_ANCHOR = b"grabowski-exact-replay-v2-initialized\n"
 
 
 def _exact_replay_root() -> Path:
@@ -1152,12 +1153,30 @@ def _write_exact_replay_state(root: Path, state: dict[str, Any]) -> None:
         path.unlink(missing_ok=True)
 
 
+def _exact_replay_anchor_present(lock_fd: int) -> bool:
+    # Old runtimes use this same private lock inode without reading its bytes.
+    size = os.fstat(lock_fd).st_size
+    if size == 0:
+        return False
+    if size != len(EXACT_REPLAY_LOCK_ANCHOR) or _pread_exact(
+        lock_fd, size, 0, "exact replay lock anchor"
+    ) != EXACT_REPLAY_LOCK_ANCHOR:
+        raise TransportAssertionError("exact replay lock anchor is invalid")
+    return True
+
+
+def _install_exact_replay_anchor(lock_fd: int) -> None:
+    _pwrite_exact(lock_fd, EXACT_REPLAY_LOCK_ANCHOR, 0, "exact replay lock anchor")
+    os.fsync(lock_fd)
+
+
 def _consume_exact_request(
     scope_sha256: str,
     runtime_sha256: str,
     request_id: str,
     issued_at_unix: int,
     now: int,
+    lock_fd: int,
 ) -> None:
     """Consume one exact request under the existing cross-process state lock.
 
@@ -1166,13 +1185,20 @@ def _consume_exact_request(
     again after a wall-clock rollback, even across a process restart.
     """
     root = _exact_replay_root()
+    anchored = _exact_replay_anchor_present(lock_fd)
     try:
         root.lstat()
     except FileNotFoundError:
+        if anchored:
+            raise TransportAssertionError("initialized exact replay state missing")
         state: dict[str, Any] = {"version": 2, "highwater": now, "requests": {}}
         initialize = True
     else:
         state = _read_exact_replay_state(root)
+        if not anchored:
+            # A complete, validated state may predate the anchor or survive a
+            # crash before the first receipt. Persist the anchor before effect.
+            _install_exact_replay_anchor(lock_fd)
         initialize = False
     effective_now = max(now, state["highwater"])
     validate_assertion_freshness(
@@ -1201,6 +1227,8 @@ def _consume_exact_request(
             _write_exact_replay_state(staging, next_state)
             os.rename(staging, root)
             _fsync_directory(root.parent)
+            # Publish both durable witnesses before any consumption receipt.
+            _install_exact_replay_anchor(lock_fd)
         finally:
             if staging.exists():
                 (staging / EXACT_REPLAY_STATE_NAME).unlink(missing_ok=True)
@@ -1260,7 +1288,7 @@ def consume_assertion(
         if material["tool_name"] in DOMAIN_REPLAY_DELEGATED_TO_SEMANTICS
         else "durable_transport_replay"
     )
-    with _state_lock():
+    with _state_lock() as lock_fd:
         if replay_policy == "domain_delegated":
             # Recheck after waiting for the cross-process lock. The initial
             # freshness test is only admission to the state lookup, not to effect.
@@ -1270,7 +1298,7 @@ def consume_assertion(
             )
             _consume_exact_request(
                 scope_hash, runtime_hash, material["request_id"],
-                issued_at_unix, now,
+                issued_at_unix, now, lock_fd,
             )
         else:
             for legacy_scope_hash, legacy_path in _legacy_tombstone_inventory(

@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import shutil
 from pathlib import Path
 import tempfile
 import unittest
@@ -234,6 +235,46 @@ class ReplayFilterTests(unittest.TestCase):
         state_file.unlink()
         with self.assertRaisesRegex(assertion.TransportAssertionError, "missing"):
             assertion.consume_assertion(**fresh, now_unix=101)
+
+    def test_exact_initialized_root_loss_is_not_first_use(self) -> None:
+        item = _task_start_evidence(now=100, session_id="lost-root")
+        assertion.consume_assertion(**item, now_unix=100)
+        shutil.rmtree(assertion._exact_replay_root())
+        for packet in (item, _task_start_evidence(now=101, session_id="fresh")):
+            with self.assertRaisesRegex(assertion.TransportAssertionError, "initialized exact replay state missing"):
+                assertion.consume_assertion(**packet, now_unix=101)
+        self.assertFalse(assertion._exact_replay_root().exists())
+
+    def test_exact_lock_anchor_adopts_verified_preexisting_state(self) -> None:
+        item = _task_start_evidence(now=100, session_id="old-exact")
+        assertion.consume_assertion(**item, now_unix=100)
+        # A previous exact-state implementation used an empty lock.
+        assertion.LOCK_PATH.write_bytes(b"")
+        with self.assertRaises(assertion.TransportAssertionReplay):
+            assertion.consume_assertion(**item, now_unix=101)
+        self.assertEqual(assertion.LOCK_PATH.read_bytes(), assertion.EXACT_REPLAY_LOCK_ANCHOR)
+        shutil.rmtree(assertion._exact_replay_root())
+        with self.assertRaisesRegex(assertion.TransportAssertionError, "initialized exact replay state missing"):
+            assertion.consume_assertion(**item, now_unix=101)
+
+    def test_exact_invalid_lock_anchor_fails_closed(self) -> None:
+        item = _task_start_evidence(now=100, session_id="anchor-corrupt")
+        assertion.consume_assertion(**item, now_unix=100)
+        assertion.LOCK_PATH.write_bytes(b"partial")
+        fresh = _task_start_evidence(now=101, session_id="fresh")
+        with self.assertRaisesRegex(assertion.TransportAssertionError, "exact replay lock anchor"):
+            assertion.consume_assertion(**fresh, now_unix=101)
+
+    def test_exact_anchor_failure_before_receipt_keeps_state(self) -> None:
+        item = _task_start_evidence(now=100, session_id="anchor-crash")
+        with mock.patch.object(assertion, "_install_exact_replay_anchor", side_effect=OSError("fault")):
+            with self.assertRaises(OSError):
+                assertion.consume_assertion(**item, now_unix=100)
+        # State was durable before anchor failure; no receipt was returned.
+        self.assertTrue(assertion._exact_replay_root().is_dir())
+        with self.assertRaises(assertion.TransportAssertionReplay):
+            assertion.consume_assertion(**item, now_unix=101)
+        self.assertEqual(assertion.LOCK_PATH.read_bytes(), assertion.EXACT_REPLAY_LOCK_ANCHOR)
 
     def test_exact_request_runtime_generation_isolation(self) -> None:
         old = _task_start_evidence(now=100, session_id="generation")
