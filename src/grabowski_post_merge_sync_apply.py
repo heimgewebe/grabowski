@@ -1605,7 +1605,9 @@ def converge_operator_entry(
     lifecycle intent can resume from an already-synced checkout, but the
     Git-only signed replay exception never enters this function.
     """
-    from grabowski_operator import _require_operator_mutation
+    # The deployed grabowski_operator module is the assembled MCP entrypoint.
+    # Import the existing authority function from the core, not the entrypoint.
+    from grabowski_operator_core import _require_operator_mutation
 
     home = Path.home().resolve()
     owner = "operator:operator-entry-" + secrets.token_hex(12)
