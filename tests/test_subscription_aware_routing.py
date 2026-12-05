@@ -277,10 +277,25 @@ class SubscriptionAwareRoutingTests(unittest.TestCase):
             reviewer["task_classes"],
         )
 
+        current = self.routes["codex-sol-v62-review-high"]
+        self.assertTrue(current["enabled"])
+        self.assertTrue(current["review_only"])
+        self.assertFalse(current.get("contrast_only", False))
+        self.assertTrue(current["critical_eligible"])
+        self.assertTrue(current["requires_live_model_inventory"])
+        self.assertEqual("gpt-6.2-sol", current["model"])
+        self.assertEqual("openai-gpt-6.2", current["independence_group"])
+        self.assertEqual(reviewer["argv_prefix"][-4:], current["argv_prefix"][-4:])
+        self.assertEqual(reviewer["quota_pools"], current["quota_pools"])
+        self.assertEqual(reviewer["task_classes"], current["task_classes"])
+
         contrast_routes = [
             route
             for route in routes
-            if route["id"] not in {"codex-spark-low", "codex-sol-review-high", "codex-astra-review-high"}
+            if route["id"] not in {
+                "codex-spark-low", "codex-sol-review-high", "codex-astra-review-high",
+                "codex-sol-v62-review-high",
+            }
         ]
         self.assertTrue(contrast_routes)
         self.assertTrue(
