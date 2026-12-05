@@ -54,6 +54,28 @@ class NixPythonProbeTests(unittest.TestCase):
             prepared = sandbox.prepare_external_agent_command(["codex"])
         self.assertEqual(prepared.command[:3], (str(interpreter), "-I", "-S"))
 
+    def test_codex_executable_probe_does_not_mount_writable_credentials(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            auth = Path(directory) / "auth.json"
+            auth.write_text("{}")
+            auth.chmod(0o600)
+            executable = Path(sys.executable).resolve(strict=True)
+            with (
+                mock.patch.object(sandbox, "_resolved_executable", return_value=executable),
+                mock.patch.object(sandbox, "_codex_sandbox_auth_file", return_value=auth),
+                mock.patch.object(role, "minimal_sandbox_argv", wraps=sandbox.minimal_sandbox_argv) as build,
+            ):
+                result = role.toolchain_probe(ROOT, ["codex", "exec"])
+                self.assertTrue(result["passed"], result)
+                self.assertEqual(result["resolved_executable"], str(sandbox.CODEX_SANDBOX_EXECUTABLE))
+                self.assertEqual(build.call_args.kwargs["extra_read_write"], ())
+                execution = role.sandbox_argv(ROOT, ["codex", "exec"])
+                self.assertIn(str(auth), execution)
+                self.assertEqual(build.call_args.kwargs["extra_read_write"],
+                                 ((auth, sandbox.CODEX_SANDBOX_CONFIG_DIR / "auth.json"),))
+                self.assertFalse((auth.parent / ".auth.lock").exists())
+
     def test_real_nixos_probe_finds_store_python_inside_read_only_sandbox(self) -> None:
         native_python = Path(sys.executable).resolve(strict=True)
         store = Path("/nix/store")
