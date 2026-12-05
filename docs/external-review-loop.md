@@ -2,42 +2,27 @@
 
 Status: active
 
-## Best-effort Claude subscription review (2026-11-11)
+## External review is explicit (2026-12-05)
 
-When a managed PR starts its signed first-party five-axis review session,
-Grabowski also attempts one **decision-bound, read-only** Claude Opus 5.5
-review of that exact repository/PR/base/head/diff.  The attempt uses the
-existing canonical reviewer role and private durable-job registry, not GitHub
-review-body text, an API key, a secondary writer, or a paid credit route.
-A per-revision lock and registry readback prevent repeated automatic requests
-for the same Claude slot.  The session-start response reports
-`claude_advisory.state` as `dispatched`, `already_attempted`,
-`unavailable`, `outcome_unknown`, or `not_applicable`.
+Starting a signed first-party review session does not launch a provider,
+create a decision-bound reviewer slot, acquire a provider lock, or scan the
+review job inventory. The compatibility response `claude_advisory` reports
+`not_applicable` with `external_review_requires_explicit_request`.
 
-This is a **review-attempt policy**, not
-`independent_review_required=true`: missing quota, revoked subscription,
-unavailable CLI, or a provider's verified pre-result limit cannot fabricate
-PASS or block the required five authenticated self-review axes.  Existing
-decision-bound rules still retain real material REJECTs and unresolved
-review findings; the operator must assess genuine findings before merge.
-A running review may temporarily delay a merge under the existing decision-job
-semantics; provider availability never authorizes bypassing CI, self-review,
-recovery, or unresolved findings.  No new Grok route is executable because the provider pool is
-owner-disabled; historical route identities stay for old signed receipts.  No API usage credits, additional pay-as-you-go,
-or automatic overage are authorized.
+The required exact-revision first-party review and CI remain unchanged.
+Use the existing explicit independent review job path only where the task
+actually requires an independent decision. Optional plain external review
+tools remain available for a deliberate second opinion; verify actual
+findings against source and tests. No additional quota or usage credits are
+authorized by session creation.
 
-An authenticated V2 role receipt containing the complete, digest-bound exact
-revoked-OAuth 401 envelope, with one wrapper turn, zero API/model/tool activity,
-no semantic result and an absent HTTP-origin field, can establish only
-result-free unavailability. It does not establish first-party HTTP origin or
-a review PASS. Explicit unknown, null or proxy origin, ambiguous output and
-material findings remain blocking. Mandatory independent review still requires
-a real PASS; original job and role receipts remain unchanged.
-
-The automatic trigger currently covers signed first-party PR reviews; an
-ordinary self-review without such a session is unchanged.  This is not a
-claim that all critical PRs are automatically routed through Claude until
-the full delivery and live-provider journey is exercised.
+The retired automatic dispatch previously made an ostensibly optional
+provider a mandatory merge dependency. Existing decision-bound job origins,
+role receipts, material rejections and GitHub finding debt retain their
+original meaning and are not erased, reclassified, or waived by this change.
+The historical prompt is retained only for role-schema compatibility.
+Explicitly requested decision-bound review continues through the existing
+job-start binding and reconciliation path documented below.
 
 ## Decision
 
