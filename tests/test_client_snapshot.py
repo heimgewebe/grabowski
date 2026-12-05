@@ -811,6 +811,8 @@ class ClientSnapshotTests(unittest.TestCase):
         import sys
         import types
 
+        import httpx
+
         schemas = {
             item["name"]: item["inputSchema"]
             for item in self.schema_artifact()["tools"]
@@ -861,10 +863,15 @@ class ClientSnapshotTests(unittest.TestCase):
         transport_headers: list[dict[str, str] | None] = []
         transport_urls: list[str] = []
         connector_capability = "C" * 43
+        startup_failures: list[Exception] = []
+        initialize_calls: list[None] = []
+        bind_failure: Exception | None = None
 
         class Client:
             async def initialize(self) -> None:
-                return None
+                initialize_calls.append(None)
+                if startup_failures:
+                    raise startup_failures.pop(0)
 
             async def list_tools(self, *, cursor: str | None = None) -> Page:
                 if cursor is not None:
@@ -887,6 +894,8 @@ class ClientSnapshotTests(unittest.TestCase):
                         raise AssertionError(f"{name} is missing {field}")
                 if name == "grip_run":
                     declarations.append(arguments)
+                    if bind_failure is not None:
+                        raise bind_failure
                 return object()
 
         client = Client()
@@ -1021,6 +1030,64 @@ class ClientSnapshotTests(unittest.TestCase):
                         timeout_seconds=1.0,
                     )
                 )
+
+            schema_match = True
+            request = httpx.Request("POST", snapshot._SIGNED_SNAPSHOT_INGRESS_MCP_URL)
+
+            def status_error(status: int) -> httpx.HTTPStatusError:
+                return httpx.HTTPStatusError(
+                    "transport startup", request=request,
+                    response=httpx.Response(status, request=request),
+                )
+
+            def observe_again(timeout_seconds: float = 1.0) -> dict[str, object]:
+                return asyncio.run(
+                    snapshot._observe_and_bind_snapshot(
+                        mcp_url="http://127.0.0.1:18181/mcp",
+                        session_id="session-startup-test",
+                        connector_capability=connector_capability,
+                        timeout_seconds=timeout_seconds,
+                    )
+                )
+
+            # A startup 503 nested by the MCP task group and a connection
+            # error are safe to retry before any effect-bearing request.
+            before_init, before_bind = len(initialize_calls), len(declarations)
+            startup_failures.extend([
+                ExceptionGroup("MCP startup", [status_error(503)]),
+                httpx.ConnectError("not yet listening", request=request),
+            ])
+            self.assertEqual(observe_again()["state"], "renewed")
+            self.assertEqual(len(initialize_calls) - before_init, 3)
+            self.assertEqual(len(declarations) - before_bind, 1)
+
+            # Authentication and mixed non-transient errors fail immediately.
+            for failure in [
+                status_error(401),
+                ExceptionGroup("mixed", [status_error(503), ValueError("invalid")]),
+            ]:
+                before_init, before_bind = len(initialize_calls), len(declarations)
+                startup_failures.append(failure)
+                with self.assertRaises(type(failure)):
+                    observe_again()
+                self.assertEqual(len(initialize_calls) - before_init, 1)
+                self.assertEqual(len(declarations), before_bind)
+
+            # The original whole-operation deadline remains authoritative.
+            before_bind = len(declarations)
+            startup_failures.append(status_error(503))
+            with self.assertRaisesRegex(snapshot.ClientSnapshotError, "timed out"):
+                observe_again(timeout_seconds=0.1)
+            self.assertEqual(len(declarations), before_bind)
+
+            # Once a bind was attempted, a lost response must not trigger
+            # another mutation or even a second observation attempt.
+            before_init, before_bind = len(initialize_calls), len(declarations)
+            bind_failure = httpx.ReadError("response lost", request=request)
+            with self.assertRaises(httpx.ReadError):
+                observe_again()
+            self.assertEqual(len(initialize_calls) - before_init, 1)
+            self.assertEqual(len(declarations) - before_bind, 1)
 
     def test_nested_exception_diagnostics_emit_types_without_private_text(self) -> None:
         class SyntheticGroup(Exception):

@@ -6194,6 +6194,22 @@ def probe_runtime_readiness(
         raise ClientSnapshotError("runtime readiness probe timed out") from exc
 
 
+def _snapshot_startup_retryable(error: Exception) -> bool:
+    """Only transport availability failures are retryable before a bind."""
+    import httpx
+
+    if isinstance(error, ExceptionGroup):
+        return bool(error.exceptions) and all(
+            _snapshot_startup_retryable(child) for child in error.exceptions
+        )
+    if isinstance(error, httpx.HTTPStatusError):
+        return error.response.status_code in {502, 503, 504}
+    return isinstance(error, (
+        httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadError,
+        httpx.RemoteProtocolError,
+    ))
+
+
 async def _observe_and_bind_snapshot(
     *,
     mcp_url: str,
@@ -6219,7 +6235,10 @@ async def _observe_and_bind_snapshot(
     ):
         raise ClientSnapshotError("transport connector capability is invalid")
 
+    bind_attempted = False
+
     async def observe() -> dict[str, Any]:
+        nonlocal bind_attempted
         async with streamablehttp_client(
             signed_endpoint,
             headers={
@@ -6288,6 +6307,9 @@ async def _observe_and_bind_snapshot(
                 # Signed ingress verifies the full public tool argument carrier.
                 # Requiring the legacy roundtrip as well creates an impossible
                 # digest mismatch after reason/user_intent metadata is stripped.
+                # No replay after entering the effect-bearing call, even if
+                # its response or session teardown is lost.
+                bind_attempted = True
                 bind_result = await client.call_tool(
                     "grip_run", bind_arguments, meta=request_meta
                 )
@@ -6327,8 +6349,19 @@ async def _observe_and_bind_snapshot(
         raise ClientSnapshotError("snapshot observer timeout is invalid") from exc
     if not 0.1 <= timeout <= 60.0:
         raise ClientSnapshotError("snapshot observer timeout is invalid")
+    async def observe_when_available() -> dict[str, Any]:
+        # PID 1 can report active before the authenticated MCP endpoint is
+        # ready. The original observation deadline also bounds these retries.
+        while True:
+            try:
+                return await observe()
+            except Exception as exc:
+                if bind_attempted or not _snapshot_startup_retryable(exc):
+                    raise
+                await asyncio.sleep(0.25)
+
     try:
-        return await asyncio.wait_for(observe(), timeout=timeout)
+        return await asyncio.wait_for(observe_when_available(), timeout=timeout)
     except asyncio.TimeoutError as exc:
         raise ClientSnapshotError("connector snapshot MCP observation timed out") from exc
 
