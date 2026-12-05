@@ -1996,7 +1996,7 @@
     },
     {
       "category": "bureau",
-      "description": "Create an immutable Bureau task proposal artifact without changing Registry or Queue truth.",
+      "description": "Create an immutable target-bound Bureau proposal.\n\nThe optional legacy publishing_task_id selects only an existing exact\nproposal; new proposals derive publication identity inside Bureau.",
       "effects": [
         "private_proposal_artifact"
       ],

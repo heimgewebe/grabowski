@@ -14,6 +14,8 @@ from typing import Any, Sequence
 
 import grabowski_bureau_runtime_refresh_executor as bureau_runtime_refresh_executor
 
+import grabowski_command_identity as command_identity
+
 try:
     import grabowski_operator_core as operator
 except ModuleNotFoundError:
@@ -625,6 +627,31 @@ def run_fleet_task_unit_show(
         raise ValueError("Invalid systemd property list")
     command = ["systemctl", "--user", "show", unit, "--no-pager"]
     command.extend(f"--property={item}" for item in properties)
+    return _run_bound_task_observation(
+        name, host, command, timeout_seconds=timeout_seconds,
+        max_output_bytes=max_output_bytes, observer=TASK_UNIT_SHOW_OBSERVER,
+    )
+
+
+def run_fleet_task_terminal_journal(
+    name: str, unit: str, *, timeout_seconds: int, max_output_bytes: int,
+    expected_target: str | None = None,
+) -> dict[str, Any]:
+    """Only the fixed bounded terminal journal query for an exact task unit."""
+    host = _bound_task_destination(name, expected_target)
+    if not isinstance(unit, str) or _TASK_UNIT.fullmatch(unit) is None:
+        raise ValueError("Invalid Grabowski task unit")
+    return _run_bound_task_observation(
+        name, host, command_identity.task_terminal_journal_argv(unit, root=False),
+        timeout_seconds=timeout_seconds, max_output_bytes=max_output_bytes,
+        observer="task-terminal-journal-v1",
+    )
+
+
+def _run_bound_task_observation(
+    name: str, host: dict[str, Any], command: list[str], *,
+    timeout_seconds: int, max_output_bytes: int, observer: str,
+) -> dict[str, Any]:
     timeout = operator._timeout(timeout_seconds)
     output_limit = operator._output_limit(max_output_bytes)
     if host["transport"] == "local":
@@ -641,7 +668,7 @@ def run_fleet_task_unit_show(
             "--", host["target"], remote_command,
         ], cwd=HOME, timeout_seconds=timeout, max_output_bytes=output_limit)
     return {"host": name, "transport": host["transport"], "roles": host["roles"],
-            "remote_argv": command, "observer": TASK_UNIT_SHOW_OBSERVER,
+            "remote_argv": command, "observer": observer,
             "result": result}
 
 

@@ -156,6 +156,35 @@ class FleetTransportGateTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         module.load_fleet()
 
+    def test_terminal_journal_observer_is_narrow_and_target_bound(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            module, fake = _load_fleet_module(Path(tmp))
+            config = json.loads(module.FLEET_CONFIG.read_text(encoding="utf-8"))
+            config["hosts"]["remote"] = {
+                "transport":"ssh","target":"alex@heim-pc","enabled":True,
+                "roles":["production"],"command_allowlist":["printf"],
+                "task_home":"/home/alex",
+            }
+            module.FLEET_CONFIG.write_text(json.dumps(config),encoding="utf-8")
+            unit="grabowski-task-"+"a"*24+"-a1.service"
+            with patch.object(module.shutil,"which",return_value="/usr/bin/ssh"):
+                result=module.run_fleet_task_terminal_journal(
+                    "remote",unit,expected_target="alex@heim-pc",timeout_seconds=30,max_output_bytes=8192,
+                )
+                self.assertEqual(result["observer"],"task-terminal-journal-v1")
+                self.assertEqual(result["remote_argv"],[
+                    "journalctl","--user","--unit",unit,"--no-pager",
+                    "--grep=^GRABOWSKI_TASK_TERMINAL ","--output=json","--lines","8",
+                ])
+                self.assertEqual(fake._run.call_args.args[0][-2],"alex@heim-pc")
+                fake._run.reset_mock()
+                for bad in ("sshd.service","--output=cat"):
+                    with self.assertRaises(ValueError):
+                        module.run_fleet_task_terminal_journal("remote",bad,timeout_seconds=30,max_output_bytes=8192)
+                with self.assertRaises(RuntimeError):
+                    module.run_fleet_task_terminal_journal("remote",unit,expected_target="alex@other",timeout_seconds=30,max_output_bytes=8192)
+                fake._run.assert_not_called()
+
     def test_fleet_list_is_registry_read_without_terminal_capability(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             module, fake = _load_fleet_module(Path(tmp))
