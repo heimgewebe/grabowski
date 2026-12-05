@@ -1819,11 +1819,12 @@ class BureauIntakeAdapterTests(unittest.TestCase):
 
         def invoke(arguments, **_kwargs):
             if "--write-plan" in arguments:
+                self.assertNotIn("--publishing-task-id", arguments)
                 plan = Path(arguments[arguments.index("--write-plan") + 1])
                 plan.write_text(
                     json.dumps(
                         {
-                            "publishing_task_id": "INIT-T001",
+                            "publishing_task_id": task["id"],
                             "proposal_sha256": "a" * 64,
                         }
                     )
@@ -1839,7 +1840,6 @@ class BureauIntakeAdapterTests(unittest.TestCase):
         with mock.patch.object(intake, "_invoke_bureau", side_effect=invoke) as adapter:
             first = intake.grabowski_bureau_task_propose(
                 task,
-                "INIT-T001",
                 candidate_id="candidate-a",
                 registry_root=str(self.root),
             )
@@ -1850,9 +1850,83 @@ class BureauIntakeAdapterTests(unittest.TestCase):
                 registry_root=str(self.root),
             )
         self.assertEqual(adapter.call_count, 2)
+        self.assertNotIn("--publishing-task-id", adapter.call_args_list[0].args[0])
         self.assertEqual(first["adapter_proposal_id"], second["adapter_proposal_id"])
         self.assertFalse(first["idempotent_adapter_replay"])
         self.assertTrue(second["idempotent_adapter_replay"])
+
+    def test_task_propose_replays_exact_legacy_plan_without_creating_new_plan(self) -> None:
+        task = {"schema_version": 1, "id": "INIT-T099"}
+        old_request = {
+            "task_json": task,
+            "publishing_task_id": "INIT-T001",
+            "candidate_id": "candidate-a",
+            "event_id": 0,
+            "unresolved_fields": [],
+            "placeholder_justification": "",
+            "registry_root": str(self.root),
+        }
+        legacy_id = intake._sha256(intake._canonical_json(old_request))
+        legacy_dir = intake._proposal_directory(legacy_id)
+        legacy_dir.mkdir(parents=True)
+        old_plan = {"publishing_task_id": "INIT-T001", "proposal_sha256": "a" * 64}
+        raw = json.dumps(old_plan).encode()
+        (legacy_dir / "plan.json").write_bytes(raw)
+        with mock.patch.object(
+            intake, "_invoke_bureau",
+            return_value={
+                "kind": "bureau_task_publication_preview",
+                "status": "ready", "proposal_sha256": "a" * 64,
+            },
+        ) as invoke:
+            result = intake.grabowski_bureau_task_propose(
+                task, "INIT-T001", candidate_id="candidate-a", registry_root=str(self.root)
+            )
+        self.assertTrue(result["idempotent_adapter_replay"])
+        self.assertEqual(result["adapter_proposal_id"], legacy_id)
+        self.assertEqual((legacy_dir / "plan.json").read_bytes(), raw)
+        invoke.assert_called_once()
+        self.assertIn("--preview", invoke.call_args.args[0])
+        self.assertNotIn("--write-plan", invoke.call_args.args[0])
+
+        # A concurrent disappearance after selecting the legacy hash cannot
+        # regenerate a new target-bound plan under that historical hash.
+        original_write = intake._write_bound_json
+
+        def remove_plan_after_selection(*args, **kwargs):
+            original_write(*args, **kwargs)
+            (legacy_dir / "plan.json").unlink()
+
+        with (
+            mock.patch.object(intake, "_write_bound_json", side_effect=remove_plan_after_selection),
+            mock.patch.object(intake, "_invoke_bureau") as invoke,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "proposal plan is not a regular file"):
+                intake.grabowski_bureau_task_propose(
+                    task, "INIT-T001", candidate_id="candidate-a", registry_root=str(self.root)
+                )
+        invoke.assert_not_called()
+
+    def test_task_propose_rejects_missing_legacy_plan_with_bound_effect_evidence(self) -> None:
+        task = {"schema_version": 1, "id": "INIT-T099"}
+        legacy_id = intake._sha256(intake._canonical_json({
+            "task_json": task,
+            "publishing_task_id": "INIT-T001",
+            "candidate_id": "candidate-a",
+            "event_id": 0,
+            "unresolved_fields": [],
+            "placeholder_justification": "",
+            "registry_root": str(self.root),
+        }))
+        legacy_dir = intake._proposal_directory(legacy_id)
+        legacy_dir.mkdir(parents=True)
+        (legacy_dir / "lease-binding.json").write_text("{}")
+        with mock.patch.object(intake, "_invoke_bureau") as invoke:
+            with self.assertRaisesRegex(RuntimeError, "legacy proposal evidence exists"):
+                intake.grabowski_bureau_task_propose(
+                    task, "INIT-T001", candidate_id="candidate-a", registry_root=str(self.root)
+                )
+        invoke.assert_not_called()
 
     def test_task_review_binds_exact_digest_without_caller_timestamp(self) -> None:
         proposal_id = "b" * 64
