@@ -663,7 +663,8 @@ def stage_plan(parameters: dict[str, str] | None) -> dict[str, Any]:
         "steps": ["authorize existing power and resource capabilities",
                   "reserve host and canonical build evidence",
                   "compile independently verified next-boot request",
-                  "dispatch exact native executor and validate staging receipt"],
+                  "dispatch exact native executor and validate staging receipt",
+                  "on response loss observe manager before exact receipt readback"],
         "reboot": False,
         "promotion": False,
     }
@@ -796,6 +797,40 @@ def _stage_result(response: dict[str, Any], authority: dict[str, Any],
             "effect_started": True, "staging_receipt": staging}
 
 
+def _observe_stage_manager(prepared: dict[str, Any], authority: dict[str, Any]) -> dict[str, Any]:
+    """The native manager owns unit lifetime; absence permits readback, not a retry."""
+    unit = prepared["unit"]
+    properties = ("LoadState", "ActiveState", "SubState", "MainPID", "ControlGroup", "Job")
+    try:
+        systemctl = (Path(authority["prior_closure"]) / "sw/bin/systemctl").resolve(strict=True)
+        completed = subprocess.run(
+            [str(systemctl), "--system", "show", unit, "--no-pager",
+             "--property=" + ",".join(properties)],
+            cwd="/", env={"PATH": "/run/current-system/sw/bin", "LANG": "C", "LC_ALL": "C"},
+            capture_output=True, timeout=10, check=False,
+        )
+        if completed.returncode != 0 or len(completed.stdout) > 4096 or completed.stderr:
+            raise ValueError("manager status unavailable")
+        observed = {}
+        for line in completed.stdout.decode("utf-8", "strict").splitlines():
+            key, sep, value = line.partition("=")
+            if not sep or key not in properties or key in observed:
+                raise ValueError("manager status malformed")
+            observed[key] = value
+        if set(observed) != set(properties):
+            raise ValueError("manager status incomplete")
+    except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+        return {"unit": unit, "state": "unknown"}
+    collected = observed == {
+        "LoadState": "not-found", "ActiveState": "inactive", "SubState": "dead",
+        "MainPID": "0", "ControlGroup": "", "Job": "",
+    }
+    # Even absent is not proof of no effect: the broker may still launch, or
+    # a previous effect may have completed. Only the exact root receipt proves it.
+    return {"unit": unit, "state": "collected" if collected else "present",
+            "properties": observed}
+
+
 def _dispatch_stage(operator: Any, privileged: Any, prepared: dict[str, Any],
                     authority: dict[str, Any]) -> dict[str, Any]:
     """One activation attempt; reconcile an uncertain result using the existing executor."""
@@ -831,21 +866,28 @@ def _dispatch_stage(operator: Any, privileged: Any, prepared: dict[str, Any],
     if result["success"]:
         return result
 
-    # The immutable compiler supplied this exact command and _stage_argv
-    # already checked its complete binding. Root owns the retained request,
-    # receipt and boot-state readback. No new activation authority is derived.
-    try:
-        operator._require_operator_mutation("power_execute", host="heim-pc")
-        observed = invoke(prepared["readback_argv"], 60,
-                          "Read existing exact Heim-PC Day2 OneShot staging receipt; no activation retry.")
-        reconciled = _stage_result(observed, authority, prepared)
-    except Exception as exc:
-        observed = {"success": False, "error_type": type(exc).__name__}
-        reconciled = result
-    if reconciled["success"]:
-        return {**reconciled, "recovered_staging_readback": True,
-                "initial_broker_request_id": response.get("request_id")}
-    return {**result, "readback_attempted": True,
+    # The executor intentionally owns the native flock until real quiescence.
+    # A same-name readback cannot run until PID 1 has collected the first unit.
+    # Do not impose a deadline on the boot-critical transaction or infer that
+    # a timeout/expired scheduling lease means the effect has ended.
+    manager = _observe_stage_manager(prepared, authority)
+    readback_attempted = False
+    observed: dict[str, Any] = {}
+    if manager["state"] == "collected":
+        try:
+            operator._require_operator_mutation("power_execute", host="heim-pc")
+            readback_attempted = True
+            observed = invoke(prepared["readback_argv"], 60,
+                              "Read existing exact Heim-PC Day2 OneShot staging receipt; no activation retry.")
+            reconciled = _stage_result(observed, authority, prepared)
+        except Exception as exc:
+            observed = {"success": False, "error_type": type(exc).__name__}
+            reconciled = result
+        if reconciled["success"]:
+            return {**reconciled, "recovered_staging_readback": True,
+                    "initial_broker_request_id": response.get("request_id")}
+    return {**result, "manager_observation": manager,
+            "readback_attempted": readback_attempted,
             "broker_error_type": response.get("error_type"),
             "readback_error_type": observed.get("error_type"),
             "readback_broker_request_id": observed.get("request_id"),
@@ -892,7 +934,8 @@ def stage(operator: Any, privileged: Any, parameters: dict[str, str] | None) -> 
     snapshots = lease.get("leases") if isinstance(lease, dict) else None
     if (not isinstance(snapshots, list) or len(snapshots) != len(keys)
             or any(not isinstance(item, dict) or item.get("owner_id") != owner
-                   or not isinstance(item.get("resource_key"), str) for item in snapshots)
+                   or not isinstance(item.get("resource_key"), str)
+                   or type(item.get("expires_at_unix")) is not int for item in snapshots)
             or {item["resource_key"] for item in snapshots} != set(keys)):
         # No privileged dispatch is possible yet. Recover the exact live
         # snapshots of this unique owner only; never release another owner
@@ -904,6 +947,7 @@ def stage(operator: Any, privileged: Any, parameters: dict[str, str] | None) -> 
         except Exception as exc:
             raise RuntimeError(f"Day2 lease acquisition unconfirmed; cleanup pending for {owner}") from exc
         raise RuntimeError("Day2 lease acquisition is unconfirmed")
+    lease_expires = min(item["expires_at_unix"] for item in snapshots)
     effect_unconfirmed = False
     result: dict[str, Any] | None = None
 
@@ -955,10 +999,15 @@ def stage(operator: Any, privileged: Any, parameters: dict[str, str] | None) -> 
         effect_unconfirmed = not result["success"] and result.get("effect_started") is not False
         if effect_unconfirmed:
             result["lease_owner_id"] = owner
+            result["lease_expires_at_unix"] = lease_expires
+            result["lease_scope"] = "bounded_launch_coordination_not_effect_lifetime"
         return result
     finally:
-        # Keep the bounded existing lease until reconciliation if the manager
-        # may still be executing. The root executor also owns its transaction lock.
+        # The finite lease coordinates preparation/dispatch and uncertain launch.
+        # It is NOT the effect-lifetime mutex. The native root executor's flock,
+        # transaction GC roots and systemd's ordered shutdown/controlled stop
+        # protect boot effects even if this caller disappears. No model-owned
+        # renewal loop or forced executor timeout is required.
         if not effect_unconfirmed:
             try:
                 _release_stage_leases(owner, snapshots)
