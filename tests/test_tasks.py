@@ -4,6 +4,7 @@ import ast
 import asyncio
 from contextlib import closing, contextmanager
 import base64
+import errno
 import hashlib
 import inspect
 import io
@@ -13,6 +14,7 @@ import sqlite3
 import stat
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -124,6 +126,15 @@ def _missing_unit_observation(
 
 
 class TaskExitObservationTruthTests(unittest.TestCase):
+    def require_xattrs(self, directory):
+        try:
+            os.setxattr(directory, "user.grabowski.test", b"supported")
+            os.removexattr(directory, "user.grabowski.test")
+        except OSError as exc:
+            if exc.errno in {errno.ENOTSUP, errno.EOPNOTSUPP}:
+                self.skipTest("test filesystem has no user xattrs")
+            raise
+
     def test_missing_unit_default_is_not_completion(self):
         props = {"LoadState": "not-found", "ActiveState": "inactive",
                  "SubState": "dead", "Result": "success",
@@ -155,6 +166,7 @@ class TaskExitObservationTruthTests(unittest.TestCase):
     def test_capture_exit_and_reader_survive_unit_loss(self):
         invocation = "a" * 32
         with tempfile.TemporaryDirectory() as temp:
+            self.require_xattrs(temp)
             for index, (command, expected) in enumerate((
                 ([sys.executable, "-c", "pass"], 0),
                 ([sys.executable, "-c", "raise SystemExit(7)"], 7),
@@ -210,6 +222,7 @@ class TaskExitObservationTruthTests(unittest.TestCase):
         command = [sys.executable, "-c", "pass"]
         digest = command_identity.argv_sha256(command)
         with tempfile.TemporaryDirectory() as temp:
+            self.require_xattrs(temp)
             directory = Path(temp) / (".grabowski-task-output-" + "a" * 24 + "-a1")
             capture = [sys.executable, "-c", tasks.TASK_OUTPUT_CAPTURE_CODE]
             result = subprocess.run(
@@ -240,7 +253,63 @@ class TaskExitObservationTruthTests(unittest.TestCase):
                 state, _ = tasks._resolve_task_exit_observation({"state": "running"}, _launcher(), props)
                 self.assertEqual(state, "signalled")
             os.setxattr(directory, "user.grabowski.invocation", b"b"*32)
-            self.assertNotEqual(subprocess.run(read, capture_output=True).returncode, 0)
+            bad = subprocess.run(read, capture_output=True)
+            self.assertEqual(bad.returncode, 46)
+            with patch.object(tasks, "_task_output_paths", return_value={"directory": directory}), patch.object(tasks.operator, "_run", return_value=dict(_launcher(), returncode=46)):
+                self.assertEqual(tasks._task_exit_evidence({"argv_sha256": digest}, bound_local_user=True), ("invalid", None))
+                loaded = dict(props, LoadState="loaded", ExecMainCode="1")
+                self.assertEqual(tasks._resolve_task_exit_observation({"state": "running", "argv_sha256": digest}, _launcher(), loaded, bound_local_user=True)[0], "outcome_unknown")
+
+    def test_real_launcher_finalizer_uses_staged_script(self):
+        command = [sys.executable, "-c", "pass"]
+        digest = command_identity.argv_sha256(command)
+        invocation = "a" * 32
+        with tempfile.TemporaryDirectory() as temp:
+            self.require_xattrs(temp)
+            root = Path(temp)
+            script = root / "capture script.py"
+            script.write_text(tasks.TASK_OUTPUT_CAPTURE_CODE)
+            directory = root / "attempt space % $"
+            record = {"task_id": "a"*24, "attempt": 1,
+                      "unit": "grabowski-task-" + "a"*24 + "-a1.service",
+                      "argv_json": json.dumps(command), "argv_sha256": digest,
+                      "runtime_seconds": 60, "cwd": str(root), "cpu_weight": 100,
+                      "io_weight": 100, "memory_max_bytes": None}
+            with patch.object(tasks, "TASK_OUTPUT_CAPTURE_PYTHON", sys.executable), patch.object(tasks, "_task_output_paths", return_value={"directory": directory}), patch.object(tasks, "_task_output_capture_script_path", return_value=script):
+                launch = tasks._launch_argv(record, include_managed_runtime=False)
+            prefix = "--property=ExecStopPost=-"
+            properties = [item for item in launch if item.startswith(prefix)]
+            self.assertEqual(len(properties), 1)
+            finalizer = [item.replace("$$", "$") for item in shlex.split(properties[0][len(prefix):])]
+            self.assertEqual(finalizer, [sys.executable, str(script), "--finalize", str(directory), digest])
+            start = [item.replace("$$", "$") for item in launch[launch.index("--")+1:]]
+            result = subprocess.run(start, env=dict(os.environ, INVOCATION_ID=invocation), capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            result = subprocess.run(finalizer, env=dict(os.environ, INVOCATION_ID=invocation,
+                SERVICE_RESULT="success", EXIT_CODE="exited", EXIT_STATUS="0"), capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            read = [sys.executable, "-c", tasks.TASK_OUTPUT_REMOTE_READ_CODE, str(directory), "exit", "1", "1024"]
+            self.assertEqual(json.loads(subprocess.check_output(read))["argv_sha256"], digest)
+
+    def test_metadata_unavailable_does_not_prevent_user_command(self):
+        # Simulate a host filesystem that rejects user xattrs.
+        wrapper = tasks.TASK_OUTPUT_CAPTURE_CODE.replace(
+            "import json\n", "import json\nimport errno\n", 1)
+        wrapper = wrapper.replace(
+            "import threading\n",
+            "import threading\ndef unavailable(*args): raise OSError(errno.ENOTSUP, 'xattrs unavailable')\nos.setxattr = unavailable\n", 1)
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp) / "attempt"
+            result = subprocess.run(
+                [sys.executable, "-c", wrapper, str(directory), "4096", "256",
+                 sys.executable, "-c", "print('USER_COMMAND_RAN')"],
+                env=dict(os.environ, INVOCATION_ID="a"*32), capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((directory/"stdout.log").read_text(), "USER_COMMAND_RAN\n")
+            self.assertIn(b"GRABOWSKI_TASK_EXIT_MARKER_UNAVAILABLE", result.stderr)
+            reader = subprocess.run([sys.executable, "-c", tasks.TASK_OUTPUT_REMOTE_READ_CODE,
+                str(directory), "exit", "1", "1024"], capture_output=True)
+            self.assertEqual(reader.returncode, 45)
 
     def test_foreign_invocation_or_contradictory_capture_is_unknown(self):
         record = {"state": "running"}

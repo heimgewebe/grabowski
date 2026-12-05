@@ -244,8 +244,14 @@ if finalizing:
         os.close(parent_fd)
     raise SystemExit(0)
 if invocation_id:
-    os.setxattr(directory_fd, "user.grabowski.invocation",
-                invocation_id.encode("ascii"), os.XATTR_CREATE)
+    try:
+        os.setxattr(directory_fd, "user.grabowski.invocation",
+                    invocation_id.encode("ascii"), os.XATTR_CREATE)
+    except OSError:
+        # Metadata is best effort; never prevent the user's command from
+        # running merely because this filesystem cannot retain an exit proof.
+        # With no marker, finalization cannot publish success.
+        print("GRABOWSKI_TASK_EXIT_MARKER_UNAVAILABLE", file=sys.stderr)
 stdout_fd = os.open("stdout.log", file_flags, 0o600, dir_fd=directory_fd)
 try:
     stderr_fd = os.open("stderr.log", file_flags, 0o600, dir_fd=directory_fd)
@@ -497,9 +503,18 @@ try:
                 raise SystemExit(45)
             raise
         import json
-        marker = os.getxattr(directory_fd, "user.grabowski.invocation")
-        if json.loads(evidence).get("invocation_id", "").encode("ascii") != marker:
-            raise RuntimeError("task exit evidence invocation differs from attempt")
+        if len(evidence) > 1024:
+            raise SystemExit(46)
+        try:
+            marker = os.getxattr(directory_fd, "user.grabowski.invocation")
+            if json.loads(evidence).get("invocation_id", "").encode("ascii") != marker:
+                raise SystemExit(46)
+        except OSError as exc:
+            if exc.errno == errno.ENODATA:
+                raise SystemExit(46)
+            raise
+        except (ValueError, AttributeError, TypeError):
+            raise SystemExit(46)
         def identity(metadata):
             return (metadata.st_dev, metadata.st_ino, metadata.st_mode,
                     metadata.st_uid, metadata.st_gid, metadata.st_nlink)
@@ -512,7 +527,6 @@ try:
             or linked_after.st_ctime_ns != opened_directory.st_ctime_ns
             or identity(os.fstat(parent_fd)) != identity(parent_before)
             or identity(os.lstat(parent)) != identity(parent_before)
-            or len(evidence) > 1024
         ):
             raise RuntimeError("task exit evidence identity changed during read")
         sys.stdout.buffer.write(evidence)
@@ -6931,7 +6945,12 @@ def _launch_argv(
 ) -> list[str]:
     command = _task_output_capture_argv(record)
     unit = _authoritative_unit(record)
-    finalizer = [*command[:2], "--finalize", command[2], record["argv_sha256"]]
+    # Use the same content-addressed script as ExecStart, not an inline -c.
+    finalizer = [
+        TASK_OUTPUT_CAPTURE_PYTHON, str(_task_output_capture_script_path(record)),
+        "--finalize", str(_task_output_paths(record)["directory"]),
+        record["argv_sha256"],
+    ]
     finalizer_property = " ".join(
         json.dumps(arg, ensure_ascii=False)
         for arg in command_identity.systemd_escape_argv(finalizer)
@@ -6955,7 +6974,8 @@ def _launch_argv(
         "--property=UMask=0077",
         "--property=StandardOutput=null",
         "--property=StandardError=journal",
-        f"--property=ExecStopPost={finalizer_property}",
+        # A failed evidence write must not overwrite the actual command result.
+        f"--property=ExecStopPost=-{finalizer_property}",
         f"--property=LogRateLimitIntervalSec={TASK_LOG_RATE_LIMIT_INTERVAL_SECONDS}s",
         f"--property=LogRateLimitBurst={TASK_LOG_RATE_LIMIT_BURST}",
         f"--property=RuntimeMaxSec={record['runtime_seconds']}s",
@@ -8801,6 +8821,8 @@ def _task_exit_evidence(
             return "unreadable", None
         if result.get("returncode") in {44, 45}:
             return "absent", None
+        if result.get("returncode") == 46:
+            return "invalid", None
         if result.get("returncode") != 0:
             return "unreadable", None
         evidence = json.loads(result["stdout"])
