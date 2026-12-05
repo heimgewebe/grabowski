@@ -830,6 +830,22 @@ class JunoRuntimeLauncherUnittest(unittest.TestCase):
         ])
         self.assertEqual(calls[1].args[2]["PYTHONPATH"], str(second[1]))
 
+    def test_route_preserves_caller_harness_search_path(self) -> None:
+        from unittest import mock
+
+        caller_path = "/custom/harness/bin:/home/fixture/bin:/usr/bin"
+        with mock.patch.dict(launcher.os.environ, {"PATH": caller_path}):
+            for mode in ("route", "probe", "serve"):
+                _, environment = launcher._command(
+                    mode, python=Path("/nix/store/example/bin/python3"),
+                    site=Path("/nix/store/example/site"),
+                )
+                if mode == "route":
+                    self.assertEqual(environment["PATH"], caller_path)
+                else:
+                    self.assertNotEqual(environment["PATH"], caller_path)
+                    self.assertIn(".nix-profile/bin", environment["PATH"])
+
     def test_route_imports_resolved_site_not_caller_workspace(self) -> None:
         import subprocess
         import sys

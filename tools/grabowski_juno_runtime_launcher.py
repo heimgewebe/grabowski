@@ -68,10 +68,13 @@ def _command(
     home = Path.home()
     environment = os.environ.copy()
     environment["PYTHONPATH"] = str(site)
-    environment["PATH"] = os.pathsep.join(
-        [str(home / ".nix-profile/bin"), str(home / ".local/bin"),
-         "/run/current-system/sw/bin", "/usr/local/bin", "/usr/bin", "/bin"]
-    )
+    # Gateway and timer retain their controlled search path; an interactive
+    # router invocation must keep the caller's configured harness locations.
+    if mode != "route":
+        environment["PATH"] = os.pathsep.join(
+            [str(home / ".nix-profile/bin"), str(home / ".local/bin"),
+             "/run/current-system/sw/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+        )
     if mode == "route":
         # Import only from the resolved runtime, never the caller's cwd or
         # PYTHONPATH. Explicitly include site for both native and legacy
