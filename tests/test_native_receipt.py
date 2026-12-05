@@ -746,5 +746,112 @@ class NativeReceiptTests(unittest.TestCase):
         run.assert_called_once_with(operations.operator, None)
 
 
+class NativeStageTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.prior = Path(self.temp.name) / "prior"
+        self.target = Path(self.temp.name) / "target"
+        for root, name in ((self.prior, "systemd-run"),
+                           (self.target, "heim-pc-nixos-activation-executor")):
+            path = root / "sw/bin" / name
+            path.parent.mkdir(parents=True)
+            path.touch()
+        self.receipt = {"source_revision": REV, "system_closure": str(self.target)}
+        self.raw = raw(self.receipt)
+        self.authority = {
+            "source_revision": REV, "system_closure": str(self.target),
+            "prior_closure": str(self.prior),
+            "build_receipt_sha256": native._canonical_digest(self.receipt),
+        }
+        self.plan = {"mode": "next-boot"}
+        digest = native._canonical_digest(self.plan)
+        self.request_id = "activate-" + digest[:48]
+        unit = "heim-pc-nixos-day2-" + self.request_id + ".service"
+        prefix = [
+            str(self.prior / "sw/bin/systemd-run"),
+            "--system", "--wait", "--collect", "--pipe", "--unit=" + unit,
+            "--property=Type=exec", "--property=Slice=system.slice",
+            "--property=Restart=no", "--property=KillMode=mixed",
+            "--property=RuntimeMaxSec=infinity", "--property=TimeoutStopSec=infinity", "--",
+            str(self.target / "sw/bin/heim-pc-nixos-activation-executor"),
+        ]
+        bindings = [
+            "--request-id", self.request_id,
+            "--expected-build-receipt-sha256", native._canonical_digest(self.receipt),
+            "--expected-authority-sha256", native._canonical_digest(self.authority),
+            "--expected-plan-sha256", digest, "--expected-target", "host:heim-pc",
+        ]
+        bundle = json.dumps({"plan.json": self.plan, "build-receipt.json": self.receipt,
+                             "authority.json": self.authority})
+        self.prepared = {
+            "request_id": self.request_id, "unit": unit, "cwd": "/", "timeout_seconds": 3600,
+            "activation_authorized": False, "effect_started": False,
+            "provenance": {
+                "kind": "heim_pc.day2_verified_build_provenance",
+                "source_revision": REV, "system_closure": str(self.target),
+                "build_receipt_sha256": hashlib.sha256(self.raw).hexdigest(),
+                "activation_authorized": False,
+            },
+            "argv": [*prefix, "execute-activation", *bindings, "--request-bundle-json", bundle],
+            "readback_argv": [*prefix, "read-staging-receipt", *bindings],
+        }
+
+    def test_exact_dispatch_and_rejection_of_command_or_proof_drift(self):
+        import copy
+        self.assertEqual(self.prepared["argv"], native._stage_argv(
+            self.prepared, self.authority, self.receipt, self.raw))
+        for key in ("argv", "readback_argv"):
+            forged = copy.deepcopy(self.prepared)
+            forged[key][0] = "/tmp/untrusted"
+            with self.assertRaises(RuntimeError):
+                native._stage_argv(forged, self.authority, self.receipt, self.raw)
+        forged = copy.deepcopy(self.prepared)
+        forged["provenance"]["source_revision"] = OTHER
+        with self.assertRaises(RuntimeError):
+            native._stage_argv(forged, self.authority, self.receipt, self.raw)
+
+    def test_staged_not_booted_and_response_loss_not_success(self):
+        staging = {
+            "kind": "heim_pc.nixos_activation_runtime_execution_v1",
+            "result": "executed", "operation": "activation", "mode": "next-boot",
+            "request_id": self.request_id, "target": "host:heim-pc",
+            "system_closure": str(self.target), "prior_closure": str(self.prior),
+            "source_revision": REV, "build_receipt_sha256": native._canonical_digest(self.receipt),
+            "authority_sha256": native._canonical_digest(self.authority),
+            "plan_sha256": native._canonical_digest(self.plan),
+            "next_boot_staged": True, "boot_proven": False,
+        }
+        staging["receipt_sha256"] = native._canonical_digest(staging)
+        response = {"success": True, "broker_response": {"stdout": json.dumps(staging)}}
+        result = native._stage_result(response, self.authority, self.prepared)
+        self.assertTrue(result["success"])
+        self.assertFalse(result["boot_proven"])
+        self.assertFalse(result["promotion_complete"])
+        for bad in ({"success": False}, {"success": True, "broker_response": {"stdout": "{}"}}):
+            result = native._stage_result(bad, self.authority, self.prepared)
+            self.assertFalse(result["success"])
+            self.assertEqual("staging_unconfirmed", result["status"])
+
+    def test_stage_has_no_caller_selected_authority_or_commands(self):
+        op, priv = Mock(), Mock()
+        with self.assertRaises(ValueError):
+            native.stage(op, priv, {"argv": "/tmp/untrusted"})
+        op._require_operator_mutation.assert_not_called()
+        op._require_operator_mutation.side_effect = PermissionError("disabled")
+        with patch.object(native.resources, "acquire_resources") as acquire:
+            with self.assertRaises(PermissionError):
+                native.stage(op, priv, None)
+        acquire.assert_not_called()
+        priv.grabowski_power_run.assert_not_called()
+
+    def test_stage_operation_routes_existing_power_broker(self):
+        self.assertIn(native.STAGE_OPERATION, operations.RESERVED_TYPED_OPERATIONS)
+        with patch.object(native, "stage", return_value={"status": "resources_busy"}) as run:
+            self.assertEqual({"status": "resources_busy"},
+                             operations.grabowski_operation_run(native.STAGE_OPERATION))
+        run.assert_called_once_with(operations.operator, operations.privileged, None)
+
+
 if __name__ == "__main__":
     unittest.main()
