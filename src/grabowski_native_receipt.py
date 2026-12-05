@@ -5,6 +5,7 @@ No new durable state: tasks own execution and the Heim-PC compiler owns receipts
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -22,6 +23,7 @@ import grabowski_tasks as tasks
 
 OPERATION = "native-nix-build-receipt"
 PREFLIGHT_OPERATION = "native-nix-day2-preflight"
+STAGE_OPERATION = "native-nix-day2-stage"
 DESCRIPTION = "Converge non-authorizing native Heim-PC build evidence for protected main."
 _REV = re.compile(r"[0-9a-f]{40}\Z")
 _SHA = re.compile(r"[0-9a-f]{64}\Z")
@@ -647,3 +649,377 @@ def preflight(operator: Any, parameters: dict[str, str] | None) -> dict[str, Any
                   provenance_verified=True, receipt_path=str(path),
                   receipt_sha256=digest, system_closure=receipt["system_closure"],
                   provenance=proof, blocker="supported_activation_authority_required")
+
+
+def stage_plan(parameters: dict[str, str] | None) -> dict[str, Any]:
+    """Stage only the independently verified protected-main next boot."""
+    if parameters not in (None, {}):
+        raise ValueError("native Day2 staging takes no parameters")
+    return {
+        "name": STAGE_OPERATION,
+        "description": "Stage verified protected main for OneShot boot; retain Approved and Recovery.",
+        "parameter_names": [],
+        "effect": "boot_critical",
+        "steps": ["authorize existing power and resource capabilities",
+                  "reserve host and canonical build evidence",
+                  "compile independently verified next-boot request",
+                  "dispatch exact native executor and validate staging receipt",
+                  "on response loss observe manager before exact receipt readback"],
+        "reboot": False,
+        "promotion": False,
+    }
+
+
+def _canonical_digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                     ensure_ascii=False, allow_nan=False).encode()).hexdigest()
+
+
+def _prepare_stage(repo: Path, prior: str, receipt_raw: bytes,
+                   authority: dict[str, Any]) -> dict[str, Any]:
+    # The current immutable system owns the preparation executable. Never run
+    # a caller-selected program or elevate a mutable repository script.
+    prepare = Path(prior) / "sw/bin/heim-pc-nixos-day2-prepare"
+    request = {
+        "receipt_text": receipt_raw.decode("utf-8"),
+        "authority_text": json.dumps(authority, sort_keys=True),
+        "expected_authority_sha256": _canonical_digest(authority),
+        "reserved_target": "host:heim-pc",
+    }
+    outcome = subprocess.run(
+        [str(prepare)], input=json.dumps(request).encode(), cwd=repo,
+        env=_subprocess_environment(repo), capture_output=True, timeout=300, check=False,
+    )
+    if outcome.returncode != 0:
+        raise RuntimeError("immutable Day2 preparation failed")
+    return _json_bytes(outcome.stdout)
+
+
+def _stage_argv(prepared: dict[str, Any], authority: dict[str, Any],
+                receipt: dict[str, Any], receipt_raw: bytes) -> list[str]:
+    """Accept only the existing compiler's exact manager/executor protocol."""
+    proof = prepared.get("provenance")
+    if not isinstance(proof, dict) or any(
+        proof.get(key) != value for key, value in {
+            "kind": "heim_pc.day2_verified_build_provenance",
+            "source_revision": authority["source_revision"],
+            "system_closure": authority["system_closure"],
+            "build_receipt_sha256": hashlib.sha256(receipt_raw).hexdigest(),
+            "activation_authorized": False,
+        }.items()
+    ):
+        raise RuntimeError("Day2 preparation provenance binding mismatch")
+    argv = prepared.get("argv")
+    request_id = prepared.get("request_id")
+    if (not isinstance(request_id, str)
+            or not re.fullmatch(r"activate-[0-9a-f]{48}", request_id)
+            or not isinstance(argv, list) or not all(isinstance(x, str) for x in argv)):
+        raise RuntimeError("Day2 preparation manager request invalid")
+    unit = "heim-pc-nixos-day2-" + request_id + ".service"
+    prefix = [
+        str((Path(authority["prior_closure"]) / "sw/bin/systemd-run").resolve(strict=True)),
+        "--system", "--wait", "--collect", "--pipe", "--unit=" + unit,
+        "--property=Type=exec", "--property=Slice=system.slice",
+        "--property=Restart=no", "--property=KillMode=mixed",
+        "--property=RuntimeMaxSec=infinity", "--property=TimeoutStopSec=infinity", "--",
+        str((Path(authority["system_closure"]) / "sw/bin/heim-pc-nixos-activation-executor").resolve(strict=True)),
+    ]
+    if (prepared.get("unit") != unit or prepared.get("cwd") != "/"
+            or prepared.get("timeout_seconds") != 3600
+            or prepared.get("activation_authorized") is not False
+            or prepared.get("effect_started") is not False
+            or argv[:len(prefix)] != prefix or len(argv) != len(prefix) + 13):
+        raise RuntimeError("Day2 manager command is outside the fixed protocol")
+    bundle = _json_bytes(argv[-1].encode())
+    plan = bundle.get("plan.json")
+    if (set(bundle) != {"plan.json", "build-receipt.json", "authority.json"}
+            or not isinstance(plan, dict)
+            or bundle.get("build-receipt.json") != receipt
+            or bundle.get("authority.json") != authority
+            or any(plan.get(key) != value for key, value in {
+                "mode": "next-boot", "target": "host:heim-pc",
+                "system_closure": authority["system_closure"],
+                "prior_closure": authority["prior_closure"],
+                "source_revision": authority["source_revision"],
+            }.items())):
+        raise RuntimeError("Day2 request bundle binding mismatch")
+    plan_digest = _canonical_digest(plan)
+    binding = [
+        "--request-id", request_id,
+        "--expected-build-receipt-sha256", _canonical_digest(receipt),
+        "--expected-authority-sha256", _canonical_digest(authority),
+        "--expected-plan-sha256", plan_digest, "--expected-target", "host:heim-pc",
+    ]
+    if (request_id != "activate-" + plan_digest[:48]
+            or argv[len(prefix):-1] != ["execute-activation", *binding, "--request-bundle-json"]
+            or prepared.get("readback_argv") != [*prefix, "read-staging-receipt", *binding]):
+        raise RuntimeError("Day2 exact dispatch binding mismatch")
+    return argv
+
+
+def _stage_result(response: dict[str, Any], authority: dict[str, Any],
+                  prepared: dict[str, Any]) -> dict[str, Any]:
+    result = {"operation": STAGE_OPERATION, "status": "staging_unconfirmed",
+              "success": False, "effect_started": None, "effect_attempted": True,
+              "activation_authorized": True,
+              "request_id": prepared["request_id"], "broker_request_id": response.get("request_id"),
+              "boot_proven": False, "promotion_complete": False}
+    # A lost response is not a reason to issue another mutation. Root-owned
+    # executor receipts and existing boot state remain the reconciliation source.
+    broker = response.get("broker_response")
+    if response.get("success") is not True or not isinstance(broker, dict):
+        return result
+    try:
+        staging = _json_bytes(broker["stdout"].encode())
+        digest = staging["receipt_sha256"]
+        body = {key: value for key, value in staging.items() if key != "receipt_sha256"}
+        plan = _json_bytes(prepared["argv"][-1].encode())["plan.json"]
+        expected = {
+            "schema_version": 1, "kind": "heim_pc.nixos_activation_runtime_execution_v1",
+            "result": "executed", "operation": "activation", "mode": "next-boot",
+            "request_id": prepared["request_id"], "target": "host:heim-pc",
+            "system_closure": authority["system_closure"], "prior_closure": authority["prior_closure"],
+            "source_revision": authority["source_revision"],
+            "build_receipt_sha256": authority["build_receipt_sha256"],
+            "authority_sha256": _canonical_digest(authority),
+            "plan_sha256": _canonical_digest(plan),
+            "next_boot_staged": True, "boot_proven": False,
+            "transaction_gc_roots_released": True,
+            "final_activation_receipt_established": False,
+        }
+        if digest != _canonical_digest(body) or any(
+            staging.get(key) != value for key, value in expected.items()
+        ):
+            return result
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return result
+    return {**result, "status": "next_boot_staged", "success": True,
+            "effect_started": True, "staging_receipt": staging}
+
+
+def _observe_stage_manager(prepared: dict[str, Any], authority: dict[str, Any]) -> dict[str, Any]:
+    """The native manager owns unit lifetime; absence permits readback, not a retry."""
+    unit = prepared["unit"]
+    properties = ("LoadState", "ActiveState", "SubState", "MainPID", "ControlGroup", "Job")
+    try:
+        systemctl = (Path(authority["prior_closure"]) / "sw/bin/systemctl").resolve(strict=True)
+        completed = subprocess.run(
+            [str(systemctl), "--system", "show", unit, "--no-pager",
+             "--property=" + ",".join(properties)],
+            cwd="/", env={"PATH": "/run/current-system/sw/bin", "LANG": "C", "LC_ALL": "C"},
+            capture_output=True, timeout=10, check=False,
+        )
+        if completed.returncode != 0 or len(completed.stdout) > 4096 or completed.stderr:
+            raise ValueError("manager status unavailable")
+        observed = {}
+        for line in completed.stdout.decode("utf-8", "strict").splitlines():
+            key, sep, value = line.partition("=")
+            if not sep or key not in properties or key in observed:
+                raise ValueError("manager status malformed")
+            observed[key] = value
+        if set(observed) != set(properties):
+            raise ValueError("manager status incomplete")
+    except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+        return {"unit": unit, "state": "unknown"}
+    collected = observed == {
+        "LoadState": "not-found", "ActiveState": "inactive", "SubState": "dead",
+        "MainPID": "0", "ControlGroup": "", "Job": "",
+    }
+    # Even absent is not proof of no effect: the broker may still launch, or
+    # a previous effect may have completed. Only the exact root receipt proves it.
+    return {"unit": unit, "state": "collected" if collected else "present",
+            "properties": observed}
+
+
+def _dispatch_stage(operator: Any, privileged: Any, prepared: dict[str, Any],
+                    authority: dict[str, Any]) -> dict[str, Any]:
+    """One activation attempt; reconcile an uncertain result using the existing executor."""
+    def invoke(argv: list[str], timeout: int, justification: str,
+               dispatch_state: Any = None) -> dict[str, Any]:
+        try:
+            result = privileged._run_power_command(
+                argv=argv, cwd="/", timeout_seconds=timeout, justification=justification,
+                dispatch_state=dispatch_state,
+            )
+            if isinstance(result, dict):
+                return result
+            return {"success": False, "error_type": "InvalidBrokerResponse"}
+        except Exception as exc:
+            # Transport failure is not proof of no effect. Never retry activation.
+            return {"success": False, "error_type": type(exc).__name__}
+
+    # Only the actual client observes whether its socket send was attempted.
+    # No exception class or negative broker response alone proves no effect.
+    dispatch = privileged._PowerDispatchState()
+    response = invoke(prepared["argv"], 3600,
+                      "Stage independently verified protected-main Heim-PC OneShot boot; retain Approved and Recovery.",
+                      dispatch)
+    if dispatch.attempted is False:
+        return {"operation": STAGE_OPERATION, "status": "staging_not_started",
+                "success": False, "effect_started": False, "effect_attempted": False,
+                "activation_authorized": True, "request_id": prepared["request_id"],
+                "broker_request_id": response.get("request_id"),
+                "broker_error_type": response.get("error_type"),
+                "boot_proven": False, "promotion_complete": False,
+                "reconciliation_required": False}
+    result = _stage_result(response, authority, prepared)
+    if result["success"]:
+        return result
+
+    # The executor intentionally owns the native flock until real quiescence.
+    # A same-name readback cannot run until PID 1 has collected the first unit.
+    # Do not impose a deadline on the boot-critical transaction or infer that
+    # a timeout/expired scheduling lease means the effect has ended.
+    manager = _observe_stage_manager(prepared, authority)
+    readback_attempted = False
+    observed: dict[str, Any] = {}
+    if manager["state"] == "collected":
+        try:
+            operator._require_operator_mutation("power_execute", host="heim-pc")
+            readback_attempted = True
+            observed = invoke(prepared["readback_argv"], 60,
+                              "Read existing exact Heim-PC Day2 OneShot staging receipt; no activation retry.")
+            reconciled = _stage_result(observed, authority, prepared)
+        except Exception as exc:
+            observed = {"success": False, "error_type": type(exc).__name__}
+            reconciled = result
+        if reconciled["success"]:
+            return {**reconciled, "recovered_staging_readback": True,
+                    "initial_broker_request_id": response.get("request_id")}
+    return {**result, "manager_observation": manager,
+            "readback_attempted": readback_attempted,
+            "broker_error_type": response.get("error_type"),
+            "readback_error_type": observed.get("error_type"),
+            "readback_broker_request_id": observed.get("request_id"),
+            "reconciliation_required": True,
+            "recovery_binding": {
+                "request_id": prepared["request_id"],
+                "target": "host:heim-pc",
+                "system_closure": authority["system_closure"],
+                "build_receipt_sha256": authority["build_receipt_sha256"],
+                "authority_sha256": _canonical_digest(authority),
+                "plan_sha256": _canonical_digest(_json_bytes(prepared["argv"][-1].encode())["plan.json"]),
+            }}
+
+
+def _release_stage_leases(owner: str, snapshots: list[dict[str, Any]]) -> None:
+    if not snapshots:
+        return
+    keys = [item["resource_key"] for item in snapshots]
+    released = resources.release_resources(owner, keys, expected_leases=snapshots)
+    if (released.get("snapshot_guarded") is not True
+            or {item["resource_key"] for item in released.get("released", [])} != set(keys)):
+        raise RuntimeError("Day2 lease release was not verified")
+
+
+def stage(operator: Any, privileged: Any, parameters: dict[str, str] | None) -> dict[str, Any]:
+    stage_plan(parameters)
+    # Authorization comes from the authenticated mutation call and existing
+    # power policy, never from the build attestation or preparer output.
+    operator._require_operator_mutation("power_execute", host="heim-pc")
+    home = operator.HOME
+    repo = home / "repos/heim-pc"
+    receipts = home / ".local/state/heim-pc/managed-builds/native-nix/receipts"
+    keys = ["host:heim-pc", "path:" + str(repo), "path:" + str(receipts.parent)]
+    for key in keys:
+        operator._require_operator_mutation("resource_lease", host="heim-pc",
+                                           path=key[5:] if key.startswith("path:") else None)
+    owner = "operator:native-day2-stage-" + uuid.uuid4().hex
+    try:
+        lease = resources.acquire_resources(owner, keys, purpose="native Day2 next-boot staging",
+                                             ttl_seconds=4200)
+    except resources.ResourceConflict:
+        return {"operation": STAGE_OPERATION, "status": "resources_busy", "success": False,
+                "effect_started": False}
+    snapshots = lease.get("leases") if isinstance(lease, dict) else None
+    if (not isinstance(snapshots, list) or len(snapshots) != len(keys)
+            or any(not isinstance(item, dict) or item.get("owner_id") != owner
+                   or not isinstance(item.get("resource_key"), str)
+                   or type(item.get("expires_at_unix")) is not int for item in snapshots)
+            or {item["resource_key"] for item in snapshots} != set(keys)):
+        # No privileged dispatch is possible yet. Recover the exact live
+        # snapshots of this unique owner only; never release another owner
+        # or use an unguarded/forced cleanup.
+        try:
+            observed = resources.inspect_resources(keys)
+            _release_stage_leases(owner, [item for key, item in observed.items()
+                                         if key in keys and item.get("owner_id") == owner])
+        except Exception as exc:
+            raise RuntimeError(f"Day2 lease acquisition unconfirmed; cleanup pending for {owner}") from exc
+        raise RuntimeError("Day2 lease acquisition is unconfirmed")
+    lease_expires = min(item["expires_at_unix"] for item in snapshots)
+    effect_unconfirmed = False
+    result: dict[str, Any] | None = None
+
+    def verify_lease() -> None:
+        if resources.inspect_resources(keys) != {item["resource_key"]: item for item in snapshots}:
+            raise RuntimeError("Day2 resource ownership changed")
+    try:
+        verify_lease()
+        revision = _protected_revision(operator)
+        if not _checkout_matches(operator, repo, revision):
+            return {"operation": STAGE_OPERATION, "status": "checkout_sync_required",
+                    "success": False, "effect_started": False}
+        existing = _existing(repo, receipts, revision)
+        if existing is None:
+            return {"operation": STAGE_OPERATION, "status": "build_receipt_required",
+                    "success": False, "effect_started": False}
+        path, receipt, digest = existing
+        receipt_raw = _read(path)
+        if hashlib.sha256(receipt_raw).hexdigest() != digest:
+            raise RuntimeError("Day2 receipt drift")
+        prior = str(Path("/run/current-system").resolve(strict=True))
+        target = receipt["system_closure"]
+        if prior == target:
+            return {"operation": STAGE_OPERATION, "status": "already_current",
+                    "success": False, "effect_started": False}
+        for closure in (prior, target):
+            if not re.fullmatch(r"/nix/store/[0-9a-z]{32}-nixos-system-heim-pc-[^/]+", closure):
+                raise RuntimeError("Day2 closure is outside the Heim-PC system contract")
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        authority = {
+            "schema_version": 1, "kind": "heim_pc.nixos_activation_authority",
+            "effect_class": "activation", "mode": "next-boot", "target": "host:heim-pc",
+            "source_revision": revision, "system_closure": target, "prior_closure": prior,
+            "build_receipt_sha256": _canonical_digest(receipt),
+            "recovery_path": "retain-approved-and-recovery",
+            "issued_at": now.isoformat().replace("+00:00", "Z"),
+            "expires_at": (now + timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+        }
+        prepared = _prepare_stage(repo, prior, receipt_raw, authority)
+        _stage_argv(prepared, authority, receipt, receipt_raw)
+        _assert_source(operator, repo, revision)
+        if (_read(path) != receipt_raw or not _root_matches(receipt)
+                or str(Path("/run/current-system").resolve(strict=True)) != prior):
+            raise RuntimeError("Day2 evidence changed before dispatch")
+        verify_lease()
+        operator._require_operator_mutation("power_execute", host="heim-pc")
+        effect_unconfirmed = True
+        result = _dispatch_stage(operator, privileged, prepared, authority)
+        effect_unconfirmed = not result["success"] and result.get("effect_started") is not False
+        if effect_unconfirmed:
+            result["lease_owner_id"] = owner
+            result["lease_expires_at_unix"] = lease_expires
+            result["lease_scope"] = "bounded_launch_coordination_not_effect_lifetime"
+        return result
+    finally:
+        # The finite lease coordinates preparation/dispatch and uncertain launch.
+        # It is NOT the effect-lifetime mutex. The native root executor's flock,
+        # transaction GC roots and systemd's ordered shutdown/controlled stop
+        # protect boot effects even if this caller disappears. No model-owned
+        # renewal loop or forced executor timeout is required.
+        if not effect_unconfirmed:
+            try:
+                _release_stage_leases(owner, snapshots)
+            except Exception as exc:
+                if result is None:
+                    # No dispatch result exists; there is no completed effect
+                    # whose evidence can be accidentally hidden by cleanup.
+                    raise
+                # Preserve the returned staging receipt, even when cleanup
+                # failed. A known effect must never become an ambiguous failure.
+                result.update(lease_release_verified=False, lease_owner_id=owner,
+                              lease_release_error_type=type(exc).__name__)
+            else:
+                if result is not None:
+                    result["lease_release_verified"] = True

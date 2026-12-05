@@ -24345,7 +24345,7 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
                           return_value={"consistent": case != "binding_drift"}),
                     patch("grabowski_checkout_terminal_sources.source_terminal_evidence",
                           side_effect=RuntimeError("source unavailable") if case == "source_error" else None,
-                          return_value=evidence),
+                          return_value=evidence) as terminal_evidence,
                     patch("grabowski_work_acquire._read_state", return_value=lane),
                     patch("grabowski_physical_checkout.capture_physical_checkout_identity",
                           return_value=observed) as capture,
@@ -24365,6 +24365,15 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
                 status = result["receipt"]["status"]
                 if case in {"physical_root_drift", "original_owner_drift"}:
                     capture.assert_not_called()
+                if case in {"physical_root_drift", "original_owner_drift", "physical_drift",
+                            "device_remap_no_witness", "device_remap_replaced_witness",
+                            "device_remap_incoherent", "source_false", "source_absent",
+                            "merged_source_false", "head_drift", "branch_drift", "binding_drift",
+                            "live_retention", "dirty", "lease"}:
+                    terminal_evidence.assert_not_called()
+                if case in {"archive", "cleanup", "device_remap_archive", "device_remap_cleanup",
+                            "exact_witness_archive", "source_error", "receipt_drift"}:
+                    terminal_evidence.assert_called_once_with(binding)
                 if case in {"archive", "no_change", "deployed", "merged_opened", "device_remap_archive",
                             "exact_witness_archive"}:
                     self.assertEqual("passed", status)

@@ -5928,16 +5928,16 @@ def acquire_work(
 
 @mcp.tool(name="grabowski_work_acquire", annotations=MUTATING)
 def grabowski_work_acquire(
-    source_kind: str,
-    source_id: str,
-    controller_actor: str,
-    repo: str,
-    base_head: str,
-    branch: str,
-    target_path: str,
-    purpose: str,
-    retention_until_unix: int,
-    idempotency_key: str,
+    source_kind: str | None = None,
+    source_id: str | None = None,
+    controller_actor: str | None = None,
+    repo: str | None = None,
+    base_head: str | None = None,
+    branch: str | None = None,
+    target_path: str | None = None,
+    purpose: str | None = None,
+    retention_until_unix: int | None = None,
+    idempotency_key: str | None = None,
     resource_keys: list[str] | None = None,
     write_paths: list[str] | None = None,
     scoped_writer_actor: str | None = None,
@@ -5954,8 +5954,10 @@ def grabowski_work_acquire(
     operator_obligation, thread_focus, work_lane, direct, or direct-user.
     Direct sources bind checkout lifecycle evidence to the Work Lane itself.
     For an exact published PR on a direct controller lane, use terminal_closeout
-    with published_pr={lane_id, pr_number, pr_origin}; current checkout, publication,
-    liveness and the inner receipt CAS are derived by the server.
+    with published_pr={lane_id, pr_number, pr_origin}; omit acquisition arguments
+    to derive the exact lane identity from its stored receipt. Full legacy
+    acquisition arguments remain validated when supplied. Current checkout,
+    publication, liveness and the inner receipt CAS are derived by the server.
     """
     parameters = {
         "source_kind": source_kind,
@@ -5991,7 +5993,20 @@ def grabowski_work_acquire(
             lane_id = _text(
                 publication["lane_id"], "lane_id", pattern=re.compile(r"[0-9a-f]{32}\Z"),
             )
-            inputs = _closeout_inputs(parameters, lane_id)
+            if all(value is None for value in (
+                source_kind, source_id, controller_actor, repo, base_head, branch,
+                target_path, purpose, retention_until_unix, idempotency_key,
+            )):
+                if (
+                    resource_keys or write_paths or scoped_writer_actor is not None
+                    or scoped_writer_argv is not None or scoped_writer_runtime_seconds != 7200
+                    or system_convergence is not None or artifact_class != "implementation-worktree"
+                    or ttl_seconds != 7200
+                ):
+                    raise ValueError("published PR selector cannot include acquisition overrides")
+                inputs = _stored_lane_inputs(lane_id)
+            else:
+                inputs = _closeout_inputs(parameters, lane_id)
             operator._require_operator_mutation(
                 "resource_lease", path=inputs["target_path"], repo=inputs["repo"]
             )

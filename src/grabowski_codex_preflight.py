@@ -7,7 +7,6 @@ No provider output, account ID, token or raw error is retained.
 """
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
@@ -464,24 +463,15 @@ def _inventory_auth_lock_busy(prepared: Any) -> bool:
     launcher still takes the same serialized lock under its RPC deadline,
     including if a reviewer wins the lock after this check.
     """
-    from grabowski_agent_sandbox import CODEX_SANDBOX_AUTH_LOCK, _private_lock_descriptor
+    from grabowski_agent_sandbox import CODEX_SANDBOX_CONFIG_DIR, codex_auth_lock_busy
 
     matches = [
         source for source, target in prepared.extra_read_write
-        if target == CODEX_SANDBOX_AUTH_LOCK
+        if target == CODEX_SANDBOX_CONFIG_DIR / "auth.json"
     ]
     if len(matches) != 1:
         raise CodexPreflightDenied("sandbox_unavailable")
-    fd = _private_lock_descriptor(matches[0], "Codex dedicated auth lock")
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        return False
-    finally:
-        os.close(fd)
+    return codex_auth_lock_busy(matches[0])
 
 
 def _authenticated_codex_metadata(*, model: str | None, effort: str | None) -> dict[str, Any]:
@@ -519,9 +509,17 @@ def _authenticated_codex_metadata(*, model: str | None, effort: str | None) -> d
             ):
                 raise CodexPreflightDenied("sandbox_unavailable")
             # Runtime resolution pins argv[0] to the verified bwrap binary.
-            # Its --unshare-pid/--die-with-parent gate prevents descendants
-            # outliving the leader even when the launcher is reaped.
-            argv = runtime_sandbox_argv(sandbox_argv)
+            # The PID namespace and parent-death mechanism bind the payload
+            # lifecycle. The auth wrapper also restores PDEATHSIG after the
+            # sandbox exec and checks the original launcher pidfd; the private
+            # process-associated lock remains authoritative until payload exit.
+            # The periodic inventory is a fixed no-model native maintenance
+            # call. It may atomically persist the provider's ordinary refresh
+            # in the dedicated store, under the same host lock as reviewers.
+            argv = (
+                runtime_sandbox_argv(sandbox_argv, codex_metadata_maintenance=True)
+                if model is None else runtime_sandbox_argv(sandbox_argv)
+            )
             return _check_protocol(argv, model=model, effort=effort)
     except CodexPreflightDenied:
         raise

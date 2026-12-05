@@ -6125,9 +6125,6 @@ def _run_worktree_hygiene_reconcile(
                     if not isinstance(original, dict) or original.get("automatic_cleanup_authorized") is not True:
                         skipped.append({"path": path, "reason": "source_automatic_cleanup_not_authorized", "state": state})
                         continue
-                    source_terminal = terminal_sources.source_terminal_evidence(binding)
-                    if lane.get("receipt_sha256") != source_terminal.get("lane_receipt_sha256"):
-                        raise RuntimeError("terminal source receipt changed")
                     physical = original.get("physical_checkout")
                     if (
                         original.get("owner_id") != candidate_owner
@@ -6156,6 +6153,12 @@ def _run_worktree_hygiene_reconcile(
                         physical if fresh_physical["physical_identity_sha256"]
                         == physical["physical_identity_sha256"] else fresh_physical
                     )}
+                    # Source-terminal verification searches the historical audit
+                    # chain. Reject invalid original bindings and physical
+                    # identities first, without relaxing any effect precondition.
+                    source_terminal = terminal_sources.source_terminal_evidence(binding)
+                    if lane.get("receipt_sha256") != source_terminal.get("lane_receipt_sha256"):
+                        raise RuntimeError("terminal source receipt changed")
                     # Operator opt-in never overrides the original source permission.
                     # A signed closeout alone can still describe ongoing PR work.
                     reason = None
