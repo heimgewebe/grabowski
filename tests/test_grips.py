@@ -24415,6 +24415,96 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
                         self.assertEqual("passed", status)
                         self.assertFalse(result["output"]["errors"])
 
+    def test_candidate_budget_counts_failed_candidates_and_rotates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            items = [self._owned_item(str(Path(tmp) / str(i)), dirty=True) for i in range(5)]
+            visited = set()
+            for epoch in range(5):
+                with patch("grabowski_checkouts.checkout_inventory", return_value={"worktrees": items}):
+                    result = grips.run_grip(
+                        "worktree-hygiene-reconcile",
+                        {**self._parameters(tmp), "max_candidates": 2, "scan_epoch": epoch},
+                        allow_mutation=True, command_runner=FakeGit(),
+                        github_runner=Mock(side_effect=AssertionError("dirty candidates must not query GitHub")),
+                    )
+                self.assertEqual("passed", result["receipt"]["status"])
+                output = result["output"]
+                self.assertEqual(2, output["candidate_attempts"])
+                self.assertEqual(3, output["candidate_budget_deferred"])
+                self.assertEqual(0, output["actions"])
+                visited.update(row["path"] for row in output["skipped"] if row["reason"] == "dirty_or_unobservable")
+            self.assertEqual({row["path"] for row in items}, visited)
+
+    def test_batch_preflight_revalidates_exact_source_before_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            items, lanes, events = [], {}, {}
+            for suffix in ("a", "b"):
+                lane_id = suffix * 32
+                owner = "lane:" + lane_id
+                path = str(Path(tmp) / suffix)
+                item = self._owned_item(path, state="completed_retained")
+                item["checkout_key"] = suffix
+                binding = {
+                    "checkout_key": suffix, "owner_id": owner, "checkout_path": path,
+                    "expected_head": self.HEAD, "expected_branch": self.BRANCH,
+                    "phase": "completed_retained", "source": {"kind": "work_lane", "id": lane_id},
+                }
+                item["lifecycle"]["binding"] = binding
+                item["lifecycle"]["retention"] = None
+                original = {**binding, "automatic_cleanup_authorized": True,
+                            "physical_checkout": {"root": {"path": path}, "physical_identity_sha256": suffix * 64}}
+                lanes[lane_id] = {"lane_id": lane_id, "receipt_sha256": suffix * 64,
+                                  "worktree_receipt": {"lifecycle": original}}
+                events[lane_id] = {"lane_id": lane_id, "terminal_transition_sha256": suffix * 64}
+                items.append(item)
+
+            lookup = Mock(return_value="f" * 64)
+            def terminal(binding, *, _audit_lookup_fn=None):
+                lane_id = binding["source"]["id"]
+                if _audit_lookup_fn is not None:
+                    _audit_lookup_fn(events[lane_id])
+                return {"terminal_state": "pr_merged", "lane_receipt_sha256": lanes[lane_id]["receipt_sha256"],
+                        "evidence_sha256": "e" * 64 if _audit_lookup_fn is None and lane_id == "a" * 32 else "d" * 64}
+
+            with (
+                patch("grabowski_checkouts.checkout_inventory", return_value={"worktrees": items}),
+                patch("grabowski_checkouts._binding_consistency", return_value={"consistent": True}),
+                patch("grabowski_work_acquire._read_state", side_effect=lambda path: lanes[path.stem]),
+                patch("grabowski_work_acquire._terminal_closeout_assessment", return_value={}),
+                patch("grabowski_work_acquire._terminal_closeout_audit_event", side_effect=lambda lane, assessment: events[lane["lane_id"]]),
+                patch("grabowski_work_acquire._terminal_closeout_audit_lookup", return_value=lookup) as batch,
+                patch("grabowski_checkout_terminal_sources.source_terminal_evidence", side_effect=terminal) as source,
+                patch("grabowski_physical_checkout.verify_physical_checkout_identity", side_effect=lambda physical, **kwargs: physical),
+                patch("grabowski_checkouts.grabowski_checkout_archive", return_value={"archive": {
+                    "archive_id": "archive", "created_at_unix": 100, "retention_until_unix": 200}}) as archive,
+            ):
+                result = grips.run_grip(
+                    "worktree-hygiene-reconcile",
+                    {**self._parameters(tmp), "include_terminal_owners": True, "max_candidates": 2},
+                    allow_mutation=True, command_runner=FakeGit(), github_runner=Mock(),
+                )
+                batch.assert_called_once_with([events["a" * 32], events["b" * 32]])
+                self.assertEqual(2, lookup.call_count)
+                self.assertEqual(4, source.call_count)
+                archive.assert_called_once()
+                self.assertEqual(items[1]["path"], archive.call_args.kwargs["checkout_path"])
+                self.assertEqual("blocked", result["receipt"]["status"])
+                self.assertIn("terminal source changed", result["output"]["errors"][0]["error"])
+
+                batch.reset_mock()
+                batch.side_effect = RuntimeError("unavailable audit snapshot")
+                archive.reset_mock()
+                failed = grips.run_grip(
+                    "worktree-hygiene-reconcile",
+                    {**self._parameters(tmp), "include_terminal_owners": True, "max_candidates": 2},
+                    allow_mutation=True, command_runner=FakeGit(), github_runner=Mock(),
+                )
+                batch.assert_called_once()
+                archive.assert_not_called()
+                self.assertEqual("blocked", failed["receipt"]["status"])
+                self.assertEqual(2, failed["output"]["candidate_attempts"])
+                self.assertEqual(2, len(failed["output"]["errors"]))
+
     def test_exact_merged_pr_archives_owned_clean_checkout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             checkout = str(Path(tmp) / "worktree")
