@@ -101,6 +101,201 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
         self.assertEqual(0, result.returncode, result.stderr)
         return result.stdout
 
+
+    def _generated_mirror_fixture(self) -> tuple[str, str]:
+        """Real commits, content-addressed snapshots and a synthetic trusted contract.
+
+        The contract constants are patched only for this small local test repo;
+        no fixture code runs as a generator in the verifier.
+        """
+        commonworld = self.root / "commonworld"
+        self.repo.rename(commonworld)
+        self.repo = commonworld
+        canonical = mock.patch.object(producer, "CANONICAL_REPO", self.repo)
+        canonical.start()
+        self.addCleanup(canonical.stop)
+        self._git("remote", "set-url", "origin", "https://github.com/heimgewebe/commonworld.git")
+
+        def write(path: str, data: bytes) -> None:
+            target = self.repo / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+
+        pins = {}
+        for path in review._COMMONWORLD_MIRROR_CONTRACT:
+            data = ("# fixed fixture contract " + path + "\n").encode()
+            write(path, data)
+            pins[path] = hashlib.sha256(data).hexdigest()
+        registry = {"en": {"status": "released", "surface_files": {
+            "index": "index.html", "method": "method.html", "proposal": "propose.html",
+        }}}
+        for name, value in (("_COMMONWORLD_MIRROR_CONTRACT", pins),
+                            ("_COMMONWORLD_MIRROR_REGISTRY", review._digest(registry))):
+            patch = mock.patch.object(review, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        write(review._COMMONWORLD_LOCALE_CONTRACT, review._canonical({"locale_registry": registry}) + b"\n")
+
+        def snapshot(value: str) -> str:
+            files = {
+                "index.css": b"body { color: black; }\n",
+                "LICENSE": b"fixture license\n",
+                "LICENSE-DATA.md": b"fixture data license\n",
+                "assets/value.txt": (value + "\n").encode(),
+                "assets/same.js": b"const same = true;\n",
+                "catalog/item.json": b'{"name":"fixture"}\n',
+                "contracts/commonworld/schema.json": b'{"type":"object"}\n',
+                ".well-known/example.txt": b"fixture\n",
+            }
+            builds = {}
+            for page in ("index.html", "method.html", "propose.html"):
+                markup = (
+                    f'<meta name="commonworld-page" content="{page}" />\n'
+                    f'<meta name="commonworld-page-build" content="{"0"*16}" />\n'
+                    f'<meta name="commonworld-release" content="{"0"*20}" />\n'
+                    f'<base href="/releases/{"0"*20}/" />\n<p>{page}</p>\n'
+                ).encode()
+                build = hashlib.sha256(markup).hexdigest()[:16]
+                files[page] = markup.replace(b'content="' + b"0"*16 + b'"',
+                                             b'content="' + build.encode() + b'"', 1)
+                builds[page] = build
+            digest = hashlib.sha256(b"commonworld.release_snapshot.v1\0")
+            for path, data in sorted(files.items()):
+                encoded = path.encode()
+                digest.update(len(encoded).to_bytes(4, "big") + encoded)
+                digest.update(len(data).to_bytes(8, "big") + data)
+            release = digest.hexdigest()[:20]
+            for page in builds:
+                files[page] = files[page].replace(b"0"*20, release.encode())
+            manifest = {"schema_version": 2, "kind": "commonworld.release_manifest",
+                        "release_id": release, "pages": builds}
+            files[review._COMMONWORLD_MANIFEST] = review._canonical(manifest) + b"\n"
+            for path, data in files.items():
+                write(path, data)
+                write("releases/" + release + "/" + path, data)
+            write("404.html", b"<!-- commonworld-release-manifest:" + review._canonical(manifest) + b" -->\n")
+            return release
+
+        snapshot("base")
+        self._git("add", ".")
+        self._git("commit", "-qm", "base copy contract and release")
+        self.base = self._git("rev-parse", "HEAD").strip()
+        historical = snapshot("historic")
+        self._git("add", ".")
+        self._git("commit", "-qm", "historic release")
+        current = snapshot("current")
+        write(self.source_path, ("\n".join(f"CURRENT_{i} = {i}" for i in range(1, 31)) + "\n").encode())
+        self._git("add", ".")
+        self._git("commit", "-qm", "current release")
+        self.head = self._git("rev-parse", "HEAD").strip()
+        return historical, current
+
+    def _generated_mirror_input(self) -> tuple[dict, bytes, list[tuple[int, int]]]:
+        binding = {"repo": "heimgewebe/commonworld", "review_purpose": "pull_request",
+                   "base_sha": self.base, "head_sha": self.head}
+        diff = review._first_party_diff(self.repo, binding)
+        session = {"binding": binding, "binding_sha256": review._digest(binding),
+                   "canonical_diff_sha256": hashlib.sha256(diff).hexdigest(),
+                   "changed_paths": review._first_party_changed_paths(self.repo, binding)}
+        tree = review._mirror_git_tree(self.repo, self.head)
+        ranges = []
+        for first, last, data in review._canonical_file_diff_blocks(diff):
+            header = data.split(b"\n", 1)[0].decode()
+            import re
+            match = re.fullmatch(r"diff --git a/(releases/[a-f0-9]{20}/(.+)) b/\1", header)
+            if not match or tree.get(match[1]) != tree.get(match[2]):
+                ranges.append((first, last))
+        return session, diff, ranges
+
+    def test_generated_mirror_real_trees_reject_incomplete_review_context(self) -> None:
+        historical, current = self._generated_mirror_fixture()
+        session, diff, ranges = self._generated_mirror_input()
+        proof = review._verified_generated_mirror_coverage(self.repo, session, diff, ranges)
+        self.assertEqual({historical, current}, {item["release"] for item in proof["releases"]})
+        self.assertTrue(review._first_party_ranges_complete(
+            ranges + [(a, b) for a, b, _ in proof["ranges"]], len(diff.decode().splitlines(keepends=True)),
+        ))
+        self.assertGreater(len(proof["ranges"]), 0)
+        blocks = review._canonical_file_diff_blocks(diff)
+        for path in ("assets/value.txt", "releases/" + historical + "/assets/value.txt",
+                     self.source_path):
+            header = ("diff --git a/" + path + " b/" + path).encode()
+            first, last, _ = next(item for item in blocks if item[2].split(b"\n", 1)[0] == header)
+            self.assertIn((first, last), ranges)
+            with self.subTest(path=path), self.assertRaises(review.ReviewExecutionRejected):
+                review._verified_generated_mirror_coverage(self.repo, session, diff,
+                                                          [item for item in ranges if item != (first, last)])
+        with self.assertRaises(review.ReviewExecutionRejected):
+            review._verified_generated_mirror_coverage(self.repo, {**session, "canonical_diff_sha256": "0"*64},
+                                                      diff, ranges)
+
+    def test_generated_mirror_rejects_untrusted_incomplete_or_modified_copies(self) -> None:
+        _old, current = self._generated_mirror_fixture()
+        baseline = self.head
+        path = self.repo / "releases" / current / "assets/value.txt"
+        contract = self.repo / "scripts/build_page_release_manifest.py"
+        selector = self.repo / review._COMMONWORLD_LOCALE_CONTRACT
+        for variant in ("missing", "extra", "mode", "symlink", "bytes", "contract", "selector"):
+            with self.subTest(variant=variant):
+                self._git("reset", "--hard", baseline)
+                if variant == "missing":
+                    path.unlink()
+                elif variant == "extra":
+                    path.with_name("unexpected.txt").write_text("extra\n")
+                elif variant == "mode":
+                    path.chmod(0o755)
+                elif variant == "symlink":
+                    path.unlink()
+                    path.symlink_to("same.js")
+                elif variant == "bytes":
+                    path.write_text("not copied\n")
+                elif variant == "contract":
+                    contract.write_text("changed generator\n")
+                else:
+                    selector.write_text('{"locale_registry":{}}\n')
+                self._git("add", "-A")
+                self._git("commit", "-qm", variant)
+                self.head = self._git("rev-parse", "HEAD").strip()
+                session, diff, ranges = self._generated_mirror_input()
+                with self.assertRaises(review.ReviewExecutionRejected):
+                    review._verified_generated_mirror_coverage(self.repo, session, diff, ranges)
+
+    def test_generated_mirror_opt_in_is_signed_and_recomputed_at_seal(self) -> None:
+        self._generated_mirror_fixture()
+        _, diff, ranges = self._generated_mirror_input()
+        plan = self._first_party_plan()
+        self.assertEqual("heimgewebe/commonworld", plan["binding"]["repo"])
+        started = self._start_plan(plan)
+        for number, axis in enumerate(review.REQUIRED_AXES, 1):
+            for first, last in (ranges if number == 1 else [(1, 1)]):
+                self._read(started, axis, "diff", "", "head", first, last)
+            first = self._read(started, axis, "source", self.source_path, "head", 1, 8)
+            second = self._read(started, axis, "source", self.source_path, "head", 9, 16)
+            report = self._report(axis, number, [first["source_ref"], second["source_ref"]])
+            if number == 1:
+                for invalid in (False, {"ranges": [[1, len(diff)]]}):
+                    with self.assertRaisesRegex(review.ReviewExecutionRejected, "mirror selector invalid"):
+                        self._submit(started, {**report, "generated_mirror_coverage": invalid})
+                report["generated_mirror_coverage"] = True
+            self._submit(started, report)
+        accepted = review.verified_first_party_semantic_review_passes(
+            plan["binding"], repository=self.repo, root=self.state, signers=self.signers,
+            root_owned_signers=False, now_unix=self.now,
+        )
+        proof_sha = accepted[review.REQUIRED_AXES[0]]["provenance"]["generated_mirror_coverage_sha256"]
+        self.assertRegex(proof_sha, r"^[a-f0-9]{64}$")
+        audit, receipts = self._seal_direct(plan)
+        self.assertEqual([], review.review_receipt_errors(
+            audit, _receipts=receipts, _signers=self.signers, _first_party_root=self.state,
+            _root_owned_signers=False, _now_unix=self.now,
+        ))
+        # A previous review is not allowed to recursively inherit this proof.
+        with self.assertRaisesRegex(review.ReviewExecutionRejected, "canonical diff coverage incomplete"):
+            review.verified_first_party_semantic_review_passes(
+                plan["binding"], repository=self.repo, root=self.state, signers=self.signers,
+                root_owned_signers=False, now_unix=self.now, allow_coverage_reuse=False,
+            )
+
     def test_first_party_accepts_astro_bracket_routes_without_traversal(self) -> None:
         route_name = "src/pages/produkte/[slug].astro"
         route = self.repo / route_name
