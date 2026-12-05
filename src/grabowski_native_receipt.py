@@ -731,9 +731,16 @@ def _stage_argv(prepared: dict[str, Any], authority: dict[str, Any],
         raise RuntimeError("Day2 manager command is outside the fixed protocol")
     bundle = _json_bytes(argv[-1].encode())
     plan = bundle.get("plan.json")
-    if (not isinstance(plan, dict)
+    if (set(bundle) != {"plan.json", "build-receipt.json", "authority.json"}
+            or not isinstance(plan, dict)
             or bundle.get("build-receipt.json") != receipt
-            or bundle.get("authority.json") != authority):
+            or bundle.get("authority.json") != authority
+            or any(plan.get(key) != value for key, value in {
+                "mode": "next-boot", "target": "host:heim-pc",
+                "system_closure": authority["system_closure"],
+                "prior_closure": authority["prior_closure"],
+                "source_revision": authority["source_revision"],
+            }.items())):
         raise RuntimeError("Day2 request bundle binding mismatch")
     plan_digest = _canonical_digest(plan)
     binding = [
@@ -853,6 +860,16 @@ def _dispatch_stage(operator: Any, privileged: Any, prepared: dict[str, Any],
             }}
 
 
+def _release_stage_leases(owner: str, snapshots: list[dict[str, Any]]) -> None:
+    if not snapshots:
+        return
+    keys = [item["resource_key"] for item in snapshots]
+    released = resources.release_resources(owner, keys, expected_leases=snapshots)
+    if (released.get("snapshot_guarded") is not True
+            or {item["resource_key"] for item in released.get("released", [])} != set(keys)):
+        raise RuntimeError("Day2 lease release was not verified")
+
+
 def stage(operator: Any, privileged: Any, parameters: dict[str, str] | None) -> dict[str, Any]:
     stage_plan(parameters)
     # Authorization comes from the authenticated mutation call and existing
@@ -872,12 +889,23 @@ def stage(operator: Any, privileged: Any, parameters: dict[str, str] | None) -> 
     except resources.ResourceConflict:
         return {"operation": STAGE_OPERATION, "status": "resources_busy", "success": False,
                 "effect_started": False}
-    snapshots = lease["leases"]
+    snapshots = lease.get("leases") if isinstance(lease, dict) else None
     if (not isinstance(snapshots, list) or len(snapshots) != len(keys)
-            or {item["resource_key"] for item in snapshots} != set(keys)
-            or any(item["owner_id"] != owner for item in snapshots)):
+            or any(not isinstance(item, dict) or item.get("owner_id") != owner
+                   or not isinstance(item.get("resource_key"), str) for item in snapshots)
+            or {item["resource_key"] for item in snapshots} != set(keys)):
+        # No privileged dispatch is possible yet. Recover the exact live
+        # snapshots of this unique owner only; never release another owner
+        # or use an unguarded/forced cleanup.
+        try:
+            observed = resources.inspect_resources(keys)
+            _release_stage_leases(owner, [item for key, item in observed.items()
+                                         if key in keys and item.get("owner_id") == owner])
+        except Exception as exc:
+            raise RuntimeError(f"Day2 lease acquisition unconfirmed; cleanup pending for {owner}") from exc
         raise RuntimeError("Day2 lease acquisition is unconfirmed")
     effect_unconfirmed = False
+    result: dict[str, Any] | None = None
 
     def verify_lease() -> None:
         if resources.inspect_resources(keys) != {item["resource_key"]: item for item in snapshots}:
@@ -932,7 +960,17 @@ def stage(operator: Any, privileged: Any, parameters: dict[str, str] | None) -> 
         # Keep the bounded existing lease until reconciliation if the manager
         # may still be executing. The root executor also owns its transaction lock.
         if not effect_unconfirmed:
-            released = resources.release_resources(owner, keys, expected_leases=snapshots)
-            if (released.get("snapshot_guarded") is not True
-                    or {item["resource_key"] for item in released.get("released", [])} != set(keys)):
-                raise RuntimeError("Day2 lease release was not verified")
+            try:
+                _release_stage_leases(owner, snapshots)
+            except Exception as exc:
+                if result is None:
+                    # No dispatch result exists; there is no completed effect
+                    # whose evidence can be accidentally hidden by cleanup.
+                    raise
+                # Preserve the returned staging receipt, even when cleanup
+                # failed. A known effect must never become an ambiguous failure.
+                result.update(lease_release_verified=False, lease_owner_id=owner,
+                              lease_release_error_type=type(exc).__name__)
+            else:
+                if result is not None:
+                    result["lease_release_verified"] = True

@@ -766,7 +766,9 @@ class NativeStageTests(unittest.TestCase):
             "prior_closure": str(self.prior),
             "build_receipt_sha256": native._canonical_digest(self.receipt),
         }
-        self.plan = {"mode": "next-boot"}
+        self.plan = {"mode": "next-boot", "target": "host:heim-pc",
+                     "system_closure": str(self.target), "prior_closure": str(self.prior),
+                     "source_revision": REV}
         digest = native._canonical_digest(self.plan)
         self.request_id = "activate-" + digest[:48]
         unit = "heim-pc-nixos-day2-" + self.request_id + ".service"
@@ -812,6 +814,23 @@ class NativeStageTests(unittest.TestCase):
         forged["provenance"]["source_revision"] = OTHER
         with self.assertRaises(RuntimeError):
             native._stage_argv(forged, self.authority, self.receipt, self.raw)
+        # Recompute the request's digest and exact manager binding so the
+        # test checks semantic validation, not just digest mismatch.
+        for change in ({"extra.json": {}}, {"plan.json": {**self.plan, "mode": "switch"}}):
+            forged = copy.deepcopy(self.prepared)
+            bundle = {**json.loads(forged["argv"][-1]), **change}
+            forged["argv"][-1] = json.dumps(bundle)
+            digest = native._canonical_digest(bundle["plan.json"])
+            new_id = "activate-" + digest[:48]
+            for key in ("argv", "readback_argv"):
+                forged[key] = [arg.replace(self.request_id, new_id).replace(
+                    native._canonical_digest(self.plan), digest)
+                    if i != len(forged[key]) - 1 or key == "readback_argv" else arg
+                    for i, arg in enumerate(forged[key])]
+            forged["request_id"] = new_id
+            forged["unit"] = forged["unit"].replace(self.request_id, new_id)
+            with self.assertRaisesRegex(RuntimeError, "bundle binding mismatch"):
+                native._stage_argv(forged, self.authority, self.receipt, self.raw)
 
     def test_staged_not_booted_and_response_loss_not_success(self):
         staging = {
@@ -884,18 +903,21 @@ class NativeStageTests(unittest.TestCase):
         self.assertTrue(result["recovered_staging_readback"])
         self.assertEqual(priv._run_power_command.call_count, 2)
 
-    def _stage_with_real_client(self, *, broker_ready, socket_failure=None):
+    def _stage_with_real_client(self, *, broker_ready, socket_failure=None,
+                                dispatch_result=None, release_error=False, malformed_acquire=False,
+                                checkout_ok=True, missing_receipt=False, already_current=False,
+                                drift=False, lease_drift=False):
         # Exercise stage all the way through the real client and lease
         # closeout. Only live host observations and the socket are fixtures.
         op = Mock(HOME=Path(self.temp.name))
         prior = "/nix/store/" + "a" * 32 + "-nixos-system-heim-pc-prior"
         target = "/nix/store/" + "b" * 32 + "-nixos-system-heim-pc-target"
-        receipt = {"source_revision": REV, "system_closure": target}
+        receipt = {"source_revision": REV, "system_closure": prior if already_current else target}
         receipt_bytes = raw(receipt)
         snapshots = []
         def acquire(owner, keys, **kwargs):
             snapshots.extend({"resource_key": key, "owner_id": owner} for key in keys)
-            return {"leases": snapshots}
+            return {"leases": [{}] if malformed_acquire else snapshots}
         fake = MagicMock()
         fake.__enter__.return_value = fake
         if socket_failure == "connect":
@@ -910,27 +932,44 @@ class NativeStageTests(unittest.TestCase):
                     "readback_argv": self.prepared["readback_argv"]}
         with ExitStack() as stack:
             for name, result in (
-                ("_protected_revision", REV), ("_checkout_matches", True),
-                ("_existing", (Path(self.temp.name) / "receipt.json", receipt,
-                               hashlib.sha256(receipt_bytes).hexdigest())),
-                ("_read", receipt_bytes), ("_root_matches", True),
+                ("_protected_revision", REV), ("_checkout_matches", checkout_ok),
+                ("_existing", None if missing_receipt else (
+                    Path(self.temp.name) / "receipt.json", receipt,
+                    hashlib.sha256(receipt_bytes).hexdigest())),
+                ("_root_matches", True),
                 ("_prepare_stage", prepared), ("_stage_argv", prepared["argv"]),
                 ("_assert_source", None),
             ):
                 stack.enter_context(patch.object(native, name, return_value=result))
+            stack.enter_context(patch.object(native, "_read", side_effect=[
+                receipt_bytes, b"changed" if drift else receipt_bytes]))
             path = stack.enter_context(patch.object(native, "Path"))
             path.return_value.resolve.return_value = Path(prior)
             stack.enter_context(patch.object(native.resources, "acquire_resources", side_effect=acquire))
-            stack.enter_context(patch.object(native.resources, "inspect_resources",
-                side_effect=lambda keys: {x["resource_key"]: x for x in snapshots}))
+            inspections = 0
+            def inspect(keys):
+                nonlocal inspections
+                inspections += 1
+                return {} if lease_drift and inspections == 2 else {
+                    x["resource_key"]: x for x in snapshots}
+            stack.enter_context(patch.object(native.resources, "inspect_resources", side_effect=inspect))
+            def release_effect(*a, **k):
+                if release_error:
+                    raise RuntimeError("fixture release failure")
+                return {"snapshot_guarded": True, "released": snapshots}
             release = stack.enter_context(patch.object(native.resources, "release_resources",
-                side_effect=lambda *a, **k: {"snapshot_guarded": True, "released": snapshots}))
+                side_effect=release_effect))
             stack.enter_context(patch.object(privileged.operator, "_require_operator_mutation"))
             stack.enter_context(patch.object(privileged, "grabowski_privileged_broker_status",
                 return_value={"ready": broker_ready}))
             socket_factory = stack.enter_context(patch.object(privileged.socket, "socket", return_value=fake))
             stack.enter_context(patch.object(privileged, "_append_operator_audit"))
-            result = native.stage(op, privileged, None)
+            if dispatch_result is not None:
+                stack.enter_context(patch.object(native, "_dispatch_stage", return_value=dispatch_result))
+            try:
+                result = native.stage(op, privileged, None)
+            except RuntimeError as exc:
+                result = exc
         return result, release, snapshots, socket_factory, fake
 
     def test_real_broker_pre_dispatch_failure_releases_exact_leases(self):
@@ -961,6 +1000,36 @@ class NativeStageTests(unittest.TestCase):
                 sent_commands = [json.loads(json.loads(call.args[0])["target"])["argv"]
                                  for call in fake.sendall.call_args_list]
                 self.assertEqual(sent_commands, [self.prepared["argv"], self.prepared["readback_argv"]])
+
+    def test_confirmed_stage_receipt_survives_failed_lease_closeout(self):
+        staged = {"success": True, "effect_started": True, "status": "next_boot_staged",
+                  "staging_receipt": {"request_id": self.request_id}}
+        result, release, snapshots, factory, _ = self._stage_with_real_client(
+            broker_ready=True, dispatch_result=staged, release_error=True)
+        self.assertTrue(result["success"])
+        self.assertEqual(result["staging_receipt"]["request_id"], self.request_id)
+        self.assertIs(result["lease_release_verified"], False)
+        self.assertEqual(result["lease_owner_id"], snapshots[0]["owner_id"])
+        release.assert_called_once()
+        factory.assert_not_called()
+
+    def test_early_return_or_drift_releases_only_exact_pre_dispatch_leases(self):
+        for kwargs, expected in (({"checkout_ok": False}, "checkout_sync_required"),
+                                 ({"missing_receipt": True}, "build_receipt_required"),
+                                 ({"already_current": True}, "already_current"),
+                                 ({"drift": True}, "evidence changed before dispatch"),
+                                 ({"lease_drift": True}, "resource ownership changed"),
+                                 ({"malformed_acquire": True}, "lease acquisition is unconfirmed")):
+            with self.subTest(kwargs=kwargs):
+                result, release, snapshots, factory, _ = self._stage_with_real_client(
+                    broker_ready=True, **kwargs)
+                if isinstance(result, RuntimeError):
+                    self.assertIn(expected, str(result))
+                else:
+                    self.assertEqual(result["status"], expected)
+                release.assert_called_once()
+                self.assertEqual(release.call_args.kwargs["expected_leases"], snapshots)
+                factory.assert_not_called()
 
     def test_stage_has_no_caller_selected_authority_or_commands(self):
         op, priv = Mock(), Mock()
