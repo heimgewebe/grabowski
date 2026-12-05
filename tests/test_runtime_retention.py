@@ -6531,7 +6531,7 @@ class RuntimeRetentionTests(unittest.TestCase):
             runner = Mock(
                 return_value={
                     "status": "passed",
-                    "output": {"actions": 2, "archived": [], "cleaned": []},
+                    "output": {"actions": 2, "candidate_attempts": 2, "archived": [], "cleaned": []},
                 }
             )
             with patch.object(
@@ -6556,9 +6556,44 @@ class RuntimeRetentionTests(unittest.TestCase):
         self.assertTrue(result["worktree_hygiene"]["bounded"])
         self.assertTrue(result["mutated"])
 
+    def test_periodic_hygiene_rotates_repositories_when_failed_candidates_spend_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repos = [root / name for name in ("one", "two", "three")]
+            for repo in repos:
+                repo.mkdir()
+            for cycle in range(6):
+                runner = Mock(return_value={"status": "blocked", "output": {
+                    "actions": 0, "candidate_attempts": 2, "errors": [{"error": "protected"}],
+                }})
+                with patch.object(RETENTION.time, "time", return_value=cycle * 7200):
+                    result = RETENTION._apply_periodic_worktree_hygiene(
+                        repositories=[str(repo) for repo in repos], owner_id="operator:test",
+                        allowed_checkout_roots=[tmp], max_actions=2, grip_runner=runner,
+                    )
+                runner.assert_called_once()
+                parameters = runner.call_args.args[1]
+                self.assertEqual(parameters["repo"], str(repos[cycle % 3].resolve()))
+                self.assertEqual(parameters["scan_epoch"], cycle // 3)
+                self.assertEqual(parameters["max_candidates"], 2)
+                self.assertEqual(result["candidate_attempts"], 2)
+                self.assertEqual(result["actions"], 0)
+                self.assertEqual(result["status"], "degraded")
+
+    def test_periodic_hygiene_rejects_unproven_candidate_count_on_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for output in ({"actions": 0}, {"actions": 0, "candidate_attempts": 3},
+                           {"actions": 0, "candidate_attempts": True}):
+                with self.subTest(output=output), self.assertRaisesRegex(RuntimeError, "invalid candidate count"):
+                    RETENTION._apply_periodic_worktree_hygiene(
+                        repositories=[tmp], owner_id="operator:test",
+                        allowed_checkout_roots=[tmp], max_actions=2,
+                        grip_runner=Mock(return_value={"status": "passed", "output": output}),
+                    )
+
     def test_periodic_terminal_owner_cleanup_enabled_by_default(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            runner = Mock(return_value={"status": "passed", "output": {"actions": 0, "errors": []}})
+            runner = Mock(return_value={"status": "passed", "output": {"actions": 0, "candidate_attempts": 0, "errors": []}})
             RETENTION._apply_periodic_worktree_hygiene(
                 repositories=[tmp], owner_id="operator:runtime-retention",
                 allowed_checkout_roots=[tmp], max_actions=2, grip_runner=runner,
@@ -6663,7 +6698,7 @@ class RuntimeRetentionTests(unittest.TestCase):
             runner = Mock(
                 return_value={
                     "status": "passed",
-                    "output": {"actions": 0, "archived": [], "cleaned": []},
+                    "output": {"actions": 0, "candidate_attempts": 0, "archived": [], "cleaned": []},
                 }
             )
             with patch.object(
