@@ -1118,6 +1118,7 @@ def _first_party_binding(value: Any) -> dict[str, Any]:
 
 def _git_read(
     repository: Path, arguments: list[str], *, maximum: int, timeout: int = 30,
+    input_data: bytes | None = None,
 ) -> bytes:
     environment = {
         key: value for key, value in os.environ.items()
@@ -1129,6 +1130,7 @@ def _git_read(
             ["git", "--no-replace-objects", "-C", str(repository), *arguments],
             capture_output=True, timeout=timeout, check=False,
             env=environment,
+            **({"input": input_data} if input_data is not None else {}),
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ReviewExecutionRejected("first-party review Git read unavailable") from exc
@@ -1994,7 +1996,7 @@ def _validate_first_party_report(
     report: Any, *, axis: str, reads: list[dict[str, Any]],
     binding: dict[str, Any], prior_observations: set[str],
 ) -> dict[str, Any]:
-    if not isinstance(report, dict) or set(report) - {"coverage_reuse_batch_id"} != {
+    if not isinstance(report, dict) or set(report) - {"coverage_reuse_batch_id", "generated_mirror_coverage"} != {
         "axis", "verdict", "summary", "axis_observations", "evidence_refs",
         "reviewed_risks", "findings",
     }:
@@ -2009,6 +2011,15 @@ def _validate_first_party_report(
             or prior == binding["review_batch_id"]
         ):
             raise ReviewExecutionRejected("first-party coverage reuse selector invalid")
+    if "generated_mirror_coverage" in report and (
+        axis != REQUIRED_AXES[0]
+        or binding.get("review_purpose") != "pull_request"
+        or binding.get("repo", "").lower() != "heimgewebe/commonworld"
+        or report.get("verdict") != "PASS"
+        or report["generated_mirror_coverage"] is not True
+        or "coverage_reuse_batch_id" in report
+    ):
+        raise ReviewExecutionRejected("first-party generated mirror selector invalid")
     if report.get("axis") != axis or report.get("verdict") not in {"PASS", "REJECT"}:
         raise ReviewExecutionRejected("first-party axis report verdict invalid")
     if not _substantive_text(report.get("summary"), 160, 8000):
@@ -2777,6 +2788,323 @@ def _first_party_ranges_complete(ranges: list[tuple[int, int]], line_count: int)
     return next_unseen > line_count
 
 
+
+# Only the already established Commonworld copy contract is supported. A
+# contract change deliberately falls back to ordinary review, not execution
+# of PR-owned generator code. Selector fields are pinned independently of
+# unrelated locale evidence (whose changed diff still needs direct review).
+_COMMONWORLD_MIRROR_CONTRACT = {
+    "scripts/build_page_release_manifest.py": "173848a0794cafae03dd58c6d26f2b632f97ff7c76fa514b5d2e7d226d4e98ee",
+    "scripts/locale_registry.py": "c1cff717e9de535ce7467da2ee2c7be7d6ac4f8eff817002abad7f5d9a91c8b0",
+    "scripts/public_cache.py": "4da2bd6dd8267e644506ac7284090755e33ad3415c46b9c7caa1d0750e6f0cd7",
+    "docs/architecture/release-snapshot-lifecycle.contract.json": "6fda74667864e8ca13ab8519b151e95e3d886428dca83b2f342b5f96b45b3e7b",
+}
+_COMMONWORLD_MIRROR_REGISTRY = "d68040f0c6b4da91192d9b929c550fb2f30fcad0ca62b0ca57cff3ecb2776fc2"
+_COMMONWORLD_LOCALE_CONTRACT = "docs/architecture/locale-release.contract.json"
+_COMMONWORLD_MANIFEST = "assets/commonworld-page-builds.json"
+_COMMONWORLD_MIRROR_TREES = ("assets", "catalog", "contracts/commonworld", ".well-known")
+
+
+def _mirror_require(condition: bool, detail: str) -> None:
+    if not condition:
+        raise ReviewExecutionRejected("first-party generated mirror: " + detail)
+
+
+def _mirror_git_tree(repository: Path, revision: str) -> dict[str, tuple[str, str, str]]:
+    raw = _git_read(
+        repository, ["ls-tree", "-r", "--full-tree", "-z", revision],
+        maximum=FIRST_PARTY_MAX_DIFF_BYTES,
+    )
+    _mirror_require(raw.endswith(b"\0"), "incomplete Git tree")
+    entries = {}
+    try:
+        for record in raw[:-1].split(b"\0"):
+            meta, name = record.split(b"\t", 1)
+            mode, kind, oid = meta.decode("ascii").split()
+            path = name.decode("utf-8")
+            _mirror_require(path not in entries, "duplicate Git path")
+            _mirror_require(
+                re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", oid) is not None,
+                "invalid Git object identity",
+            )
+            entries[path] = (mode, kind, oid)
+    except (UnicodeError, ValueError) as exc:
+        raise ReviewExecutionRejected("first-party generated mirror: malformed Git tree") from exc
+    return entries
+
+
+def _mirror_regular_paths(entries: dict[str, tuple[str, str, str]]) -> None:
+    _mirror_require(0 < len(entries) <= 4096, "file inventory over budget")
+    _mirror_require(all(
+        mode in ("100644", "100755") and kind == "blob"
+        and re.fullmatch(r"[A-Za-z0-9._/-]+", path) is not None
+        and all(part not in ("", ".", "..") for part in path.split("/"))
+        for path, (mode, kind, _) in entries.items()
+    ), "non-regular or ambiguous snapshot path")
+
+
+def _mirror_blob_batch(
+    repository: Path, entries: dict[str, tuple[str, str, str]],
+) -> dict[str, bytes]:
+    _mirror_regular_paths(entries)
+    ids = sorted({entry[2] for entry in entries.values()})
+    query = ("\n".join(ids) + "\n").encode("ascii")
+    # Check sizes before asking Git to materialize the content. The object IDs
+    # are immutable; the second pass still verifies every byte and digest.
+    inventory = _git_read(
+        repository, ["cat-file", "--batch-check"], maximum=1024 * 1024,
+        input_data=query,
+    ).splitlines()
+    _mirror_require(len(inventory) == len(ids), "incomplete blob inventory")
+    total = 0
+    for oid, row in zip(ids, inventory, strict=True):
+        fields = row.split(b" ")
+        _mirror_require(
+            len(fields) == 3 and fields[:2] == [oid.encode(), b"blob"]
+            and re.fullmatch(rb"[0-9]{1,9}", fields[2]) is not None,
+            "wrong Git blob inventory",
+        )
+        size = int(fields[2])
+        _mirror_require(size <= MAX_SOURCE_BLOB, "blob over budget")
+        total += size + len(row) + 2
+    _mirror_require(total <= FIRST_PARTY_MAX_DIFF_BYTES, "blob inventory over budget")
+    raw = _git_read(
+        repository, ["cat-file", "--batch"], maximum=FIRST_PARTY_MAX_DIFF_BYTES,
+        timeout=60, input_data=query,
+    )
+    blobs = {}
+    cursor = 0
+    for oid in ids:
+        end = raw.find(b"\n", cursor)
+        _mirror_require(end >= cursor, "missing Git blob header")
+        fields = raw[cursor:end].split(b" ")
+        _mirror_require(
+            len(fields) == 3 and fields[:2] == [oid.encode(), b"blob"]
+            and re.fullmatch(rb"[0-9]{1,9}", fields[2]) is not None,
+            "wrong Git blob header",
+        )
+        size = int(fields[2])
+        _mirror_require(size <= MAX_SOURCE_BLOB, "blob over budget")
+        data = raw[end + 1:end + 1 + size]
+        cursor = end + 1 + size
+        _mirror_require(len(data) == size and raw[cursor:cursor + 1] == b"\n", "truncated Git blob")
+        cursor += 1
+        material = b"blob " + str(size).encode() + b"\0" + data
+        digest = hashlib.sha1(material, usedforsecurity=False) if len(oid) == 40 else hashlib.sha256(material)
+        _mirror_require(digest.hexdigest() == oid, "Git blob hash differs")
+        blobs[oid] = data
+    _mirror_require(cursor == len(raw), "extra Git blob output")
+    return blobs
+
+
+def _mirror_contract(
+    repository: Path, revision: str, tree: dict[str, tuple[str, str, str]],
+) -> tuple[set[str], dict[str, tuple[str, str, str]]]:
+    required = {*_COMMONWORLD_MIRROR_CONTRACT, _COMMONWORLD_LOCALE_CONTRACT}
+    _mirror_require(required <= tree.keys(), "copy contract absent")
+    entries = {path: tree[path] for path in required}
+    blobs = _mirror_blob_batch(repository, entries)
+    for path, digest in _COMMONWORLD_MIRROR_CONTRACT.items():
+        _mirror_require(
+            hashlib.sha256(blobs[entries[path][2]]).hexdigest() == digest,
+            "untrusted or changed copy contract",
+        )
+    registry = json.loads(blobs[entries[_COMMONWORLD_LOCALE_CONTRACT][2]])["locale_registry"]
+    _mirror_require(_digest(registry) == _COMMONWORLD_MIRROR_REGISTRY, "changed locale selector")
+    pages = {
+        item["surface_files"][surface]
+        for item in registry.values() if item["status"] in ("released", "candidate")
+        for surface in ("index", "method", "proposal")
+    }
+    _mirror_require(bool(pages) and all(re.fullmatch(r"[A-Za-z0-9.-]+\.html", p) for p in pages), "invalid page selector")
+    return pages, entries
+
+
+def _mirror_selected_sources(
+    tree: dict[str, tuple[str, str, str]], pages: set[str],
+) -> dict[str, tuple[str, str, str]]:
+    root_files = pages | {"index.css", "LICENSE", "LICENSE-DATA.md"}
+    _mirror_require(root_files <= tree.keys(), "missing root source")
+    for prefix in _COMMONWORLD_MIRROR_TREES:
+        _mirror_require(
+            prefix not in tree and any(path.startswith(prefix + "/") for path in tree),
+            "missing or non-directory source tree",
+        )
+    selected = {
+        path: entry for path, entry in tree.items()
+        if path in root_files or any(path.startswith(prefix + "/") for prefix in _COMMONWORLD_MIRROR_TREES)
+    }
+    _mirror_regular_paths(selected)
+    _mirror_require(_COMMONWORLD_MANIFEST in selected, "missing release manifest")
+    return selected
+
+
+def _mirror_release_id_and_manifest(
+    repository: Path, tree: dict[str, tuple[str, str, str]],
+    selected: dict[str, tuple[str, str, str]], pages: set[str], release: str,
+) -> dict[str, Any]:
+    _mirror_require("404.html" in tree, "missing release probe")
+    blobs = _mirror_blob_batch(repository, {**selected, "404.html": tree["404.html"]})
+    manifest_bytes = blobs[selected[_COMMONWORLD_MANIFEST][2]]
+    manifest = json.loads(manifest_bytes)
+    _mirror_require(
+        isinstance(manifest, dict) and set(manifest) == {"kind", "schema_version", "release_id", "pages"}
+        and manifest["kind"] == "commonworld.release_manifest" and type(manifest["schema_version"]) is int
+        and manifest["schema_version"] == 2 and manifest["release_id"] == release
+        and isinstance(manifest["pages"], dict) and set(manifest["pages"]) == pages
+        and manifest_bytes == _canonical(manifest) + b"\n",
+        "manifest identity differs",
+    )
+    release_digest = hashlib.sha256(b"commonworld.release_snapshot.v1\0")
+    release_pattern = rb'<meta name="commonworld-release" content="([a-f0-9]{20})" />'
+    base_pattern = rb'<base href="/releases/([a-f0-9]{20})/" />'
+    build_pattern = rb'<meta name="commonworld-page-build" content="([a-f0-9]{16})" />'
+    for path, entry in sorted(selected.items()):
+        if path == _COMMONWORLD_MANIFEST:
+            continue
+        data = blobs[entry[2]]
+        if path in pages:
+            _mirror_require(
+                re.findall(rb'<meta name="commonworld-page" content="([^"]+)" />', data) == [path.encode()]
+                and re.findall(release_pattern, data) == [release.encode()]
+                and re.findall(base_pattern, data) == [release.encode()],
+                "page release or base identity differs",
+            )
+            data = re.sub(release_pattern, b'<meta name="commonworld-release" content="' + b"0" * 20 + b'" />', data)
+            data = re.sub(base_pattern, b'<base href="/releases/' + b"0" * 20 + b'/" />', data)
+            builds = re.findall(build_pattern, data)
+            normalized = re.sub(build_pattern, b'<meta name="commonworld-page-build" content="' + b"0" * 16 + b'" />', data)
+            build = hashlib.sha256(normalized).hexdigest()[:16]
+            _mirror_require(builds == [build.encode()] and manifest["pages"][path] == build, "page build differs")
+        encoded = path.encode("utf-8")
+        release_digest.update(len(encoded).to_bytes(4, "big") + encoded)
+        release_digest.update(len(data).to_bytes(8, "big") + data)
+    _mirror_require(release_digest.hexdigest()[:20] == release, "content-addressed release differs")
+    probe = blobs[tree["404.html"][2]]
+    marker = b"<!-- commonworld-release-manifest:" + _canonical(manifest) + b" -->"
+    _mirror_require(probe.count(marker) == 1 and probe.count(b"<!-- commonworld-release-manifest:") == 1, "release probe differs")
+    return {"manifest_blob": selected[_COMMONWORLD_MANIFEST][2], "probe_blob": tree["404.html"][2],
+            "release_sha256": release_digest.hexdigest()}
+
+
+def _verified_generated_mirror_coverage(
+    repository: Path, session: dict[str, Any], diff: bytes,
+    direct_ranges: list[tuple[int, int]],
+) -> dict[str, Any]:
+    """Derive coverage, never accept caller ranges or execute candidate generators.
+
+    All non-mirror changes and all historic output bytes that differ from the
+    current canonical source remain directly reviewed. Unchanged canonical
+    files inherit the ordinary base context; changed canonical files require
+    their complete direct diff. The signed opt-in also commits the reviewer to
+    reviewing the snapshot URL context, not merely the copied bytes.
+    """
+    binding = session["binding"]
+    _mirror_require(
+        binding["repo"].lower() == "heimgewebe/commonworld" and binding["review_purpose"] == "pull_request",
+        "unsupported repository or purpose",
+    )
+    _mirror_require(
+        _digest(binding) == session["binding_sha256"]
+        and hashlib.sha256(diff).hexdigest() == session["canonical_diff_sha256"],
+        "source binding differs",
+    )
+    base, head = binding["base_sha"], binding["head_sha"]
+    trees = {rev: _mirror_git_tree(repository, rev) for rev in (base, head)}
+    base_tree, head_tree = trees[base], trees[head]
+    try:
+        pages, base_contract = _mirror_contract(repository, base, base_tree)
+        head_pages, head_contract = _mirror_contract(repository, head, head_tree)
+        _mirror_require(pages == head_pages, "selector drift")
+        current = _mirror_selected_sources(head_tree, pages)
+        changed = set(session["changed_paths"])
+        releases = sorted({
+            match.group(1) for path in changed
+            if (match := re.fullmatch(r"releases/([a-f0-9]{20})/.+", path))
+        })
+        _mirror_require(0 < len(releases) <= 4, "release inventory over budget")
+        # No discovery from the working directory or a caller-provided commit.
+        history = _git_read(repository, ["rev-list", "--topo-order", "--ancestry-path", "--max-count=17", base + ".." + head],
+                            maximum=4096).decode("ascii").splitlines()
+        _mirror_require(head in history and len(history) <= 16, "ancestry inventory over budget or incomplete")
+        manifests = {}
+        for revision in history:
+            raw = _git_read(repository, ["show", revision + ":" + _COMMONWORLD_MANIFEST], maximum=MAX_SOURCE_BLOB)
+            selected_id = json.loads(raw)["release_id"]
+            manifests.setdefault(selected_id, []).append(revision)
+        blocks = _canonical_file_diff_blocks(diff)
+        by_header = {data.split(b"\n", 1)[0]: (first, last, data) for first, last, data in blocks}
+        _mirror_require(len(by_header) == len(blocks), "duplicate diff headers")
+
+        def block(path: str) -> tuple[int, int, bytes] | None:
+            encoded = path.encode("utf-8")
+            return by_header.get(b"diff --git a/" + encoded + b" b/" + encoded)
+
+        def covered(item: tuple[int, int, bytes] | None) -> bool:
+            return item is not None and _first_party_ranges_complete(
+                [(max(first, item[0]) - item[0] + 1, min(last, item[1]) - item[0] + 1)
+                 for first, last in direct_ranges if first <= item[1] and last >= item[0]],
+                item[1] - item[0] + 1,
+            )
+
+        inherited = []
+        proofs = []
+        for release in releases:
+            prefix = "releases/" + release + "/"
+            _mirror_require(not any(path == prefix[:-1] or path.startswith(prefix) for path in base_tree),
+                            "existing release changed")
+            output = {path[len(prefix):]: entry for path, entry in head_tree.items() if path.startswith(prefix)}
+            _mirror_regular_paths(output)
+            _mirror_require({prefix + path for path in output} == {path for path in changed if path.startswith(prefix)},
+                            "incomplete added snapshot diff")
+            candidates = manifests.get(release, [])
+            _mirror_require(bool(candidates), "release not selected by a bound ancestor")
+            # HEAD first; otherwise select the nearest deterministic ancestor
+            # from the bounded native history. Never infer historical coverage
+            # from an output's name or from equal bytes in an unrelated file.
+            revision = head if head in candidates else candidates[0]
+            if revision not in trees:
+                trees[revision] = _mirror_git_tree(repository, revision)
+            source_tree = trees[revision]
+            source_pages, contract = _mirror_contract(repository, revision, source_tree)
+            _mirror_require(source_pages == pages, "historic selector differs")
+            selected = _mirror_selected_sources(source_tree, pages)
+            _mirror_require(
+                selected == output and selected == {
+                    path[len(prefix):]: entry for path, entry in source_tree.items() if path.startswith(prefix)
+                }, "complete source/output path, blob or mode mapping differs",
+            )
+            release_proof = _mirror_release_id_and_manifest(repository, source_tree, selected, pages, release)
+            for path, entry in sorted(selected.items()):
+                out_block = block(prefix + path)
+                _mirror_require(out_block is not None, "snapshot file diff missing")
+                # Historic variants that differ in HEAD are never inherited.
+                # Their actual output block must be read as part of the review.
+                if current.get(path) != entry:
+                    continue
+                if base_tree.get(path) != entry:
+                    _mirror_require(path in changed and covered(block(path)), "canonical source not directly covered")
+                if not covered(out_block):
+                    first, last, data = out_block
+                    inherited.append((first, last, hashlib.sha256(data).hexdigest()))
+            proofs.append({"release": release, "source_revision": revision,
+                           "contract": contract, "file_count": len(output),
+                           "mapping_sha256": _digest(sorted((path, *entry) for path, entry in selected.items())),
+                           **release_proof})
+        _mirror_require(bool(inherited), "no additional verified coverage")
+        _mirror_require(
+            _first_party_ranges_complete([*direct_ranges, *((a, b) for a, b, _ in inherited)],
+                                         len(diff.decode("utf-8").splitlines(keepends=True))),
+            "non-mirror or distinct historical diff coverage incomplete",
+        )
+    except (KeyError, TypeError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ReviewExecutionRejected("first-party generated mirror: invalid contract or manifest") from exc
+    return {"schema_version": 1, "kind": "first_party_commonworld_generated_mirror_v1",
+            "current_binding_sha256": session["binding_sha256"], "current_diff_sha256": session["canonical_diff_sha256"],
+            "base_contract": base_contract, "head_contract": head_contract,
+            "releases": proofs, "ranges": sorted(inherited)}
+
+
 def _verified_first_party_coverage_reuse(
     session: dict[str, Any], current_diff: bytes, prior_batch_id: str, *,
     root: Path, signers: Path, root_owned_signers: bool, now_unix: int,
@@ -3030,6 +3358,7 @@ def verified_first_party_semantic_review_passes(
     except UnicodeError as exc:
         raise ReviewExecutionRejected("first-party canonical diff not text") from exc
     reuse_proof = None
+    mirror_proof = None
     if not _first_party_ranges_complete(bound_diff_ranges, diff_line_count):
         prior_batch_id = axes[REQUIRED_AXES[0]]["report"].get("coverage_reuse_batch_id")
         if allow_coverage_reuse and prior_batch_id is not None:
@@ -3038,6 +3367,9 @@ def verified_first_party_semantic_review_passes(
                 root_owned_signers=root_owned_signers, now_unix=observed_at,
             )
             bound_diff_ranges.extend((first, last) for first, last, _ in reuse_proof["ranges"])
+        if allow_coverage_reuse and axes[REQUIRED_AXES[0]]["report"].get("generated_mirror_coverage") is True:
+            mirror_proof = _verified_generated_mirror_coverage(repository, session, diff, bound_diff_ranges)
+            bound_diff_ranges.extend((first, last) for first, last, _ in mirror_proof["ranges"])
         if not _first_party_ranges_complete(bound_diff_ranges, diff_line_count):
             raise ReviewExecutionRejected("first-party canonical diff coverage incomplete")
     _assert_prior_first_party_material_findings_resolved(
@@ -3099,6 +3431,8 @@ def verified_first_party_semantic_review_passes(
                     "coverage_reuse_batch_id": reuse_proof["prior_batch_id"],
                     "coverage_reuse_sha256": _digest(reuse_proof),
                 } if reuse_proof is not None else {}),
+                **({"generated_mirror_coverage_sha256": _digest(mirror_proof)}
+                   if mirror_proof is not None else {}),
             },
         }
     if historical_objects:
