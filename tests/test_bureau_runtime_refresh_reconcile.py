@@ -6,9 +6,14 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import tempfile
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
 
 import grabowski_bureau_runtime_refresh_reconcile as rr
 
@@ -33,6 +38,8 @@ class Fake:
         }
         self.intents = {}
         self.ready = {rr.standby(SOURCE), rr.standby(MAIN)}
+        self.routine = False
+        self.standby_reads = []
         self.busy = False
         self.started = False
         self.apply_result = None
@@ -53,7 +60,11 @@ class Fake:
     async def observe(self):
         return dict(self.obs)
 
+    async def supports_routine(self):
+        return self.routine
+
     async def standby_ready(self, authority):
+        self.standby_reads.append(authority)
         return authority in self.ready
 
     async def prepare(self, observation, authority):
@@ -61,7 +72,8 @@ class Fake:
         self.prepares.append(sha)
         self.intents[sha] = {
             "intent_sha256": sha,
-            "approval_task_id": authority,
+            **({"authority_mode": "reserved_executor"} if authority is None
+               else {"approval_task_id": authority}),
             "target_sha256": observation["target_sha256"],
             "expected_deployed_source_commit": observation["deployed_source_commit"],
             "main_commit": observation["main_commit"],
@@ -78,6 +90,9 @@ class Fake:
         return self.apply_result
 
     def attempt_started(self, intent):
+        return self.started
+
+    def target_attempt_exists(self, target_sha256):
         return self.started
 
     async def conflict(self, intent):
@@ -170,13 +185,81 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(self.native.launches, [])
         self.assertIsNone(self.cp.load())
 
-    def test_missing_standby_blocks_even_if_current(self):
+    def test_current_does_not_depend_on_standby_or_capability_probe(self):
         self.native.obs["status"] = "already_current"
         self.native.ready.clear()
+        self.native.supports_routine = AsyncMock(side_effect=RuntimeError("help unavailable"))
         result = self.tick()
-        self.assertEqual(result["status"], "standby_unavailable")
-        self.assertTrue(result["degraded"])
+        self.assertEqual(result["status"], "already_current")
+        self.assertFalse(result["degraded"])
+        self.native.supports_routine.assert_not_awaited()
+        self.assertEqual(self.native.standby_reads, [])
         self.assertEqual(self.native.launches, [])
+
+    def test_routine_current_is_healthy_without_any_standby(self):
+        self.native.routine = True
+        self.native.ready.clear()
+        self.native.obs["status"] = "already_current"
+        self.assertEqual(self.tick()["status"], "already_current")
+        self.assertEqual(self.native.standby_reads, [])
+        self.assertEqual(self.native.prepares, [])
+
+    def test_two_successive_routine_releases_need_no_standby_or_closeout(self):
+        self.native.routine = True
+        self.native.ready.clear()
+        for source, target, target_sha in ((SOURCE, MAIN, TARGET), (MAIN, "8" * 40, "9" * 64)):
+            self.native.obs.update(deployed_source_commit=source, main_commit=target,
+                                   target_sha256=target_sha)
+            self.native.apply_result = None
+            self.native.executor_state = "running"
+            self.assertEqual(self.tick()["status"], "running")
+            intent = self.native.intent(self.cp.load()["intent_sha256"])
+            self.assertEqual(intent["authority_mode"], "reserved_executor")
+            self.assertNotIn("approval_task_id", intent)
+            self.native.complete(self.cp)
+            outcome = self.tick()
+            self.assertEqual(outcome["status"], "deployed")
+            self.assertNotIn("successor", outcome)
+            self.assertIsNone(self.cp.load())
+        self.assertEqual(self.native.standby_reads, [])
+        self.assertEqual(self.native.closeouts, [])
+        self.assertEqual(len(self.native.launches), 2)
+        self.assertEqual(len(self.native.releases), 2)
+
+    def test_existing_legacy_executor_finishes_legacy_closeout_after_upgrade(self):
+        self.assertEqual(self.tick()["status"], "running")
+        self.native.routine = True
+        self.native.complete(self.cp)
+        self.assertEqual(self.tick()["status"], "deployed")
+        self.assertEqual(self.native.closeouts, [RESULT])
+
+    def test_routine_target_attempt_denial_is_visible_and_never_ignored(self):
+        self.native.routine = True
+        self.native.launch_error = rr.NativePrelaunchDenied("target_attempt_exists")
+        outcome = self.tick()
+        self.assertEqual(outcome["status"], "target_has_existing_attempt")
+        self.assertTrue(outcome["degraded"])
+        # Another executor committed the target ledger before launch admission.
+        self.native.started = True
+        self.assertEqual(self.tick()["status"], "target_has_existing_attempt")
+        self.assertEqual(len(self.native.prepares), 1)
+        self.assertEqual(len(self.native.launches), 1)
+
+    def test_routine_failed_receipt_releases_without_retry(self):
+        self.native.routine = True
+        self.tick()
+        self.native.complete(self.cp)
+        self.native.apply_result.update(status="failed", effect_started=False)
+        self.native.executor_state = "failed"
+        self.native.started = True
+        outcome = self.tick()
+        self.assertEqual(outcome["status"], "target_has_existing_attempt")
+        self.assertTrue(outcome["degraded"])
+        self.assertEqual(self.native.releases, [RESULT])
+        self.assertIsNone(self.cp.load())
+        self.assertEqual(self.tick()["status"], "target_has_existing_attempt")
+        self.assertEqual(len(self.native.prepares), 1)
+        self.assertEqual(len(self.native.launches), 1)
 
     def test_complete_native_chain(self):
         for status in ("candidate", "alert"):
@@ -463,6 +546,41 @@ class ReconcileTests(unittest.TestCase):
 
 
 class NativeAdapterTests(unittest.TestCase):
+    def test_native_capability_detection_and_taskless_launch(self):
+        native = rr.Native(None)
+        native.call = AsyncMock(return_value={"bureau_runtime_refresh_routine_supported": True})
+        with patch.object(rr.subprocess, "run", return_value=SimpleNamespace(
+                returncode=0, stdout="usage: bureau-runtime-refresh {observe,prepare-intent,validate-intent,apply}")):
+            self.assertTrue(asyncio.run(native.supports_routine()))
+            native.call.return_value = {"dispatch_healthy": True}
+            self.assertFalse(asyncio.run(native.supports_routine()))
+        with patch.object(rr.subprocess, "run", return_value=SimpleNamespace(
+                returncode=0, stdout="usage: bureau-runtime-refresh {observe,prepare-intent,apply}")):
+            self.assertFalse(asyncio.run(native.supports_routine()))
+        native.call = AsyncMock(return_value={"task": {"task_id": EXECUTOR}})
+        intent = {"intent_sha256": INTENT, "authority_mode": "reserved_executor"}
+        self.assertEqual(asyncio.run(native.launch(intent)), EXECUTOR)
+        args = native.call.await_args.args[1]["argv"]
+        self.assertNotIn("--lease-task-id", args)
+        self.assertNotIn("--lease-owner", args)
+
+    def test_native_launch_accepts_real_routine_prelaunch_denial(self):
+        import grabowski_tasks as tasks
+        native = rr.Native(None)
+        intent = {"intent_sha256": INTENT, "target_sha256": TARGET,
+                  "authority_mode": "reserved_executor"}
+        request = {"expected_intent_sha256": INTENT, "lease_task_id": "",
+                   "lease_owner": f"runtime-refresh:{INTENT[:16]}"}
+        denial = tasks._runtime_refresh_prelaunch_denial(
+            request, intent, tasks._RuntimeRefreshPrelaunchDenied(
+                "target_attempt_exists", "target already attempted",
+            ),
+        )
+        native.call = AsyncMock(return_value=denial)
+        with self.assertRaises(rr.NativePrelaunchDenied) as caught:
+            asyncio.run(native.launch(intent))
+        self.assertEqual(caught.exception.reason_code, "target_attempt_exists")
+
     def test_native_reads_intent_bound_no_effect_result_and_rejects_conflict(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

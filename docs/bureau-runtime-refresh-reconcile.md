@@ -1,16 +1,21 @@
 # Operator-side Bureau runtime refresh reconciliation
 
 This module joins the existing Bureau observe/prepare and reserved Grabowski
-executor with exact terminal lease release and no-run authority closeout.
-It does not replace any admission, Single-Use authority, lease, GitHub CI,
-immutable install, rollback or StateStore check.
+executor with exact terminal lease release. Routine protected-main releases
+use the reserved executor directly: no Bureau TaskSpec or successor standby
+is required. Legacy explicit authorities retain their original admission,
+Single-Use and no-run closeout checks. GitHub CI, immutable install, leases,
+rollback and readback remain unchanged.
 
 A local trusted scheduler may invoke the packaged
 `python -m grabowski_bureau_runtime_refresh_reconcile` once per bounded
 tick, via the existing Grabowski operator transport. The fixed loopback
 endpoint and canonical launcher are used, not caller-selected commands.
 Mutating MCP operations use the existing transport-roundtrip admission.
-Closeout is itself a native, deduplicated Grabowski task.
+Legacy authority closeout is itself a native, deduplicated Grabowski task.
+The installed Bureau CLI advertises routine compatibility through its existing
+command help. On older releases the historical explicit path remains available.
+This detection is not a grant of mutation authority.
 
 The only local workflow state is a private checkpoint under existing
 Grabowski state. It contains the native intent digest, phase and actual
@@ -34,10 +39,12 @@ manual invocations.
 * Release only the native result-bound leases. A deployed result uses the
   existing attempt ledger. An `already_current` result uses its explicit
   intent-bound `no-effect-results` receipt and completed reserved executor;
-  it must not coexist with an effect attempt. It is not a deployment. Both
-  paths run the existing authority closeout through normal operator
-  admission; clear the pointer only after verified closeout and a ready
-  successor.
+  it must not coexist with an effect attempt. It is not a deployment. Routine
+  results must match the native executor's exact persisted prelaunch lease
+  snapshots; clear the pointer after terminal lifecycle and lease release.
+  Only historical explicit intents run authority closeout and require a ready
+  successor. A healthy current routine runtime is not degraded by an empty
+  standby inventory.
 * A failed reserved executor without a result can release only its own
   unchanged leases through the native terminal pre-effect proof: exact
   task lifecycle receipt, bound intent, original lease snapshots and a
@@ -52,8 +59,9 @@ The scheduler integration must be generation-stable and preserve the existing
 operator hold and effect-admission boundaries. No new daemon or secondary queue
 is required. Source-level tests are not proof of deployed unattended operation.
 Production acceptance requires two subsequent genuine protected main merges,
-exact native receipts, a ready successor on each iteration, and a real
-conflict/defer/recovery cycle on the deployed version.
+exact native executor and release receipts without creating or closing Bureau
+authority tasks, and a real conflict/defer/recovery cycle on the deployed
+version.
 
 The module is not installed or enabled by this source change alone. Do not
 start it on the production host merely to test its CLI: a fresh observation

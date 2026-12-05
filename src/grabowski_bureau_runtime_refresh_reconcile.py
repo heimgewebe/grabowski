@@ -23,6 +23,7 @@ from grabowski_bureau_runtime_refresh_executor import (
     CANONICAL_STATE_ROOT,
     RESERVED_TASK_COMMAND,
     _bureau_payload_digest,
+    reserved_executor_intent,
 )
 
 CHECKPOINT = Path("/home/alex/.local/state/grabowski/bureau-refresh-reconcile.json")
@@ -222,11 +223,30 @@ class Native:
     async def observe(self) -> dict[str, Any]:
         return await self.cli("observe")
 
-    async def prepare(self, observation: dict[str, Any], authority: str) -> dict[str, Any]:
+    async def supports_routine(self) -> bool:
+        # Installed CLI capability discovery, not execution authority. Older
+        # Bureau releases can still complete the historical explicit contract.
+        result = await asyncio.to_thread(
+            subprocess.run, [str(CANONICAL_BUREAU_REFRESH), "--help"],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        if result.returncode != 0:
+            raise ReconcileError("installed Bureau CLI capability unavailable")
+        if "validate-intent" not in re.findall(r"[a-z][a-z-]+", result.stdout):
+            return False
+        # The running MCP server can still be an older generation during a
+        # rollout/rollback. This is capability discovery, not admission.
+        live = await self.call("grabowski_mcp_liveness", {})
+        return live.get("bureau_runtime_refresh_routine_supported") is True
+
+    async def prepare(self, observation: dict[str, Any], authority: str | None) -> dict[str, Any]:
         path = observation.get("observation_path")
         if not isinstance(path, str) or Path(path).parent != CANONICAL_STATE_ROOT / "observations":
             raise ReconcileError("observation path not canonical")
-        return await self.cli("prepare-intent", "--candidate", path, "--approval-task-id", authority)
+        args = ["prepare-intent", "--candidate", path]
+        if authority is not None:
+            args += ["--approval-task-id", authority]
+        return await self.cli(*args)
 
     async def standby_ready(self, authority: str) -> bool:
         value = await self.call("grabowski_bureau_task_find", {
@@ -261,6 +281,10 @@ class Native:
         path = CANONICAL_STATE_ROOT / "attempts" / digest(intent["target_sha256"]) / "started.json"
         return os.path.lexists(path)
 
+    def target_attempt_exists(self, target_sha256: str) -> bool:
+        root = CANONICAL_STATE_ROOT / "attempts" / digest(target_sha256)
+        return any(os.path.lexists(root / name) for name in ("started.json", "result.json"))
+
     async def conflict(self, intent: dict[str, Any]) -> bool:
         # Positive observations defer work; absence is never admission.
         # The reserved server-side executor still acquires/revalidates all leases.
@@ -278,26 +302,28 @@ class Native:
 
     async def launch(self, intent: dict[str, Any]) -> str:
         sha = digest(intent["intent_sha256"])
+        routine = reserved_executor_intent(intent)
         task = await self.call("grabowski_task_start", {
             "host": "heim-pc", "cwd": "/home/alex",
             "argv": [RESERVED_TASK_COMMAND, "--intent",
                      str(CANONICAL_STATE_ROOT / "intents" / (sha + ".json")),
                      "--expected-intent-sha256", sha,
-                     "--lease-owner", "runtime-refresh:" + sha[:16],
-                     "--lease-task-id", intent["approval_task_id"]],
+                     *([] if routine else ["--lease-owner", "runtime-refresh:" + sha[:16],
+                                           "--lease-task-id", intent["approval_task_id"]])],
             "resume_policy": "never", "runtime_seconds": 900, "view": "compact",
         })
         if "runtime_refresh_prelaunch_denial" in task:
             denial = task["runtime_refresh_prelaunch_denial"]
             reason = denial.get("reason_code") if isinstance(denial, dict) else None
             if (task.get("task", False) is not None
-                    or reason not in {"resource_conflict", "intent_expiring", "authority_validation_denied"}
+                    or reason not in {"resource_conflict", "intent_expiring", "authority_validation_denied",
+                                      "target_attempt_exists"}
                     or denial.get("schema_version") != 1
                     or denial.get("kind") != "grabowski_bureau_runtime_refresh_prelaunch_denial"
                     or denial.get("status") != "not_started"
                     or denial.get("intent_sha256") != sha
                     or denial.get("target_sha256") != intent["target_sha256"]
-                    or denial.get("approval_task_id") != intent["approval_task_id"]
+                    or denial.get("approval_task_id") != ("" if routine else intent["approval_task_id"])
                     or denial.get("lease_owner") != "runtime-refresh:" + sha[:16]
                     or denial.get("no_task_record_created") is not True
                     or denial.get("no_process_started") is not True
@@ -477,7 +503,10 @@ async def resume(native: Any, checkpoint: Checkpoint, pointer: dict[str, Any]) -
                               reason_code=terminal["reason_code"])
     deployed = result is not None and result.get("status") == "deployed" and result.get("effect_started") is True
     no_effect = result is not None and result.get("status") == "already_current" and result.get("effect_started") is False
-    if not (deployed or no_effect):
+    routine = reserved_executor_intent(intent)
+    failed = (routine and result is not None and result.get("status") == "failed"
+              and result.get("effect_started") is False)
+    if not (deployed or no_effect or failed):
         return report("terminal_without_proven_deploy", degraded=True, task_id=task_id)
     if any(result.get(key) != intent.get(key) for key in ("target_sha256", "intent_sha256", "main_commit")):
         raise ReconcileError("native result binding mismatch")
@@ -487,6 +516,15 @@ async def resume(native: Any, checkpoint: Checkpoint, pointer: dict[str, Any]) -
     released = await native.release(result)
     if not release_complete(released, intent):
         return report("lease_release_pending", degraded=True, task_id=task_id)
+    if routine:
+        checkpoint.clear()
+        if failed:
+            # Positive terminal pre-effect receipt and lease release; the
+            # target ledger prevents any repeated launch on unchanged main.
+            return report("target_has_existing_attempt", degraded=True, task_id=task_id,
+                          intent_sha256=intent["intent_sha256"], result_sha256=result["result_sha256"])
+        return report("deployed" if deployed else "already_current", task_id=task_id,
+                      main_commit=intent["main_commit"], result_sha256=result["result_sha256"])
     closed = await native.closeout(intent, result)
     if closed.get("status") == "running":
         return report("closeout_running", degraded=slo_exceeded(intent), task_id=task_id)
@@ -516,17 +554,26 @@ async def reconcile(native: Any, checkpoint: Checkpoint) -> dict[str, Any]:
     if status not in {"already_current", "candidate", "alert"}:
         return report("observation_blocked", degraded=True)
     source = digest(observation.get("deployed_source_commit"), SHA40)
-    authority = standby(source)
-    if not await native.standby_ready(authority):
-        return report("standby_unavailable", degraded=True, authority=authority)
     if status == "already_current":
         if pointer is not None:
             checkpoint.clear()  # prepared only, never launched
         return report("already_current", main_commit=source)
+    routine = await native.supports_routine()
+    authority = None if routine else standby(source)
+    if authority is not None and not await native.standby_ready(authority):
+        return report("standby_unavailable", degraded=True, authority=authority)
+    if routine and native.target_attempt_exists(digest(observation.get("target_sha256"))):
+        # The native target ledger already records the blockade; no new
+        # checkpoint state, intent, lease acquisition or retry is needed.
+        if pointer is not None:
+            checkpoint.clear()
+        return report("target_has_existing_attempt", degraded=True,
+                      target_sha256=observation["target_sha256"])
     intent = None
     if pointer is not None:
         previous = native.intent(pointer["intent_sha256"])
         if (previous.get("target_sha256") == observation.get("target_sha256")
+                and reserved_executor_intent(previous) == routine
                 and previous.get("approval_task_id") == authority
                 and time_remaining(previous) > MIN_INTENT_REMAINING_SECONDS):
             intent = previous
@@ -536,7 +583,8 @@ async def reconcile(native: Any, checkpoint: Checkpoint) -> dict[str, Any]:
         prepared = await native.prepare(observation, authority)
         intent = native.intent(digest(prepared.get("intent_sha256")))
     sha = digest(intent.get("intent_sha256"))
-    if (intent.get("approval_task_id") != authority
+    if (reserved_executor_intent(intent) != routine
+            or intent.get("approval_task_id") != authority
             or intent.get("target_sha256") != observation.get("target_sha256")
             or intent.get("expected_deployed_source_commit") != source):
         raise ReconcileError("prepared intent binding mismatch")
@@ -559,6 +607,8 @@ async def reconcile(native: Any, checkpoint: Checkpoint) -> dict[str, Any]:
             checkpoint.save({"intent_sha256": sha, "task_id": None, "phase": "prepared"})
             return report("deferred_conflict", degraded=status == "alert", authority=authority)
         checkpoint.clear()
+        if denied.reason_code == "target_attempt_exists":
+            return report("target_has_existing_attempt", degraded=True, intent_sha256=sha)
         return report("deferred_stale_prelaunch", degraded=status == "alert",
                       authority=authority, reason_code=denied.reason_code)
     except LaunchNotAdmitted:

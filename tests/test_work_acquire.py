@@ -82,6 +82,8 @@ class WorkAcquireTests(unittest.TestCase):
             }.items():
                 stack.enter_context(patch.object(base, key, value))
             expected = base._append_audit_with_digest(event)
+            other = {**event, "lane_id": "c" * 32, "terminal_transition_sha256": "d" * 64}
+            other_digest = base._append_audit_with_digest(other)
             for index in range(30):
                 base._append_audit({"operation": "unrelated", "index": index,
                                     "payload": "x" * 120})
@@ -93,9 +95,25 @@ class WorkAcquireTests(unittest.TestCase):
             self.assertEqual(expected, work_acquire._find_terminal_closeout_audit(event))
             self.assertIsNone(work_acquire._find_terminal_closeout_audit(
                 {**event, "state": "different"}))
+            import grabowski_audit_query as query
+
+            missing = {**other, "state": "not-observed"}
+            with patch.object(query, "capture_verified_audit_snapshot",
+                              wraps=query.capture_verified_audit_snapshot) as capture:
+                lookup = work_acquire._terminal_closeout_audit_lookup([event, other, missing])
+                self.assertEqual(expected, lookup(event))
+                self.assertEqual(other_digest, lookup(other))
+                self.assertIsNone(lookup(missing))
+                with self.assertRaisesRegex(RuntimeError, "changed after batch"):
+                    lookup({**event, "state": "changed"})
+                capture.assert_called_once()
             # Duplicate transitions across the verified archived and active
-            # segments must still fail rather than select the newest receipt.
+            # segments must still fail, without blocking a distinct event.
             base._append_audit_with_digest(event)
+            lookup = work_acquire._terminal_closeout_audit_lookup([event, other])
+            self.assertEqual(other_digest, lookup(other))
+            with self.assertRaisesRegex(RuntimeError, "duplicate transition"):
+                lookup(event)
             with self.assertRaisesRegex(RuntimeError, "duplicate transition"):
                 work_acquire._find_terminal_closeout_audit(event)
 
