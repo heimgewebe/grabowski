@@ -68,11 +68,26 @@ _CODEX_WORKSPACE_WRITE_PROTECTED_KEYS = frozenset(
         "cli_auth_credentials_store",
     }
 )
+_CODEX_AUTH_PAYLOAD_SOURCE = """\
+import fcntl
+import os
+import stat
+import sys
+
+fd = int(sys.argv[1])
+st = os.fstat(fd)
+if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1 or st.st_mode & 0o077:
+    raise SystemExit("unsafe dedicated auth lock")
+# POSIX record locks belong to the process, not its inherited open file
+# description. A descendant cannot release this lock on behalf of Codex.
+fcntl.lockf(fd, fcntl.LOCK_EX)
+os.set_inheritable(fd, True)
+os.execv(sys.argv[2], sys.argv[2:])
+"""
 _CODEX_AUTH_SERIALIZED_LAUNCH_SOURCE = """\
 import fcntl
 import os
 import stat
-import subprocess
 import sys
 
 fd = os.open(sys.argv[1], os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW)
@@ -81,10 +96,23 @@ try:
     if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1 or st.st_mode & 0o077:
         raise SystemExit("unsafe dedicated auth lock")
     fcntl.flock(fd, fcntl.LOCK_EX)
-    completed = subprocess.run(sys.argv[2:], check=False)
+    # Wait for the preceding native payload, even if its shared flock was
+    # released by an inherited descriptor. Both locks use the same inode.
+    fcntl.lockf(fd, fcntl.LOCK_EX)
+    fcntl.lockf(fd, fcntl.LOCK_UN)
+    os.set_inheritable(fd, True)
+    controls = sys.argv[3:]
+    boundary = controls.index("--")
+    # Keep the open description through namespace setup and transfer the
+    # process-associated lock to the trusted native payload before exec.
+    os.execv(controls[0], [
+        controls[0], "--as-pid-1", "--sync-fd", str(fd),
+        *controls[1:boundary + 1],
+        sys.executable, "-I", "-S", "-c", sys.argv[2], str(fd),
+        *controls[boundary + 1:],
+    ])
 finally:
     os.close(fd)
-raise SystemExit(completed.returncode if completed.returncode >= 0 else 128 - completed.returncode)
 """
 
 
@@ -786,7 +814,7 @@ def runtime_sandbox_argv(
     return [
         str(sandbox_python_executable()), "-I", "-S", "-c",
         _CODEX_AUTH_SERIALIZED_LAUNCH_SOURCE, str(lock),
-        *controls, "--", *native,
+        _CODEX_AUTH_PAYLOAD_SOURCE, *controls, "--", *native,
     ]
 
 

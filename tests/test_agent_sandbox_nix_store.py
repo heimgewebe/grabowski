@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import fcntl
+import json
 import os
+import time
 from pathlib import Path
 import shutil
 import stat
@@ -78,6 +81,115 @@ class NixStoreSandboxTests(unittest.TestCase):
                 with self.assertRaises(sandbox.AgentSandboxError):
                     sandbox.runtime_sandbox_argv(unsafe_argv, codex_metadata_maintenance=True)
 
+
+
+    def test_codex_serialization_lock_belongs_to_native_payload(self) -> None:
+        bwrap = shutil.which("bwrap")
+        if bwrap is None:
+            self.skipTest("bubblewrap unavailable")
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            auth_root = root / "dedicated"
+            auth_root.mkdir(mode=0o700)
+            auth = auth_root / "auth.json"
+            auth.write_text("synthetic-original")
+            auth.chmod(0o600)
+            lock = auth_root / ".auth.lock"
+            lock.touch(mode=0o600)
+            identity = (lock.stat().st_dev, lock.stat().st_ino)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            executable = root / "codex-fixture"
+            executable.write_text(
+                "#!" + str(sandbox.sandbox_python_executable()) + "\n"
+                "import fcntl, json, os, time\n"
+                "from pathlib import Path\n"
+                "held_fd = None\n"
+                "for name in os.listdir('/proc/self/fd'):\n"
+                "    try:\n"
+                "        st = os.fstat(int(name))\n"
+                "    except OSError:\n"
+                "        continue\n"
+                f"    if (st.st_dev, st.st_ino) == {identity!r}:\n"
+                "        held_fd = int(name)\n"
+                "if held_fd is not None:\n"
+                "    child = os.fork()\n"
+                "    if child == 0:\n"
+                "        fcntl.flock(held_fd, fcntl.LOCK_UN)\n"
+                "        fcntl.lockf(held_fd, fcntl.LOCK_UN)\n"
+                "        os._exit(0)\n"
+                "    assert os.waitpid(child, 0)[1] == 0\n"
+                "Path('/tmp/.codex/auth.json').write_text(json.dumps("
+                "{'held': held_fd is not None, 'namespace_pid': os.getpid()}))\n"
+                "time.sleep(30)\n"
+            )
+            executable.chmod(0o755)
+            with mock.patch.dict(os.environ, {
+                "GRABOWSKI_CODEX_BIN": str(executable),
+                "GRABOWSKI_CODEX_AUTH_ROOT": str(auth_root),
+            }), mock.patch.object(sandbox, "BWRAP", Path(bwrap).resolve()):
+                prepared = sandbox.prepare_external_agent_command(["codex", "app-server"])
+                arguments = sandbox.minimal_sandbox_argv(
+                    workspace=workspace, command=list(prepared.command),
+                    workspace_writable=False,
+                    extra_read_only=prepared.extra_read_only,
+                    extra_read_write=prepared.extra_read_write,
+                    extra_directories=prepared.extra_directories,
+                )
+                for maintenance in (False, True):
+                    with self.subTest(maintenance=maintenance):
+                        auth.write_text("synthetic-original")
+                        argv = sandbox.runtime_sandbox_argv(
+                            arguments, codex_metadata_maintenance=maintenance,
+                        )
+                        process = subprocess.Popen(
+                            argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.PIPE, start_new_session=True,
+                        )
+                        try:
+                            deadline = time.monotonic() + 10
+                            while time.monotonic() < deadline and process.poll() is None:
+                                if auth.read_text().startswith("{"):
+                                    break
+                                time.sleep(0.01)
+                            self.assertIsNone(process.poll(), "fixture exited before observation")
+                            observed = json.loads(auth.read_text())
+                            self.assertTrue(observed["held"], "payload must inherit the actual host flock")
+                            self.assertEqual(observed["namespace_pid"], 1)
+                            with lock.open("r+") as contender:
+                                # The inherited open-description flock was
+                                # released by the fixture child. Its parent
+                                # still owns the process-associated lock.
+                                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                with self.assertRaises(BlockingIOError):
+                                    fcntl.lockf(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                fcntl.flock(contender, fcntl.LOCK_UN)
+                        finally:
+                            if process.poll() is None:
+                                process.kill()
+                            process.wait(timeout=5)
+                            if process.stderr is not None:
+                                process.stderr.close()
+                        # A contender can proceed only after the actual holder
+                        # has released its open file description, not merely
+                        # because the launcher's Python process disappeared.
+                        with lock.open("r+") as contender:
+                            deadline = time.monotonic() + 5
+                            while True:
+                                try:
+                                    fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                    try:
+                                        fcntl.lockf(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                    except BlockingIOError:
+                                        fcntl.flock(contender, fcntl.LOCK_UN)
+                                        raise
+                                    break
+                                except BlockingIOError:
+                                    if time.monotonic() >= deadline:
+                                        self.fail("terminated sandbox retained the lock")
+                                    time.sleep(0.01)
+                            fcntl.lockf(contender, fcntl.LOCK_UN)
+                            fcntl.flock(contender, fcntl.LOCK_UN)
 
     def test_missing_nix_store_preserves_legacy_linux_bindings(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
