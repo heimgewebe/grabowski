@@ -9083,9 +9083,11 @@ class WorkAcquireTests(unittest.TestCase):
             return "a" * 64
         def lookup_audit(event):
             return audits.get(event["terminal_transition_sha256"])
-        def invoke(number=1845, origin="opened"):
+        def invoke(number=1845, origin="opened", *, selector_only=False, **overrides):
+            arguments = {} if selector_only else dict(params)
+            arguments.update(overrides)
             return work_acquire.grabowski_work_acquire(
-                **params, terminal_closeout={"published_pr": {
+                **arguments, terminal_closeout={"published_pr": {
                     "lane_id": lane_id, "pr_number": number, "pr_origin": origin,
                 }},
             )
@@ -9153,6 +9155,24 @@ class WorkAcquireTests(unittest.TestCase):
             mocks["acquire"].assert_not_called()
             self.assertGreaterEqual(mocks["coordination"].call_count, 2)
 
+    def test_native_published_pr_selector_derives_lane_and_preserves_legacy_replay(self) -> None:
+        with self.native_pr_closeout_fixture() as (invoke, path, receipt, mocks, _release):
+            for overrides in ({"repo": str(self.repo)}, {"write_paths": ["other.py"]},
+                              {"scoped_writer_actor": "other"}, {"ttl_seconds": 120}):
+                with self.subTest(overrides=overrides), self.assertRaises((ValueError, RuntimeError)):
+                    invoke(selector_only=True, **overrides)
+                self.assertEqual(receipt, work_acquire._read_state(path))
+            mocks["release"].assert_not_called()
+            result = invoke(selector_only=True)
+            self.assertEqual("pr_opened", result["terminal_closeout"]["closeout_state"])
+            self.assertEqual(receipt["lane_id"], result["lane_id"])
+            mocks["mutation"].assert_called_with(
+                "resource_lease", path=str(self.target), repo=str(self.repo)
+            )
+            self.assertTrue(invoke()["replayed"])
+            self.assertTrue(invoke(selector_only=True)["replayed"])
+            mocks["acquire"].assert_not_called()
+
     def test_native_published_pr_closeout_rejects_dirty_active_or_drifted_readback(self) -> None:
         for failure, message in (
             ("clean", "dirty checkout"),
@@ -9171,7 +9191,7 @@ class WorkAcquireTests(unittest.TestCase):
                     original = mocks["git"].side_effect
                     mocks["git"].side_effect = lambda repo, argv: ({"returncode": 0, "stdout": "bad-ref"} if argv[0] == "ls-remote" else original(repo, argv))
                 with self.assertRaisesRegex(RuntimeError, message):
-                    invoke()
+                    invoke(selector_only=True)
                 self.assertEqual(receipt, work_acquire._read_state(path))
                 mocks["lifecycle"].assert_not_called()
                 mocks["release"].assert_not_called()
