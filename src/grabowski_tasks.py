@@ -1261,31 +1261,23 @@ def _write_outcome_receipt(
             pass
     raise RuntimeError("Task lifecycle receipt could not be persisted")
 
-def _native_retained_terminal(properties: dict[str, str]) -> bool:
-    """With ExitType=cgroup, systemd enters exited only after the cgroup is empty.
-
-    The manager may retain the cgroup path after the processes have gone.
-    A nonempty ControlGroup property is not evidence of a live process.
-    """
-    invocation = properties.get("InvocationID", "")
-    return (
-        properties.get("LoadState") == "loaded"
-        and properties.get("ActiveState") == "active"
-        and properties.get("SubState") == "exited"
-        and properties.get("RemainAfterExit") == "yes"
-        and properties.get("ExitType") == "cgroup"
-        and properties.get("MainPID") == "0"
-        and re.fullmatch(r"[0-9a-fA-F]{32}", invocation) is not None
-        and invocation != "0" * 32
-    )
+def _classify_terminal_result(
+    unit_result: str | None, exec_code: str | None, exec_status: str | None,
+) -> str:
+    # The manager's service result includes stop/finalization failures, not
+    # merely the main process. In particular SIGTERM may be Result=success.
+    if unit_result == "timeout":
+        return "timed_out"
+    if unit_result in {"signal", "core-dump"} or exec_code in {"2", "3", "killed", "dumped"}:
+        return "signalled"
+    if unit_result in {"exit-code", "resources", "protocol", "watchdog", "oom-kill", "start-limit-hit"}:
+        return "failed"
+    if unit_result == "success" and exec_code in {"1", "exited"} and exec_status == "0":
+        return "completed"
+    return "outcome_unknown"
 
 
 def _classify_observation(result: dict[str, Any], properties: dict[str, str]) -> str:
-    active = properties.get("ActiveState")
-    load = properties.get("LoadState")
-    unit_result = properties.get("Result")
-    exec_code = properties.get("ExecMainCode")
-    exec_status = properties.get("ExecMainStatus")
     if (
         result.get("returncode") != 0
         or result.get("timed_out")
@@ -1293,22 +1285,18 @@ def _classify_observation(result: dict[str, Any], properties: dict[str, str]) ->
         or result.get("stdout_truncated")
     ):
         return "outcome_unknown"
-    retained = _native_retained_terminal(properties)
-    if not retained and load not in {None, "", "not-found"} and active in {
+    active = properties.get("ActiveState")
+    load = properties.get("LoadState")
+    if load not in {None, "", "not-found"} and active in {
         "active", "activating", "reloading", "deactivating"
     }:
         return "running"
-    if load != "loaded" or (not retained and active not in {"inactive", "failed"}):
+    if load != "loaded" or active not in {"inactive", "failed"}:
         return "outcome_unknown"
-    if unit_result == "timeout":
-        return "timed_out"
-    if unit_result in {"signal", "core-dump"} or exec_code in {"2", "3", "killed", "dumped"}:
-        return "signalled"
-    if unit_result in {"exit-code", "resources", "protocol", "watchdog", "oom-kill", "start-limit-hit"}:
-        return "failed"
-    if unit_result == "success" and exec_code in {"1", "exited"} and exec_status == "0" and active != "failed":
-        return "completed"
-    return "outcome_unknown"
+    state = _classify_terminal_result(
+        properties.get("Result"), properties.get("ExecMainCode"), properties.get("ExecMainStatus")
+    )
+    return "outcome_unknown" if state == "completed" and active == "failed" else state
 
 
 TASK_SCHEMA_V5_COLUMN_SHAPES = {
@@ -5851,6 +5839,21 @@ def _effective_observed_state(record: dict[str, Any], observed_state: str) -> st
     return stored_state if _is_terminal_state(stored_state) else observed_state
 
 
+def _task_launch_acknowledged(record: dict[str, Any]) -> bool:
+    # Not-found during an outstanding or ambiguous dispatch does not establish
+    # that the task cannot start later. Keep its existing fencing in place.
+    try:
+        launcher = json.loads(record.get("launcher_json") or "{}")
+    except (ValueError, TypeError):
+        return False
+    return (
+        isinstance(launcher, dict) and record.get("state") != "launching"
+        and type(launcher.get("returncode")) is int and launcher["returncode"] == 0
+        and not launcher.get("pending") and not launcher.get("timed_out")
+        and not launcher.get("outcome_unknown") and not launcher.get("launch_not_dispatched")
+    )
+
+
 def _confirmed_task_unit_absence(observation: dict[str, Any] | None) -> bool:
     observation = observation or {}
     probe, props = observation.get("probe"), observation.get("properties")
@@ -5879,7 +5882,11 @@ def _maintain_record_resources(
 ) -> dict[str, Any] | None:
     if state not in LEASE_MAINTENANCE_TASK_STATES:
         return None
-    if state == "outcome_unknown" and _confirmed_task_unit_absence(observation):
+    if (
+        state == "outcome_unknown"
+        and _task_launch_acknowledged(record)
+        and _confirmed_task_unit_absence(observation)
+    ):
         # The result remains unknown, but no supervised process exists to renew
         # or reacquire a writer lease for. Existing leases retain their TTL.
         return {"maintained": False, "mode": "not_renewed_confirmed_absence"}
@@ -6902,8 +6909,7 @@ def _task_output_cleanup_run(
 
 
 def _launch_argv(
-    record: dict[str, Any], *, include_managed_runtime: bool,
-    retain_native_result: bool = False,
+    record: dict[str, Any], *, include_managed_runtime: bool
 ) -> list[str]:
     command = _task_output_capture_argv(record)
     unit = _authoritative_unit(record)
@@ -6926,6 +6932,7 @@ def _launch_argv(
         "--property=UMask=0077",
         "--property=StandardOutput=null",
         "--property=StandardError=journal",
+        command_identity.task_terminal_post_property(record["argv_sha256"]),
         f"--property=LogRateLimitIntervalSec={TASK_LOG_RATE_LIMIT_INTERVAL_SECONDS}s",
         f"--property=LogRateLimitBurst={TASK_LOG_RATE_LIMIT_BURST}",
         f"--property=RuntimeMaxSec={record['runtime_seconds']}s",
@@ -6933,10 +6940,6 @@ def _launch_argv(
         f"--property=CPUWeight={record['cpu_weight']}",
         f"--property=IOWeight={record['io_weight']}",
     ]
-    if retain_native_result:
-        # Keep the manager result until the receipt is durable, without releasing
-        # a lease while a descendant lives. ExitType was added in systemd 250.
-        argv.extend(("--property=RemainAfterExit=yes", "--property=ExitType=cgroup"))
     if record["memory_max_bytes"] is not None:
         argv.append(f"--property=MemoryMax={record['memory_max_bytes']}")
     try:
@@ -6985,33 +6988,6 @@ def _root_task_payload(record: dict[str, Any], operation: str, **extra: Any) -> 
     return {"operation": operation, "unit": _authoritative_unit(record), **extra}
 
 
-def _task_result_retention_capability(
-    record: dict[str, Any], *, expected_target: str | None,
-) -> dict[str, Any]:
-    """Select native retention from the running manager, not installed CLI version."""
-    try:
-        probe = _dispatch(
-            record["host"], ["systemctl", "--user", "show", "--property=Version"],
-            timeout_seconds=30, expected_target=expected_target,
-        )
-        if (
-            probe.get("returncode") == 0
-            and not probe.get("timed_out")
-            and not probe.get("outcome_unknown")
-            and not probe.get("stdout_truncated")
-        ):
-            match = re.fullmatch(r"Version=([0-9]+)(?:[^\n]*)\n?", probe.get("stdout", ""))
-            if match:
-                version = int(match.group(1))
-                return {"mode": "native" if version >= 250 else "legacy",
-                        "manager_major_version": version}
-    except (OSError, ValueError, RuntimeError, PermissionError):
-        pass
-    # Capability absence must not prevent existing task execution. A legacy
-    # unit's missing exit evidence never implies success.
-    return {"mode": "legacy", "manager_major_version": None}
-
-
 def _launch(record: dict[str, Any]) -> dict[str, Any]:
     if _is_root_systemd_backend(record):
         try:
@@ -7046,20 +7022,15 @@ def _launch(record: dict[str, Any]) -> dict[str, Any]:
         _stage_task_output_capture_script(
             record["host"], transport=target["transport"], record=record
         )
-        retention = _task_result_retention_capability(
-            record, expected_target=expected_remote_target,
-        )
-        result = _dispatch(
+        return _dispatch(
             record["host"],
             _launch_argv(
                 record,
                 include_managed_runtime=target["transport"] == "local",
-                retain_native_result=retention["mode"] == "native",
             ),
             timeout_seconds=60,
             expected_target=expected_remote_target,
         )
-        return {**result, "task_result_retention": retention}
     except (OSError, PermissionError, RuntimeError, ValueError) as exc:
         # The row is already committed as launching and its leases are held.
         # Raising here would strand it, so report the same undispatched shape
@@ -7128,74 +7099,6 @@ def _terminal_projection(
         ),
         "attempt": int(record["attempt"] if attempt is None else attempt),
     }
-
-
-def _stop_task_user_unit(record: dict[str, Any]) -> dict[str, Any]:
-    expected_remote_target = _task_output_remote_target(record)
-    resolved_host, target, _legacy_local_alias = _resolve_task_dispatch_host(
-        str(record["host"])
-    )
-    if target["transport"] == "local":
-        result = operator._run_mutating_user_systemd_unit(
-            _authoritative_unit(record),
-            "stop",
-            mutation_timeout_seconds=60,
-            max_output_bytes=operator.DEFAULT_OUTPUT_BYTES,
-        )
-    else:
-        result = _dispatch(
-            resolved_host,
-            ["systemctl", "--user", "stop", _authoritative_unit(record)],
-            timeout_seconds=60,
-            expected_target=expected_remote_target,
-        )
-    return result
-
-
-def _retire_retained_task_unit(
-    record: dict[str, Any], observation: dict[str, Any] | None, *, recovered: bool,
-) -> None:
-    """Release only this attempt's inert unit after its result is durable."""
-    props = (observation or {}).get("properties", {})
-    if (
-        _is_root_systemd_backend(record)
-        or not isinstance(props, dict)
-        or not _native_retained_terminal(props)
-    ):
-        return
-    if props.get("Id") != _authoritative_unit(record):
-        raise RuntimeError("Retained task unit identity is not bound")
-    _require_task_scoped_mutation(record, str(record["task_id"]))
-    # After an interrupted terminalization, the unit may already have been
-    # collected. Never stop a different invocation or a live process.
-    if recovered or not 0 <= _now() - int((observation or {}).get("observed_at_unix", 0)) <= 30:
-        current = _observe(record)
-        probe, live = current["probe"], current["properties"]
-        if (
-            probe.get("returncode") not in {0, 1, 3, 4}
-            or probe.get("timed_out")
-            or probe.get("outcome_unknown")
-            or probe.get("stdout_truncated")
-        ):
-            raise RuntimeError("Native task outcome persisted; retained unit cleanup pending: probe unavailable")
-        if (
-            live.get("LoadState") in {"not-found", "loaded"}
-            and live.get("ActiveState") == "inactive"
-            and live.get("SubState") == "dead"
-            and live.get("MainPID") in {None, "", "0"}
-            and live.get("ControlGroup") in {None, ""}
-        ):
-            return
-        if (
-            current["state"] != record["state"]
-            or not _native_retained_terminal(live)
-            or live.get("Id") != props["Id"]
-            or live.get("InvocationID") != props["InvocationID"]
-        ):
-            raise RuntimeError("Native task outcome persisted; retained unit identity changed")
-    result = _stop_task_user_unit(record)
-    if result.get("returncode") != 0 or result.get("timed_out") or result.get("outcome_unknown"):
-        raise RuntimeError("Native task outcome persisted; retained unit cleanup pending")
 
 
 def _apply_terminalization_projection(
@@ -7287,10 +7190,6 @@ def _apply_terminalization_projection(
             (receipt_sha256, task_id),
         )
         connection.commit()
-    # The receipt is already durable. A cleanup interruption resumes through
-    # the existing pending terminalization projection, never by rerunning work.
-    if terminalization.get("phase") != "projected":
-        _retire_retained_task_unit(updated, observation, recovered=recovered)
     resources.complete_task_terminalization(
         task_id,
         transition_sha256,
@@ -8854,6 +8753,114 @@ def _set_state(
     chronik.record_task_state_safely(updated, state)
     return updated
 
+def _task_terminal_journal_evidence(
+    record: dict[str, Any], result: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Accept only a unique native journal result for this exact task attempt.
+
+    Journald metadata binds unit and invocation; same-UID code is not an
+    independent security boundary. Missing, truncated, malformed or conflicting
+    records establish no outcome. The journal may be rotated or unavailable.
+    """
+    if (
+        result.get("returncode") != 0 or result.get("timed_out")
+        or result.get("outcome_unknown") or result.get("stdout_truncated")
+    ):
+        return None
+    lines = result.get("stdout", "").splitlines()
+    if not 0 < len(lines) < command_identity.TASK_TERMINAL_JOURNAL_LINES:
+        return None
+    unit = _authoritative_unit(record)
+    unit_field = "_SYSTEMD_UNIT" if _is_root_systemd_backend(record) else "_SYSTEMD_USER_UNIT"
+    try:
+        launcher = json.loads(record.get("launcher_json") or "{}")
+        if not isinstance(launcher, dict):
+            return None
+        match = re.search(r"invocation ID: ([0-9a-fA-F]{32})\b", str(launcher.get("stderr", "")))
+        proofs = set()
+        for line in lines:
+            entry = json.loads(line)
+            if not isinstance(entry, dict):
+                return None
+            if (
+                entry.get(unit_field) != unit
+                or entry.get("SYSLOG_IDENTIFIER") != command_identity.TASK_TERMINAL_IDENTIFIER
+                or entry.get("_TRANSPORT") != "stdout"
+                or (_is_root_systemd_backend(record) and entry.get("_UID") != "0")
+            ):
+                return None
+            invocation = entry.get("_SYSTEMD_INVOCATION_ID")
+            if (
+                not isinstance(invocation, str) or re.fullmatch(r"[0-9a-f]{32}", invocation) is None
+                or invocation == "0"*32 or (match and invocation != match.group(1).lower())
+            ):
+                return None
+            timestamp = int(entry["__REALTIME_TIMESTAMP"])
+            if timestamp <= 0:
+                return None
+            # The journal's clock is host-local. Never compare its timestamp
+            # to the operator host's wall clock across SSH.
+            message = entry.get("MESSAGE")
+            if not isinstance(message, str):
+                return None
+            parsed = re.fullmatch(
+                r"argv_sha256=([0-9a-f]{64}) service_result=([a-z-]+) "
+                r"exit_code=([a-z-]*) exit_status=([A-Za-z0-9_-]*) invocation=([0-9a-f]{32})",
+                message,
+            )
+            if not parsed or parsed[1] != record["argv_sha256"] or parsed[5] != invocation:
+                return None
+            proofs.add((invocation, parsed[2], parsed[3], parsed[4]))
+        if len(proofs) != 1:
+            return None
+        invocation, service_result, exit_code, exit_status = proofs.pop()
+        return {
+            "source": "systemd-journal-terminal-v1", "unit": unit,
+            "invocation_id": invocation, "argv_sha256": record["argv_sha256"],
+            "service_result": service_result, "exit_code": exit_code, "exit_status": exit_status,
+        }
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def _resolve_collected_task_outcome(
+    record: dict[str, Any], observation: dict[str, Any], *, bound_local_user: bool = False,
+) -> dict[str, Any]:
+    if (
+        observation["state"] != "outcome_unknown"
+        or _is_terminal_state(str(record.get("state")))
+        or not _confirmed_task_unit_absence(observation)
+    ):
+        return observation
+    try:
+        unit = _authoritative_unit(record)
+        if _is_root_systemd_backend(record):
+            result = privileged.root_task_systemd_request(
+                _root_task_payload(
+                    record, "journal", max_lines=command_identity.TASK_TERMINAL_JOURNAL_LINES,
+                    terminal_result=True,
+                ), timeout_seconds=30, max_output_bytes=8192,
+            )
+        elif bound_local_user:
+            result = operator._run(
+                command_identity.task_terminal_journal_argv(unit, root=False),
+                cwd=operator.HOME, timeout_seconds=30, max_output_bytes=8192,
+            )
+        else:
+            resolved_host, _, _ = _resolve_task_dispatch_host(str(record["host"]))
+            result = fleet.run_fleet_task_terminal_journal(
+                resolved_host, unit, expected_target=_task_output_remote_target(record),
+                timeout_seconds=30, max_output_bytes=8192,
+            )["result"]
+        proof = _task_terminal_journal_evidence(record, result)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, PermissionError):
+        proof = None
+    if proof is not None:
+        state = _classify_terminal_result(proof["service_result"], proof["exit_code"], proof["exit_status"])
+        return {**observation, "state": state, "exit_evidence": proof}
+    return observation
+
+
 def _observe(
     record: dict[str, Any], *, bound_local_user: bool = False
 ) -> dict[str, Any]:
@@ -8886,13 +8893,13 @@ def _observe(
                 key, value = line.split("=", 1)
                 properties[key] = value
         state = "outcome_unknown" if result.get("outcome_unknown") else _classify_observation(result, properties)
-        return {
+        return _resolve_collected_task_outcome(record, {
             "state": state,
             "properties": properties,
             "probe": result,
             "observer": observer,
             "observed_at_unix": _now(),
-        }
+        })
 
     command = [
         "systemctl",
@@ -8901,11 +8908,7 @@ def _observe(
         _authoritative_unit(record),
         "--no-pager",
     ]
-    user_properties = (
-        *fleet.TASK_UNIT_SHOW_PROPERTIES, "Id", "InvocationID",
-        "RemainAfterExit", "ExitType", "MainPID", "ControlGroup",
-    )
-    command.extend(f"--property={item}" for item in user_properties)
+    command.extend(f"--property={item}" for item in fleet.TASK_UNIT_SHOW_PROPERTIES)
     observer: dict[str, Any] = {
         "kind": "fleet-dispatch-v1",
         "execution_backend": _execution_backend(record),
@@ -8940,7 +8943,7 @@ def _observe(
             observed = fleet.run_fleet_task_unit_show(
                 record["host"],
                 _authoritative_unit(record),
-                user_properties,
+                fleet.TASK_UNIT_SHOW_PROPERTIES,
                 timeout_seconds=30,
                 max_output_bytes=8192,
                 **({"expected_target": expected_remote_target} if expected_remote_target is not None else {}),
@@ -8961,29 +8964,13 @@ def _observe(
             key, value = line.split("=", 1)
             properties[key] = value
     state = _classify_observation(result, properties)
-    if _native_retained_terminal(properties):
-        if properties.get("Id") != _authoritative_unit(record):
-            state = "outcome_unknown"
-        # Current systemd-run includes the invocation ID in the launch result.
-        # Older launchers do not; the attempt-specific unit remains the identity.
-        raw = record.get("launcher_json")
-        try:
-            launcher = json.loads(raw) if raw else {}
-        except (ValueError, TypeError):
-            launcher = None
-        if not isinstance(launcher, dict):
-            state = "outcome_unknown"
-        else:
-            match = re.search(r"invocation ID: ([0-9a-fA-F]{32})\b", str(launcher.get("stderr", "")))
-            if match and match.group(1).lower() != properties["InvocationID"].lower():
-                state = "outcome_unknown"
-    return {
+    return _resolve_collected_task_outcome(record, {
         "state": state,
         "properties": properties,
         "probe": result,
         "observer": observer,
         "observed_at_unix": _now(),
-    }
+    }, bound_local_user=bound_local_user)
 
 
 
@@ -9050,7 +9037,11 @@ def recovery_active_task_effects(
                 f"recovery_task_observation_unavailable:{record.get('task_id', 'unknown')}"
             ) from exc
         observed_state = str(observation.get("state") or "outcome_unknown")
-        if observed_state == "outcome_unknown" and _confirmed_task_unit_absence(observation):
+        if (
+            observed_state == "outcome_unknown"
+            and _task_launch_acknowledged(record)
+            and _confirmed_task_unit_absence(observation)
+        ):
             continue
         if observed_state in active_states or observed_state == "outcome_unknown":
             effects.append(
@@ -10766,7 +10757,24 @@ def grabowski_task_cancel(task_id: str) -> dict[str, Any]:
             timeout_seconds=60,
         )
     else:
-        result = _stop_task_user_unit(record)
+        expected_remote_target = _task_output_remote_target(record)
+        resolved_host, target, _legacy_local_alias = _resolve_task_dispatch_host(
+            str(record["host"])
+        )
+        if target["transport"] == "local":
+            result = operator._run_mutating_user_systemd_unit(
+                _authoritative_unit(record),
+                "stop",
+                mutation_timeout_seconds=60,
+                max_output_bytes=operator.DEFAULT_OUTPUT_BYTES,
+            )
+        else:
+            result = _dispatch(
+                resolved_host,
+                ["systemctl", "--user", "stop", _authoritative_unit(record)],
+                timeout_seconds=60,
+                expected_target=expected_remote_target,
+            )
     if result.get("outcome_unknown"):
         state = "outcome_unknown"
     else:

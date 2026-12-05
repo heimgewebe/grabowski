@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any
 
 ARGV_IDENTITY_SCHEMA_VERSION = 1
@@ -30,3 +31,33 @@ def systemd_escape_argv(argv: Any) -> list[str]:
     """
     canonical_argv_json(argv)
     return [item.replace("$", "$$") for item in argv]
+
+# The journal is the existing native persistence layer. The finalizer runs
+# after the manager's stop sequence, with its native termination environment.
+# Same-UID task output is not an independent security boundary.
+TASK_TERMINAL_IDENTIFIER = "grabowski-task-terminal"
+TASK_TERMINAL_JOURNAL_LINES = 8
+
+
+def task_terminal_post_property(argv_digest: str) -> str:
+    if re.fullmatch(r"[0-9a-f]{64}", argv_digest) is None:
+        raise ValueError("invalid task argv digest")
+    fields = ("SERVICE_RESULT", "EXIT_CODE", "EXIT_STATUS", "INVOCATION_ID")
+    expansion = " ".join("$" + "{" + key + "}" for key in fields)
+    # '-' ensures diagnostic capture failure cannot change the service result.
+    # This is fixed systemd syntax, not shell evaluation or caller code.
+    return (
+        "--property=ExecStopPost=-systemd-cat --identifier=" + TASK_TERMINAL_IDENTIFIER
+        + ' printf "argv_sha256=' + argv_digest
+        + ' service_result=%s exit_code=%s exit_status=%s invocation=%s\\n" '
+        + expansion
+    )
+
+
+def task_terminal_journal_argv(unit: str, *, root: bool) -> list[str]:
+    return [
+        "/usr/bin/journalctl" if root else "journalctl",
+        "--system" if root else "--user", "--unit", unit, "--no-pager",
+        "--identifier=" + TASK_TERMINAL_IDENTIFIER, "--output=json",
+        "--lines", str(TASK_TERMINAL_JOURNAL_LINES),
+    ]

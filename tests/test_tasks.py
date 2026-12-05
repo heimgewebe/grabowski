@@ -124,96 +124,98 @@ def _missing_unit_observation(
 
 
 class TaskExitObservationTruthTests(unittest.TestCase):
-    def retained(self):
-        return {"LoadState": "loaded", "ActiveState": "active", "SubState": "exited",
-                "Result": "success", "ExecMainCode": "1", "ExecMainStatus": "0",
-                "RemainAfterExit": "yes", "ExitType": "cgroup", "MainPID": "0",
-                "ControlGroup": "", "InvocationID": "a"*32,
-                "Id": "grabowski-task-" + "a"*24 + "-a1.service"}
-
-    def test_native_manager_capability_preserves_249_launch_compatibility(self):
-        for version, mode in (("249.11-0ubuntu3.1", "legacy"), ("250", "native"), ("262.2", "native")):
-            with patch.object(tasks, "_dispatch", return_value=dict(_launcher(), stdout=f"Version={version}\n")):
-                self.assertEqual(tasks._task_result_retention_capability({"host":"remote"}, expected_target="remote")["mode"], mode)
-        with patch.object(tasks, "_dispatch", return_value=dict(_launcher(255), timed_out=True)):
-            self.assertEqual(tasks._task_result_retention_capability({"host":"remote"}, expected_target="remote"), {"mode":"legacy","manager_major_version":None})
-        command=["/bin/true"]
-        record={"task_id":"a"*24,"unit":"grabowski-task-"+"a"*24+"-a1.service",
+    def record(self, root=False):
+        command = ["/bin/true"]
+        return {"task_id":"a"*24,"unit":"grabowski-task-"+"a"*24+"-a1.service",
+                "host":"heim-pc","attempt":1,"state":"running","created_at_unix":10,
+                "execution_backend":"systemd-root-broker" if root else "systemd-user",
+                "systemd_scope":"system" if root else "user",
                 "argv_json":json.dumps(command),"argv_sha256":command_identity.argv_sha256(command),
-                "cwd":"/tmp","runtime_seconds":60,"cpu_weight":100,"io_weight":100,"memory_max_bytes":None}
-        with patch.object(tasks,"_task_output_capture_argv",return_value=command):
-            old=tasks._launch_argv(record,include_managed_runtime=False,retain_native_result=False)
-            new=tasks._launch_argv(record,include_managed_runtime=False,retain_native_result=True)
-        self.assertNotIn("--property=ExitType=cgroup",old)
-        self.assertNotIn("--property=RemainAfterExit=yes",old)
-        self.assertIn("--property=ExitType=cgroup",new)
-        self.assertIn("--property=RemainAfterExit=yes",new)
+                "launcher_json":"{}"}
+
+    def journal(self, record, *, result="success", code="exited", status="0", inv="a"*32):
+        root=tasks._is_root_systemd_backend(record)
+        return dict(_launcher(), stdout=json.dumps({
+            "_SYSTEMD_UNIT" if root else "_SYSTEMD_USER_UNIT": record["unit"],
+            "SYSLOG_IDENTIFIER":command_identity.TASK_TERMINAL_IDENTIFIER,
+            "_TRANSPORT":"stdout","_UID":"0" if root else "1000",
+            "_SYSTEMD_INVOCATION_ID":inv,"__REALTIME_TIMESTAMP":"11000000",
+            "MESSAGE":f"argv_sha256={record['argv_sha256']} service_result={result} exit_code={code} exit_status={status} invocation={inv}",
+        })+"\n")
+
+    def absent(self):
+        return {"state":"outcome_unknown","probe":_launcher(),
+                "properties":{"LoadState":"not-found","ActiveState":"inactive","SubState":"dead",
+                              "Result":"success","ExecMainCode":"0","ExecMainStatus":"0"}}
 
     def test_missing_unit_default_is_not_completion(self):
-        props = {"LoadState": "not-found", "ActiveState": "inactive",
-                 "SubState": "dead", "Result": "success",
-                 "ExecMainCode": "0", "ExecMainStatus": "0"}
-        for rc in (0, 1, 4):
-            self.assertEqual(tasks._classify_observation(_launcher(rc), props), "outcome_unknown")
+        for rc in (0,1,4):
+            self.assertEqual(tasks._classify_observation(_launcher(rc),self.absent()["properties"]),"outcome_unknown")
 
-    def test_native_retained_result_requires_empty_cgroup(self):
-        props = self.retained()
-        self.assertEqual(tasks._classify_observation(_launcher(), props), "completed")
-        self.assertEqual(tasks._classify_observation(
-            _launcher(), dict(props, ControlGroup="/user.slice/user@1000.service/app.slice/task.service")
-        ), "completed")
-        for changed in ({"MainPID": "123"},
-                        {"ExitType": "main"}, {"SubState": "running"},
-                        {"InvocationID": "0"*32}):
-            self.assertEqual(tasks._classify_observation(_launcher(), dict(props, **changed)), "running")
-        self.assertEqual(tasks._classify_observation(_launcher(), dict(props, ExecMainCode="2", ExecMainStatus="15")), "signalled")
-        self.assertEqual(tasks._classify_observation(_launcher(), dict(props, ExecMainCode="0")), "outcome_unknown")
-        self.assertEqual(tasks._classify_observation(dict(_launcher(), stdout_truncated=True), props), "outcome_unknown")
-        self.assertEqual(tasks._classify_observation(dict(_launcher(), timed_out=True), props), "outcome_unknown")
-        self.assertEqual(tasks._classify_observation(_launcher(1), props), "outcome_unknown")
+    def test_native_terminal_classification(self):
+        props={"LoadState":"loaded","ActiveState":"inactive","SubState":"dead",
+               "Result":"success","ExecMainCode":"1","ExecMainStatus":"0"}
+        self.assertEqual(tasks._classify_observation(_launcher(),props),"completed")
+        self.assertEqual(tasks._classify_observation(_launcher(),dict(props,ExecMainCode="0")),"outcome_unknown")
+        self.assertEqual(tasks._classify_observation(_launcher(),dict(props,ActiveState="deactivating")),"running")
+        self.assertEqual(tasks._classify_observation(dict(_launcher(),stdout_truncated=True),props),"outcome_unknown")
+        self.assertEqual(tasks._classify_observation(_launcher(),dict(props,ExecMainCode="2",ExecMainStatus="15")),"signalled")
 
-    def test_legacy_loaded_terminal_requires_explicit_result(self):
-        props = {"LoadState": "loaded", "ActiveState": "inactive", "SubState": "dead",
-                 "Result": "success", "ExecMainCode": "1", "ExecMainStatus": "0"}
-        self.assertEqual(tasks._classify_observation(_launcher(), props), "completed")
-        self.assertEqual(tasks._classify_observation(_launcher(), dict(props, ExecMainCode="0")), "outcome_unknown")
-        for result, state in (("exit-code","failed"), ("signal","signalled"), ("timeout","timed_out")):
-            self.assertEqual(tasks._classify_observation(_launcher(), dict(props, ActiveState="failed", Result=result)), state)
+    def test_collected_user_and_root_journal_results(self):
+        for root in (False,True):
+            record=self.record(root)
+            for result,code,status,expected in (
+                ("success","exited","0","completed"),
+                ("exit-code","exited","17","failed"),
+                ("success","killed","TERM","signalled"),
+                ("timeout","killed","TERM","timed_out"),
+            ):
+                native=self.journal(record,result=result,code=code,status=status)
+                with patch.object(tasks.privileged,"root_task_systemd_request",return_value=native) as broker, patch.object(tasks.operator,"_run",return_value=native) as local:
+                    observed=tasks._resolve_collected_task_outcome(record,self.absent(),bound_local_user=not root)
+                    self.assertEqual(observed["state"],expected)
+                    self.assertEqual(observed["exit_evidence"]["invocation_id"],"a"*32)
+                    if root:
+                        self.assertTrue(broker.call_args.args[0]["terminal_result"])
+                        local.assert_not_called()
+                    else:
+                        broker.assert_not_called()
 
-    def test_malformed_launcher_does_not_invent_retained_outcome(self):
-        props = self.retained()
-        record = {"task_id": "a"*24, "unit": props["Id"], "host": "heim-pc",
-                  "execution_backend": "systemd-user", "systemd_scope": "user"}
-        probe = dict(_launcher(), stdout="".join(f"{key}={value}\n" for key,value in props.items()))
-        with patch.object(tasks, "_resolve_task_dispatch_host", return_value=("heim-pc", {"transport":"local"}, False)), patch.object(tasks, "_task_output_remote_target", return_value=None), patch.object(tasks, "_dispatch", return_value=probe):
-            for raw in ("[]", "{broken", "null"):
-                self.assertEqual(tasks._observe(dict(record, launcher_json=raw))["state"], "outcome_unknown")
+    def test_missing_conflicting_or_unbound_journal_stays_unknown(self):
+        record=self.record()
+        native=self.journal(record)
+        raw=json.loads(native["stdout"])
+        for bad in (
+            dict(native,stdout=""),dict(native,stdout_truncated=True),
+            dict(native,stdout=native["stdout"]+self.journal(record,result="exit-code",status="17")["stdout"]),
+            dict(native,stdout=json.dumps(dict(raw,_SYSTEMD_USER_UNIT="wrong.service"))),
+            dict(native,stdout=json.dumps(dict(raw,_SYSTEMD_INVOCATION_ID="b"*32))),
+            dict(native,stdout=json.dumps(dict(raw,__REALTIME_TIMESTAMP="0"))),
+            dict(native,stdout=json.dumps(dict(raw,MESSAGE=raw["MESSAGE"].replace(record["argv_sha256"],"b"*64)))),
+        ):
+            self.assertIsNone(tasks._task_terminal_journal_evidence(record,bad))
+        for launcher in ("[]","{broken","null",json.dumps({"stderr":"invocation ID: "+"b"*32})):
+            self.assertIsNone(tasks._task_terminal_journal_evidence(dict(record,launcher_json=launcher),native))
 
-    def test_retirement_reuses_existing_stop_and_recovery(self):
-        props = self.retained()
-        record = {"task_id": "a"*24, "state": "completed", "unit": props["Id"],
-                  "execution_backend": "systemd-user", "systemd_scope": "user"}
-        observation = {"properties": props, "observed_at_unix": tasks._now()}
-        with patch.object(tasks, "_require_task_scoped_mutation"), patch.object(tasks, "_stop_task_user_unit", return_value=_launcher()) as stop:
-            tasks._retire_retained_task_unit(record, observation, recovered=False)
-            stop.assert_called_once_with(record)
-            stop.reset_mock()
-            absent = {"LoadState":"not-found","ActiveState":"inactive","SubState":"dead"}
-            with patch.object(tasks, "_observe", return_value={"properties": absent, "probe": _launcher(), "state":"outcome_unknown"}):
-                tasks._retire_retained_task_unit(record, observation, recovered=True)
-            stop.assert_not_called()
-            foreign = dict(props, InvocationID="b"*32)
-            with patch.object(tasks, "_observe", return_value={"properties":foreign,"probe":_launcher(),"state":"completed"}):
-                with self.assertRaisesRegex(RuntimeError, "identity changed"):
-                    tasks._retire_retained_task_unit(record, observation, recovered=True)
-            stop.assert_not_called()
-            with patch.object(tasks, "_observe", return_value={"properties":{},"probe":dict(_launcher(255),timed_out=True),"state":"outcome_unknown"}):
-                with self.assertRaisesRegex(RuntimeError, "probe unavailable"):
-                    tasks._retire_retained_task_unit(record, observation, recovered=True)
-            stop.assert_not_called()
-            stop.return_value = _launcher(1)
-            with self.assertRaisesRegex(RuntimeError, "cleanup pending"):
-                tasks._retire_retained_task_unit(record, observation, recovered=False)
+    def test_only_acknowledged_launch_can_stop_renewing_on_absence(self):
+        record = self.record()
+        for state, launcher, expected in (
+            ("launching", {"returncode":0}, False),
+            ("outcome_unknown", {"pending":True}, False),
+            ("outcome_unknown", {"returncode":0,"outcome_unknown":True}, False),
+            ("outcome_unknown", {"returncode":0,"timed_out":True}, False),
+            ("running", {"returncode":0}, True),
+            ("outcome_unknown", {"returncode":0}, True),
+        ):
+            candidate=dict(record,state=state,launcher_json=json.dumps(launcher))
+            self.assertEqual(tasks._task_launch_acknowledged(candidate),expected)
+
+    def test_active_or_unobservable_unit_never_uses_journal(self):
+        record=self.record()
+        with patch.object(tasks.operator,"_run") as run:
+            for obs in (dict(self.absent(),state="running"),dict(self.absent(),probe=dict(_launcher(),timed_out=True))):
+                self.assertEqual(tasks._resolve_collected_task_outcome(record,obs,bound_local_user=True),obs)
+            run.assert_not_called()
 
 
 class TaskConsumerProjectionTests(unittest.TestCase):
@@ -382,12 +384,12 @@ class TaskTests(unittest.TestCase):
         self.capture_script_root_patch.start()
         self.resource_patch.start()
         self.admission_patch.start()
-        self.retention_patch = patch.object(
-            tasks, "_task_result_retention_capability",
-            return_value={"mode": "native", "manager_major_version": 262},
+        self.terminal_journal_patch = patch.object(
+            tasks.fleet, "run_fleet_task_terminal_journal",
+            return_value={"result": dict(_launcher(), stdout="")},
         )
-        self.retention_patch.start()
-        self.addCleanup(self.retention_patch.stop)
+        self.terminal_journal_patch.start()
+        self.addCleanup(self.terminal_journal_patch.stop)
         self.start_counter = 0
 
     def tearDown(self) -> None:
@@ -536,8 +538,9 @@ class TaskTests(unittest.TestCase):
         self.assertIn("--property=ProtectHome=no", launch)
         self.assertIn("--property=MemoryDenyWriteExecute=no", launch)
         self.assertIn("--property=UMask=0077", launch)
-        self.assertIn("--property=RemainAfterExit=yes", launch)
-        self.assertIn("--property=ExitType=cgroup", launch)
+        self.assertNotIn("--property=RemainAfterExit=yes", launch)
+        self.assertNotIn("--property=ExitType=cgroup", launch)
+        self.assertTrue(any(x.startswith("--property=ExecStopPost=-systemd-cat ") for x in launch))
         managed_launch_env = {
             "--setenv=XDG_RUNTIME_DIR=/run/user/1000",
             "--setenv=HEIM_NODE_RUNTIME_ENV_DIR=/run/user/1000/grabowski-node-runtime-env",
@@ -2073,50 +2076,6 @@ class TaskTests(unittest.TestCase):
 
 
 
-    def test_native_retained_unit_cleanup_is_after_receipt_and_replay_safe(self):
-        started = self._start(resource_keys=["component:native-exit-retirement"])
-        task = started["task"]
-        tid = task["task_id"]
-        props = TaskExitObservationTruthTests().retained()
-        props["Id"] = task["unit"]
-        obs = {"state": "completed", "properties": props, "observed_at_unix": tasks._now()}
-        def stop(record):
-            stored = tasks._row_raw(tid)
-            self.assertEqual(stored["state"], "completed")
-            self.assertTrue(stored["lifecycle_receipt_sha256"])
-            self.assertTrue((tasks.TASK_OUTCOMES_DIR / f"{tid}.json").is_file())
-            self.assertIsNone(resources.inspect_resource("component:native-exit-retirement"))
-            return _launcher()
-        with patch.object(tasks, "_stop_task_user_unit", side_effect=stop) as native_stop:
-            first = tasks._set_state(tid, "completed", observation=obs)
-            self.assertEqual(resources.task_terminalization_record(tid)["phase"], "projected")
-            replay = tasks._set_state(tid, "outcome_unknown", observation={"state":"outcome_unknown"})
-            self.assertEqual(replay["state"], "completed")
-            self.assertEqual(first["lifecycle_receipt_sha256"], replay["lifecycle_receipt_sha256"])
-            native_stop.assert_called_once()
-
-    def test_native_retirement_interruption_recovers_without_rerunning_task(self):
-        started = self._start(resource_keys=["component:native-exit-retirement-recovery"])
-        task = started["task"]
-        tid = task["task_id"]
-        props = TaskExitObservationTruthTests().retained()
-        props["Id"] = task["unit"]
-        obs = {"state":"completed","properties":props,"observed_at_unix":tasks._now()}
-        with patch.object(tasks, "_stop_task_user_unit", return_value=_launcher(1)):
-            with self.assertRaisesRegex(RuntimeError, "cleanup pending"):
-                tasks._set_state(tid, "completed", observation=obs)
-        stored = tasks._row_raw(tid)
-        self.assertEqual(stored["state"], "completed")
-        self.assertTrue(stored["lifecycle_receipt_sha256"])
-        self.assertIsNone(resources.inspect_resource("component:native-exit-retirement-recovery"))
-        self.assertEqual(resources.task_terminalization_record(tid)["phase"], "leases_revoked")
-        absent = {"LoadState":"not-found","ActiveState":"inactive","SubState":"dead"}
-        with patch.object(tasks, "_observe", return_value={"properties":absent,"probe":_launcher(),"state":"outcome_unknown"}), patch.object(tasks, "_stop_task_user_unit") as native_stop:
-            recovered = tasks._recover_task_terminalization(tid)
-            native_stop.assert_not_called()
-        self.assertEqual(recovered["state"], "completed")
-        self.assertEqual(resources.task_terminalization_record(tid)["phase"], "projected")
-
     def test_lifecycle_receipt_link_race_with_legacy_primary_uses_lifecycle_path(self) -> None:
         result = self._start(
             resource_keys=["component:test-terminalization-receipt-race"]
@@ -2941,7 +2900,7 @@ class TaskTests(unittest.TestCase):
             "ExecMainStatus=0\n"
         )
         lease_before = resources.inspect_resource("component:legacy-absent-unit")
-        with patch.object(tasks, "_dispatch", return_value=probe), patch.object(resources, "renew_resources") as renew:
+        with patch.object(tasks, "_dispatch", return_value=probe), patch.object(resources, "renew_resources") as renew, patch.object(tasks.fleet, "run_fleet_task_terminal_journal", return_value={"result":dict(_launcher(),stdout="")}):
             status = tasks.grabowski_task_status(task_id)
         self.assertEqual(status["state"], "outcome_unknown")
         self.assertEqual(status["lease_maintenance"]["mode"], "not_renewed_confirmed_absence")
@@ -2949,6 +2908,21 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(resources.inspect_resource("component:legacy-absent-unit"), lease_before)
         receipt = tasks.TASK_OUTCOMES_DIR / f"{task_id}.json"
         self.assertFalse(receipt.is_file())
+
+    def test_unacknowledged_dispatch_absence_preserves_writer_lease_and_drain_effect(self):
+        started = self._start(resource_keys=["component:uncertain-dispatch"])
+        tid=started["task"]["task_id"]
+        with tasks._database_connection() as connection:
+            connection.execute("UPDATE tasks SET state=?,launcher_json=? WHERE task_id=?",("outcome_unknown",json.dumps({"returncode":255,"outcome_unknown":True}),tid))
+            connection.commit()
+        probe = dict(_launcher(),stdout="LoadState=not-found\nActiveState=inactive\nSubState=dead\nResult=success\nExecMainCode=0\nExecMainStatus=0\n")
+        with patch.object(tasks,"_dispatch",return_value=probe):
+            status=tasks.grabowski_task_status(tid)
+            effects=tasks.recovery_active_task_effects()
+        self.assertEqual(status["state"],"outcome_unknown")
+        self.assertTrue(status["lease_maintenance"]["maintained"])
+        self.assertTrue(any(tid in item for item in effects))
+        self.assertIsNotNone(resources.inspect_resource("component:uncertain-dispatch"))
 
     def test_status_resolves_legacy_local_host_to_unique_registered_local_host(self) -> None:
         started = self._start()
@@ -3589,8 +3563,7 @@ class TaskTests(unittest.TestCase):
         show.assert_called_once_with(
             "wg-prod-1",
             "grabowski-task-0123456789abcdef01234567-a1.service",
-            (*tasks.fleet.TASK_UNIT_SHOW_PROPERTIES, "Id", "InvocationID",
-             "RemainAfterExit", "ExitType", "MainPID", "ControlGroup"),
+            tasks.fleet.TASK_UNIT_SHOW_PROPERTIES,
             timeout_seconds=30,
             max_output_bytes=8192,
             expected_target="remote",

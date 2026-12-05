@@ -1270,6 +1270,7 @@ class PrivilegedBrokerTests(unittest.TestCase):
         self.assertEqual(argv[:2], ["/usr/bin/systemd-run", "--system"])
         self.assertNotIn("--expand-environment=no", argv)
         self.assertIn("--slice=grabowski-root-tasks.slice", argv)
+        self.assertTrue(any(item.startswith("--property=ExecStopPost=-systemd-cat ") for item in argv))
         self.assertIn("--property=LogRateLimitIntervalSec=30s", argv)
         self.assertIn("--property=LogRateLimitBurst=1000", argv)
         self.assertNotIn("--user", argv)
@@ -1417,6 +1418,22 @@ class PrivilegedBrokerTests(unittest.TestCase):
             ],
         )
         self.assertNotIn("--user", argv)
+
+    def test_root_task_terminal_journal_is_narrow_and_fixed(self) -> None:
+        unit = "grabowski-task-0123456789abcdef01234567-a1.service"
+        payload = {"operation":"journal","unit":unit,"max_lines":8,"terminal_result":True}
+        reference = self._root_task_reference(payload)
+        parsed = privileged_broker.parse_reference(json.dumps(reference).encode("utf-8"), now=1000)
+        execution = privileged_broker.resolve_execution(self._root_task_config(), parsed)
+        self.assertEqual(execution["argv"], [
+            "/usr/bin/journalctl","--system","--unit",unit,"--no-pager",
+            "--identifier=grabowski-task-terminal","--output=json","--lines","8",
+        ])
+        for changed in ({"max_lines":200},{"terminal_result":False},{"unit":"sshd.service"}):
+            ref=self._root_task_reference(dict(payload,**changed))
+            parsed=privileged_broker.parse_reference(json.dumps(ref).encode("utf-8"),now=1000)
+            with self.assertRaises((ValueError,PermissionError)):
+                privileged_broker.resolve_execution(self._root_task_config(),parsed)
 
     def test_root_task_journal_uses_bounded_read_timeout(self) -> None:
         unit = "grabowski-task-0123456789abcdef01234567-a1.service"

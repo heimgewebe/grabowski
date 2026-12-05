@@ -1616,12 +1616,20 @@ def _resolve_root_task_systemd_action(
         argv = ["/usr/bin/systemctl", "--system", "show", unit, "--no-pager"]
         argv.extend(f"--property={item}" for item in _validate_root_task_properties(payload["properties"]))
     elif operation == "journal":
-        if set(payload) != {"operation", "unit", "max_lines"}:
+        if set(payload) == {"operation", "unit", "max_lines", "terminal_result"}:
+            if (
+                payload["terminal_result"] is not True
+                or _validate_root_task_lines(payload["max_lines"]) != command_identity.TASK_TERMINAL_JOURNAL_LINES
+            ):
+                raise ValueError("root task terminal journal payload is invalid")
+            argv = command_identity.task_terminal_journal_argv(unit, root=True)
+        elif set(payload) == {"operation", "unit", "max_lines"}:
+            argv = [
+                "/usr/bin/journalctl", "--system", "--unit", unit, "--no-pager",
+                "--output=cat", "--lines", str(_validate_root_task_lines(payload["max_lines"])),
+            ]
+        else:
             raise ValueError("root task journal payload is invalid")
-        argv = [
-            "/usr/bin/journalctl", "--system", "--unit", unit, "--no-pager",
-            "--output=cat", "--lines", str(_validate_root_task_lines(payload["max_lines"])),
-        ]
     elif operation == "stop":
         if set(payload) != {"operation", "unit"}:
             raise ValueError("root task stop payload is invalid")
@@ -1660,6 +1668,7 @@ def _resolve_root_task_systemd_action(
             "--unit",
             unit,
             "--slice=grabowski-root-tasks.slice",
+            command_identity.task_terminal_post_property(command_identity.argv_sha256(payload["argv"])),
             "--property=Type=exec",
             "--property=KillMode=control-group",
             # The current catalog contains only the sleep-heim* handoff
