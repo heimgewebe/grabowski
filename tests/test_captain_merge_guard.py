@@ -2623,6 +2623,7 @@ class _ScriptedPrHeadCasGit:
         push_raises: bool = False,
         import_returncode: int = 0,
         import_verify: bool = True,
+        shallow_state: str = "false",
         base_before: str = _CAS_BASE,
         base_after: str | None = None,
         head_after: str | None = None,
@@ -2636,6 +2637,7 @@ class _ScriptedPrHeadCasGit:
         self.push_raises = push_raises
         self.import_returncode = import_returncode
         self.import_verify = import_verify
+        self.shallow_state = shallow_state
         self.base_before = base_before
         self.base_after = base_after
         self.head_after = head_after
@@ -2677,7 +2679,7 @@ class _ScriptedPrHeadCasGit:
         ):
             return {"returncode": 0, "stdout": "", "stderr": ""}
         if args == ["rev-parse", "--is-shallow-repository"]:
-            return {"returncode": 0, "stdout": "false\n", "stderr": ""}
+            return {"returncode": 0, "stdout": self.shallow_state + "\n", "stderr": ""}
         if "fetch" in args and "--no-write-fetch-head" in args:
             self.imported = self.import_returncode == 0
             return {"returncode": self.import_returncode, "stdout": "", "stderr": ""}
@@ -2845,6 +2847,8 @@ class ExactPrHeadConvergenceCasTests(unittest.TestCase):
         self.assertIn("--refmap=", call)
         self.assertIn("--no-tags", call)
         self.assertIn("--no-prune", call)
+        self.assertIn("--no-update-shallow", call)
+        self.assertNotIn("--unshallow", call)
         self.assertIn("--no-recurse-submodules", call)
         self.assertTrue(call[-2].startswith("grabowski-pinned-"))
         self.assertGreater(git.calls.index(call), next(i for i, c in enumerate(git.calls) if c[:2] == ("push", "--porcelain")))
@@ -2864,6 +2868,44 @@ class ExactPrHeadConvergenceCasTests(unittest.TestCase):
                 self.assertIn("local object import", result["stderr"])
                 self.assertEqual(1, sum(c[:2] == ("push", "--porcelain") for c in git.calls))
 
+    def test_unknown_shallow_state_never_imports_or_repeats_push(self) -> None:
+        for state in ("unknown", "true"):
+            with self.subTest(state=state):
+                git = _ScriptedPrHeadCasGit(shallow_state=state)
+                result, evidence = self.run_cas(git)
+                self.assertEqual(0, result["returncode"])
+                self.assertTrue(evidence["effect_proven"])
+                self.assertEqual("failed", evidence["local_object_import"]["status"])
+                self.assertFalse(any("--no-write-fetch-head" in c for c in git.calls))
+                self.assertEqual(1, sum(c[:2] == ("push", "--porcelain") for c in git.calls))
+
+    def test_shallow_boundary_drift_does_not_claim_verified_import(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            boundary = Path(directory) / "shallow"
+            boundary.write_text(_CAS_BASE + "\n")
+
+            class BoundaryDriftGit(_ScriptedPrHeadCasGit):
+                def __call__(self, repo, args, *, timeout=60):
+                    if args == ["rev-parse", "--path-format=absolute", "--git-path", "shallow"]:
+                        self.calls.append(tuple(args))
+                        return {"returncode": 0, "stdout": str(boundary), "stderr": ""}
+                    result = super().__call__(repo, args, timeout=timeout)
+                    if "--no-write-fetch-head" in args:
+                        # Simulate another actor moving the shallow boundary.
+                        # The import must neither accept nor overwrite it.
+                        boundary.write_text(_CAS_HEAD + "\n")
+                    return result
+
+            git = BoundaryDriftGit(shallow_state="true")
+            result, evidence = self.run_cas(git)
+            self.assertEqual(0, result["returncode"])
+            self.assertTrue(evidence["effect_proven"])
+            self.assertEqual("failed", evidence["local_object_import"]["status"])
+            self.assertEqual("shallow_boundary_unverified", evidence["local_object_import"]["reason"])
+            self.assertEqual(_CAS_HEAD + "\n", boundary.read_text())
+            self.assertEqual(1, sum(c[:2] == ("push", "--porcelain") for c in git.calls))
+            self.assertEqual(1, sum("--no-write-fetch-head" in c for c in git.calls))
+
     def test_failed_or_unknown_push_never_imports(self) -> None:
         for git in (
             _ScriptedPrHeadCasGit(push_returncode=1, push_applies=False),
@@ -2875,6 +2917,11 @@ class ExactPrHeadConvergenceCasTests(unittest.TestCase):
                 self.assertFalse(any("--no-write-fetch-head" in c for c in git.calls))
 
     def test_real_git_import_preserves_refs_index_and_foreign_worktree(self) -> None:
+        for shallow in (False, True):
+            with self.subTest(shallow=shallow):
+                self._assert_real_git_import_preserves_checkout(shallow)
+
+    def _assert_real_git_import_preserves_checkout(self, shallow: bool) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             source = root / "source"
@@ -2899,7 +2946,9 @@ class ExactPrHeadConvergenceCasTests(unittest.TestCase):
             _git(source, "add", "base.txt")
             _git(source, "commit", "-qm", "base")
             base = _git(source, "rev-parse", "HEAD")
-            _git(root, "clone", "--quiet", "--no-local", str(source), str(local))
+            clone_options = ["--depth=1", "--no-single-branch"] if shallow else []
+            _git(root, "clone", "--quiet", "--no-local", *clone_options, source.as_uri(), str(local))
+            self.assertEqual(str(shallow).lower(), _git(local, "rev-parse", "--is-shallow-repository"))
             _git(local, "worktree", "add", "--quiet", "--detach", str(foreign), head)
             (foreign / "shared.txt").write_text("foreign dirty content\n")
             fetch_head = Path(_git(
@@ -2929,6 +2978,8 @@ class ExactPrHeadConvergenceCasTests(unittest.TestCase):
                     git_path(foreign, "HEAD"),
                     git_path(foreign, "index"),
                     fetch_head.read_bytes(),
+                    git_path(local, "shallow") if shallow else None,
+                    _git(local, "rev-parse", "--is-shallow-repository"),
                     (foreign / "shared.txt").read_bytes(),
                 )
 
@@ -2938,6 +2989,7 @@ class ExactPrHeadConvergenceCasTests(unittest.TestCase):
                 def __call__(self, repo, args, *, timeout=60):
                     if repo == local and (
                         args == ["rev-parse", "--is-shallow-repository"]
+                        or args == ["rev-parse", "--path-format=absolute", "--git-path", "shallow"]
                         or "--no-write-fetch-head" in args
                         or args[0] == "--no-replace-objects"
                     ):

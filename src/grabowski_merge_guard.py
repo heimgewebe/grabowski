@@ -3448,9 +3448,37 @@ def _exact_base_content_git_head_cas_update_pr_head(
                     repo_path,
                     ["rev-parse", "--is-shallow-repository"],
                 )
-                if shallow["returncode"] != 0 or shallow["stdout"].strip() != "false":
-                    local_import["reason"] = "shallow_or_unknown_repository"
+                shallow_state = shallow["stdout"].strip()
+                if shallow["returncode"] != 0 or shallow_state not in {"false", "true"}:
+                    local_import["reason"] = "unknown_shallow_state"
                 else:
+                    # Object availability is not a full-ancestry assertion.
+                    # A ref-free fetch from a full remote can populate a shallow
+                    # checkout without moving its existing shallow boundary.
+                    # Never deepen, unshallow or allow Git to update that boundary.
+                    def shallow_boundary() -> tuple[Path, bytes]:
+                        observed = run(
+                            "read-local-import-shallow-path", repo_path,
+                            ["rev-parse", "--path-format=absolute", "--git-path", "shallow"],
+                        )
+                        path = Path(observed["stdout"].strip())
+                        if (
+                            observed["returncode"] != 0
+                            or not path.is_absolute()
+                            or path.is_symlink()
+                            or not path.is_file()
+                        ):
+                            raise RuntimeError("shallow boundary unavailable")
+                        with path.open("rb") as stream:
+                            content = stream.read(1024 * 1024 + 1)
+                        if not content or len(content) > 1024 * 1024 or any(
+                            _SHA40_RE.fullmatch(line.decode("ascii")) is None
+                            for line in content.splitlines()
+                        ):
+                            raise RuntimeError("shallow boundary invalid")
+                        return path, content
+
+                    boundary_before = shallow_boundary() if shallow_state == "true" else None
                     # Reuse the existing remote-head-materialize SSH pin
                     # primitive; do not invoke its checkout/lane transitions.
                     from grabowski_grips import _remote_materialization_pinned_target
@@ -3473,6 +3501,7 @@ def _exact_base_content_git_head_cas_update_pr_head(
                             "--no-recurse-submodules",
                             "--no-prune",
                             "--no-prune-tags",
+                            "--no-update-shallow",
                             "--refmap=",
                             "--upload-pack=git-upload-pack",
                             pinned_remote,
@@ -3480,7 +3509,17 @@ def _exact_base_content_git_head_cas_update_pr_head(
                         ],
                         timeout=120,
                     )
-                    if fetched["returncode"] != 0:
+                    shallow_after = run(
+                        "local-import-shallow-readback", repo_path,
+                        ["rev-parse", "--is-shallow-repository"],
+                    )
+                    if (
+                        shallow_after["returncode"] != 0
+                        or shallow_after["stdout"].strip() != shallow_state
+                        or (boundary_before is not None and shallow_boundary() != boundary_before)
+                    ):
+                        local_import["reason"] = "shallow_boundary_unverified"
+                    elif fetched["returncode"] != 0:
                         local_import["reason"] = "fetch_failed"
                     else:
                         imported_parents = run(

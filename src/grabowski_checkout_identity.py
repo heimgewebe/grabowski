@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import ExitStack, closing
 import hashlib
 import json
 from pathlib import Path
@@ -22,6 +22,14 @@ class CheckoutIdentityError(RuntimeError):
 
 class CheckoutIdentityConflict(CheckoutIdentityError):
     pass
+
+
+class CheckoutIdentitySupersessionRequired(CheckoutIdentityConflict):
+    """Protected identity denied before the reservation transaction commits."""
+
+
+class CheckoutIdentityHandoffDenied(CheckoutIdentityConflict):
+    """Native handoff preimage rejected before the identity CAS has any effect."""
 
 
 def _checkouts() -> Any:
@@ -941,9 +949,19 @@ def prepare(inputs: dict[str, Any]) -> dict[str, Any]:
     }
     intent_key = _intent_key(prepared_inputs, identity)
     now = _now()
-    with closing(_checkouts()._database()) as connection, connection:
+    with closing(_checkouts()._database()) as connection, connection, ExitStack() as guard:
         connection.execute("BEGIN IMMEDIATE")
         _ensure_schema(connection)
+        if supersession is not None:
+            import grabowski_work_acquire as work_acquire
+            if supersession["reason"] == work_acquire.SAME_CHECKOUT_HANDOFF_REASON:
+                # The existing checkout operation lock precedes the checkout
+                # transaction. Pin the ResourceStore writer slot only through
+                # the native CAS/commit, excluding lease changes after its
+                # final preimage observation. No ResourceStore rows are changed.
+                import grabowski_resources as resources
+                resource_guard = guard.enter_context(closing(resources._database()))
+                resource_guard.execute("BEGIN IMMEDIATE")
         existing_reservation = _row_dict(
             connection.execute(
                 "SELECT * FROM checkout_identity_reservations WHERE intent_key=?",
@@ -951,13 +969,37 @@ def prepare(inputs: dict[str, Any]) -> dict[str, Any]:
             ).fetchone()
         )
         if existing_reservation is not None:
-            connection.commit()
             if existing_reservation["state"] == "aborted":
                 raise CheckoutIdentityConflict("identity reservation was previously aborted")
+            # An old reservation is historical evidence, not authority to
+            # recreate a superseded lifecycle or retention row.
+            if supersession is not None:
+                active = _current_generation(connection, checkout_key)
+                if (
+                    active is None
+                    or active["generation_id"] != existing_reservation["generation_id"]
+                    or active["state"] not in {"reserved", "active"}
+                ):
+                    raise CheckoutIdentityConflict("supersession reservation is no longer current")
+                import grabowski_work_acquire as work_acquire
+
+                if supersession["reason"] == work_acquire.SAME_CHECKOUT_HANDOFF_REASON:
+                    work_acquire._validate_same_checkout_handoff_reservation_replay(prepared_inputs)
+            connection.commit()
             return _reservation_public(existing_reservation)
 
         evidence = _load_evidence(connection, checkout_key, now)
         current = _current_generation(connection, checkout_key)
+        if supersession is not None:
+            import grabowski_work_acquire as work_acquire
+
+            if supersession["reason"] == work_acquire.SAME_CHECKOUT_HANDOFF_REASON:
+                try:
+                    work_acquire._validate_same_checkout_handoff_cas(
+                        prepared_inputs, evidence, current,
+                    )
+                except (RuntimeError, ValueError, OSError, sqlite3.Error) as exc:
+                    raise CheckoutIdentityHandoffDenied(str(exc)) from exc
         supersession_binding_generation = current
         if current is not None and current["state"] in {"reserved", "blocking"}:
             raise CheckoutIdentityConflict(
@@ -984,7 +1026,7 @@ def prepare(inputs: dict[str, Any]) -> dict[str, Any]:
             )
         )
         if evidence["protected"] and not exact_replay and supersession is None:
-            raise CheckoutIdentityConflict(
+            raise CheckoutIdentitySupersessionRequired(
                 "checkout path is protected by "
                 + ", ".join(evidence["protected_reasons"])
                 + "; explicit owner-bound supersession is required"

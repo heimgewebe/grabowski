@@ -1293,6 +1293,125 @@ def _adler_sidecar_provenance_evidence(
     }
 
 
+def _replay_identity_current(lifecycle: dict[str, Any]) -> bool:
+    """A historical receipt is not authority over a successor generation."""
+    import grabowski_checkouts as checkouts
+
+    identity = lifecycle.get("identity")
+    if not isinstance(identity, dict):
+        # Legacy receipts without a generation cannot authorize effects on
+        # a checkout for which a current identity generation now exists.
+        expected_generation = None
+    else:
+        expected_generation = identity.get("generation_id")
+        if not isinstance(expected_generation, str) or not expected_generation:
+            return False
+    key = lifecycle.get("checkout_key")
+    if not isinstance(key, str) or not key:
+        return False
+    connection = checkouts._readonly_connection(checkouts.CHECKOUT_DB)
+    if connection is None:
+        return False
+    with closing(connection):
+        connection.execute("BEGIN")
+        row = connection.execute(
+            "SELECT owner_id, checkout_path, expected_branch, phase FROM lifecycle_bindings WHERE checkout_key=?",
+            (key,),
+        ).fetchone()
+        if row is None or row["phase"] != "active" or any(
+            row[field] != lifecycle.get(field)
+            for field in ("owner_id", "checkout_path", "expected_branch")
+        ):
+            return False
+        has_generation_table = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='checkout_identity_generations'"
+        ).fetchone()
+        generation = (
+            checkout_identity._current_generation(connection, key)
+            if has_generation_table else None
+        )
+        if generation is None:
+            return expected_generation is None
+        return (
+            generation["state"] == "active"
+            and generation["generation_id"] == expected_generation
+        )
+
+
+def _replay_physical_identity_current(lifecycle: dict[str, Any]) -> bool:
+    expected = lifecycle.get("physical_checkout")
+    if not isinstance(expected, dict):
+        return False
+    try:
+        physical_checkout.verify_physical_checkout_identity(expected)
+    except (physical_checkout.PhysicalCheckoutIdentityError, OSError, ValueError):
+        return False
+    return True
+
+
+def _legacy_success_lifecycle_projection(inputs: dict[str, Any]) -> dict[str, Any] | None:
+    """Read only the matching current lifecycle; never re-admit old receipts."""
+    import grabowski_checkouts as checkouts
+
+    common = checkouts._git_common_dir(Path(inputs["repo"]))
+    key = checkouts._checkout_key(common, Path(inputs["target_path"]))
+    connection = checkouts._readonly_connection(checkouts.CHECKOUT_DB)
+    if connection is None:
+        return None
+    with closing(connection):
+        connection.execute("BEGIN")
+        row = connection.execute(
+            "SELECT * FROM lifecycle_bindings WHERE checkout_key=?", (key,)
+        ).fetchone()
+        if row is None or row["phase"] != "active" or any(
+            row[field] != expected for field, expected in {
+                "checkout_path": inputs["target_path"], "repo_common_dir": str(common),
+                "owner_id": inputs["lease_owner_id"], "expected_head": inputs["base_head"],
+                "expected_branch": inputs["branch"], "source_kind": inputs["source_kind"],
+                "source_id": inputs["source_id"], "purpose": inputs["purpose"],
+                "artifact_class": inputs["artifact_class"],
+            }.items()
+        ):
+            return None
+        return {
+            **checkouts._lifecycle_public(row), "state": "retained",
+            "terminal_decision": "retain", "automatic_cleanup_authorized": False,
+        }
+
+
+@contextmanager
+def _native_handoff_lifecycle_guard(handoff: Any) -> Iterator[None]:
+    if handoff is None:
+        yield
+        return
+    import grabowski_checkouts as checkouts
+
+    with checkouts._operation_lock():
+        yield
+
+
+@contextmanager
+def _replay_identity_effect_guard(lifecycle: Any) -> Iterator[None]:
+    """Serialize modern replay authorization with checkout identity mutations.
+
+    Receipt locking alone excludes only replays of the same idempotency key.
+    A successor uses a different key; the checkout DB writer transaction
+    prevents its identity CAS from crossing the authorization/effect boundary.
+    Legacy receipts without lifecycle evidence retain the existing recovery path.
+    """
+    if not isinstance(lifecycle, dict):
+        yield
+        return
+    import grabowski_checkouts as checkouts
+
+    with checkouts._operation_lock(), closing(checkouts._database()) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        finally:
+            connection.rollback()
+
+
 def _previous_adler_sidecar_evidence(
     record: dict[str, Any],
     provenance: dict[str, Any] | None = None,
@@ -1306,6 +1425,55 @@ def _previous_adler_sidecar_evidence(
     if isinstance(plan, dict):
         return plan
     return sidecar if isinstance(sidecar, dict) else None
+
+
+def _handoff_adler_predecessor_evidence(
+    handoff: dict[str, Any], inputs: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Transfer only the actual predecessor pointer proven by its own receipt.
+
+    Do not copy findings, arbitrary files, or all historic inbox targets.
+    This is advisory: unknown provenance must leave foreign metadata intact.
+    """
+    import grabowski_work_acquire as work_acquire
+
+    predecessor = handoff["predecessor_lane_id"]
+    try:
+        prior = work_acquire._read_state(work_acquire._state_root() / f"{predecessor}.json")
+        if prior is None or prior.get("receipt_sha256") != handoff["predecessor_receipt_sha256"]:
+            return None
+        receipt_path, _ = _receipt_paths(work_acquire._ensure_idempotency_key(
+            predecessor, prior.get("checkout_handoff"),
+        ))
+        receipt = _read_receipt(receipt_path)
+        if (
+            receipt is None or receipt.get("state") != "complete"
+            or receipt.get("result_state") not in SUCCESS_STATES
+            or receipt.get("receipt_sha256") != (prior.get("worktree_receipt") or {}).get("durable_receipt_sha256")
+            or receipt["inputs"].get("lease_owner_id") != f"lane:{predecessor}"
+            or receipt["inputs"].get("target_path") != inputs["target_path"]
+        ):
+            return None
+        evidence = _previous_adler_sidecar_evidence(
+            receipt, _read_adler_sidecar_provenance(
+                _adler_sidecar_provenance_path(receipt_path), receipt["parameters_sha256"]
+            ),
+        )
+        pointer = Path(inputs["target_path"]) / ".adler" / "inbox.json"
+        observed = os.readlink(pointer)
+        _validate_adler_sidecar(pointer.parent, Path(observed))
+        if not _trusted_previous_adler_pointer(
+            evidence, lane_id=predecessor, pointer=pointer, observed_target=observed,
+        ):
+            return None
+        return {
+            "state": "journaled", "lane_id": _adler_lane_id(inputs),
+            "path": str(pointer), "trusted_targets": [observed],
+            "ownership": "grabowski_metadata_only",
+            "absence_semantics": "unknown_not_no_findings",
+        }
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+        return None
 
 
 def _validate_adler_sidecar_directory(sidecar: Path) -> None:
@@ -1520,6 +1688,17 @@ def ensure_worktree(
             "assess_admission must accept system_convergence when convergence context is bound"
         )
     inputs = _normalize_inputs(parameters)
+    import grabowski_work_acquire as work_acquire
+
+    supersession = inputs.get("identity_supersession")
+    native_handoff = (
+        isinstance(supersession, dict)
+        and supersession.get("reason") == work_acquire.SAME_CHECKOUT_HANDOFF_REASON
+    )
+    if supersession is not None and not native_handoff:
+        raise WorktreeEnsurePreflight(
+            "identity supersession requires a server-verified native Work Lane handoff"
+        )
     parameters_sha256 = _sha256_json(inputs)
     idempotency_key = inputs["idempotency_key"]
 
@@ -1543,15 +1722,35 @@ def ensure_worktree(
                 "non_claims": ["the existing durable receipt was not overwritten"],
             }
 
-        # The outer unknown-effect recovery must never perform another Git create.
+        handoff = None
+        if native_handoff and (existing is None or existing.get("state") == "intent"):
+            handoff = work_acquire._same_checkout_handoff_journal(inputs)
+            prior = work_acquire._read_state(
+                work_acquire._state_root() / f"{handoff['predecessor_lane_id']}.json"
+            )
+            if prior is None or prior.get("receipt_sha256") != handoff["predecessor_receipt_sha256"]:
+                raise WorktreeEnsureAction("same-checkout handoff predecessor receipt drifted")
+            work_acquire._check_handoff_publication_before_reservation(inputs, handoff, prior)
+
+        if not native_handoff and (existing is None or existing.get("state") == "intent"):
+            owner = str(inputs["lease_owner_id"])
+            match = LANE_OWNER_RE.fullmatch(owner)
+            if match is not None:
+                lane = work_acquire._read_state(work_acquire._state_root() / f"{match.group(1)}.json")
+                if isinstance(lane, dict) and work_acquire._terminal_closeout_assessment(lane) is not None:
+                    raise WorktreeEnsurePreflight("terminal Work Lane cannot reopen checkout authority")
+
+        # A verified native handoff can resume even before an inner intent was
+        # written. It is an existing-checkout-only transition, never Git create.
         if recover_existing_only and (
-            existing is None
+            (existing is None and handoff is None)
             or (
-                existing.get("state") == "intent"
+                existing is not None and existing.get("state") == "intent"
                 and not isinstance(existing.get("verified_post_create"), dict)
+                and handoff is None
             )
             or (
-                existing.get("state") == "complete"
+                existing is not None and existing.get("state") == "complete"
                 and existing.get("result_state") not in SUCCESS_STATES
                 and existing.get("error_class") != "VERIFIED_CREATE_ABSENT"
             )
@@ -1618,62 +1817,104 @@ def ensure_worktree(
                         "non_claims": ["the prior durable receipt remains immutable evidence of the earlier result"],
                     }
             lifecycle = existing.get("lifecycle")
-            if recover_existing_only:
+            with _replay_identity_effect_guard(lifecycle if result_state in SUCCESS_STATES else None):
                 if (
-                    not isinstance(lifecycle, dict)
-                    or not isinstance(lifecycle.get("physical_checkout"), dict)
-                    or not _lease_state(inputs, inspect_lease)["valid"]
-                ):
-                    raise WorktreeEnsureAction("existing success lacks exact live recovery evidence")
-                physical_checkout.verify_physical_checkout_identity(
-                    lifecycle["physical_checkout"]
-                )
-                return _public_output(existing, receipt_path, replayed=True, recovered=True)
-            if result_state in SUCCESS_STATES and not isinstance(lifecycle, dict):
-                assert observation is not None
-                lifecycle = _bind_checkout_lifecycle(inputs, observation, existing["lease"])
-            previous_sidecar = _previous_adler_sidecar_evidence(
-                existing, adler_provenance
-            )
-            sidecar_plan = (
-                _adler_sidecar_plan(inputs) if result_state in SUCCESS_STATES else None
-            )
-            replay_provenance = _adler_sidecar_provenance_evidence(
-                previous_sidecar, sidecar_plan
-            )
-
-            def journal_replay_provenance() -> None:
-                if replay_provenance is not None:
-                    _write_adler_sidecar_provenance(
-                        adler_provenance_path, parameters_sha256, replay_provenance
+                    result_state in SUCCESS_STATES
+                    and isinstance(lifecycle, dict)
+                    and (
+                        not _replay_identity_current(lifecycle)
+                        or not _replay_physical_identity_current(lifecycle)
                     )
+                ):
+                    if recover_existing_only:
+                        raise WorktreeEnsureAction(
+                            "existing success checkout identity has been superseded or drifted"
+                        )
+                    return {
+                        **_public_output(existing, receipt_path, replayed=True, recovered=False),
+                        "receipt_status": "blocked",
+                        "result_state": "CONFLICT",
+                        "error_class": "CHECKOUT_IDENTITY_REPLAY_DRIFT",
+                        "error": "historical success receipt does not bind the current checkout identity",
+                        "post_state": observation,
+                        "lifecycle": None,
+                        "lifecycle_integrity": {
+                            "sha256": None, "source": None, "bound_to_durable_receipt": False,
+                        },
+                        "adler_sidecar": None,
+                        "non_claims": ["prior receipt remains immutable historical evidence"],
+                    }
+                if recover_existing_only:
+                    if (
+                        not isinstance(lifecycle, dict)
+                        or not isinstance(lifecycle.get("physical_checkout"), dict)
+                        or not _lease_state(inputs, inspect_lease)["valid"]
+                    ):
+                        raise WorktreeEnsureAction("existing success lacks exact live recovery evidence")
+                    physical_checkout.verify_physical_checkout_identity(
+                        lifecycle["physical_checkout"]
+                    )
+                    return _public_output(existing, receipt_path, replayed=True, recovered=True)
+                if result_state in SUCCESS_STATES and not isinstance(lifecycle, dict):
+                    lifecycle = _legacy_success_lifecycle_projection(inputs)
+                    output = _public_output(
+                        existing, receipt_path, replayed=True, recovered=False,
+                        lifecycle_override=lifecycle,
+                        adler_sidecar_override={
+                            "state": "unavailable", "blocking": False,
+                            "reason": "legacy receipt cannot authorize sidecar effects",
+                        },
+                    )
+                    if lifecycle is None:
+                        return {
+                            **output, "receipt_status": "blocked",
+                            "result_state": "CONFLICT", "error_class": "CHECKOUT_IDENTITY_REPLAY_DRIFT",
+                            "error": "legacy success receipt does not bind the current checkout identity",
+                            "post_state": observation,
+                        }
+                    return output
+                previous_sidecar = _previous_adler_sidecar_evidence(
+                    existing, adler_provenance
+                )
+                sidecar_plan = (
+                    _adler_sidecar_plan(inputs) if result_state in SUCCESS_STATES else None
+                )
+                replay_provenance = _adler_sidecar_provenance_evidence(
+                    previous_sidecar, sidecar_plan
+                )
 
-            current_adler_sidecar = (
-                _configure_adler_sidecar_pointer_with_live_lease(
-                    inputs,
-                    inspect_lease,
-                    previous_sidecar=replay_provenance or previous_sidecar,
-                    before_mutation=(
-                        journal_replay_provenance
-                        if replay_provenance is not None
+                def journal_replay_provenance() -> None:
+                    if replay_provenance is not None:
+                        _write_adler_sidecar_provenance(
+                            adler_provenance_path, parameters_sha256, replay_provenance
+                        )
+
+                current_adler_sidecar = (
+                    _configure_adler_sidecar_pointer_with_live_lease(
+                        inputs,
+                        inspect_lease,
+                        previous_sidecar=replay_provenance or previous_sidecar,
+                        before_mutation=(
+                            journal_replay_provenance
+                            if replay_provenance is not None
+                            else None
+                        ),
+                    )
+                    if result_state in SUCCESS_STATES
+                    else None
+                )
+                return _public_output(
+                    existing,
+                    receipt_path,
+                    replayed=True,
+                    recovered=False,
+                    lifecycle_override=(
+                        lifecycle
+                        if isinstance(lifecycle, dict) and not isinstance(existing.get("lifecycle"), dict)
                         else None
                     ),
+                    adler_sidecar_override=current_adler_sidecar,
                 )
-                if result_state in SUCCESS_STATES
-                else None
-            )
-            return _public_output(
-                existing,
-                receipt_path,
-                replayed=True,
-                recovered=False,
-                lifecycle_override=(
-                    lifecycle
-                    if isinstance(lifecycle, dict) and not isinstance(existing.get("lifecycle"), dict)
-                    else None
-                ),
-                adler_sidecar_override=current_adler_sidecar,
-            )
 
         recovering_intent = existing is not None and existing.get("state") == "intent"
         recovery_friction: dict[str, Any] | None = None
@@ -1733,7 +1974,7 @@ def ensure_worktree(
                 }
                 written = _write_receipt(receipt_path, record)
                 return _public_output(written, receipt_path, replayed=True, recovered=False)
-            if recover_existing_only and (
+            if (recover_existing_only or handoff is not None) and (
                 observation["classification"] != "ALREADY_CORRECT" or not lease["valid"]
             ):
                 raise WorktreeEnsureAction("interrupted worktree or live lease no longer matches")
@@ -1756,7 +1997,7 @@ def ensure_worktree(
                     inputs=inputs,
                     parameters_sha256=parameters_sha256,
                     state="complete",
-                    result_state="CREATED",
+                    result_state="ALREADY_CORRECT" if handoff is not None else "CREATED",
                     post_state=observation,
                     error_class=None,
                     error="",
@@ -1766,9 +2007,24 @@ def ensure_worktree(
                 )
                 record["lease"] = lease
                 record["recovery_without_live_lease"] = not lease["valid"]
+                # A recovered Git effect is not authorization for a sidecar
+                # write. Reconcile the exact lifecycle before touching metadata.
+                with _native_handoff_lifecycle_guard(handoff):
+                    record["lifecycle"] = _bind_checkout_lifecycle(
+                        inputs, observation, lease,
+                        newly_created=isinstance(verified_create, dict),
+                        reserved_lifecycle=reserved_lifecycle,
+                        expected_physical=(
+                            verified_create["physical_checkout"]
+                            if isinstance(verified_create, dict)
+                            else handoff["physical_checkout"] if handoff is not None else None
+                        ),
+                    )
                 previous_sidecar = _previous_adler_sidecar_evidence(
                     existing, adler_provenance
                 )
+                if handoff is not None and adler_provenance is None:
+                    previous_sidecar = _handoff_adler_predecessor_evidence(handoff, inputs) or previous_sidecar
                 current_sidecar_plan = _adler_sidecar_plan(inputs)
                 recovery_provenance = _adler_sidecar_provenance_evidence(
                     previous_sidecar, current_sidecar_plan
@@ -1791,16 +2047,21 @@ def ensure_worktree(
                             recovery_provenance,
                         )
 
-                record["adler_sidecar"] = _configure_adler_sidecar_pointer_with_live_lease(
-                    inputs,
-                    inspect_lease,
-                    previous_sidecar=recovery_provenance or previous_sidecar,
-                    before_mutation=(
-                        journal_recovery_provenance
-                        if recovery_provenance is not None
-                        else None
-                    ),
-                )
+                with _replay_identity_effect_guard(record["lifecycle"]):
+                    if not _replay_identity_current(record["lifecycle"]):
+                        raise WorktreeEnsureAction(
+                            "recovered checkout identity changed before sidecar mutation"
+                        )
+                    record["adler_sidecar"] = _configure_adler_sidecar_pointer_with_live_lease(
+                        inputs,
+                        inspect_lease,
+                        previous_sidecar=recovery_provenance or previous_sidecar,
+                        before_mutation=(
+                            journal_recovery_provenance
+                            if recovery_provenance is not None
+                            else None
+                        ),
+                    )
                 sidecar_plan = (
                     current_sidecar_plan
                     if isinstance(current_sidecar_plan, dict)
@@ -1808,15 +2069,6 @@ def ensure_worktree(
                 )
                 if isinstance(sidecar_plan, dict):
                     record["adler_sidecar_plan"] = sidecar_plan
-                record["lifecycle"] = _bind_checkout_lifecycle(
-                    inputs, observation, lease,
-                    newly_created=isinstance(verified_create, dict),
-                    reserved_lifecycle=reserved_lifecycle,
-                    expected_physical=(
-                        verified_create["physical_checkout"]
-                        if isinstance(verified_create, dict) else None
-                    ),
-                )
                 if verified_create is not None:
                     record["verified_post_create"] = verified_create
                 written = _write_receipt(receipt_path, record)
@@ -1876,10 +2128,12 @@ def ensure_worktree(
 
         if observation is None:
             observation = _observe(inputs, runner)
+        if native_handoff and observation["classification"] != "ALREADY_CORRECT":
+            raise WorktreeEnsureAction("same-checkout handoff cannot create or replace a checkout")
         if observation["classification"] == "ALREADY_CORRECT":
             sidecar_plan = _adler_sidecar_plan(inputs)
             intent_created_at: int | None = None
-            if sidecar_plan is not None:
+            if sidecar_plan is not None or handoff is not None:
                 intent = _durable_record(
                     inputs=inputs,
                     parameters_sha256=parameters_sha256,
@@ -1890,7 +2144,8 @@ def ensure_worktree(
                     error="",
                 )
                 intent["lease"] = lease
-                intent["adler_sidecar_plan"] = sidecar_plan
+                if sidecar_plan is not None:
+                    intent["adler_sidecar_plan"] = sidecar_plan
                 journaled = _write_receipt(receipt_path, intent)
                 intent_created_at = int(journaled["created_at_unix"])
             record = _durable_record(
@@ -1904,14 +2159,58 @@ def ensure_worktree(
                 created_at_unix=intent_created_at,
             )
             record["lease"] = lease
-            record["adler_sidecar"] = _configure_adler_sidecar_pointer_with_live_lease(
-                inputs, inspect_lease, previous_sidecar=sidecar_plan
-            )
+            # Prove lifecycle admission before touching a retained checkout's sidecar.
+            # Only the transactional missing-handoff denial is a known no-effect case.
+            try:
+                with _native_handoff_lifecycle_guard(handoff):
+                    record["lifecycle"] = _bind_checkout_lifecycle(
+                        inputs, observation, lease,
+                        expected_physical=handoff["physical_checkout"] if handoff is not None else None,
+                    )
+            except (
+                checkout_identity.CheckoutIdentitySupersessionRequired,
+                checkout_identity.CheckoutIdentityHandoffDenied,
+            ) as exc:
+                denied = _durable_record(
+                    inputs=inputs,
+                    parameters_sha256=parameters_sha256,
+                    state="complete",
+                    result_state="CONFLICT",
+                    post_state=observation,
+                    error_class=(
+                        "CHECKOUT_HANDOFF_PREIMAGE_DENIED"
+                        if isinstance(exc, checkout_identity.CheckoutIdentityHandoffDenied)
+                        else "CHECKOUT_IDENTITY_SUPERSESSION_REQUIRED"
+                    ),
+                    error=_bounded_text(exc),
+                    created_at_unix=intent_created_at,
+                )
+                denied["lease"] = lease
+                written = _write_receipt(receipt_path, denied)
+                return _public_output(written, receipt_path, replayed=False, recovered=False)
+            with _replay_identity_effect_guard(record["lifecycle"]):
+                if not _replay_identity_current(record["lifecycle"]):
+                    raise WorktreeEnsureAction("checkout identity changed before sidecar mutation")
+                previous_sidecar = (
+                    _handoff_adler_predecessor_evidence(handoff, inputs)
+                    if handoff is not None else None
+                )
+                provenance = _adler_sidecar_provenance_evidence(previous_sidecar, sidecar_plan)
+
+                def journal_handoff_provenance() -> None:
+                    if provenance is not None:
+                        _write_adler_sidecar_provenance(adler_provenance_path, parameters_sha256, provenance)
+
+                record["adler_sidecar"] = _configure_adler_sidecar_pointer_with_live_lease(
+                    inputs, inspect_lease, previous_sidecar=provenance or sidecar_plan,
+                    before_mutation=journal_handoff_provenance if provenance is not None else None,
+                )
             if sidecar_plan is not None:
                 record["adler_sidecar_plan"] = sidecar_plan
-            record["lifecycle"] = _bind_checkout_lifecycle(inputs, observation, lease)
             written = _write_receipt(receipt_path, record)
-            return _public_output(written, receipt_path, replayed=False, recovered=False)
+            return _public_output(
+                written, receipt_path, replayed=recover_existing_only, recovered=recover_existing_only,
+            )
 
         if observation["classification"] == "CONFLICT":
             friction = _record_friction(
