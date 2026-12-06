@@ -3707,7 +3707,25 @@ function semanticVisibleTextFromSnapshot(snapshot, backendNodeId, expectedOrigin
   const nodeCount = nodes.backendNodeId.length;
   const targetNode = semanticSnapshotNode(document, strings, selected.targetIndex);
   if (!targetNode || targetNode.backendNodeId !== backendNodeId) return {ok: false, name: ''};
-  if (expectedOrigin !== null && targetNode.nodeType !== 3) return {ok: true, name: ''};
+  if (expectedOrigin !== null) {
+    if (targetNode.nodeType !== 3) return {ok: true, name: ''};
+    // A text-node target does not include enclosing SVG in its subtree.
+    // HTML paint properties cannot establish SVG fill/stroke visibility.
+    let index = selected.targetIndex;
+    const visited = new Set();
+    for (let depth = 0; index !== -1; depth += 1) {
+      if (depth >= 256 || visited.has(index) ||
+          !Number.isInteger(index) || index < 0 || index >= nodeCount ||
+          !Array.isArray(nodes.parentIndex) || nodes.parentIndex.length !== nodeCount) {
+        return {ok: false, name: ''};
+      }
+      visited.add(index);
+      const ancestor = semanticSnapshotNode(document, strings, index);
+      if (!ancestor) return {ok: false, name: ''};
+      if (ancestor.localName === 'svg') return {ok: true, name: ''};
+      index = nodes.parentIndex[index];
+    }
+  }
   if (semanticDomTextSubtreeBlocked(targetNode)) return {ok: true, name: ''};
   const hiddenAncestor = semanticSnapshotHasHiddenAncestor(
     document, strings, selected.targetIndex

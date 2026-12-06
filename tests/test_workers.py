@@ -510,6 +510,9 @@ function fallbackSnapshot() {
     {parent: 0, backendNodeId: 110, nodeName: '#text', layoutText: 'transparent-' + marker, color: 'transparent'},
     {parent: 0, backendNodeId: 111, nodeName: 'IFRAME'},
     {parent: 0, backendNodeId: 112, nodeName: 'SPAN'},
+    {parent: 0, backendNodeId: 113, nodeName: 'svg'},
+    {parent: 12, backendNodeId: 114, nodeName: 'text', attributes: ['fill', 'none', 'stroke', 'none']},
+    {parent: 13, backendNodeId: 115, nodeName: '#text', layoutText: 'svg-' + marker},
   ], {ownerNodeIndex: 10, spec: [
     {parent: -1, backendNodeId: 201, nodeName: 'DIV'},
     {parent: 0, backendNodeId: 202, nodeName: '#text', layoutText: 'frame-' + marker},
@@ -819,7 +822,7 @@ class FakeWebSocket {
       }
       case 'Accessibility.getFullAXTree':
         if (readVisibleTextScenario) {
-          reply({nodes: [102, 104, 106, 108, 109, 110, 112, 202].map(id => ({
+          reply({nodes: [102, 104, 106, 108, 109, 110, 112, 115, 202].map(id => ({
             backendDOMNodeId: id, ignored: false, role: {value: 'StaticText'},
             name: {value: 'untrusted-AX-name-secret'}, value: {value: 'AX-value-secret'},
           }))});
