@@ -491,7 +491,23 @@ function makeSemanticSnapshot(spec, child = null) {
     const documentURL = stringIndex(scenario === 'read-visible-text-wrong-root'
       ? 'https://other.invalid/' : 'https://before.invalid/messages');
     if (scenario === 'read-visible-text-invalid-layout' && frameName === 'main-frame') {
-      layout.nodeIndex[1] = layout.nodeIndex[0];
+      layout.nodeIndex[1] = nodes.backendNodeId.length;
+    }
+    if (frameName === 'main-frame') {
+      const duplicateId = {
+        'read-visible-text-duplicate-unrelated': 112,
+        'read-visible-text-duplicate-target': 102,
+        'read-visible-text-duplicate-ancestor': 101,
+      }[scenario];
+      if (duplicateId !== undefined) {
+        const nodeIndex = nodes.backendNodeId.indexOf(duplicateId);
+        const row = layout.nodeIndex.indexOf(nodeIndex);
+        if (row < 0) throw new Error('missing duplicate fixture');
+        layout.nodeIndex.push(nodeIndex);
+        layout.styles.push(layout.styles[row]);
+        layout.bounds.push(layout.bounds[row]);
+        layout.text.push(stringIndex('ambiguous-' + 'se' + 'cret'));
+      }
     }
     const frameId = stringIndex(
       scenario === 'read-visible-text-wrong-frame' && frameName === 'main-frame'
@@ -5245,6 +5261,26 @@ globalThis.fetch = async () => ({
                 self.assertNotEqual(execution.returncode, 0)
                 self.assertFalse(payload["ok"])
                 self.assertIsNone(payload["state"])
+
+    def test_visible_text_duplicate_layout_rows_are_local_failures(self) -> None:
+        selection = {"role": "text", "expected_origin": "https://before.invalid"}
+        for scenario, expected_count, expected_unverified in (
+            ("read-visible-text-duplicate-unrelated", 2, 0),
+            ("read-visible-text-duplicate-target", 1, 1),
+            ("read-visible-text-duplicate-ancestor", 0, 3),
+        ):
+            with self.subTest(scenario=scenario):
+                execution, payload = self._run_browser_semantic_node(
+                    scenario, observation_filter=selection
+                )
+                self.assertEqual(execution.returncode, 0, execution.stderr)
+                state = payload["state"]
+                self.assertEqual(len(state["elements"]), expected_count)
+                self.assertEqual(state["text_coverage"]["unverified"], expected_unverified)
+                self.assertEqual(state["text_coverage"]["inspected"], 7)
+                self.assertNotIn("secret", json.dumps(state["elements"]))
+                if expected_count == 1:
+                    self.assertTrue(state["elements"][0]["name"].startswith("Termin Dienstag "))
 
     def test_visible_text_coverage_reports_both_bounds(self) -> None:
         selection = {"role": "text", "expected_origin": "https://before.invalid"}

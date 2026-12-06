@@ -3507,7 +3507,7 @@ function semanticSnapshotContentDocumentOwners(documents) {
   return {ok: true, owners, rootDocumentIndex};
 }
 
-function semanticSnapshotLayoutIndexMap(document) {
+function semanticSnapshotLayoutIndexMap(document, allowAmbiguous = false) {
   const nodes = document && document.nodes ? document.nodes : null;
   const backendNodeIds = nodes && Array.isArray(nodes.backendNodeId) ? nodes.backendNodeId : null;
   const layout = document && document.layout ? document.layout : null;
@@ -3522,9 +3522,18 @@ function semanticSnapshotLayoutIndexMap(document) {
   const layoutByNode = new Map();
   for (let layoutIndex = 0; layoutIndex < layoutNodeIndexes.length; layoutIndex += 1) {
     const nodeIndex = layoutNodeIndexes[layoutIndex];
-    if (!Number.isInteger(nodeIndex) || nodeIndex < 0 || nodeIndex >= backendNodeIds.length ||
-        layoutByNode.has(nodeIndex)) {
+    if (!Number.isInteger(nodeIndex) || nodeIndex < 0 || nodeIndex >= backendNodeIds.length) {
       return {ok: false, layoutByNode: null, layoutStyles: null, layoutBounds: null};
+    }
+    if (layoutByNode.has(nodeIndex)) {
+      if (!allowAmbiguous) {
+        return {ok: false, layoutByNode: null, layoutStyles: null, layoutBounds: null};
+      }
+      // Chromium can emit multiple layout rows for a DOM node (e.g. ::before).
+      // Keep ambiguity explicit, never choose a fragment or pretend no layout
+      // exists. Existing ancestor and target validation rejects index -1.
+      layoutByNode.set(nodeIndex, -1);
+      continue;
     }
     layoutByNode.set(nodeIndex, layoutIndex);
   }
@@ -4019,7 +4028,7 @@ async function readTextElements(identity, selection) {
       throw new Error('text-root-unavailable');
     }
   } catch { throw new Error('text-root-unavailable'); }
-  const info = semanticSnapshotLayoutIndexMap(document);
+  const info = semanticSnapshotLayoutIndexMap(document, true);
   const nodes = document.nodes;
   const layout = document.layout;
   if (!info.ok || !Array.isArray(nodes.nodeType) || !Array.isArray(nodes.parentIndex) ||
