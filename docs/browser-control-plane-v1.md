@@ -122,6 +122,35 @@ ephemere Primary-/Standby-Kombination zulässig; die Kombination aus
 `operator_profile` und `chromedriver_executable` wird vor Profilerstellung
 fail-closed abgewiesen.
 
+### Bedarfsgesteuerter Start und Wiederverwendung
+
+Bei benannten Operatorprofilen können `executable` und `port` gemeinsam
+weggelassen werden. Der Worker löst dann den genau einen ausdrücklich
+konfigurierten kanonischen Chrome-Stable aus der aktuellen
+`GRABOWSKI_BROWSER_EXECUTABLES`-Deklaration auf. Es gibt keinen PATH-Fallback
+und keine implizite Erweiterung der Allowlist.
+
+Beispiel für eine isolierte Web-App:
+
+```json
+{"operator_profile":"example-app","args":["--app=https://example.com/"]}
+```
+
+Der Start liefert zusätzlich `reused`. Ein vorhandener Worker wird nur
+wiederverwendet, wenn Startargumente, Runtime, Browseridentität, Profil und
+Port-Leases exakt übereinstimmen und ein eindeutiges CDP-Seitenziel erreichbar
+ist. Andernfalls wird ein nicht passender aktiver Worker nicht automatisch
+gestoppt oder übernommen. Bei fehlendem Lease wird vor dem Start der
+tatsächliche Zustand älterer aktiver Worker desselben Profils abgeglichen.
+Ein neuer Worker erhält einen vom Betriebssystem vorgeschlagenen Loopback-Port;
+die vorhandene atomare Lease-Admission bleibt maßgeblich. Eine konkurrierende
+Anforderung kann regulär abgewiesen werden. Die explizite bisherige
+`executable`/`port`-Startvariante bleibt unverändert.
+
+Der Aufruf behauptet weder erfolgreiche Provider-Anmeldung noch eine
+nachgewiesene fachliche Browseraktion. Die semantische Beobachtung bleibt der
+Nachweis für die tatsächlich erreichbare Oberfläche.
+
 ### Live-Policy-Aktivierung
 
 Der Runtime-Deploy ändert die produktive `~/.config/grabowski/access.json` absichtlich

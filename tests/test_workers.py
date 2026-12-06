@@ -1615,6 +1615,112 @@ globalThis.fetch = async () => ({
         self.assertEqual(Path(worker["profile_path"]).stat().st_mode & 0o777, 0o700)
         self.assertEqual(worker["control_plane"]["profile"]["scope_kind"], "managed-operator-profile")
 
+    def test_managed_profile_ensure_starts_and_reuses_exact_worker(self) -> None:
+        managed_root = self.root / "managed-browser-profiles"
+        args = ["--app=https://example.test/"]
+        active_probe = result(stdout=(
+            "LoadState=loaded\nActiveState=active\nSubState=running\n"
+            "Result=success\nExecMainCode=0\nExecMainStatus=0\n"
+            "RuntimeMaxUSec=6h\nActiveEnterTimestampMonotonic=1000000\n"
+            "ActiveExitTimestampMonotonic=0\n"
+        ))
+        with patch.object(
+            workers.base, "OPERATOR_BROWSER_PROFILE_ROOT", managed_root
+        ), patch.object(
+            workers.base, "_load_policy", return_value={}
+        ), patch.object(
+            workers.base, "_profile_values", return_value=[str(managed_root)]
+        ), patch.dict(
+            os.environ, {"GRABOWSKI_BROWSER_EXECUTABLES": str(self.binary)}
+        ), patch.object(
+            workers.operator, "_run", return_value=active_probe
+        ) as run, patch.object(
+            workers.resources.operator, "_require_operator_mutation"
+        ), patch.object(
+            workers, "_browser_cdp_target_health", return_value={"state": "ready"}
+        ):
+            first = workers.browser_start(operator_profile="test-app", args=args)
+            second = workers.browser_start(operator_profile="test-app", args=args)
+            self.assertFalse(first["reused"])
+            self.assertTrue(second["reused"])
+            self.assertEqual(first["worker"]["worker_id"], second["worker"]["worker_id"])
+            self.assertEqual(Path(first["worker"]["executable"]), self.binary.resolve())
+            self.assertGreaterEqual(first["worker"]["port"], 1024)
+            self.assertEqual(len([c for c in run.call_args_list if c.args[0][0] == "systemd-run"]), 1)
+            with self.assertRaisesRegex(RuntimeError, "launch identity differs"):
+                workers.browser_start(operator_profile="test-app", args=["--app=https://other.test/"])
+            with patch.object(
+                workers, "_browser_cdp_target_health",
+                side_effect=lambda record, require_single=False: {
+                    "state": "target_unavailable" if require_single else "ready"
+                },
+            ):
+                with self.assertRaisesRegex(RuntimeError, "not ready"):
+                    workers.browser_start(operator_profile="test-app", args=args)
+
+    def test_managed_profile_ensure_resolves_new_generation_after_stop(self) -> None:
+        managed_root = self.root / "managed-browser-profiles"
+        second_binary = self.root / "new-generation" / "google-chrome"
+        second_binary.parent.mkdir()
+        second_binary.write_text("#!/bin/sh\nexit 0\n")
+        second_binary.chmod(0o755)
+        args = ["--app=https://example.test/"]
+        with patch.object(
+            workers.base, "OPERATOR_BROWSER_PROFILE_ROOT", managed_root
+        ), patch.object(
+            workers.base, "_load_policy", return_value={}
+        ), patch.object(
+            workers.base, "_profile_values", return_value=[str(managed_root)]
+        ), patch.object(
+            workers.operator, "_run", return_value=result()
+        ), patch.object(workers.resources.operator, "_require_operator_mutation"):
+            with patch.dict(os.environ, {"GRABOWSKI_BROWSER_EXECUTABLES": str(self.binary)}):
+                first = workers.browser_start(operator_profile="test-app", args=args)["worker"]
+            marker = Path(first["profile_path"]) / "synthetic-session-marker"
+            marker.write_text("persistent", encoding="utf-8")
+            stopped = workers.worker_stop(first["worker_id"], expected_kind="browser")
+            self.assertEqual(stopped["worker"]["state"], "stopped")
+            with patch.dict(os.environ, {"GRABOWSKI_BROWSER_EXECUTABLES": str(second_binary)}):
+                second = workers.browser_start(operator_profile="test-app", args=args)
+            self.assertFalse(second["reused"])
+            self.assertNotEqual(first["worker_id"], second["worker"]["worker_id"])
+            self.assertEqual(first["profile_path"], second["worker"]["profile_path"])
+            self.assertEqual(Path(second["worker"]["executable"]), second_binary.resolve())
+            self.assertEqual(marker.read_text(encoding="utf-8"), "persistent")
+
+    def test_managed_profile_ensure_requires_unique_declared_chrome(self) -> None:
+        for declaration in ("", os.pathsep.join([str(self.binary), str(self.binary)])):
+            with self.subTest(declaration=declaration), patch.dict(
+                os.environ, {"GRABOWSKI_BROWSER_EXECUTABLES": declaration}
+            ), patch.object(
+                workers, "_operator_browser_profile_path",
+                return_value=self.root / "must-not-start",
+            ):
+                with self.assertRaisesRegex(PermissionError, "unique explicitly configured"):
+                    workers.browser_start(operator_profile="test-app")
+        self.assertFalse((self.root / "must-not-start").exists())
+
+    def test_managed_profile_ensure_does_not_replace_active_unleased_worker(self) -> None:
+        managed_root = self.root / "managed-browser-profiles"
+        with patch.object(
+            workers.base, "OPERATOR_BROWSER_PROFILE_ROOT", managed_root
+        ), patch.object(
+            workers.base, "_load_policy", return_value={}
+        ), patch.object(
+            workers.base, "_profile_values", return_value=[str(managed_root)]
+        ), patch.dict(
+            os.environ, {"GRABOWSKI_BROWSER_EXECUTABLES": str(self.binary)}
+        ), patch.object(
+            workers.operator, "_run", return_value=result()
+        ), patch.object(workers.resources.operator, "_require_operator_mutation"):
+            first = workers.browser_start(operator_profile="test-app")["worker"]
+            workers.resources.release_resources(
+                f"worker:{first['worker_id']}", first["lease_keys"]
+            )
+            with patch.object(workers, "worker_status", return_value=first):
+                with self.assertRaisesRegex(RuntimeError, "lacks a live profile lease"):
+                    workers.browser_start(operator_profile="test-app")
+
     def test_active_managed_profile_blocks_raw_persistent_descendant(self) -> None:
         managed_root = self.root / "managed-browser-profiles"
         with patch.object(
