@@ -89,7 +89,8 @@ def _runtime_sha256() -> str:
 
 
 def _tool_body(
-    arguments: dict[str, object] | None = None, request_id: int = 7
+    arguments: dict[str, object] | None = None, request_id: int = 7,
+    *, tool_name: str = "grabowski_terminal_run",
 ) -> bytes:
     return json.dumps(
         {
@@ -97,7 +98,7 @@ def _tool_body(
             "id": request_id,
             "method": "tools/call",
             "params": {
-                "name": "grabowski_terminal_run",
+                "name": tool_name,
                 "arguments": arguments or {"argv": ["true"]},
             },
         },
@@ -767,8 +768,9 @@ class OperatorSignedTransportTests(unittest.TestCase):
         *,
         session_id: str,
         request_id: int,
+        tool_name: str = "grabowski_terminal_run",
     ) -> dict[str, str]:
-        body = _tool_body(arguments, request_id=request_id)
+        body = _tool_body(arguments, request_id=request_id, tool_name=tool_name)
         signed = ingress.signed_tool_headers(
             token=SECRET,
             body=body,
@@ -828,6 +830,37 @@ class OperatorSignedTransportTests(unittest.TestCase):
             assertion.canonical_arguments_sha256(public_arguments),
             roundtrip.canonical_arguments_sha256(domain_arguments),
         )
+
+    def test_signed_checkout_dry_run_fresh_carrier_reaches_domain(self) -> None:
+        tool_name = "grabowski_checkout_cleanup"
+        arguments = {
+            "repo": "/tmp/repo", "checkout_path": "/tmp/checkout",
+            "owner_id": "operator:cleanup", "dry_run": True,
+        }
+        public_arguments = {
+            **arguments, "reason": "Revalidate archived checkout",
+            "user_intent": "Plan safe checkout cleanup",
+        }
+        tool = SimpleNamespace(annotations=SimpleNamespace(readOnlyHint=False))
+        def signed_headers(session_id):
+            return self._signed_headers_for_arguments(
+                public_arguments, session_id=session_id, request_id=71,
+                tool_name=tool_name,
+            )
+        def dispatch(headers):
+            return operator._require_transport_roundtrip_for_tool(
+                tool_name=tool_name, arguments=arguments,
+                transport_arguments=public_arguments, context=_ctx(headers), tool=tool,
+            )
+        headers = signed_headers("checkout-plan-first")
+        first = dispatch(headers)
+        self.assertEqual("domain_delegated", first["replay_policy"])
+        with self.assertRaisesRegex(RuntimeError, "already consumed"):
+            dispatch(headers)
+        fresh = dispatch(signed_headers("checkout-plan-fresh"))
+        self.assertEqual("domain_delegated", fresh["replay_policy"])
+        self.assertNotEqual(first["request_id"], fresh["request_id"])
+        self.assertFalse((assertion.STATE_ROOT / assertion.REPLAY_FILTER_FILENAME).exists())
 
     def test_operator_signed_one_call_rejects_domain_tamper_after_signature(
         self,

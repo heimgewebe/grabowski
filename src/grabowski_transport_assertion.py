@@ -1237,6 +1237,33 @@ def _consume_exact_request(
         _write_exact_replay_state(root, next_state)
 
 
+def _replay_policy_for_call(tool_name: str, arguments: Any) -> str:
+    if tool_name in DOMAIN_REPLAY_DELEGATED_TO_SEMANTICS:
+        return "domain_delegated"
+    # A fresh cleanup plan is a legitimate new observation. Its domain
+    # revalidates the archive, checkout, recovery refs and coordination and
+    # persists a short-lived plan; only the separately gated apply can remove.
+    # Do not delegate apply, coercible booleans or ambiguous mixed-mode calls.
+    if (
+        tool_name == "grabowski_checkout_cleanup"
+        and isinstance(arguments, dict)
+        and not set(arguments) - {
+            "repo", "checkout_path", "owner_id", "dry_run", "archive_id",
+            "expected_head", "expected_branch", "expected_physical_identity",
+            "plan_id", "expected_plan_sha256", "confirmation",
+            "reason", "user_intent",
+        }
+        and all(isinstance(arguments.get(key), str) and arguments[key]
+                for key in ("repo", "checkout_path", "owner_id"))
+        and arguments.get("dry_run", True) is True
+        and arguments.get("plan_id") is None
+        and arguments.get("expected_plan_sha256") is None
+        and arguments.get("confirmation", "") == ""
+    ):
+        return "domain_delegated"
+    return "durable_transport_replay"
+
+
 def consume_assertion(
     *,
     secret: str,
@@ -1252,6 +1279,7 @@ def consume_assertion(
     mac_sha256: str,
     session_id: str = "",
     now_unix: int | None = None,
+    arguments: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     scope_hash = _sha256(client_scope_sha256, "transport client scope hash")
     legacy_replay_scope_hash = _replay_scope_sha256(secret)
@@ -1283,11 +1311,11 @@ def consume_assertion(
     if not hmac.compare_digest(asserted_runtime_hash, runtime_hash):
         raise TransportAssertionError("transport assertion runtime binding mismatch")
 
-    replay_policy = (
-        "domain_delegated"
-        if material["tool_name"] in DOMAIN_REPLAY_DELEGATED_TO_SEMANTICS
-        else "durable_transport_replay"
-    )
+    if arguments is not None and not hmac.compare_digest(
+        canonical_arguments_sha256(arguments), material["arguments_sha256"]
+    ):
+        raise TransportAssertionError("transport replay arguments digest mismatch")
+    replay_policy = _replay_policy_for_call(material["tool_name"], arguments)
     with _state_lock() as lock_fd:
         if replay_policy == "domain_delegated":
             # Recheck after waiting for the cross-process lock. The initial

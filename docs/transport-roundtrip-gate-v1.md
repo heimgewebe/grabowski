@@ -80,6 +80,13 @@ itself reconcile repetition safely.
   candidate mutation/CAS. A fresh signed logical retry can therefore reach
   the Bureau domain despite historical body quarantine. The old opaque
   transport path is not a substitute for this domain decision.
+- Ordinary checkout-cleanup dry runs use the same exact, expiry-bound request
+  state. The server derives this mode from the actual raw arguments and
+  verifies their digest against the signed assertion. The domain creates a
+  newly revalidated, short-lived plan, not a checkout removal; exact packet
+  replay cannot generate another plan. Apply and ambiguous or mixed-mode
+  arguments retain the opaque guard. Existing archive, retention, identity,
+  coordination, capability, plan-digest and cleanup-effect checks are unchanged.
 - Other mutating tools remain on durable_transport_replay by default. Their
   legacy durable request id and stable body identity stay fail-closed until a narrower
   domain-specific idempotency/readback path proves re-entry safe.

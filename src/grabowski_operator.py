@@ -2188,6 +2188,7 @@ def _require_transport_roundtrip_for_tool(
                     tool_name=tool_name_text,
                     arguments_sha256=transport_arguments_sha256,
                     runtime_binding=runtime_binding,
+                    arguments=public_arguments if public_arguments is not None else {},
                 )
             except grabowski_transport_assertion.TransportAssertionReplay as replay_exc:
                 # Never turn a generic signed replay into retry authority.  Only

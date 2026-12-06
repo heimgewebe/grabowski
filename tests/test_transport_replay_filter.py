@@ -108,6 +108,79 @@ class ReplayFilterTests(unittest.TestCase):
         assertion.STATE_ROOT = root
         assertion.LOCK_PATH = root / ".lock"
 
+    def _checkout_packet(self, index, arguments, *, body="a" * 64):
+        packet = _evidence(index)
+        packet.update(
+            tool_name="grabowski_checkout_cleanup",
+            arguments_sha256=assertion.canonical_arguments_sha256(arguments),
+            body_sha256=body,
+            arguments=arguments,
+        )
+        packet["mac_sha256"] = assertion.assertion_mac(
+            secret=SECRET, request_id=packet["request_id"],
+            issued_at_unix=packet["issued_at_unix"],
+            audience=packet["audience"], tool_name=packet["tool_name"],
+            arguments_sha256=packet["arguments_sha256"], body_sha256=body,
+            runtime_binding_sha256=RUNTIME,
+        )
+        return packet
+
+    def test_checkout_fresh_dry_run_reaches_domain_exact_replay_does_not(self):
+        arguments = {
+            "repo": "/home/alex/repos/test", "checkout_path": "/tmp/checkout",
+            "owner_id": "operator:cleanup", "dry_run": True,
+        }
+        first = self._checkout_packet(11, arguments)
+        fresh = self._checkout_packet(12, arguments)
+        self.assertEqual("domain_delegated", assertion.consume_assertion(
+            **first, now_unix=101
+        )["replay_policy"])
+        with self.assertRaises(assertion.TransportAssertionReplay):
+            assertion.consume_assertion(**first, now_unix=101)
+        self.assertEqual("domain_delegated", assertion.consume_assertion(
+            **fresh, now_unix=101
+        )["replay_policy"])
+        self.assertFalse((assertion.STATE_ROOT / assertion.REPLAY_FILTER_FILENAME).exists())
+
+    def test_checkout_apply_and_unknown_modes_remain_opaque(self):
+        ordinary = {
+            "repo": "/home/alex/repos/test", "checkout_path": "/tmp/checkout",
+            "owner_id": "operator:cleanup",
+        }
+        self.assertEqual("domain_delegated", assertion._replay_policy_for_call(
+            "grabowski_checkout_cleanup", ordinary
+        ))
+        for fields in (
+            {"dry_run": False}, {"dry_run": "true"}, {"dry_run": 1},
+            {"dry_run": None}, {"plan_id": "x"}, {"confirmation": "remove-linked-checkout"},
+            {"expected_plan_sha256": "a" * 64}, {"unknown": True},
+        ):
+            with self.subTest(fields=fields):
+                self.assertEqual("durable_transport_replay", assertion._replay_policy_for_call(
+                    "grabowski_checkout_cleanup", {**ordinary, **fields}
+                ))
+        self.assertEqual("durable_transport_replay", assertion._replay_policy_for_call(
+            "grabowski_checkout_cleanup", None
+        ))
+        apply = {**ordinary, "dry_run": False, "confirmation": "remove-linked-checkout"}
+        self.assertEqual("durable_transport_replay", assertion.consume_assertion(
+            **self._checkout_packet(13, apply), now_unix=101
+        )["replay_policy"])
+        with self.assertRaises(assertion.TransportAssertionReplay):
+            assertion.consume_assertion(**self._checkout_packet(14, apply), now_unix=101)
+
+    def test_checkout_replay_policy_cannot_be_rebound_to_other_signed_arguments(self):
+        ordinary = {
+            "repo": "/home/alex/repos/test", "checkout_path": "/tmp/checkout",
+            "owner_id": "operator:cleanup",
+        }
+        packet = self._checkout_packet(15, {**ordinary, "dry_run": False})
+        packet["arguments"] = ordinary
+        with self.assertRaisesRegex(assertion.TransportAssertionError, "arguments digest mismatch"):
+            assertion.consume_assertion(**packet, now_unix=101)
+        self.assertFalse((assertion.STATE_ROOT / assertion.REPLAY_FILTER_FILENAME).exists())
+        self.assertFalse(assertion._exact_replay_root().exists())
+
     def test_fixed_size_bounded_files_and_replay(self) -> None:
         for index in range(256):
             assertion.consume_assertion(**_evidence(index), now_unix=101)
