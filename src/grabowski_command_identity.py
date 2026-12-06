@@ -44,23 +44,25 @@ TASK_TERMINAL_JOURNAL_LINES = 8
 def task_terminal_post_property(argv_digest: str, *, root: bool = False) -> str:
     if re.fullmatch(r"[0-9a-f]{64}", argv_digest) is None:
         raise ValueError("invalid task argv digest")
-    fields = ("SERVICE_RESULT", "EXIT_CODE", "EXIT_STATUS", "INVOCATION_ID")
-    expansion = " ".join("$" + "{" + key + "}" for key in fields)
-    # '-' ensures diagnostic capture failure cannot change the service result.
-    # This is fixed systemd syntax, not shell evaluation or caller code.
-    # The systemd-provided stream already carries unit identity. Avoid opening
-    # a separate short-lived client stream. Root execution uses only a fixed
-    # system-owned absolute executable, never an inherited PATH lookup.
-    executable = "/usr/bin/env printf"
+    # Read the manager's termination environment in the finalizer itself.
+    # systemd-run versions differ in transient ExecStopPost argument expansion;
+    # neither shell evaluation nor manager-side dollar expansion is needed.
+    # POSIX awk is available on the supported Linux hosts. For the privileged
+    # broker use the same fixed system-owned executable policy as before.
+    executable = "/usr/bin/env awk"
     if root:
-        nixos_printf = Path("/run/current-system/sw/bin/printf")
-        executable = str(nixos_printf) if nixos_printf.is_file() else "/usr/bin/printf"
-    return (
-        "--property=ExecStopPost=-" + executable
-        + ' "' + TASK_TERMINAL_MESSAGE_PREFIX + "argv_sha256=" + argv_digest
-        + ' service_result=%s exit_code=%s exit_status=%s invocation=%s\\n" '
-        + expansion
+        nixos_awk = Path("/run/current-system/sw/bin/awk")
+        executable = str(nixos_awk) if nixos_awk.is_file() else "/usr/bin/awk"
+    program = (
+        'BEGIN { print "' + TASK_TERMINAL_MESSAGE_PREFIX + "argv_sha256=" + argv_digest
+        + ' service_result=" ENVIRON["SERVICE_RESULT"]'
+        + ' " exit_code=" ENVIRON["EXIT_CODE"]'
+        + ' " exit_status=" ENVIRON["EXIT_STATUS"]'
+        + ' " invocation=" ENVIRON["INVOCATION_ID"]; exit }'
     )
+    # '-' keeps a diagnostic capture failure from changing the service result.
+    # The existing systemd journal stream supplies the native unit identity.
+    return "--property=ExecStopPost=-" + executable + " " + json.dumps(program)
 
 
 def task_terminal_journal_argv(unit: str, *, root: bool) -> list[str]:

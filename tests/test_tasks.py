@@ -13,6 +13,7 @@ import sqlite3
 import stat
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -147,6 +148,26 @@ class TaskExitObservationTruthTests(unittest.TestCase):
         return {"state":"outcome_unknown","probe":_launcher(),
                 "properties":{"LoadState":"not-found","ActiveState":"inactive","SubState":"dead",
                               "Result":"success","ExecMainCode":"0","ExecMainStatus":"0"}}
+
+    def test_native_finalizer_reads_environment_without_manager_expansion(self):
+        digest = "a" * 64
+        for root in (False, True):
+            prop = command_identity.task_terminal_post_property(digest, root=root)
+            self.assertNotIn(chr(36), prop)
+            argv = shlex.split(prop.split("ExecStopPost=-", 1)[1])
+            for result, code, status in (
+                ("success", "exited", "0"),
+                ("exit-code", "exited", "17"),
+                ("timeout", "killed", "TERM"),
+            ):
+                env = dict(os.environ, SERVICE_RESULT=result, EXIT_CODE=code,
+                           EXIT_STATUS=status, INVOCATION_ID="b" * 32)
+                completed = subprocess.run(argv, env=env, check=True, capture_output=True,
+                                           text=True, timeout=5)
+                self.assertEqual(completed.stdout.strip(),
+                    command_identity.TASK_TERMINAL_MESSAGE_PREFIX
+                    + f"argv_sha256={digest} service_result={result} exit_code={code} "
+                    + f"exit_status={status} invocation=" + "b" * 32)
 
     def test_missing_unit_default_is_not_completion(self):
         for rc in (0,1,4):
@@ -573,7 +594,7 @@ class TaskTests(unittest.TestCase):
         self.assertIn("--property=UMask=0077", launch)
         self.assertNotIn("--property=RemainAfterExit=yes", launch)
         self.assertNotIn("--property=ExitType=cgroup", launch)
-        self.assertTrue(any(x.startswith("--property=ExecStopPost=-/usr/bin/env printf ") for x in launch))
+        self.assertTrue(any(x.startswith("--property=ExecStopPost=-/usr/bin/env awk ") for x in launch))
         managed_launch_env = {
             "--setenv=XDG_RUNTIME_DIR=/run/user/1000",
             "--setenv=HEIM_NODE_RUNTIME_ENV_DIR=/run/user/1000/grabowski-node-runtime-env",
