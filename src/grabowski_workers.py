@@ -3003,10 +3003,24 @@ function semanticSnapshotNode(document, strings, nodeIndex) {
     return null;
   }
   const decodedAttributes = [];
-  for (const stringIndex of encodedAttributes) {
-    const value = semanticSnapshotString(strings, stringIndex, 4096);
+  // The snapshot-node consumers prove visibility and editability; they do not
+  // consume class, data attributes, inline style or other attribute values.
+  // Chromium uses -1 for an empty attribute value (e.g. class="").
+  // Preserve presence for hidden/inert/contenteditable and never interpret
+  // that value sentinel as a valid attribute name or an arbitrary bad index.
+  const proofAttributes = new Set(['hidden', 'inert', 'aria-hidden', 'role', 'contenteditable']);
+  const seenProofAttributes = new Set();
+  for (let index = 0; index < encodedAttributes.length; index += 2) {
+    const rawName = semanticSnapshotString(strings, encodedAttributes[index], 4096);
+    if (rawName === null) return null;
+    const name = rawName.toLowerCase();
+    if (!proofAttributes.has(name)) continue;
+    if (seenProofAttributes.has(name)) return null;
+    seenProofAttributes.add(name);
+    const valueIndex = encodedAttributes[index + 1];
+    const value = valueIndex === -1 ? '' : semanticSnapshotString(strings, valueIndex, 4096);
     if (value === null) return null;
-    decodedAttributes.push(value);
+    decodedAttributes.push(name, value);
   }
   return {
     backendNodeId: backendNodeIds[nodeIndex],

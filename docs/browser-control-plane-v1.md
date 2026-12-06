@@ -436,7 +436,11 @@ and after capture. Other frames and the accessibility tree are not needed
 for this text-only projection. The adapter returns at most 80 labels of at
 most 160 characters and checks at most 512 candidate text layout nodes.
 Every returned label retains the visibility, geometry, paint and sensitive
-ancestor proofs. Unprovable individual candidates are omitted, not exposed. Repeated layout rows for a DOM node are ambiguous:
+ancestor proofs. Unprovable individual candidates are omitted, not exposed. Snapshot proof decodes only visibility/value-bearing attributes and their
+values. Chromium uses -1 for an empty attribute value; presence still blocks
+empty hidden, inert and editable attributes. Invalid names or required values
+remain unverified. Unrelated attribute values cannot invalidate an ancestor.
+Repeated layout rows for a DOM node are ambiguous:
 only text candidates depending on that node are omitted. Invalid row indices
 or inconsistent layout arrays still fail the observation.
 The public text-only observation includes
