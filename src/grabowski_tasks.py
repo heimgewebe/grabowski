@@ -11651,11 +11651,16 @@ def _reconcile_task_candidate_page(
         if has_more
         else None
     )
+    # Reuse the same bounded native snapshot for pending-phase filtering
+    # and terminal convergence checks. Actual refresh effects still
+    # re-observe and validate their individual task state.
+    terminalizations = resources.task_terminalization_records(
+        [str(record["task_id"]) for record in examined],
+        include_projection=True,
+    )
     candidates: list[dict[str, Any]] = []
     for record in examined:
-        terminalization = resources.task_terminalization_record(
-            str(record["task_id"])
-        )
+        terminalization = terminalizations.get(str(record["task_id"]))
         if (
             terminalization is not None
             and terminalization["phase"] != "projected"
@@ -11666,7 +11671,9 @@ def _reconcile_task_candidate_page(
             # terminalization recovery budget through _set_state().
             continue
         if _is_terminal_state(str(record["state"])):
-            terminal_valid, lease_valid = _terminal_convergence_evidence(record)
+            terminal_valid, lease_valid = _terminal_convergence_evidence(
+                record, terminalization=terminalization
+            )
             if terminal_valid and lease_valid:
                 continue
         candidates.append(record)
