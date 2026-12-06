@@ -7,6 +7,7 @@ import secrets
 import json
 import os
 import copy
+import contextlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -181,6 +182,7 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
         self._git("commit", "-qm", "base copy contract and release")
         self.base = self._git("rev-parse", "HEAD").strip()
         historical = snapshot("historic")
+        write(self.source_path, ("\n".join(f"HISTORIC_{i} = {i}" for i in range(1, 31)) + "\n").encode())
         self._git("add", ".")
         self._git("commit", "-qm", "historic release")
         current = snapshot("current")
@@ -259,6 +261,68 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
                 session, diff, ranges = self._generated_mirror_input()
                 with self.assertRaises(review.ReviewExecutionRejected):
                     review._verified_generated_mirror_coverage(self.repo, session, diff, ranges)
+
+    def test_prior_and_generated_mirror_coverage_can_be_combined(self) -> None:
+        self._generated_mirror_fixture()
+        current_head = self.head
+        self.head = self._git("rev-parse", "HEAD^").strip()
+        self._git("checkout", "--detach", self.head)
+        prior = self._first_party_plan()
+        prior_diff = review._first_party_diff(self.repo, prior["binding"])
+        started = self._start_plan(prior)
+        for number, axis in enumerate(review.REQUIRED_AXES, 1):
+            self._submit_axis(started, axis, number)
+        prior_audit, _ = self._seal_direct(prior)
+        self.assertEqual("PASS", prior_audit["gate_verdict"])
+
+        self.now += 2
+        self.head = current_head
+        self._git("checkout", "--detach", current_head)
+        session, diff, required_ranges = self._generated_mirror_input()
+        inherited = [(first, last) for first, last, _ in
+                     review._identical_file_diff_ranges(diff, prior_diff)]
+        direct = [item for item in required_ranges if item not in inherited]
+        self.assertTrue(direct)
+        self.assertTrue(set(required_ranges) & set(inherited))
+        # Neither prior coverage nor the mirror proof alone can fill this gap.
+        self.assertFalse(review._first_party_ranges_complete(
+            direct + inherited, len(diff.decode().splitlines(keepends=True)),
+        ))
+        with self.assertRaises(review.ReviewExecutionRejected):
+            review._verified_generated_mirror_coverage(self.repo, session, diff, direct)
+        combined_mirror = review._verified_generated_mirror_coverage(
+            self.repo, session, diff, direct + inherited,
+        )
+        self.assertTrue(combined_mirror["ranges"])
+
+        plan = self._first_party_plan()
+        started = self._start_plan(plan)
+        prior_id = prior["binding"]["review_batch_id"]
+        for number, axis in enumerate(review.REQUIRED_AXES, 1):
+            for first, last in (direct if number == 1 else [(1, 1)]):
+                self._read(started, axis, "diff", "", "head", first, last)
+            first = self._read(started, axis, "source", self.source_path, "head", 1, 8)
+            second = self._read(started, axis, "source", self.source_path, "head", 9, 16)
+            report = self._report(axis, number, [first["source_ref"], second["source_ref"]])
+            if number == 1:
+                report["coverage_reuse_batch_id"] = prior_id
+                with self.assertRaisesRegex(review.ReviewExecutionRejected, "mirror selector invalid"):
+                    self._submit(started, {**report, "generated_mirror_coverage": False})
+                report["generated_mirror_coverage"] = True
+            self._submit(started, report)
+        audit, receipts = self._seal_direct(plan)
+        self.assertEqual("PASS", audit["gate_verdict"])
+        self.assertEqual([], self._receipt_errors(audit, receipts, mirror_fixture=True))
+        for item in audit["review_pass_receipts"]:
+            self.assertEqual(prior_id, item["coverage_reuse_batch_id"])
+            for field in ("coverage_reuse_sha256", "generated_mirror_coverage_sha256"):
+                self.assertRegex(item[field], r"^[a-f0-9]{64}$")
+        # A routing-test mock must not turn either forged proof into a PASS.
+        with mock.patch.object(review, "review_receipt_errors", return_value=[]):
+            for field in ("coverage_reuse_sha256", "generated_mirror_coverage_sha256"):
+                forged = copy.deepcopy(audit)
+                forged["review_pass_receipts"][0][field] = "0" * 64
+                self.assertTrue(self._receipt_errors(forged, receipts, mirror_fixture=True), field)
 
     def test_generated_mirror_opt_in_is_signed_and_recomputed_at_seal(self) -> None:
         self._generated_mirror_fixture()
@@ -1028,7 +1092,8 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
         )
         return audit, receipts
 
-    def _receipt_errors(self, audit: dict, receipts: Path) -> list[str]:
+    def _receipt_errors(self, audit: dict, receipts: Path, *,
+                        mirror_fixture: bool = False) -> list[str]:
         # Other suites explicitly mock the module-level public verifier for
         # unrelated routing tests. A security-negative test must execute the
         # actual source verifier even after a leaked test mock.
@@ -1040,11 +1105,19 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
             raise AssertionError("real source verifier could not be loaded")
         actual = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(actual)
-        return actual.review_receipt_errors(
-            audit, _receipts=receipts, _signers=self.signers,
-            _first_party_root=self.state,
-            _root_owned_signers=False, _now_unix=self.now,
-        )
+        # The generated-mirror fixture has its own synthetic pinned contract
+        # and registry. Propagate only those test constants, never a mocked
+        # verification function, to the independently loaded source module.
+        pins = {
+            "_COMMONWORLD_MIRROR_CONTRACT": review._COMMONWORLD_MIRROR_CONTRACT,
+            "_COMMONWORLD_MIRROR_REGISTRY": review._COMMONWORLD_MIRROR_REGISTRY,
+        } if mirror_fixture else {}
+        with mock.patch.multiple(actual, **pins) if pins else contextlib.nullcontext():
+            return actual.review_receipt_errors(
+                audit, _receipts=receipts, _signers=self.signers,
+                _first_party_root=self.state,
+                _root_owned_signers=False, _now_unix=self.now,
+            )
 
     def _read(self, started: dict, axis: str, read_kind: str, path: str,
               revision: str, first: int, last: int,
@@ -2302,6 +2375,49 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
             item["provenance_kind"] == "first_party_authenticated_controller"
             for item in accepted.values()
         ))
+
+    def test_shared_session_reads_preserve_five_distinct_signed_axes(self) -> None:
+        plan = self._first_party_plan()
+        started = self._start_plan(plan)
+        self._submit_axis(started, review.REQUIRED_AXES[0], 1)
+        refs = [f"{self.source_path}:L1-L8", f"{self.source_path}:L9-L16"]
+        for number, axis in enumerate(review.REQUIRED_AXES[1:], start=2):
+            report = self._report(axis, number, refs)
+            report["reuse_session_reads"] = True
+            self.assertEqual("axis_accepted", self._submit(started, report)["status"])
+        session_root = self.state / "sessions" / started["review_session_id"]
+        self.assertEqual(3, len(list((session_root / "reads").glob("*.json"))))
+        audit, receipts = self._seal_direct(plan)
+        self.assertEqual([], self._receipt_errors(audit, receipts))
+        self.assertEqual(5, len(audit["review_pass_receipts"]))
+        self.assertEqual(1, len({
+            item["source_reads_sha256"] for item in audit["review_pass_receipts"]
+        }))
+        self._read(started, review.REQUIRED_AXES[0], "source", self.source_path,
+                   "head", 1, 7, now_unix=self.now)
+        self.assertEqual([], self._receipt_errors(audit, receipts))
+
+    def test_shared_session_reads_require_observed_evidence_and_explicit_reuse(self) -> None:
+        _, started = self._start()
+        axis = review.REQUIRED_AXES[1]
+        refs = [f"{self.source_path}:L1-L8", f"{self.source_path}:L9-L16"]
+        report = self._report(axis, 2, refs)
+        with self.assertRaisesRegex(review.ReviewExecutionRejected, "observed source"):
+            self._submit(started, {**report, "reuse_session_reads": True})
+        self._submit_axis(started, review.REQUIRED_AXES[0], 1)
+        with self.assertRaisesRegex(review.ReviewExecutionRejected, "observed source"):
+            self._submit(started, report)
+        with self.assertRaisesRegex(review.ReviewExecutionRejected, "observed source"):
+            self._submit(started, {
+                **self._report(axis, 2, [refs[0], f"{self.source_path}:L17-L18"]),
+                "reuse_session_reads": True,
+            })
+        with self.assertRaisesRegex(review.ReviewExecutionRejected, "reuse selector"):
+            self._submit(started, {**report, "reuse_session_reads": 1})
+        self.assertEqual("axis_accepted", self._submit(
+            started, {**report, "reuse_session_reads": True},
+            reason="Submit a fresh signed request after authenticated source reads.",
+        )["status"])
 
     def test_exact_pr_seal_replay_preserves_existing_audit(self) -> None:
         plan = self._first_party_plan()

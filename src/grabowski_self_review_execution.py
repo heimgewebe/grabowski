@@ -1957,8 +1957,17 @@ def _load_first_party_reads(
     return records
 
 
+def _first_party_report_reads(
+    report: Any, axis: str, reads: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Select existing authenticated session evidence, never fabricate a re-read."""
+    if isinstance(report, dict) and report.get("reuse_session_reads") is True:
+        return reads
+    return [item for item in reads if item["axis"] == axis]
+
+
 def _read_covers_reference(
-    reference: Any, *, axis: str, reads: list[dict[str, Any]],
+    reference: Any, *, axis: str | None, reads: list[dict[str, Any]],
     binding: dict[str, Any],
 ) -> bool:
     match = REF.fullmatch(reference) if isinstance(reference, str) else None
@@ -1968,7 +1977,7 @@ def _read_covers_reference(
     first = int(match["start"])
     last = int(match["end"] or match["start"])
     return any(
-        item["axis"] == axis
+        (axis is None or item["axis"] == axis)
         and item["read_kind"] == "source"
         and item["path"] == match["path"]
         and (
@@ -1996,11 +2005,15 @@ def _validate_first_party_report(
     report: Any, *, axis: str, reads: list[dict[str, Any]],
     binding: dict[str, Any], prior_observations: set[str],
 ) -> dict[str, Any]:
-    if not isinstance(report, dict) or set(report) - {"coverage_reuse_batch_id", "generated_mirror_coverage"} != {
+    if not isinstance(report, dict) or set(report) - {"coverage_reuse_batch_id", "generated_mirror_coverage", "reuse_session_reads"} != {
         "axis", "verdict", "summary", "axis_observations", "evidence_refs",
         "reviewed_risks", "findings",
     }:
         raise ReviewExecutionRejected("first-party axis report shape invalid")
+    if "reuse_session_reads" in report and report["reuse_session_reads"] is not True:
+        raise ReviewExecutionRejected("first-party session read reuse selector invalid")
+    reads = _first_party_report_reads(report, axis, reads)
+    read_axis = None if report.get("reuse_session_reads") is True else axis
     if "coverage_reuse_batch_id" in report:
         prior = report["coverage_reuse_batch_id"]
         if (
@@ -2017,7 +2030,6 @@ def _validate_first_party_report(
         or binding.get("repo", "").lower() != "heimgewebe/commonworld"
         or report.get("verdict") != "PASS"
         or report["generated_mirror_coverage"] is not True
-        or "coverage_reuse_batch_id" in report
     ):
         raise ReviewExecutionRejected("first-party generated mirror selector invalid")
     if report.get("axis") != axis or report.get("verdict") not in {"PASS", "REJECT"}:
@@ -2037,11 +2049,11 @@ def _validate_first_party_report(
         not isinstance(refs, list) or not 2 <= len(refs) <= MAX_REFERENCES
         or len(refs) != len(set(refs))
         or any(not _read_covers_reference(
-            item, axis=axis, reads=reads, binding=binding,
+            item, axis=read_axis, reads=reads, binding=binding,
         ) for item in refs)
     ):
         raise ReviewExecutionRejected("first-party report lacks observed source references")
-    if not any(item["axis"] == axis and item["read_kind"] == "diff" for item in reads):
+    if not any(item["read_kind"] == "diff" for item in reads):
         raise ReviewExecutionRejected("first-party axis canonical diff was not read")
     risks = report.get("reviewed_risks")
     if not isinstance(risks, list) or not 2 <= len(risks) <= 16:
@@ -2061,7 +2073,7 @@ def _validate_first_party_report(
             or not isinstance(risk.get("evidence_refs"), list)
             or not 1 <= len(risk["evidence_refs"]) <= MAX_REFERENCES
             or any(not _read_covers_reference(
-                item, axis=axis, reads=reads, binding=binding,
+                item, axis=read_axis, reads=reads, binding=binding,
             ) for item in risk["evidence_refs"])
         ):
             raise ReviewExecutionRejected("first-party reviewed risk inadequate")
@@ -2088,7 +2100,7 @@ def _validate_first_party_report(
             or not isinstance(finding.get("evidence_refs"), list)
             or not 1 <= len(finding["evidence_refs"]) <= MAX_REFERENCES
             or any(not _read_covers_reference(
-                item, axis=axis, reads=reads, binding=binding,
+                item, axis=read_axis, reads=reads, binding=binding,
             ) for item in finding["evidence_refs"])
         ):
             raise ReviewExecutionRejected("first-party finding invalid")
@@ -2147,9 +2159,13 @@ def _load_first_party_axes(
         ):
             raise ReviewExecutionRejected("first-party axis receipt invalid or replayed")
         request_ids.add(issuer["request_id"])
+        report_reads = reads
         if "sealed_read_ids" in record:
             sealed = record["sealed_read_ids"]
-            axis_reads = {item["read_id"]: item for item in reads if item["axis"] == axis}
+            axis_reads = {
+                item["read_id"]: item for item in
+                _first_party_report_reads(record["report"], axis, reads)
+            }
             if (
                 not isinstance(sealed, list)
                 or any(
@@ -2165,8 +2181,11 @@ def _load_first_party_axes(
                 )
             ):
                 raise ReviewExecutionRejected("first-party sealed axis reads invalid")
+            report_reads = [axis_reads[read_id] for read_id in sealed]
+        elif record["report"].get("reuse_session_reads") is True:
+            raise ReviewExecutionRejected("first-party shared reads require a sealed read set")
         report = _validate_first_party_report(
-            record["report"], axis=axis, reads=reads,
+            record["report"], axis=axis, reads=report_reads,
             binding=session["binding"], prior_observations=observations,
         )
         observations.update(report["axis_observations"])
@@ -2712,7 +2731,10 @@ def submit_first_party_axis_review(
             "issuer": authenticated, "submitted_at_unix": submitted_at,
             # Exact under-lock snapshot. Unix-second timestamps alone cannot
             # distinguish a read made before vs. after this signed submission.
-            "sealed_read_ids": sorted(item["read_id"] for item in reads if item["axis"] == axis),
+            "sealed_read_ids": sorted(
+                item["read_id"] for item in
+                _first_party_report_reads(normalized, axis, reads)
+            ),
         }
         axis_path = session_root / "axes" / (axis + ".json")
         if axis_path.exists():
@@ -3333,26 +3355,29 @@ def verified_first_party_semantic_review_passes(
     # canonical diff range after the axis verdict has already been signed.
     # New axes pin exact read IDs. Historic axes have only signed timestamps;
     # their audited cutoff is retained for legacy receipt verification.
-    bound_diff_ranges: list[tuple[int, int]] = []
-    for item in reads:
-        if item["read_kind"] != "diff":
-            continue
-        record = axes.get(item["axis"])
-        if record is None:
-            continue
+    bound_axis_reads: dict[str, list[dict[str, Any]]] = {}
+    for axis, record in axes.items():
         sealed_ids = record.get("sealed_read_ids")
         if sealed_ids is not None:
-            if item["read_id"] not in sealed_ids:
-                continue
+            ids = set(sealed_ids)
+            bound_axis_reads[axis] = [item for item in reads if item["read_id"] in ids]
         else:
             cutoff = (
                 legacy_seal_cutoff_unix
                 if legacy_seal_cutoff_unix is not None
                 else record["submitted_at_unix"]
             )
-            if item["observed_at_unix"] > cutoff:
-                continue
-        bound_diff_ranges.append((item["start_line"], item["end_line"]))
+            bound_axis_reads[axis] = [
+                item for item in reads
+                if item["axis"] == axis and item["observed_at_unix"] <= cutoff
+            ]
+    bound_read_ids = {
+        item["read_id"] for selected in bound_axis_reads.values() for item in selected
+    }
+    bound_diff_ranges = [
+        (item["start_line"], item["end_line"]) for item in reads
+        if item["read_kind"] == "diff" and item["read_id"] in bound_read_ids
+    ]
     try:
         diff_line_count = len(diff.decode("utf-8").splitlines(keepends=True))
     except UnicodeError as exc:
@@ -3415,16 +3440,7 @@ def verified_first_party_semantic_review_passes(
                 # submission. Later authenticated replay reads must remain
                 # integrity-checked but cannot alter an immutable PASS audit.
                 "source_reads_sha256": _digest(sorted(
-                    item["data_sha256"] for item in reads
-                    if item["axis"] == axis
-                    and (
-                        item["read_id"] in sealed_ids if sealed_ids is not None
-                        else item["observed_at_unix"] <= (
-                            legacy_seal_cutoff_unix
-                            if legacy_seal_cutoff_unix is not None
-                            else record["submitted_at_unix"]
-                        )
-                    )
+                    item["data_sha256"] for item in bound_axis_reads[axis]
                 )),
                 "canonical_diff_sha256": session["canonical_diff_sha256"],
                 **({
