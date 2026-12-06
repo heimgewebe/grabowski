@@ -982,17 +982,38 @@ def _task_list_server_verified_read(arguments: Any) -> bool:
     return True
 
 
+def _resource_list_server_verified_read(arguments: Any) -> bool:
+    # Ordinary lease observation uses the coherent readonly snapshot. Keep
+    # native WAL/SHM admission in that domain and schema inventory gated.
+    if not isinstance(arguments, dict) or set(arguments) - {
+        "owner_id", "include_expired", "limit", "schema_only",
+    }:
+        return False
+    if arguments.get("schema_only", False) is not False:
+        return False
+    owner = arguments.get("owner_id")
+    limit = arguments.get("limit", 200)
+    return (
+        (owner is None or isinstance(owner, str))
+        and type(arguments.get("include_expired", False)) is bool
+        and type(limit) is int
+        and 1 <= limit <= 1000
+    )
+
+
 def _operator_gate_read_only(tool_name: Any, arguments: Any, tool: Any) -> bool:
     hint = _tool_read_only_hint(tool)
     if hint is True:
         return True
     if tool_name == "grabowski_git":
         return _grabowski_git_server_verified_read(arguments)
-    return (
-        hint is False
-        and tool_name == "grabowski_task_list"
-        and _task_list_server_verified_read(arguments)
-    )
+    if hint is not False:
+        return False
+    if tool_name == "grabowski_task_list":
+        return _task_list_server_verified_read(arguments)
+    if tool_name == "grabowski_resource_list":
+        return _resource_list_server_verified_read(arguments)
+    return False
 
 
 def _operator_policy_arguments(

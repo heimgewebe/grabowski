@@ -41,8 +41,12 @@ itself reconcile repetition safely.
   verified Git reads: the domain opens a read-only task-store snapshot and a
   no-create decision-store guard. The mixed public annotation remains conservative;
   schema inventory, managed-cargo evidence and unknown call shapes retain
-  mutation admission. `grabowski_resource_list` still admits store initialization
-  or migration and is not classified as read-only by this change.
+  mutation admission. Ordinary `grabowski_resource_list` calls likewise use
+  the existing coherent readonly lease snapshot (no initialization or schema
+  migration), while schema inventory and unknown shapes stay gated. Both
+  ordinary readers retain their native local WAL/SHM read-mark admission;
+  effective read classification removes only the outer transport mutation
+  replay step, not capability checks or the native local permission boundary.
 - grabowski_task_start validates connector capability, request MAC, freshness,
   runtime binding and the exact raw argument digest. The exact signed request id
   is consumed once in an exact, private, atomically replaced replay state,
