@@ -44,7 +44,7 @@ The projection contains only:
 - canonical review-policy version;
 - gate verdict and self-review-gate validity;
 - triage and remaining-material-finding state;
-- required and actual review iteration counts;
+- required and actual substantive review evidence record counts (legacy v5 iteration fields, not independent review launches);
 - review tier and tuning signal.
 
 The projection intentionally excludes review prose, finding bodies, residual-risk reasons, uncertainty notes, generated timestamps, local paths, external-review content, and secrets.
