@@ -1969,6 +1969,60 @@ class TaskAttentionTests(unittest.TestCase):
         self.assertIn("projection binding changed", result["results"][0]["error"])
         cleanup.assert_not_called()
 
+    def test_archived_output_reconcile_releases_own_component_without_inspection(self) -> None:
+        key = attention.TASK_OUTPUT_CLEANUP_RECONCILE_RESOURCE
+        with (
+            patch.object(attention, "_reconcile_archived_task_outputs_owned",
+                         return_value={"status": "ok"}) as reconcile,
+            patch.object(tasks.resources, "inspect_resource",
+                         side_effect=AssertionError("redundant component lease inspection")),
+            patch.object(tasks.resources, "release_resources",
+                         wraps=tasks.resources.release_resources) as release,
+        ):
+            result = attention.reconcile_archived_task_outputs(limit=1)
+        self.assertEqual(result, {"status": "ok"})
+        owner = reconcile.call_args.kwargs["lease_owner"]
+        release.assert_called_once_with(owner, [key])
+        self.assertIsNone(tasks.resources.inspect_resource(key))
+
+    def test_archived_output_reconcile_component_already_absent_is_idempotent(self) -> None:
+        key = attention.TASK_OUTPUT_CLEANUP_RECONCILE_RESOURCE
+
+        def already_released(*, limit, lease_owner):
+            tasks.resources.release_resources(lease_owner, [key])
+            return {"status": "ok"}
+
+        with patch.object(attention, "_reconcile_archived_task_outputs_owned",
+                          side_effect=already_released):
+            result = attention.reconcile_archived_task_outputs(limit=1)
+        self.assertEqual(result, {"status": "ok"})
+        self.assertIsNone(tasks.resources.inspect_resource(key))
+
+    def test_archived_output_reconcile_preserves_replacement_component_owner(self) -> None:
+        key = attention.TASK_OUTPUT_CLEANUP_RECONCILE_RESOURCE
+        foreign_owner = "operator:test-replacement-output-reconcile"
+
+        def replaced(*, limit, lease_owner):
+            tasks.resources.release_resources(lease_owner, [key])
+            tasks.resources.acquire_resources(
+                foreign_owner, [key], purpose="replacement component owner",
+                ttl_seconds=60,
+            )
+            return {"status": "ok"}
+
+        try:
+            with patch.object(attention, "_reconcile_archived_task_outputs_owned",
+                              side_effect=replaced):
+                with self.assertRaisesRegex(
+                    attention.TaskAttentionError, "resource release failed"
+                ):
+                    attention.reconcile_archived_task_outputs(limit=1)
+            lease = tasks.resources.inspect_resource(key)
+            self.assertIsNotNone(lease)
+            self.assertEqual(lease["owner_id"], foreign_owner)
+        finally:
+            tasks.resources.release_resources(foreign_owner, [key])
+
     def test_archived_output_reconcile_component_lease_blocks_parallel_run(self) -> None:
         foreign_owner = "operator:test-parallel-output-reconcile"
         tasks.resources.acquire_resources(
