@@ -3666,7 +3666,7 @@ async function captureSemanticVisibleSnapshot() {
   }
 }
 
-function semanticVisibleTextFromSnapshot(snapshot, backendNodeId) {
+function semanticVisibleTextFromSnapshot(snapshot, backendNodeId, expectedOrigin = null) {
   const strings = snapshot && Array.isArray(snapshot.strings) ? snapshot.strings : null;
   const documents = snapshot && Array.isArray(snapshot.documents) ? snapshot.documents : null;
   if (!strings || !documents || documents.length < 1 || documents.length > 32) {
@@ -3684,6 +3684,19 @@ function semanticVisibleTextFromSnapshot(snapshot, backendNodeId) {
     selected = {document, documentIndex, targetIndex};
   }
   if (selected === null) return {ok: false, name: ''};
+  if (expectedOrigin !== null) {
+    const ownership = semanticSnapshotContentDocumentOwners(documents);
+    if (!ownership.ok) return {ok: false, name: ''};
+    const root = documents[ownership.rootDocumentIndex];
+    const documentUrl = semanticSnapshotString(strings, root.documentURL, 4096);
+    try {
+      if (!documentUrl || new URL(documentUrl).origin !== expectedOrigin) {
+        return {ok: false, name: ''};
+      }
+    } catch { return {ok: false, name: ''}; }
+    // Text observation never crosses into embedded documents.
+    if (selected.documentIndex !== ownership.rootDocumentIndex) return {ok: true, name: ''};
+  }
   const embeddingVisibility = semanticSnapshotEmbeddingChainVisible(
     documents, strings, selected.documentIndex
   );
@@ -3694,6 +3707,25 @@ function semanticVisibleTextFromSnapshot(snapshot, backendNodeId) {
   const nodeCount = nodes.backendNodeId.length;
   const targetNode = semanticSnapshotNode(document, strings, selected.targetIndex);
   if (!targetNode || targetNode.backendNodeId !== backendNodeId) return {ok: false, name: ''};
+  if (expectedOrigin !== null) {
+    if (targetNode.nodeType !== 3) return {ok: true, name: ''};
+    // A text-node target does not include enclosing SVG in its subtree.
+    // HTML paint properties cannot establish SVG fill/stroke visibility.
+    let index = selected.targetIndex;
+    const visited = new Set();
+    for (let depth = 0; index !== -1; depth += 1) {
+      if (depth >= 256 || visited.has(index) ||
+          !Number.isInteger(index) || index < 0 || index >= nodeCount ||
+          !Array.isArray(nodes.parentIndex) || nodes.parentIndex.length !== nodeCount) {
+        return {ok: false, name: ''};
+      }
+      visited.add(index);
+      const ancestor = semanticSnapshotNode(document, strings, index);
+      if (!ancestor) return {ok: false, name: ''};
+      if (ancestor.localName === 'svg') return {ok: true, name: ''};
+      index = nodes.parentIndex[index];
+    }
+  }
   if (semanticDomTextSubtreeBlocked(targetNode)) return {ok: true, name: ''};
   const hiddenAncestor = semanticSnapshotHasHiddenAncestor(
     document, strings, selected.targetIndex
@@ -3940,6 +3972,7 @@ function semanticRole(node) {
 async function readElements() {
   const tree = await call('Accessibility.getFullAXTree');
   const selection = request.observation_filter || null;
+  const textOnly = selection && selection.role === 'text';
   let inspected = 0;
   const elements = [];
   const seen = new Set();
@@ -3954,6 +3987,24 @@ async function readElements() {
     if (!node || node.ignored === true || !Number.isInteger(node.backendDOMNodeId)) continue;
     if (node.backendDOMNodeId <= 0 || seen.has(node.backendDOMNodeId)) continue;
     const role = semanticRole(node);
+    if (textOnly) {
+      if (role !== 'StaticText') continue;
+      if (++inspected > 512) throw new Error('protocol');
+      seen.add(node.backendDOMNodeId);
+      // Do not use AX names, values, attributes or arbitrary DOM content for text.
+      // Reuse the rendered-text visibility and sensitive-subtree proof.
+      const captured = await observedSnapshotProvider();
+      if (!captured.ok) throw new Error('protocol');
+      const naming = semanticVisibleTextFromSnapshot(
+        captured.snapshot, node.backendDOMNodeId, selection.expected_origin
+      );
+      if (!naming.ok) throw new Error('protocol');
+      if (!naming.name || (selection.name_contains &&
+          !naming.name.toLowerCase().includes(selection.name_contains.toLowerCase()))) continue;
+      elements.push({backend_node_id: String(node.backendDOMNodeId), role: 'text',
+        name: naming.name, navigation_target_sha256: null});
+      continue;
+    }
     if (!semanticRoles.has(role)) continue;
     seen.add(node.backendDOMNodeId);
     if (selection && selection.role && selection.role !== role) continue;
@@ -4038,6 +4089,12 @@ async function readState() {
   if (stateResponse.exceptionDetails) throw new Error('protocol');
   const state = stateResponse.result ? stateResponse.result.value : undefined;
   if (!state || typeof state.origin !== 'string') throw new Error('protocol');
+  const textOnly = request.observation_filter && request.observation_filter.role === 'text';
+  if (textOnly && state.origin !== request.observation_filter.expected_origin) throw new Error('protocol');
+  const elements = await readElements();
+  if (textOnly && JSON.stringify(identity) !== JSON.stringify(await readNavigationIdentity())) {
+    throw new Error('protocol');
+  }
   return {
     origin: state.origin,
     ready_state: String(state.ready_state || ''),
@@ -4045,7 +4102,7 @@ async function readState() {
     main_frame_id: identity.main_frame_id,
     loader_id: identity.loader_id,
     navigation_entry_id: identity.navigation_entry_id,
-    elements: await readElements(),
+    elements,
     ...(request.observation_filter ? {observation_filter: request.observation_filter} : {}),
   };
 }
@@ -4673,17 +4730,25 @@ def _bounded_browser_elements(raw: Any) -> list[dict[str, Any]]:
 def _normalize_browser_observation_filter(
     value: dict[str, str] | None,
 ) -> dict[str, str] | None:
-    """Select only existing bounded semantic roles and public names."""
+    """Select bounded public labels or explicit origin-bound rendered text."""
     if value is None:
         return None
-    if not isinstance(value, dict) or not value or set(value) - {"role", "name_contains"}:
+    if not isinstance(value, dict) or not value or set(value) - {"role", "name_contains", "expected_origin"}:
         raise ValueError("observation_filter requires role and/or name_contains")
     result: dict[str, str] = {}
     if "role" in value:
         role = value["role"]
-        if not isinstance(role, str) or role not in BROWSER_OBSERVATION_ROLES:
+        if not isinstance(role, str) or (role not in BROWSER_OBSERVATION_ROLES and role != "text"):
             raise ValueError("observation_filter role is unsupported")
         result["role"] = role
+    if result.get("role") == "text":
+        origin = _validate_browser_navigation_target(value.get("expected_origin"))
+        parsed = urlsplit(origin)
+        if origin != f"{parsed.scheme}://{parsed.netloc}":
+            raise ValueError("text observation requires an exact HTTP(S) origin")
+        result["expected_origin"] = origin
+    elif "expected_origin" in value:
+        raise ValueError("expected_origin is only supported for text observation")
     if "name_contains" in value:
         name = value["name_contains"]
         if (
@@ -4918,6 +4983,8 @@ class ChromeCDPAdapter(CDPAdapter):
         if self._observation_filter is not None:
             role = self._observation_filter.get("role")
             name = self._observation_filter.get("name_contains")
+            if role == "text" and state["origin"] != self._observation_filter["expected_origin"]:
+                raise _BrowserSemanticError("protocol")
             if any(
                 (role is not None and row["role"] != role)
                 or (name is not None and name.lower() not in row["name"].lower())
@@ -5570,6 +5637,8 @@ def browser_semantic_act(
     record = _browser_semantic_preflight(identifier)
     handle_key = _browser_semantic_handle_key(record)
     selection = _normalize_browser_observation_filter(observation_filter)
+    if selection and selection.get("role") == "text":
+        raise ValueError("text observation is read-only and cannot authorize actions")
     action = _browser_action(identifier, snapshot_id, intent, handle_key)
 
     try:
@@ -6101,6 +6170,8 @@ def browser_semantic_gateway(
         }
         return result
 
+    if selection and selection.get("role") == "text":
+        raise ValueError("text observation is read-only and cannot authorize actions")
     if snapshot_id is None or action_kind is None:
         raise ValueError("act requires snapshot_id and action_kind")
     if not _is_browser_snapshot_id(snapshot_id):
@@ -7262,7 +7333,9 @@ def grabowski_browser_worker_semantic(
     retry/readback authority come from the server-owned semantic catalog.
     Optional CDP observation_filter selects by role and/or bounded name_contains;
     pass the same filter on act to revalidate the scoped snapshot. It never
-    accepts raw selectors, DOM values or protocol requests.
+    accepts raw selectors, DOM values or protocol requests. Explicit observe
+    with role=text and expected_origin returns bounded rendered text from the
+    top-level document only; that snapshot cannot authorize actions.
     """
     operator._require_operator_capability("browser_worker")
     return browser_semantic_gateway(
