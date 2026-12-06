@@ -2030,7 +2030,6 @@ def _validate_first_party_report(
         or binding.get("repo", "").lower() != "heimgewebe/commonworld"
         or report.get("verdict") != "PASS"
         or report["generated_mirror_coverage"] is not True
-        or "coverage_reuse_batch_id" in report
     ):
         raise ReviewExecutionRejected("first-party generated mirror selector invalid")
     if report.get("axis") != axis or report.get("verdict") not in {"PASS", "REJECT"}:

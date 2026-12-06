@@ -181,6 +181,7 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
         self._git("commit", "-qm", "base copy contract and release")
         self.base = self._git("rev-parse", "HEAD").strip()
         historical = snapshot("historic")
+        write(self.source_path, ("\n".join(f"HISTORIC_{i} = {i}" for i in range(1, 31)) + "\n").encode())
         self._git("add", ".")
         self._git("commit", "-qm", "historic release")
         current = snapshot("current")
@@ -259,6 +260,68 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
                 session, diff, ranges = self._generated_mirror_input()
                 with self.assertRaises(review.ReviewExecutionRejected):
                     review._verified_generated_mirror_coverage(self.repo, session, diff, ranges)
+
+    def test_prior_and_generated_mirror_coverage_can_be_combined(self) -> None:
+        self._generated_mirror_fixture()
+        current_head = self.head
+        self.head = self._git("rev-parse", "HEAD^").strip()
+        self._git("checkout", "--detach", self.head)
+        prior = self._first_party_plan()
+        prior_diff = review._first_party_diff(self.repo, prior["binding"])
+        started = self._start_plan(prior)
+        for number, axis in enumerate(review.REQUIRED_AXES, 1):
+            self._submit_axis(started, axis, number)
+        prior_audit, _ = self._seal_direct(prior)
+        self.assertEqual("PASS", prior_audit["gate_verdict"])
+
+        self.now += 2
+        self.head = current_head
+        self._git("checkout", "--detach", current_head)
+        session, diff, required_ranges = self._generated_mirror_input()
+        inherited = [(first, last) for first, last, _ in
+                     review._identical_file_diff_ranges(diff, prior_diff)]
+        direct = [item for item in required_ranges if item not in inherited]
+        self.assertTrue(direct)
+        self.assertTrue(set(required_ranges) & set(inherited))
+        # Neither prior coverage nor the mirror proof alone can fill this gap.
+        self.assertFalse(review._first_party_ranges_complete(
+            direct + inherited, len(diff.decode().splitlines(keepends=True)),
+        ))
+        with self.assertRaises(review.ReviewExecutionRejected):
+            review._verified_generated_mirror_coverage(self.repo, session, diff, direct)
+        combined_mirror = review._verified_generated_mirror_coverage(
+            self.repo, session, diff, direct + inherited,
+        )
+        self.assertTrue(combined_mirror["ranges"])
+
+        plan = self._first_party_plan()
+        started = self._start_plan(plan)
+        prior_id = prior["binding"]["review_batch_id"]
+        for number, axis in enumerate(review.REQUIRED_AXES, 1):
+            for first, last in (direct if number == 1 else [(1, 1)]):
+                self._read(started, axis, "diff", "", "head", first, last)
+            first = self._read(started, axis, "source", self.source_path, "head", 1, 8)
+            second = self._read(started, axis, "source", self.source_path, "head", 9, 16)
+            report = self._report(axis, number, [first["source_ref"], second["source_ref"]])
+            if number == 1:
+                report["coverage_reuse_batch_id"] = prior_id
+                with self.assertRaisesRegex(review.ReviewExecutionRejected, "mirror selector invalid"):
+                    self._submit(started, {**report, "generated_mirror_coverage": False})
+                report["generated_mirror_coverage"] = True
+            self._submit(started, report)
+        audit, receipts = self._seal_direct(plan)
+        self.assertEqual("PASS", audit["gate_verdict"])
+        kwargs = dict(_receipts=receipts, _signers=self.signers, _first_party_root=self.state,
+                      _root_owned_signers=False, _now_unix=self.now)
+        self.assertEqual([], review.review_receipt_errors(audit, **kwargs))
+        for item in audit["review_pass_receipts"]:
+            self.assertEqual(prior_id, item["coverage_reuse_batch_id"])
+            for field in ("coverage_reuse_sha256", "generated_mirror_coverage_sha256"):
+                self.assertRegex(item[field], r"^[a-f0-9]{64}$")
+        for field in ("coverage_reuse_sha256", "generated_mirror_coverage_sha256"):
+            forged = copy.deepcopy(audit)
+            forged["review_pass_receipts"][0][field] = "0" * 64
+            self.assertTrue(review.review_receipt_errors(forged, **kwargs))
 
     def test_generated_mirror_opt_in_is_signed_and_recomputed_at_seal(self) -> None:
         self._generated_mirror_fixture()
