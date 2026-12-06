@@ -25249,6 +25249,55 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
             result["output"]["skipped"][0]["reason"],
         )
 
+    def test_outside_roots_do_not_consume_rotating_candidate_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            allowed = root / "z-allowed"
+            allowed.mkdir()
+            outside = root / "a-outside"
+            outside.mkdir()
+            escaped = allowed / "escaped"
+            escaped.symlink_to(outside, target_is_directory=True)
+            in_scope = [
+                self._owned_item(str(allowed / str(i)), dirty=True)
+                for i in range(3)
+            ]
+            excluded = [
+                self._owned_item(str(outside / str(i)), dirty=True)
+                for i in range(5)
+            ] + [self._owned_item(str(escaped / "worktree"), dirty=True)]
+            visited = set()
+            for epoch in range(3):
+                with (
+                    patch("grabowski_checkouts.checkout_inventory",
+                          return_value={"worktrees": excluded + in_scope}),
+                    patch("grabowski_checkouts.grabowski_checkout_archive") as archive,
+                    patch("grabowski_checkouts.grabowski_checkout_cleanup") as cleanup,
+                ):
+                    result = grips.run_grip(
+                        "worktree-hygiene-reconcile",
+                        {**self._parameters(tmp),
+                         "allowed_checkout_roots": [str(allowed)],
+                         "max_candidates": 2, "scan_epoch": epoch},
+                        allow_mutation=True, command_runner=FakeGit(),
+                        github_runner=Mock(side_effect=AssertionError("must not query GitHub")),
+                    )
+                self.assertEqual("passed", result["receipt"]["status"])
+                output = result["output"]
+                self.assertEqual(2, output["candidate_attempts"])
+                self.assertEqual(1, output["candidate_budget_deferred"])
+                self.assertEqual(0, output["actions"])
+                self.assertEqual(
+                    {row["path"] for row in excluded},
+                    {row["path"] for row in output["skipped"]
+                     if row["reason"] == "outside_allowed_checkout_roots"},
+                )
+                visited.update(row["path"] for row in output["skipped"]
+                               if row["reason"] == "dirty_or_unobservable")
+                archive.assert_not_called()
+                cleanup.assert_not_called()
+            self.assertEqual({row["path"] for row in in_scope}, visited)
+
     def test_archive_new_candidates_false_preserves_clean_terminal_checkout(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             checkout = Path(tmp) / "worktree"
