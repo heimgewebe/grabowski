@@ -88,7 +88,37 @@ green tests nor pending implies approval.
 
 The high-critical minimum is always five distinct, ordered semantic axes; no technical PASS task substitutes for any of them. Further genuinely distinct phases may be added as needed, but open material findings block independently of the number of iterations.
 
-Each iteration must re-read the current diff from a distinct angle. Recommended order:
+Each iteration must re-examine the current diff from a distinct angle. In an
+authenticated first-party session, an axis report may set
+`"reuse_session_reads": true` when the controller actually has the previously
+returned source content available for the new analysis. The server binds the
+exact pre-submission signed read IDs from that same session; no new read receipt
+is fabricated. Read new or missing source ranges as needed, and re-read when
+context is unavailable. This does not reduce required semantic axes, distinct
+observations, canonical diff coverage, or the obligation to resolve material
+findings. Without the explicit reuse field, axis-local read requirements remain
+unchanged. Existing signed receipts retain their original semantics.
+
+For Commonworld pull requests, the first PASS axis may combine
+`coverage_reuse_batch_id` and `generated_mirror_coverage: true`. The
+verifier first revalidates the earlier complete directly reviewed batch
+and then checks exact generated release copies against the resulting
+coverage. Neither proof substitutes for current semantic observations,
+and both proof digests are bound to the resulting audit when used.
+Recursive inherited coverage, changed source identities, incomplete
+coverage and unresolved material findings remain rejected.
+
+These optional report fields extend the signed state format. Old readers
+that reject either field or their combination cannot safely verify that
+new state, including subsequent same-revision reviews of affected PRs.
+Deploy and verify the compatible reader before using the new report
+selectors; retain a verified reader-compatible runtime for rollback once
+new-format evidence is published. An older incompatible runtime may
+still be used for emergency recovery, but cannot certify those affected
+reviews until a compatible reader is restored. Never delete or rewrite
+signed review history to make a downgrade pass.
+
+Recommended order:
 
 1. correctness and contract changes;
 2. regression paths and compatibility;
