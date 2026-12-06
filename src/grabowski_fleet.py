@@ -48,10 +48,6 @@ TASK_OUTPUT_READ_CODE_SHA256 = (
     "1865172d0eaeca612e2047b3fa7c689458faba1aed130953324ff91bf47da31c"
 )
 TASK_OUTPUT_READ_PYTHON = "/usr/bin/python3"
-TASK_OUTPUT_DIRECTORY = re.compile(
-    re.escape(str(HOME))
-    + r"/\.grabowski-task-output-([0-9a-f]{24})-a([1-9][0-9]*)\Z"
-)
 TASK_OUTPUT_STREAM = frozenset({"stdout.log", "stderr.log"})
 TASK_OUTPUT_MAX_READ_LINES = 2000
 TASK_OUTPUT_MAX_READ_BYTES = 60 * 1024
@@ -92,11 +88,13 @@ def _capture_script_pattern(host: dict[str, Any]) -> re.Pattern[str]:
 
 
 def _task_output_directory_pattern(host: dict[str, Any]) -> re.Pattern[str]:
-    home = _task_home(host)
-    if home == str(HOME):
-        return TASK_OUTPUT_DIRECTORY
+    roots = [_task_home(host)]
+    if host["transport"] == "local":
+        # Managed local attempts use the operator state root; historic local
+        # and SSH attempts still use their authenticated home directory.
+        roots.append(str(Path(operator.STATE_DIR) / "task-output"))
     return re.compile(
-        re.escape(home)
+        "(?:" + "|".join(re.escape(root) for root in roots) + ")"
         + r"/\.grabowski-task-output-([0-9a-f]{24})-a([1-9][0-9]*)\Z"
     )
 
