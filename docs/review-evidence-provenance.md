@@ -207,15 +207,23 @@ For ordinary PRs, use the installed producer's native preparation command:
 
 ```bash
 python3 -I -B -m grabowski_self_review_producer prepare-firstparty \
-  --repo <EXACT_MANAGED_CHECKOUT> --pr <PR_NUMBER> --request-id <32-HEX-ID>
+  --repo <MANAGED_REPOSITORY_OR_CHECKOUT> --pr <PR_NUMBER> --request-id <32-HEX-ID>
 ```
 
 The stable request ID identifies one logical preparation, not a review verdict.
 It must be generated once by the caller and retained for that operation. The
 producer observes the canonical live same-repository PR identity and complete
 file list, verifies the canonical diff bytes, binds the request in its existing
-private receipt storage, and verifies the clean managed checkout and local
-source identity. It rechecks the live PR before creating the plan. A bounded
+private receipt storage, and uses the managed canonical repository's exact
+committed base/head objects. A linked checkout is only a repository selector;
+its lease, lifecycle, local HEAD and uncommitted files are not source authority
+for this committed PR review. The existing plan/session source path points to
+the canonical repository. Exact objects, signed diff and source-read evidence,
+live PR identity at preparation/seal and the merge gate remain required.
+Task-backed technical execution, release reviews, frozen uncommitted Candidates
+and previously bound linked-checkout preparation records retain their physical
+source contracts; an old request is never silently rebound to a different
+source path. It rechecks the live PR before creating the plan. A bounded
 reentry with the same request ID accepts only byte-identical complete prior
 intent and plan records; it never replaces a partial, different or unsafe
 record. A failure before plan publication does not permit silently changing the
