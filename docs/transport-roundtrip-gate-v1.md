@@ -36,11 +36,22 @@ before". The transport layer authenticates every signed one-call request and
 keeps durable replay state only where the downstream mutation surface cannot
 itself reconcile repetition safely.
 
-- Read-only tools never enter the mutation replay path.
+- Read-only tools never enter the mutation replay path. Ordinary `grabowski_task_list`
+  consumer views use the same server-owned effective-read classification as
+  verified Git reads: the domain opens a read-only task-store snapshot and a
+  no-create decision-store guard. The mixed public annotation remains conservative;
+  schema inventory, managed-cargo evidence and unknown call shapes retain
+  mutation admission. `grabowski_resource_list` still admits store initialization
+  or migration and is not classified as read-only by this change.
 - grabowski_task_start validates connector capability, request MAC, freshness,
   runtime binding and the exact raw argument digest. The exact signed request id
-  is consumed once in the bounded durable replay filter, but body identity and
-  MCP session are not quarantine keys. A newly signed logical retry therefore
+  is consumed once in an exact, private, atomically replaced replay state,
+  keyed by stable connector scope, authenticated runtime generation and request
+  ID. Body identity and MCP session are not quarantine keys. Entries expire
+  only after the signed assertion's inclusive freshness window; persisted
+  time high-water prevents a wall-clock rollback from reviving a pruned packet.
+  The existing lock inode records initialization before a consumption receipt;
+  loss of the initialized exact state fails closed while the anchor survives. A newly signed logical retry therefore
   reaches task semantics. Its replay policy is domain_delegated.
 - The durable task layer is authoritative for repeated task starts. Task
   mutations are serialized, the task row is committed before _launch() can
@@ -59,8 +70,14 @@ itself reconcile repetition safely.
   task retry/reconcile contract; cancelled work is not reused. After the
   completed-work window expires, an identical unbound execution may start a
   new unit.
+- grabowski_bureau_candidate_record uses the same exact, expiring transport
+  contract. Both record and close require domain-validated idempotency keys;
+  the Live Register rejects changed input for an existing key and serializes
+  candidate mutation/CAS. A fresh signed logical retry can therefore reach
+  the Bureau domain despite historical body quarantine. The old opaque
+  transport path is not a substitute for this domain decision.
 - Other mutating tools remain on durable_transport_replay by default. Their
-  exact request id and stable body identity stay fail-closed until a narrower
+  legacy durable request id and stable body identity stay fail-closed until a narrower
   domain-specific idempotency/readback path proves re-entry safe.
 - Existing intrinsic domain replay recovery remains valid for the small set of
   mutations whose post-state preflight proves that a repeated effect is safe.
@@ -86,8 +103,8 @@ Self-hashes detect corruption and inconsistent rewriting. They do not claim resi
 ## Central admission
 
 - exact handshake grip and marker-bound deployment observer: narrowly exempt;
-- `readOnlyHint=true`: no mutation gate;
-- `readOnlyHint=false`: fresh exact verification is atomically consumed;
+- `readOnlyHint=true`, or an exact server-verified read mode of a mixed tool: no mutation gate;
+- other `readOnlyHint=false` calls: fresh exact verification is atomically consumed;
 - missing or malformed `readOnlyHint`: reject before tool effect.
 
 The complete runtime inventory must classify every public tool explicitly. Explicit `action=begin` on the MCP surface validates that its named target exists and declares `readOnlyHint=false` before it is allowed to occupy transport state.

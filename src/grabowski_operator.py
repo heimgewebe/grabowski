@@ -964,10 +964,35 @@ def _grabowski_git_server_verified_read(arguments: Any) -> bool:
     )
 
 
+def _task_list_server_verified_read(arguments: Any) -> bool:
+    # The public task list has mixed modes. Its ordinary consumer projections
+    # select the readonly task snapshot and no-create decision-store guard.
+    # Schema inventory and managed-cargo evidence have distinct effectful
+    # implementations and must retain mutation admission.
+    if not isinstance(arguments, dict) or set(arguments) - {
+        "limit", "state", "view", "cursor", "fields", "schema_only",
+    }:
+        return False
+    if arguments.get("schema_only", False) is not False:
+        return False
+    try:
+        consumer_surface.normalize_view(arguments.get("view", "minimal"))
+    except ValueError:
+        return False
+    return True
+
+
 def _operator_gate_read_only(tool_name: Any, arguments: Any, tool: Any) -> bool:
-    if _tool_read_only_hint(tool) is True:
+    hint = _tool_read_only_hint(tool)
+    if hint is True:
         return True
-    return tool_name == "grabowski_git" and _grabowski_git_server_verified_read(arguments)
+    if tool_name == "grabowski_git":
+        return _grabowski_git_server_verified_read(arguments)
+    return (
+        hint is False
+        and tool_name == "grabowski_task_list"
+        and _task_list_server_verified_read(arguments)
+    )
 
 
 def _operator_policy_arguments(
@@ -2107,7 +2132,7 @@ def _require_transport_roundtrip_for_tool(
     if _transport_roundtrip_exempt_call(tool_name, arguments):
         return
     read_only_hint = _tool_read_only_hint(tool)
-    if read_only_hint is True:
+    if _operator_gate_read_only(tool_name, arguments, tool):
         return
     if read_only_hint is None:
         raise RuntimeError(
