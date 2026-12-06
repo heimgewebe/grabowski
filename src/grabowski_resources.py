@@ -9141,12 +9141,13 @@ def grabowski_resource_list(
         # Inventory may copy an active WAL to a temporary file.
         operator._require_operator_mutation("resource_lease")
         return _resource_schema_inventory()
-    # Ordinary listings can initialize or migrate the resource store.
-    operator._require_operator_mutation("resource_lease")
+    # Ordinary observations must not initialize or migrate authoritative state.
+    # The existing coherent snapshot independently retains native WAL/SHM
+    # admission when SQLite needs to update shared read marks.
     leases = list_resources(
         owner_id=owner_id,
         include_expired=include_expired,
         limit=limit,
-        read_only=False,
+        read_only=True,
     )
     return {"database": str(RESOURCE_DB), "count": len(leases), "leases": leases}
