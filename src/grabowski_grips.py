@@ -6033,6 +6033,30 @@ def _run_worktree_hygiene_reconcile(
             continue
         if observed_owner is not None:
             foreign_owned_count += 1
+    # Exclude paths outside the authorized maintenance scope before spending
+    # the rotating candidate budget. The effect loop still checks fresh paths.
+    outside_scope: list[dict[str, Any]] = []
+    if allowed_checkout_roots:
+        in_scope = []
+        for item in candidates:
+            path = str(item.get("path"))
+            try:
+                checkout_path = Path(path).expanduser().resolve(strict=False)
+            except (OSError, RuntimeError, ValueError):
+                # Unobservable paths retain the existing per-candidate failure path.
+                in_scope.append(item)
+                continue
+            if any(
+                checkout_path == root or checkout_path.is_relative_to(root)
+                for root in allowed_checkout_roots
+            ):
+                in_scope.append(item)
+            else:
+                outside_scope.append({
+                    "path": path, "reason": "outside_allowed_checkout_roots",
+                    "state": str(item.get("lifecycle_state")),
+                })
+        candidates = in_scope
     candidates.sort(key=lambda item: (
         0 if include_terminal_owners and item.get("lifecycle_state") == "cleanup_candidate" else 1,
         str(item.get("path")),
@@ -6054,7 +6078,7 @@ def _run_worktree_hygiene_reconcile(
     archived: list[dict[str, Any]] = []
     cleanup_plans: list[dict[str, Any]] = []
     cleaned: list[dict[str, Any]] = []
-    skipped: list[dict[str, Any]] = [
+    skipped: list[dict[str, Any]] = outside_scope + [
         {"path": str(item.get("path")), "reason": "candidate_budget_deferred",
          "state": str(item.get("lifecycle_state"))}
         for item in deferred
