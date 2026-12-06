@@ -422,6 +422,23 @@ selected WebDriver-BiDi observation is explicitly unsupported until that
 adapter has an equivalent independently tested implementation; there is
 no silent fallback to a different or unfiltered scope.
 
+For explicitly requested visible page text, use **observe only** with
+`{"role":"text","expected_origin":"https://example.com"}` and optionally
+`name_contains`. This is a bounded CDP projection of rendered text nodes
+from the exact top-level origin, using the existing visibility and
+value-bearing/contenteditable subtree checks. It does not expose AX names
+or values, hidden text, embedded documents, raw DOM, selectors, cookies or
+browser storage. Ordinary observations do not include these text nodes.
+The adapter returns at most 80 labels of at most 160 characters, checks at
+most 512 candidate text nodes, and rejects origin/navigation drift or
+failed visibility proof rather than reporting a successful partial scan.
+The existing opaque element/snapshot identifiers cannot authorize an
+action with a text filter. Use a separate ordinary observation for any
+explicitly authorized interaction. Browser audit remains content-free.
+This projection is not a full conversation export or a completeness claim;
+application pagination, virtualization and the observation bounds still
+apply.
+
 An action can change an element outside the selected slice without changing
 that slice's snapshot. For example, `press_enter` on a textbox can produce
 search results while the textbox-only projection remains identical. Such an

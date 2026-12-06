@@ -376,6 +376,7 @@ if (process.env.GRABOWSKI_TEST_DROP_STDOUT_CALLBACK === '1') {
   };
 }
 
+const readVisibleTextScenario = scenario.startsWith('read-visible-text');
 const enterSelectionScenario = scenario === 'enter-selection-readback';
 const largeSelectionScenario = scenario === 'read-large-selection' || scenario === 'scroll-large-selection' || enterSelectionScenario;
 let entered = false;
@@ -477,7 +478,9 @@ function makeSemanticSnapshot(spec, child = null) {
     });
     const contentWidth = Math.max(1200, ...layout.bounds.map((box) => Number(box[0]) + Number(box[2])));
     const contentHeight = Math.max(800, ...layout.bounds.map((box) => Number(box[1]) + Number(box[3])));
-    return {nodes, layout, contentWidth, contentHeight};
+    const documentURL = stringIndex(scenario === 'read-visible-text-wrong-root'
+      ? 'https://other.invalid/' : 'https://before.invalid/messages');
+    return {nodes, layout, contentWidth, contentHeight, documentURL};
   };
   const documents = [makeDocument(spec)];
   if (child) {
@@ -494,6 +497,23 @@ function makeSemanticSnapshot(spec, child = null) {
 
 function fallbackSnapshot() {
   const marker = 'se' + 'cret';
+  if (readVisibleTextScenario) return makeSemanticSnapshot([
+    {parent: -1, backendNodeId: 101, nodeName: 'DIV'},
+    {parent: 0, backendNodeId: 102, nodeName: '#text', layoutText: 'Bitte bis Montag anrufen'},
+    {parent: 0, backendNodeId: 103, nodeName: 'DIV', attributes: ['hidden', '']},
+    {parent: 2, backendNodeId: 104, nodeName: '#text', layoutText: 'hidden-' + marker},
+    {parent: 0, backendNodeId: 105, nodeName: 'TEXTAREA'},
+    {parent: 4, backendNodeId: 106, nodeName: '#text', layoutText: 'form-' + marker},
+    {parent: 0, backendNodeId: 107, nodeName: 'DIV', attributes: ['contenteditable', 'true']},
+    {parent: 6, backendNodeId: 108, nodeName: '#text', layoutText: 'draft-' + marker},
+    {parent: 0, backendNodeId: 109, nodeName: '#text', layoutText: 'Termin Dienstag ' + 'x'.repeat(200)},
+    {parent: 0, backendNodeId: 110, nodeName: '#text', layoutText: 'transparent-' + marker, color: 'transparent'},
+    {parent: 0, backendNodeId: 111, nodeName: 'IFRAME'},
+    {parent: 0, backendNodeId: 112, nodeName: 'SPAN'},
+  ], {ownerNodeIndex: 10, spec: [
+    {parent: -1, backendNodeId: 201, nodeName: 'DIV'},
+    {parent: 0, backendNodeId: 202, nodeName: '#text', layoutText: 'frame-' + marker},
+  ]});
   if (readNameFallbackScenario) return makeSemanticSnapshot([
     {parent: -1, backendNodeId: 101, nodeName: 'BUTTON', attributes: ['aria-label', '   ', 'title', '\\t']},
     {parent: 0, backendNodeId: 102, nodeName: 'SPAN'},
@@ -754,7 +774,7 @@ class FakeWebSocket {
         const loaderId = ['correlated-new-document', 'activate-correlated-new-document'].includes(scenario) && after
           ? 'loader-after' : 'loader-before';
         const frameTree = {frame: {id: 'main-frame', loaderId}};
-        if (readChildDesignModeFallbackScenario || readEmbeddingOpacityFallbackScenario) {
+        if (readChildDesignModeFallbackScenario || readEmbeddingOpacityFallbackScenario || readVisibleTextScenario) {
           frameTree.childFrames = [{frame: {id: 'child-frame', loaderId: 'child-loader'}}];
         }
         reply({frameTree});
@@ -763,7 +783,7 @@ class FakeWebSocket {
       case 'Page.createIsolatedWorld': {
         const params = request.params || {};
         const validFrame = params.frameId === 'main-frame' ||
-          ((readChildDesignModeFallbackScenario || readEmbeddingOpacityFallbackScenario) && params.frameId === 'child-frame');
+          ((readChildDesignModeFallbackScenario || readEmbeddingOpacityFallbackScenario || readVisibleTextScenario) && params.frameId === 'child-frame');
         if (!validFrame || params.worldName !== 'grabowski-semantic-design-mode-v1' ||
             params.grantUniveralAccess !== false) {
           fail();
@@ -775,7 +795,7 @@ class FakeWebSocket {
       case 'Page.getNavigationHistory': {
         historyCalls += 1;
         const after = historyCalls > 1;
-        const entryId = scenario === 'correlated-same-document' && after ? 8 : 7;
+        const entryId = (scenario === 'correlated-same-document' || scenario === 'read-visible-text-navigation-drift') && after ? 8 : 7;
         reply({currentIndex: 0, entries: [{id: entryId, url: 'about:blank'}]});
         return;
       }
@@ -798,6 +818,13 @@ class FakeWebSocket {
         return;
       }
       case 'Accessibility.getFullAXTree':
+        if (readVisibleTextScenario) {
+          reply({nodes: [102, 104, 106, 108, 109, 110, 112, 202].map(id => ({
+            backendDOMNodeId: id, ignored: false, role: {value: 'StaticText'},
+            name: {value: 'untrusted-AX-name-secret'}, value: {value: 'AX-value-secret'},
+          }))});
+          return;
+        }
         if (largeSelectionScenario) {
           const ax = (id, role, name, extra = {}) => ({
             backendDOMNodeId: id, ignored: false, role: {value: role},
@@ -5129,6 +5156,53 @@ globalThis.fetch = async () => ({
         self.assertIsNone(outcome["post_action_snapshot_id"])
         self.assertEqual(outcome["observation"]["snapshot_id"], observation["snapshot_id"])
         self.assertEqual(run.call_count, 2)
+
+    def test_visible_text_observation_is_explicit_origin_bound_and_rendered(self) -> None:
+        selection = {"role": "text", "expected_origin": "https://before.invalid"}
+        execution, payload = self._run_browser_semantic_node("read-visible-text")
+        self.assertEqual(execution.returncode, 0, execution.stderr)
+        self.assertEqual(payload["state"]["elements"], [])
+        execution, payload = self._run_browser_semantic_node(
+            "read-visible-text", observation_filter=selection
+        )
+        self.assertEqual(execution.returncode, 0, execution.stderr)
+        rows = payload["state"]["elements"]
+        self.assertEqual([row["role"] for row in rows], ["text", "text"])
+        self.assertEqual(rows[0]["name"], "Bitte bis Montag anrufen")
+        self.assertTrue(rows[1]["name"].startswith("Termin Dienstag "))
+        self.assertEqual(len(rows[1]["name"]), 160)
+        self.assertNotIn("secret", json.dumps(rows))
+        self.assertTrue(all(row["navigation_target_sha256"] is None for row in rows))
+        execution, payload = self._run_browser_semantic_node(
+            "read-visible-text", observation_filter={**selection, "name_contains": "MONTAG"}
+        )
+        self.assertEqual(execution.returncode, 0, execution.stderr)
+        self.assertEqual([r["name"] for r in payload["state"]["elements"]], ["Bitte bis Montag anrufen"])
+        for scenario, scope in (
+            ("read-visible-text", {**selection, "expected_origin": "https://other.invalid"}),
+            ("read-visible-text-wrong-root", selection),
+            ("read-visible-text-navigation-drift", selection),
+        ):
+            with self.subTest(scenario=scenario, scope=scope):
+                execution, payload = self._run_browser_semantic_node(scenario, observation_filter=scope)
+                self.assertNotEqual(execution.returncode, 0)
+                self.assertFalse(payload["ok"])
+                self.assertIsNone(payload["state"])
+
+    def test_visible_text_scope_cannot_authorize_actions(self) -> None:
+        selection = {"role": "text", "expected_origin": "https://before.invalid"}
+        self.assertEqual(workers._normalize_browser_observation_filter(selection), selection)
+        for bad in ({"role": "text"}, {**selection, "expected_origin": "https://before.invalid/path"},
+                    {**selection, "expected_origin": "https://name:password@before.invalid"},
+                    {"role": "button", "expected_origin": "https://before.invalid"}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                workers._normalize_browser_observation_filter(bad)
+        with patch.object(workers.operator, "_require_operator_capability"), patch.object(
+            workers, "browser_semantic_act"
+        ) as act:
+            with self.assertRaisesRegex(ValueError, "read-only"):
+                workers.browser_semantic_gateway("a" * 20, "act", observation_filter=selection)
+            act.assert_not_called()
 
     def test_selected_ax_observation_reaches_late_searchbox_and_link(self) -> None:
         execution, unfiltered = self._run_browser_semantic_node("read-large-selection")
