@@ -8278,6 +8278,112 @@ class WorkAcquireTests(unittest.TestCase):
         self.assertEqual(stored["terminal_closeout"]["checkout_physical_identity"], physical)
         self.assertNotIn("terminal_closeout_pending", stored)
 
+    def test_terminal_pending_retry_reanchors_only_witnessed_device_remap(self) -> None:
+        params = self.parameters()
+        inputs, receipt = self.store_lane(params)
+        lane_id = str(inputs["lane_id"])
+        with work_acquire._lane_lock(lane_id) as path:
+            current = work_acquire._read_state(path)
+            assert current is not None
+            current["worktree_receipt"] = {
+                "lifecycle": {"checkout_path": str(self.target)}
+            }
+            receipt = work_acquire._write_state(path, current)
+        physical = work_acquire.physical_checkout
+        witness = {
+            k: {"filesystem_uuid": "1" * 32, "handle_type": 77,
+                "file_handle": f"{i:016x}"}
+            for i, k in enumerate(("root", "git_dir", "common_dir"), 1)
+        }
+
+        def identity(device, *, witness_value=witness, inode_delta=0, split=False):
+            material = {
+                "schema_version": 1,
+                "kind": physical.KIND,
+                "root": {"path": str(self.target), "device": device, "inode": 2},
+                "git_dir": {"path": str(self.root / "git-dir"),
+                            "device": device + int(split), "inode": 3 + inode_delta},
+                "common_dir": {"path": str(self.repo / ".git"),
+                               "device": device, "inode": 4},
+            }
+            digest = physical._identity_sha256(material)
+            value = {**material, "physical_identity_sha256": digest}
+            if witness_value is not None:
+                value["historical_witness"] = witness_value
+                value["historical_witness_sha256"] = physical._historical_witness_digest(
+                    digest, witness_value
+                )
+            return value
+
+        old = identity(50)
+        fresh = identity(53)
+        assessment = self.terminal_assessment(lane_id, 200)
+        with (
+            patch.object(physical, "capture_physical_checkout_identity", return_value=old),
+            patch.object(work_acquire, "_converge_terminal_checkout_lifecycle",
+                         side_effect=RuntimeError("interrupted closeout")),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "interrupted closeout"):
+                work_acquire.persist_terminal_closeout(
+                    lane_id, assessment,
+                    expected_receipt_sha256=str(receipt["receipt_sha256"]),
+                )
+        pending = work_acquire._read_state(self.state / f"{lane_id}.json")
+        assert pending is not None
+        self.assertEqual(old, pending["terminal_closeout_pending"]["checkout_physical_identity"])
+        self.assertNotIn("terminal_closeout", pending)
+        # Exact within-call verification must not acquire historical permission.
+        with patch.object(physical, "capture_physical_checkout_identity", return_value=fresh):
+            with self.assertRaisesRegex(RuntimeError, "physical checkout identity changed"):
+                work_acquire._terminal_checkout_physical_identity(pending, expected=old)
+
+        # Refuse replacement, witness loss, incoherent remaps and inode changes.
+        other_witness = {**witness, "root": {**witness["root"], "file_handle": "f" * 16}}
+        for observed in (identity(53, witness_value=other_witness),
+                         identity(53, witness_value=None),
+                         identity(53, inode_delta=1), identity(53, split=True)):
+            with (
+                self.subTest(observed=observed),
+                patch.object(physical, "capture_physical_checkout_identity", return_value=observed),
+                patch.object(work_acquire, "_converge_terminal_checkout_lifecycle") as converge,
+                patch.object(work_acquire, "_converge_terminal_resource_leases") as release,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "terminal managed checkout physical identity is invalid"):
+                    work_acquire.persist_terminal_closeout(
+                        lane_id, assessment, expected_receipt_sha256=str(pending["receipt_sha256"]),
+                    )
+                converge.assert_not_called()
+                release.assert_not_called()
+                self.assertEqual(pending, work_acquire._read_state(self.state / f"{lane_id}.json"))
+
+        # A second object replacement between historical verification and the
+        # fresh witnessed capture must not authorize any lifecycle effect.
+        with (
+            patch.object(physical, "capture_physical_checkout_identity",
+                         side_effect=[fresh, identity(53, witness_value=other_witness)]),
+            patch.object(work_acquire, "_converge_terminal_checkout_lifecycle") as converge,
+            patch.object(work_acquire, "_converge_terminal_resource_leases") as release,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "changed during historical readback"):
+                work_acquire.persist_terminal_closeout(
+                    lane_id, assessment, expected_receipt_sha256=str(pending["receipt_sha256"]),
+                )
+            converge.assert_not_called()
+            release.assert_not_called()
+            self.assertEqual(pending, work_acquire._read_state(self.state / f"{lane_id}.json"))
+
+        with (
+            patch.object(physical, "capture_physical_checkout_identity", return_value=fresh),
+            patch.object(work_acquire, "_converge_terminal_checkout_lifecycle", return_value=None),
+            patch.object(work_acquire, "_converge_terminal_resource_leases", return_value=None),
+        ):
+            stored = work_acquire.persist_terminal_closeout(
+                lane_id, assessment, expected_receipt_sha256=str(pending["receipt_sha256"]),
+            )
+        self.assertNotIn("terminal_closeout_pending", stored)
+        self.assertEqual(fresh, stored["terminal_closeout"]["checkout_physical_identity"])
+        self.assertEqual(receipt["receipt_sha256"], stored["terminal_closeout"]["expected_receipt_sha256"])
+
     def test_candidate_adopted_defers_resource_release_until_publication_closeout(self) -> None:
         params = self.parameters()
         inputs, receipt = self.store_lane(params)

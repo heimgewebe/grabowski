@@ -78,17 +78,52 @@ green tests nor pending implies approval.
 
 ## Depth policy
 
-| Review tier | Minimum iterations | Trigger |
+The policy counts substantive evidence records, not independent model launches or repeated readings of the same bytes. The legacy v5 field names `review_iterations`, `minimum_review_iterations` and `actual_review_iterations` retain their existing wire semantics. A single coherent inspection may produce several distinct semantic records. Further inspection is useful when a specific risk, contradiction, missing source range or finding warrants it; repeating an already established observation merely to fill a counter is not useful.
+
+| Review tier | Minimum evidence records | Trigger |
 | --- | ---: | --- |
 | `documentation` | 1 | ordinary documentation-only diff up to 500 changed lines and 15 files |
 | `very_small` | 1 | small uncomplicated code diff |
-| `standard` | 2 | other non-trivial diff or large documentation-only diff |
+| `standard` | 1 clean substantive record; 2 for legacy multi-record evidence or material first-review findings | other non-trivial diff or large documentation-only diff |
 | `important_repo` | 3 | non-documentation diff in `heimgewebe/weltgewebe` |
 | `high_critical` | 5 | high-critical path, large diff, high uncertainty, or many first-pass findings |
 
-The high-critical minimum is always five distinct, ordered semantic axes; no technical PASS task substitutes for any of them. Further genuinely distinct phases may be added as needed, but open material findings block independently of the number of iterations.
+A clean standard review may use one record with the existing required focus areas, complete reviewed-file set, exact head/base/diff binding, zero first-review material findings, a substantive summary, and at least one concrete line reference to a changed source path. A first-review material finding requires an additional record; concentrate that follow-up on the finding and affected behavior. High uncertainty and other critical risk triggers still escalate independently. The single-record alternative uses the existing ordinary self-review trust boundary; a reference identifies source for inspection but is not a new signed source-read proof. Existing two-record and deeper v5 audits retain their recorded floor and wire format. An older gate with the previous two-record minimum may reject new single-record standard evidence; deploy the compatible gate before relying on that alternative.
 
-Each iteration must re-read the current diff from a distinct angle. Recommended order:
+The high-critical minimum remains five distinct, ordered and authenticated semantic axes. No technical PASS task substitutes for any of them, and a single coherent inspection must not omit a material perspective. A focused additional or independent review remains appropriate where justified by the risk or unresolved evidence. Open material findings block independently of the number of records.
+
+Use a common understanding of the exact diff and relevant source across the
+semantic perspectives. Do not prescribe separate review runs or mechanically
+re-read the same ranges. In an authenticated first-party session, an axis report may set
+`"reuse_session_reads": true` when the controller actually has the previously
+returned source content available for the new analysis. The server binds the
+exact pre-submission signed read IDs from that same session; no new read receipt
+is fabricated. Read new or missing source ranges as needed, and re-read when
+context is unavailable. This does not reduce required semantic axes, distinct
+observations, canonical diff coverage, or the obligation to resolve material
+findings. Without the explicit reuse field, axis-local read requirements remain
+unchanged. Existing signed receipts retain their original semantics.
+
+For Commonworld pull requests, the first PASS axis may combine
+`coverage_reuse_batch_id` and `generated_mirror_coverage: true`. The
+verifier first revalidates the earlier complete directly reviewed batch
+and then checks exact generated release copies against the resulting
+coverage. Neither proof substitutes for current semantic observations,
+and both proof digests are bound to the resulting audit when used.
+Recursive inherited coverage, changed source identities, incomplete
+coverage and unresolved material findings remain rejected.
+
+These optional report fields extend the signed state format. Old readers
+that reject either field or their combination cannot safely verify that
+new state, including subsequent same-revision reviews of affected PRs.
+Deploy and verify the compatible reader before using the new report
+selectors; retain a verified reader-compatible runtime for rollback once
+new-format evidence is published. An older incompatible runtime may
+still be used for emergency recovery, but cannot certify those affected
+reviews until a compatible reader is restored. Never delete or rewrite
+signed review history to make a downgrade pass.
+
+Recommended order:
 
 1. correctness and contract changes;
 2. regression paths and compatibility;
@@ -96,7 +131,7 @@ Each iteration must re-read the current diff from a distinct angle. Recommended 
 4. security, authority, data integrity, and integration boundaries;
 5. mandatory adversarial countercheck for all high-critical work.
 
-A repeated summary without new inspection is not an iteration; normalized duplicate summaries are rejected. `uncertainty` must be a finite value from 0 to 1, and `material_findings_after_first_review` must equal iteration 1. Any change to repository, PR number, head or diff invalidates the evidence and restarts the loop.
+A repeated summary without a new substantive assessment is not a distinct evidence record; normalized duplicate summaries are rejected. Shared authenticated source reads are not a substitute for distinct judgments, but do not require another reading when the actual returned source remains available. `uncertainty` must be a finite value from 0 to 1, and `material_findings_after_first_review` must equal iteration 1. Any change to repository, PR number, head or diff invalidates the evidence and restarts the loop.
 
 ## Workflow
 

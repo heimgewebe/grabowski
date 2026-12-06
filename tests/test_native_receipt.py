@@ -887,6 +887,33 @@ class NativeStageTests(unittest.TestCase):
         self.assertEqual(calls[0].kwargs["argv"], self.prepared["argv"])
         self.assertEqual(calls[1].kwargs["argv"], self.prepared["readback_argv"])
 
+    def test_stage_preserves_bounded_redacted_broker_failure_without_authority(self):
+        op = Mock()
+        priv = self._dispatched_mock([
+            {"success": False, "broker_client_timed_out": False,
+             "broker_response": {"error": "broker refused exact request",
+                                 "stdout": "not for diagnostic projection",
+                                 "request_bundle": "not for diagnostic projection"}},
+            {"success": False, "broker_response": {
+                "returncode": 1, "stderr": "x"*2048 + "no staging receipt",
+                "stdout": "not for diagnostic projection"}},
+        ])
+        with patch.object(native, "_observe_stage_manager",
+                          return_value={"state": "collected", "unit": self.prepared["unit"]}):
+            result = native._dispatch_stage(op, priv, self.prepared, self.authority)
+        self.assertEqual(result["broker_diagnostic"], {
+            "error": "broker refused exact request", "client_timed_out": False})
+        diagnostic = result["readback_broker_diagnostic"]
+        self.assertEqual(diagnostic["returncode"], 1)
+        self.assertTrue(diagnostic["stderr"].endswith("no staging receipt"))
+        self.assertEqual(len(diagnostic["stderr"]), 1024)
+        self.assertIs(diagnostic["stderr_truncated"], True)
+        self.assertNotIn("stdout", diagnostic)
+        self.assertNotIn("request_bundle", result["broker_diagnostic"])
+        self.assertIsNone(result["effect_started"])
+        self.assertTrue(result["reconciliation_required"])
+        self.assertEqual(priv._run_power_command.call_count, 2)
+
     def test_manager_present_or_unknown_never_starts_same_name_readback(self):
         for state in ("present", "unknown"):
             with self.subTest(state=state):
@@ -954,6 +981,8 @@ class NativeStageTests(unittest.TestCase):
         target = "/nix/store/" + "b" * 32 + "-nixos-system-heim-pc-target"
         receipt = {"source_revision": REV, "system_closure": prior if already_current else target}
         receipt_bytes = raw(receipt)
+        receipts = op.HOME / ".local/state/heim-pc/managed-builds/native-nix/receipts"
+        receipts.mkdir(parents=True, exist_ok=True)
         snapshots = []
         def acquire(owner, keys, **kwargs):
             snapshots.extend({"resource_key": key, "owner_id": owner,
@@ -1058,13 +1087,58 @@ class NativeStageTests(unittest.TestCase):
         factory.assert_called_once()
         fake.sendall.assert_called_once()
 
+    def _confirmed_stage(self):
+        staging = {"request_id": self.request_id}
+        staging["receipt_sha256"] = native._canonical_digest(staging)
+        return {"success": True, "effect_started": True, "status": "next_boot_staged",
+                "staging_receipt": staging}
+
+    def test_confirmed_stage_is_durably_persisted_in_existing_directory(self):
+        staged = self._confirmed_stage()
+        result, release, snapshots, factory, _ = self._stage_with_real_client(
+            broker_ready=True, dispatch_result=staged)
+        receipt = result["staging_receipt"]
+        expected = (Path(self.temp.name) / ".local/state/heim-pc/managed-builds/native-nix/receipts"
+                    / ("staging-" + receipt["receipt_sha256"] + ".json"))
+        self.assertTrue(result["success"])
+        self.assertTrue(result["staging_receipt_persisted"])
+        self.assertEqual(result["staging_receipt_path"], str(expected))
+        self.assertEqual(result["staging_receipt_sha256"], native._canonical_digest(receipt))
+        self.assertEqual(json.loads(expected.read_bytes()), receipt)
+        self.assertEqual(expected.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(list(expected.parent.glob("day2-*.json")), [])
+        release.assert_called_once()
+        factory.assert_not_called()
+        # A repeated evidence save is idempotent, not a second activation.
+        self.assertEqual(native._publish(expected.parent, expected.read_bytes(),
+                         staging_sha256=receipt["receipt_sha256"]), expected)
+        with self.assertRaises(RuntimeError):
+            native._publish(expected.parent, b"conflicting evidence",
+                            staging_sha256=receipt["receipt_sha256"])
+        self.assertEqual(json.loads(expected.read_bytes()), receipt)
+
+    def test_confirmed_stage_survives_failed_persistence(self):
+        staged = self._confirmed_stage()
+        receipt = dict(staged["staging_receipt"])
+        with patch.object(native, "_publish", side_effect=OSError("fixture disk failure")) as publish:
+            result, release, snapshots, factory, _ = self._stage_with_real_client(
+                broker_ready=True, dispatch_result=staged)
+        self.assertTrue(result["success"])
+        self.assertIs(result["effect_started"], True)
+        self.assertFalse(result["staging_receipt_persisted"])
+        self.assertEqual(result["staging_receipt_persistence_error_type"], "OSError")
+        self.assertEqual(result["staging_receipt"], receipt)
+        publish.assert_called_once()
+        release.assert_called_once()
+        factory.assert_not_called()
+
     def test_confirmed_stage_receipt_survives_failed_lease_closeout(self):
-        staged = {"success": True, "effect_started": True, "status": "next_boot_staged",
-                  "staging_receipt": {"request_id": self.request_id}}
+        staged = self._confirmed_stage()
         result, release, snapshots, factory, _ = self._stage_with_real_client(
             broker_ready=True, dispatch_result=staged, release_error=True)
         self.assertTrue(result["success"])
         self.assertEqual(result["staging_receipt"]["request_id"], self.request_id)
+        self.assertTrue(result["staging_receipt_persisted"])
         self.assertIs(result["lease_release_verified"], False)
         self.assertEqual(result["lease_owner_id"], snapshots[0]["owner_id"])
         release.assert_called_once()
@@ -1105,6 +1179,212 @@ class NativeStageTests(unittest.TestCase):
         with patch.object(native, "stage", return_value={"status": "resources_busy"}) as run:
             self.assertEqual({"status": "resources_busy"},
                              operations.grabowski_operation_run(native.STAGE_OPERATION))
+        run.assert_called_once_with(operations.operator, operations.privileged, None)
+
+
+class NativePostBootObservationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        self.receipts = self.home / ".local/state/heim-pc/managed-builds/native-nix/receipts"
+        self.receipts.mkdir(parents=True)
+        self.current = "/nix/store/" + "a" * 32 + "-nixos-system-heim-pc-26.11"
+        self.approved = "/nix/store/" + "b" * 32 + "-nixos-system-heim-pc-26.11"
+        self.recovery = "/nix/store/" + "c" * 32 + "-nixos-system-heim-pc-26.05"
+        self.boot_id = "12345678-1234-1234-1234-123456789abc"
+        self.stage_id = "87654321-4321-4321-4321-abcdef987654"
+        self.live = dict(current=self.current, booted=self.current, profile=self.current,
+                         approved=self.approved, recovery=self.recovery, boot_id=self.boot_id)
+        self.staging = {
+            "schema_version": 1, "kind": "heim_pc.nixos_activation_runtime_execution_v1",
+            "result": "executed", "operation": "activation", "mode": "next-boot",
+            "target": "host:heim-pc", "system_closure": self.current,
+            "source_revision": REV, "plan_sha256": "d" * 64,
+            "request_id": "activate-" + "d" * 48,
+            "staging_boot_id": self.stage_id, "next_boot_staged": True, "boot_proven": False,
+            "candidate_entry": "candidate.conf",
+            "boot_state_after": {
+                "current": self.approved, "booted": self.approved, "profile": self.current,
+                "approved": self.approved, "recovery": self.recovery,
+                "approved_entry": "approved.conf", "recovery_entry": "recovery.conf",
+                "default": "approved.conf", "loader_default": "approved.conf",
+                "sysfail": "recovery.conf", "oneshot": "candidate.conf",
+            },
+        }
+        self.path = self.store(self.staging)
+        self.op = Mock(HOME=self.home)
+        self.priv = Mock()
+
+    def store(self, receipt):
+        receipt.pop("receipt_sha256", None)
+        receipt["receipt_sha256"] = native._canonical_digest(receipt)
+        path = self.receipts / ("staging-" + receipt["receipt_sha256"] + ".json")
+        path.write_bytes(raw(receipt))
+        return path
+
+    def proof(self):
+        from datetime import datetime, timezone
+        state = dict(self.staging["boot_state_after"], current=self.current,
+                     booted=self.current, oneshot=None)
+        result = {
+            "schema_version": 1, "kind": "heim_pc.nixos_next_boot_observation_v1",
+            "result": "observed", "request_id": self.staging["request_id"],
+            "staging_request_id": self.staging["request_id"],
+            "staging_receipt_sha256": native._canonical_digest(self.staging),
+            "target": "host:heim-pc", "system_closure": self.current,
+            "staging_boot_id": self.stage_id, "observed_boot_id": self.boot_id,
+            "selected_entry": "candidate.conf", "boot_state": state,
+            "persistent_state_kind": native._PERSISTENT_STATE_KIND,
+            "persistent_state_sha256": native._canonical_digest({
+                "schema_version": 2, "kind": native._PERSISTENT_STATE_KIND,
+                "target": "host:heim-pc", "boot_state": state,
+            }),
+            "observed_at": datetime.now(timezone.utc).isoformat(),
+            "boot_identity_established": True, "application_health_established": False,
+            "independent_runtime_readback_established": False,
+            "persistent_promotion_authorized": False,
+        }
+        result["receipt_sha256"] = native._canonical_digest(result)
+        return result
+
+    def response(self, proof):
+        return {"success": True, "broker_response": {"stdout": json.dumps(proof)}}
+
+    def test_selects_current_staged_boot_even_after_main_advances(self):
+        path, data, receipt = native._staged_boot_receipt(self.receipts, self.live)
+        self.assertEqual(path, self.path)
+        self.assertEqual(data, self.path.read_bytes())
+        self.assertEqual(receipt, self.staging)
+        self.op.grabowski_github.assert_not_called()
+
+    def test_rejects_receipt_drift_ambiguity_and_same_boot(self):
+        self.assertIsNone(native._staged_boot_receipt(
+            self.receipts, dict(self.live, boot_id=self.stage_id)))
+        self.assertIsNone(native._staged_boot_receipt(
+            self.receipts, dict(self.live, recovery=self.approved)))
+        duplicate = dict(self.staging, plan_sha256="e"*64, request_id="activate-"+"e"*48)
+        other = self.store(duplicate)
+        with self.assertRaisesRegex(native.ReceiptInventoryError, "ambiguous"):
+            native._staged_boot_receipt(self.receipts, self.live)
+        other.unlink()
+        self.path.write_bytes(raw(dict(self.staging, candidate_entry="wrong.conf")))
+        with self.assertRaisesRegex(native.ReceiptInventoryError, "invalid"):
+            native._staged_boot_receipt(self.receipts, self.live)
+
+    def test_native_root_proof_checks_boot_and_fallback_not_health(self):
+        valid = self.proof()
+        self.assertEqual(valid, native._validated_observation(self.response(valid), self.staging, self.live))
+        for key, value in (("persistent_promotion_authorized", True),
+                           ("application_health_established", True),
+                           ("application_health_established", 0),
+                           ("boot_identity_established", 1),
+                           ("observed_boot_id", self.stage_id),
+                           ("selected_entry", "wrong.conf"),
+                           ("persistent_state_sha256", "0"*64),
+                           ("observed_at", "2000-01-01T00:00:00+00:00")):
+            with self.subTest(key=key):
+                bad = dict(valid, **{key: value})
+                bad.pop("receipt_sha256")
+                bad["receipt_sha256"] = native._canonical_digest(bad)
+                with self.assertRaises(RuntimeError):
+                    native._validated_observation(self.response(bad), self.staging, self.live)
+        with self.assertRaisesRegex(RuntimeError, "unconfirmed"):
+            native._validated_observation({"success": False}, self.staging, self.live)
+
+    def test_prepared_command_cannot_select_other_executor_or_effect(self):
+        request_id = self.staging["request_id"]
+        digest = native._canonical_digest(self.staging)
+        unit = "heim-pc-nixos-day2-" + request_id + ".service"
+        argv = [
+            self.current + "/sw/bin/systemd-run",
+            "--system", "--wait", "--collect", "--pipe", "--unit=" + unit,
+            "--property=Type=exec", "--property=Slice=system.slice",
+            "--property=Restart=no", "--property=KillMode=mixed",
+            "--property=RuntimeMaxSec=infinity", "--property=TimeoutStopSec=infinity", "--",
+            self.current + "/sw/bin/heim-pc-nixos-activation-executor", "observe-next-boot",
+            "--request-id", request_id, "--expected-staging-receipt-sha256", digest,
+            "--expected-target", "host:heim-pc", "--request-bundle-json",
+            json.dumps({"staging-receipt.json": self.staging}),
+        ]
+        prepared = {"argv": argv, "request_id": request_id, "unit": unit, "cwd": "/",
+                    "timeout_seconds": 3600, "preflight_boot_id": self.boot_id,
+                    "staging_receipt_sha256": digest, "boot_identity_established": False,
+                    "persistent_promotion_authorized": False,
+                    "activation_authorized": False, "effect_started": False}
+        with patch.object(native.Path, "resolve", autospec=True, side_effect=lambda path, **_: path):
+            self.assertEqual(argv, native._observation_argv(prepared, self.live, self.staging))
+            for index, value in ((0, "/tmp/manager"), (13, "execute-persistent-promotion"),
+                                 (-1, json.dumps({"staging-receipt.json": {}}))):
+                bad_argv = argv.copy()
+                bad_argv[index] = value
+                with self.assertRaises(RuntimeError):
+                    native._observation_argv(dict(prepared, argv=bad_argv), self.live, self.staging)
+
+    def run_observe(self, live=None, fail=False, drift=False):
+        live = live or self.live
+        proof = self.proof()
+        self.priv._run_power_command.return_value = ({"success": False} if fail else self.response(proof))
+        def acquire(owner, keys, **_):
+            return {"leases": [{"resource_key": key, "owner_id": owner} for key in keys]}
+        with ExitStack() as stack:
+            boot = stack.enter_context(patch.object(native, "_live_boot_identity", return_value=live))
+            if drift:
+                boot.side_effect = [live, dict(live, boot_id=self.stage_id)]
+            acq = stack.enter_context(patch.object(native.resources, "acquire_resources", side_effect=acquire))
+            stack.enter_context(patch.object(native.resources, "inspect_resources",
+                side_effect=lambda keys: {row["resource_key"]: row for row in acquire(
+                    acq.call_args.args[0], keys)["leases"]}))
+            stack.enter_context(patch.object(native, "_prepare_observation", return_value={}))
+            stack.enter_context(patch.object(native, "_observation_argv", return_value=["exact-observer"]))
+            release = stack.enter_context(patch.object(native, "_release_stage_leases"))
+            result = native.observe(self.op, self.priv, None)
+        release.assert_called_once()
+        return result
+
+    def test_observe_returns_only_native_boot_proof(self):
+        result = self.run_observe()
+        self.assertEqual(result["status"], "boot_observed")
+        self.assertTrue(result["success"])
+        self.assertFalse(result["promotion_authorized"])
+        self.assertFalse(result["effect_started"])
+        self.priv._run_power_command.assert_called_once()
+        self.assertEqual(self.priv._run_power_command.call_args.kwargs["argv"], ["exact-observer"])
+
+    def test_observe_declines_missing_receipt_or_already_approved_or_drift(self):
+        for live, status in (
+            (dict(self.live, approved=self.current), "already_approved"),
+            (dict(self.live, profile=self.approved), "boot_identity_reconciliation_required"),
+            (dict(self.live, recovery=self.approved), "staging_receipt_required"),
+        ):
+            with self.subTest(status=status):
+                self.assertEqual(self.run_observe(live)["status"], status)
+                self.priv._run_power_command.assert_not_called()
+        self.assertEqual(self.run_observe(drift=True)["status"], "observation_unconfirmed")
+        self.priv._run_power_command.assert_not_called()
+
+    def test_observe_refuses_unconfirmed_broker_and_does_not_retry(self):
+        result = self.run_observe(fail=True)
+        self.assertEqual(result["status"], "observation_unconfirmed")
+        self.assertFalse(result["success"])
+        self.priv._run_power_command.assert_called_once()
+
+    def test_observe_has_no_caller_selected_authority_or_commands(self):
+        with self.assertRaises(ValueError):
+            native.observe(self.op, self.priv, {"argv": "/tmp/untrusted"})
+        self.op._require_operator_mutation.assert_not_called()
+        self.op._require_operator_mutation.side_effect = PermissionError("disabled")
+        with patch.object(native.resources, "acquire_resources") as acquire:
+            with self.assertRaises(PermissionError):
+                native.observe(self.op, self.priv, None)
+        acquire.assert_not_called()
+        self.priv._run_power_command.assert_not_called()
+
+    def test_observation_operation_uses_existing_broker(self):
+        self.assertIn(native.OBSERVE_OPERATION, operations.RESERVED_TYPED_OPERATIONS)
+        with patch.object(native, "observe", return_value={"status": "resources_busy"}) as run:
+            self.assertEqual({"status": "resources_busy"},
+                             operations.grabowski_operation_run(native.OBSERVE_OPERATION))
         run.assert_called_once_with(operations.operator, operations.privileged, None)
 
 

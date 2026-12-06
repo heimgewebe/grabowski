@@ -4,6 +4,7 @@ The provider remains the final authority: merge calls never use --admin.
 """
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -143,6 +144,49 @@ class CaptainNonrequiredBlockTests(unittest.TestCase):
         self.assertEqual(1, len(calls), (result["output"].get("blocked_reasons"), result["output"].get("executions")))
         self.assertNotIn("--admin", calls[0])
         self.assertFalse(result["output"]["executions"][0]["verification_passed"])
+
+
+class CaptainStandardDepthCompatibilityTests(unittest.TestCase):
+    def _fixture(self):
+        # Reuse the real local-settlement fixture without collecting its
+        # TestCase a second time or touching the concurrent test_grips lane.
+        from test_grips import CaptainSettlementLocalReviewTests
+        fixture = CaptainSettlementLocalReviewTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        return fixture
+
+    def test_existing_settlement_uses_canonical_single_record(self):
+        fixture = self._fixture()
+        path = "feature/example.py"
+        state, review = fixture.fixture("heimgewebe/grabowski", path, 100, 1)
+        review["review_iterations"][0].update(
+            summary="Review exact control flow, regressions, negative cases, authority and integration contracts.",
+            evidence_refs=[f"{path}:L10-L20"],
+        )
+        fixture.review_path.write_text(json.dumps(review), encoding="utf-8")
+        audit = fixture.read_review(state)
+        self.assertEqual("standard", audit["review_tier"])
+        self.assertEqual(1, audit["minimum_review_iterations"])
+        self.assertEqual(1, audit["actual_review_iterations"])
+        self.assertEqual("PASS", audit["gate_verdict"])
+        self.assertFalse(fixture.audit_path.exists())
+        review["review_iterations"][0]["evidence_refs"] = ["other.py:L1"]
+        fixture.review_path.write_text(json.dumps(review), encoding="utf-8")
+        with self.assertRaisesRegex(grips.GripPreflightError, "local_review_invalid"):
+            fixture.read_review(state)
+
+    def test_existing_v5_two_record_audit_preserves_recorded_floor(self):
+        fixture = self._fixture()
+        state, _ = fixture.fixture("heimgewebe/grabowski", "feature/example.py", 100, 2)
+        previous = fixture.read_review(state)
+        self.assertEqual(2, previous["minimum_review_iterations"])
+        fixture.audit_path.write_text(json.dumps(previous), encoding="utf-8")
+        current = fixture.read_review(state)
+        self.assertEqual(2, current["minimum_review_iterations"])
+        self.assertEqual(previous["review_pass_evidence_sha256"],
+                         current["review_pass_evidence_sha256"])
+        self.assertEqual("PASS", current["gate_verdict"])
 
 
 if __name__ == "__main__":

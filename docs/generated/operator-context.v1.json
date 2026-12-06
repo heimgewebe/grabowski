@@ -2338,7 +2338,7 @@
     },
     {
       "category": "browser-worker",
-      "description": "Start Chrome/CDP, optionally with a named persistent operator profile.\n\noperator_profile resolves only below the dedicated managed profile root and is\nmutually exclusive with a raw persistent_profile. Named operator profiles use\na bounded six-hour default runtime when runtime_seconds is omitted.\n\nSupplying ``chromedriver_executable`` does not select BiDi directly. Grabowski first\nstarts the canonical Chrome/CDP worker and returns it when the CDP endpoint becomes\nready. Only when CDP startup remains unavailable before any worker is returned does\nGrabowski terminalize that private primary attempt and start a new Chrome/WebDriver-\nBiDi worker on the same leased loopback port. No later worker/backend switch exists.",
+      "description": "Start Chrome/CDP, optionally with a named persistent operator profile.\n\noperator_profile resolves only below the dedicated managed profile root and is\nmutually exclusive with a raw persistent_profile. Named operator profiles use\na bounded six-hour default runtime when runtime_seconds is omitted. Omit both\nexecutable and port to ensure a named operator profile on demand: resolve the\nunique declared stable Chrome, reuse an exact healthy leased worker or start\nwith a loopback port candidate. Explicit executable/port calls remain starts.\n\nSupplying ``chromedriver_executable`` does not select BiDi directly. Grabowski first\nstarts the canonical Chrome/CDP worker and returns it when the CDP endpoint becomes\nready. Only when CDP startup remains unavailable before any worker is returned does\nGrabowski terminalize that private primary attempt and start a new Chrome/WebDriver-\nBiDi worker on the same leased loopback port. No later worker/backend switch exists.",
       "effects": [
         "process-start",
         "profile-create-or-use",
@@ -2368,7 +2368,7 @@
     },
     {
       "category": "browser-worker",
-      "description": "Observe or act through semantic snapshot and element handles only.\n\n``operation`` is either ``observe`` or ``act``. Element observations expose\nonly opaque element ids plus bounded Accessibility roles and names. Navigate\naccepts one conservatively validated ``navigation_target`` but never echoes it\ninto the outcome or audit. Origins, titles, selectors, browser backend\nidentifiers and protocol method names stay private. Effect class and\nretry/readback authority come from the server-owned semantic catalog.\nOptional CDP observation_filter selects by role and/or bounded name_contains;\npass the same filter on act to revalidate the scoped snapshot. It never\naccepts raw selectors, DOM values or protocol requests.",
+      "description": "Observe or act through semantic snapshot and element handles only.\n\n``operation`` is either ``observe`` or ``act``. Element observations expose\nonly opaque element ids plus bounded Accessibility roles and names. Navigate\naccepts one conservatively validated ``navigation_target`` but never echoes it\ninto the outcome or audit. Origins, titles, selectors, browser backend\nidentifiers and protocol method names stay private. Effect class and\nretry/readback authority come from the server-owned semantic catalog.\nOptional CDP observation_filter selects by role and/or bounded name_contains;\npass the same filter on act to revalidate the scoped snapshot. It never\naccepts raw selectors, DOM values or protocol requests. Explicit observe\nwith role=text and expected_origin returns bounded rendered text from the\ntop-level document only; that snapshot cannot authorize actions.",
       "effects": [
         "audit-create",
         "browser-read",
@@ -3981,7 +3981,7 @@
       "src/grabowski_work_acquire.py": "9251516e7115f8e471a491e2cd552a2e9e2d208f15674a93b0a03e109140759d",
       "src/grabowski_work_admission.py": "5c7529ac26df8ae698d59dbac8267dc1065711b9579274267e9a661e55748c2a",
       "src/grabowski_worker_process.py": "36b8bef1785e9e41c4a8a041b95cc69f3686c881680a89ac6680f2074f5919c0",
-      "src/grabowski_workers.py": "899aa39f87aee06b623d3647669db056d2c212636981e9b8dc0c49d2f406275f",
+      "src/grabowski_workers.py": "6e132dc481082da3dc9704991faaa8e1cd19ff8c9e970aa955fdcbf070267c31",
       "src/grabowski_worktree_ensure.py": "4b16010a5209e0b1ca02633eee2ce14da9fe1ff989fc04110995a3bc62abaff0",
       "tools/external_review_plain.py": "f3cf39a64328c958e8bbeaca57418743f8568874ba97eebf0423567fe075b6d9",
       "tools/plain_llm_review_contract.py": "82fbae2fd73188e957938a2cd6733e8ddbd77f23293cee1ce66a3ebfc950eb05",

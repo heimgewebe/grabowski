@@ -577,30 +577,10 @@ def _effective_browser_operator_contract(contract: dict[str, Any]) -> dict[str, 
     browser = browser_contract.get("canonical_browser")
     if not isinstance(browser, dict) or browser.get("family") != "chrome-stable":
         return browser_contract
-    candidates = [
-        item for item in os.environ.get("GRABOWSKI_BROWSER_EXECUTABLES", "").split(os.pathsep)
-        if item
-    ]
-    if len(candidates) != 1:
-        return browser_contract
-    path = Path(candidates[0]).expanduser()
-    if not path.is_absolute():
-        return browser_contract
-    try:
-        executable = path.resolve(strict=True)
-        metadata = executable.stat()
-    except (OSError, RuntimeError):
-        return browser_contract
-    if not stat.S_ISREG(metadata.st_mode) or not os.access(executable, os.X_OK):
-        return browser_contract
-    # Resolve the same browser channel as the worker, only when needed.
-    from grabowski_workers import _browser_adapter_policy
+    from grabowski_workers import _configured_canonical_chrome
 
-    adapter = _browser_adapter_policy(executable, require_supported=False)
-    if (
-        adapter.get("family") != "chrome-stable"
-        or adapter.get("selection_role") != "canonical-operator"
-    ):
+    executable = _configured_canonical_chrome()
+    if executable is None:
         return browser_contract
     return {
         **browser_contract,

@@ -321,9 +321,14 @@ def _lifecycle_bytes(task: dict[str, Any]) -> bytes:
     raise RuntimeError("bound terminal lifecycle receipt is missing")
 
 
-def _publish(receipts: Path, raw: bytes) -> Path:
+def _publish(receipts: Path, raw: bytes, *, staging_sha256: str | None = None) -> Path:
     digest = hashlib.sha256(raw).hexdigest()
-    target = receipts / ("day2-" + digest + ".json")
+    if staging_sha256 is None:
+        target = receipts / ("day2-" + digest + ".json")
+    else:
+        if not isinstance(staging_sha256, str) or not _SHA.fullmatch(staging_sha256):
+            raise ValueError("invalid native staging receipt identity")
+        target = receipts / ("staging-" + staging_sha256 + ".json")
     fd, temporary = tempfile.mkstemp(prefix=".day2-", dir=receipts)
     try:
         with os.fdopen(fd, "wb") as handle:
@@ -664,7 +669,8 @@ def stage_plan(parameters: dict[str, str] | None) -> dict[str, Any]:
                   "reserve host and canonical build evidence",
                   "compile independently verified next-boot request",
                   "dispatch exact native executor and validate staging receipt",
-                  "on response loss observe manager before exact receipt readback"],
+                  "on response loss observe manager before exact receipt readback",
+                  "persist the validated staging receipt in the existing receipt directory"],
         "reboot": False,
         "promotion": False,
     }
@@ -831,6 +837,33 @@ def _observe_stage_manager(prepared: dict[str, Any], authority: dict[str, Any]) 
             "properties": observed}
 
 
+def _broker_failure_diagnostic(response: dict[str, Any]) -> dict[str, Any]:
+    """Retain bounded, already redacted client diagnostics, never the request or stdout.
+
+    These are explanatory observations only, not a pre-effect refusal proof.
+    The canonical power client has already redacted its broker response and stderr.
+    """
+    diagnostic: dict[str, Any] = {}
+    broker = response.get("broker_response")
+    if isinstance(broker, dict):
+        if type(broker.get("returncode")) is int:
+            diagnostic["returncode"] = broker["returncode"]
+        for key in ("error", "stderr"):
+            value = broker.get(key)
+            if isinstance(value, str) and value.strip():
+                diagnostic[key] = value[-1024:]
+                if len(value) > 1024:
+                    diagnostic[key + "_truncated"] = True
+    if type(response.get("broker_client_timed_out")) is bool:
+        diagnostic["client_timed_out"] = response["broker_client_timed_out"]
+    transport = response.get("stderr")
+    if isinstance(transport, str) and transport.strip():
+        diagnostic["client_stderr"] = transport[-1024:]
+        if len(transport) > 1024:
+            diagnostic["client_stderr_truncated"] = True
+    return diagnostic
+
+
 def _dispatch_stage(operator: Any, privileged: Any, prepared: dict[str, Any],
                     authority: dict[str, Any]) -> dict[str, Any]:
     """One activation attempt; reconcile an uncertain result using the existing executor."""
@@ -860,6 +893,7 @@ def _dispatch_stage(operator: Any, privileged: Any, prepared: dict[str, Any],
                 "activation_authorized": True, "request_id": prepared["request_id"],
                 "broker_request_id": response.get("request_id"),
                 "broker_error_type": response.get("error_type"),
+                "broker_diagnostic": _broker_failure_diagnostic(response),
                 "boot_proven": False, "promotion_complete": False,
                 "reconciliation_required": False}
     result = _stage_result(response, authority, prepared)
@@ -885,11 +919,14 @@ def _dispatch_stage(operator: Any, privileged: Any, prepared: dict[str, Any],
             reconciled = result
         if reconciled["success"]:
             return {**reconciled, "recovered_staging_readback": True,
-                    "initial_broker_request_id": response.get("request_id")}
+                    "initial_broker_request_id": response.get("request_id"),
+                    "initial_broker_diagnostic": _broker_failure_diagnostic(response)}
     return {**result, "manager_observation": manager,
             "readback_attempted": readback_attempted,
             "broker_error_type": response.get("error_type"),
+            "broker_diagnostic": _broker_failure_diagnostic(response),
             "readback_error_type": observed.get("error_type"),
+            "readback_broker_diagnostic": _broker_failure_diagnostic(observed),
             "readback_broker_request_id": observed.get("request_id"),
             "reconciliation_required": True,
             "recovery_binding": {
@@ -997,6 +1034,27 @@ def stage(operator: Any, privileged: Any, parameters: dict[str, str] | None) -> 
         effect_unconfirmed = True
         result = _dispatch_stage(operator, privileged, prepared, authority)
         effect_unconfirmed = not result["success"] and result.get("effect_started") is not False
+        if result["success"]:
+            # The broker result has already been checked against the exact
+            # build, authority and plan by _stage_result (including readback).
+            # Persist that same evidence before returning it or releasing the
+            # reservation. No new authority and no second activation request.
+            try:
+                staging = result["staging_receipt"]
+                staging_raw = json.dumps(staging, sort_keys=True, separators=(",", ":"),
+                                         ensure_ascii=False, allow_nan=False).encode()
+                staging_path = _publish(receipts, staging_raw,
+                                        staging_sha256=staging["receipt_sha256"])
+            except Exception as exc:
+                # A known successful boot effect stays known even if the
+                # operator-side durable copy fails. Keep the original result
+                # available for reconciliation, never repeat activation.
+                result.update(staging_receipt_persisted=False,
+                              staging_receipt_persistence_error_type=type(exc).__name__)
+            else:
+                result.update(staging_receipt_persisted=True,
+                              staging_receipt_path=str(staging_path),
+                              staging_receipt_sha256=hashlib.sha256(staging_raw).hexdigest())
         if effect_unconfirmed:
             result["lease_owner_id"] = owner
             result["lease_expires_at_unix"] = lease_expires
@@ -1023,3 +1081,252 @@ def stage(operator: Any, privileged: Any, parameters: dict[str, str] | None) -> 
             else:
                 if result is not None:
                     result["lease_release_verified"] = True
+
+
+OBSERVE_OPERATION = "native-nix-day2-observe"
+_BOOT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+_HEIM_CLOSURE = re.compile(r"/nix/store/[0-9a-z]{32}-nixos-system-heim-pc-[^/]+\Z")
+_PERSISTENT_STATE_KIND = "heim_pc.nixos_persistent_runtime_state_v2"
+
+
+def observe_plan(parameters: dict[str, str] | None) -> dict[str, Any]:
+    """Observe the actual staged boot, without granting promotion authority."""
+    if parameters not in (None, {}):
+        raise ValueError("native Day2 post-boot observation takes no parameters")
+    return {
+        "name": OBSERVE_OPERATION,
+        "description": "Observe the exact staged Heim-PC boot and retained fallback through the native root executor.",
+        "parameter_names": [],
+        "effect": "read_only",
+        "steps": ["authorize existing power policy and reserve host and receipts",
+                  "resolve booted closure and its unique retained staging receipt",
+                  "prepare and verify exact immutable observation command",
+                  "observe native boot state and validate the bound result"],
+        "promotion": False, "reboot": False,
+    }
+
+
+def _live_boot_identity() -> dict[str, str]:
+    paths = {
+        "current": "/run/current-system", "booted": "/run/booted-system",
+        "profile": "/nix/var/nix/profiles/system",
+        "approved": "/nix/var/nix/profiles/system-profiles/heim-pc-approved",
+        "recovery": "/nix/var/nix/profiles/system-profiles/heim-pc-recovery",
+    }
+    value = {key: str(Path(path).resolve(strict=True)) for key, path in paths.items()}
+    value["boot_id"] = Path("/proc/sys/kernel/random/boot_id").read_text(
+        encoding="ascii").strip()
+    if (not _BOOT_ID.fullmatch(value["boot_id"])
+            or any(not _HEIM_CLOSURE.fullmatch(value[key]) for key in paths)):
+        raise RuntimeError("native post-boot identity is invalid")
+    return value
+
+
+def _staged_boot_receipt(receipts: Path, live: dict[str, str]) -> tuple[Path, bytes, dict[str, Any]] | None:
+    if receipts.is_symlink() or not receipts.is_dir():
+        raise ReceiptInventoryError("native staging receipt directory is unavailable")
+    matching = []
+    for path in sorted(receipts.glob("staging-*.json")):
+        raw = _read(path)
+        receipt = _json_bytes(raw)
+        if receipt.get("system_closure") != live["booted"]:
+            continue
+        self_digest = receipt.get("receipt_sha256")
+        plan = receipt.get("plan_sha256")
+        stage_id = receipt.get("staging_boot_id")
+        state = receipt.get("boot_state_after")
+        if (not isinstance(self_digest, str) or not _SHA.fullmatch(self_digest)
+                or path.name != "staging-" + self_digest + ".json"
+                or _canonical_digest({k: v for k, v in receipt.items()
+                                      if k != "receipt_sha256"}) != self_digest
+                or type(receipt.get("schema_version")) is not int
+                or receipt["schema_version"] != 1
+                or receipt.get("kind") != "heim_pc.nixos_activation_runtime_execution_v1"
+                or receipt.get("result") != "executed"
+                or receipt.get("operation") != "activation"
+                or receipt.get("mode") != "next-boot"
+                or receipt.get("target") != "host:heim-pc"
+                or receipt.get("next_boot_staged") is not True
+                or receipt.get("boot_proven") is not False
+                or not isinstance(receipt.get("source_revision"), str)
+                or not _REV.fullmatch(receipt["source_revision"])
+                or not isinstance(plan, str) or not _SHA.fullmatch(plan)
+                or receipt.get("request_id") != "activate-" + plan[:48]
+                or not isinstance(stage_id, str) or not _BOOT_ID.fullmatch(stage_id)
+                or not isinstance(state, dict)):
+            raise ReceiptInventoryError("invalid staging receipt for running closure")
+        if (stage_id != live["boot_id"]
+                and state.get("approved") == live["approved"]
+                and state.get("recovery") == live["recovery"]
+                and state.get("profile") == live["profile"]):
+            matching.append((path, raw, receipt))
+    if len(matching) > 1:
+        raise ReceiptInventoryError("ambiguous staging receipts for running closure")
+    return matching[0] if matching else None
+
+
+def _prepare_observation(repo: Path, live: dict[str, str], raw: bytes,
+                         staging: dict[str, Any]) -> dict[str, Any]:
+    prepare = Path(live["booted"]) / "sw/bin/heim-pc-nixos-day2-prepare"
+    request = {
+        "staging_receipt_text": raw.decode("utf-8"),
+        "expected_staging_receipt_sha256": _canonical_digest(staging),
+        "reserved_target": "host:heim-pc",
+    }
+    outcome = subprocess.run(
+        [str(prepare), "prepare-observation"], input=json.dumps(request).encode(),
+        cwd="/", env=_subprocess_environment(repo), capture_output=True,
+        timeout=30, check=False,
+    )
+    if outcome.returncode != 0:
+        raise RuntimeError("immutable post-boot preparation rejected staging receipt")
+    return _json_bytes(outcome.stdout)
+
+
+def _observation_argv(prepared: dict[str, Any], live: dict[str, str],
+                      staging: dict[str, Any]) -> list[str]:
+    request_id = staging["request_id"]
+    digest = _canonical_digest(staging)
+    unit = "heim-pc-nixos-day2-" + request_id + ".service"
+    prefix = [
+        str((Path(live["booted"]) / "sw/bin/systemd-run").resolve(strict=True)),
+        "--system", "--wait", "--collect", "--pipe", "--unit=" + unit,
+        "--property=Type=exec", "--property=Slice=system.slice",
+        "--property=Restart=no", "--property=KillMode=mixed",
+        "--property=RuntimeMaxSec=infinity", "--property=TimeoutStopSec=infinity", "--",
+        str((Path(live["booted"]) / "sw/bin/heim-pc-nixos-activation-executor").resolve(strict=True)),
+        "observe-next-boot", "--request-id", request_id,
+        "--expected-staging-receipt-sha256", digest,
+        "--expected-target", "host:heim-pc", "--request-bundle-json",
+    ]
+    argv = prepared.get("argv")
+    if (not isinstance(argv, list) or not all(isinstance(x, str) for x in argv)
+            or len(argv) != len(prefix) + 1 or argv[:-1] != prefix
+            or _json_bytes(argv[-1].encode()) != {"staging-receipt.json": staging}
+            or prepared.get("request_id") != request_id or prepared.get("unit") != unit
+            or prepared.get("cwd") != "/" or prepared.get("timeout_seconds") != 3600
+            or prepared.get("staging_receipt_sha256") != digest
+            or prepared.get("preflight_boot_id") != live["boot_id"]
+            or any(prepared.get(key) is not False for key in (
+                "boot_identity_established", "persistent_promotion_authorized",
+                "activation_authorized", "effect_started"))):
+        raise RuntimeError("native post-boot command is outside the fixed observer protocol")
+    return argv
+
+
+def _validated_observation(response: dict[str, Any], staging: dict[str, Any],
+                           live: dict[str, str]) -> dict[str, Any]:
+    if response.get("success") is not True or not isinstance(response.get("broker_response"), dict):
+        raise RuntimeError("native post-boot observation unconfirmed")
+    result = _json_bytes(response["broker_response"]["stdout"].encode())
+    state = dict(staging["boot_state_after"], current=live["booted"],
+                 booted=live["booted"], oneshot=None)
+    expected = {
+        "schema_version": 1, "kind": "heim_pc.nixos_next_boot_observation_v1",
+        "result": "observed", "request_id": staging["request_id"],
+        "staging_request_id": staging["request_id"],
+        "staging_receipt_sha256": _canonical_digest(staging),
+        "target": "host:heim-pc", "system_closure": live["booted"],
+        "staging_boot_id": staging["staging_boot_id"],
+        "observed_boot_id": live["boot_id"], "selected_entry": staging["candidate_entry"],
+        "boot_state": state, "persistent_state_kind": _PERSISTENT_STATE_KIND,
+        "persistent_state_sha256": _canonical_digest({
+            "schema_version": 2, "kind": _PERSISTENT_STATE_KIND,
+            "target": "host:heim-pc", "boot_state": state,
+        }),
+        "boot_identity_established": True, "application_health_established": False,
+        "independent_runtime_readback_established": False,
+        "persistent_promotion_authorized": False,
+    }
+    observed_at = datetime.fromisoformat(result["observed_at"].replace("Z", "+00:00"))
+    age = (datetime.now(timezone.utc) - observed_at).total_seconds()
+    if (type(result.get("schema_version")) is not int or not 0 <= age <= 300
+            or any(result.get(key) != value for key, value in expected.items())
+            or any(result.get(key) is not value for key, value in expected.items()
+                   if isinstance(value, bool))
+            or result.get("receipt_sha256") != _canonical_digest(
+                {k: v for k, v in result.items() if k != "receipt_sha256"})):
+        raise RuntimeError("native post-boot observation binding mismatch")
+    return result
+
+
+def observe(operator: Any, privileged: Any, parameters: dict[str, str] | None) -> dict[str, Any]:
+    observe_plan(parameters)
+    # This operation launches only the existing root observer via the same
+    # authorized broker. It has no authority to alter profiles or EFI defaults.
+    operator._require_operator_mutation("power_execute", host="heim-pc")
+    home = operator.HOME
+    receipts = home / ".local/state/heim-pc/managed-builds/native-nix/receipts"
+    keys = ["host:heim-pc", "path:" + str(receipts.parent)]
+    for key in keys:
+        operator._require_operator_mutation("resource_lease", host="heim-pc",
+                                           path=key[5:] if key.startswith("path:") else None)
+    owner = "operator:native-day2-observe-" + uuid.uuid4().hex
+
+    def result(status: str, **fields: Any) -> dict[str, Any]:
+        return {"operation": OBSERVE_OPERATION, "status": status,
+                "success": status == "boot_observed", "promotion_authorized": False,
+                "effect_started": False, "does_not_establish": [
+                    "application_health", "persistent_promotion_authority", "production_rollout"],
+                **fields}
+
+    try:
+        lease = resources.acquire_resources(owner, keys, purpose="native Day2 post-boot observation",
+                                             ttl_seconds=180)
+    except resources.ResourceConflict:
+        return result("resources_busy")
+    snapshots = lease.get("leases") if isinstance(lease, dict) else None
+    if (not isinstance(snapshots, list) or len(snapshots) != len(keys)
+            or any(not isinstance(item, dict) or item.get("owner_id") != owner
+                   for item in snapshots)
+            or {item.get("resource_key") for item in snapshots} != set(keys)):
+        observed = resources.inspect_resources(keys)
+        _release_stage_leases(owner, [item for key, item in observed.items()
+                                     if key in keys and item.get("owner_id") == owner])
+        raise RuntimeError("native post-boot lease acquisition unconfirmed")
+    outcome = None
+    try:
+        live = _live_boot_identity()
+        if live["current"] != live["booted"] or live["profile"] != live["booted"]:
+            outcome = result("boot_identity_reconciliation_required")
+        elif live["booted"] == live["approved"]:
+            outcome = result("already_approved", system_closure=live["booted"])
+        else:
+            selected = _staged_boot_receipt(receipts, live)
+            if selected is None:
+                outcome = result("staging_receipt_required", system_closure=live["booted"])
+            else:
+                path, raw, staging = selected
+                prepared = _prepare_observation(home / "repos/heim-pc", live, raw, staging)
+                argv = _observation_argv(prepared, live, staging)
+                operator._require_operator_mutation("power_execute", host="heim-pc")
+                if (_live_boot_identity() != live or _read(path) != raw
+                        or resources.inspect_resources(keys) != {
+                            item["resource_key"]: item for item in snapshots}):
+                    raise RuntimeError("native post-boot identity or lease changed before dispatch")
+                response = privileged._run_power_command(
+                    argv=argv, cwd="/", timeout_seconds=60,
+                    justification="Observe exact staged Heim-PC boot and preserved fallback; no promotion.")
+                observation = _validated_observation(response, staging, live)
+                if _live_boot_identity() != live or _read(path) != raw:
+                    raise RuntimeError("native post-boot identity changed during observation")
+                outcome = result("boot_observed", system_closure=live["booted"],
+                                 source_revision=staging["source_revision"],
+                                 observation=observation)
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError,
+            subprocess.SubprocessError) as exc:
+        # The observer never mutates boot state. Unknown readback is not a
+        # successful observation, nor a reason to run a different root command.
+        outcome = result("observation_unconfirmed", error_type=type(exc).__name__)
+    finally:
+        try:
+            _release_stage_leases(owner, snapshots)
+        except Exception as exc:
+            if outcome is None:
+                raise
+            outcome.update(lease_release_verified=False, lease_owner_id=owner,
+                           lease_release_error_type=type(exc).__name__)
+        else:
+            if outcome is not None:
+                outcome["lease_release_verified"] = True
+    return outcome
