@@ -3343,6 +3343,17 @@ function semanticLayoutBoundsWithinClipping(candidateBounds, clippingBounds, cli
   return {ok: true, visible: true};
 }
 
+// Chrome includes the document's layout root but gives it no computed CSS
+// styles. It is not a CSS element or text node. The document geometry is
+// checked separately; never waive missing styles for any styled descendant.
+function semanticSnapshotUnstyledDocumentRoot(document, strings, nodeIndex, layoutIndex) {
+  const styles = document.layout.styles[layoutIndex];
+  if (!Array.isArray(styles) || styles.length !== 0 ||
+      document.nodes.parentIndex[nodeIndex] !== -1) return false;
+  const node = semanticSnapshotNode(document, strings, nodeIndex);
+  return !!node && node.nodeType === 9 && node.localName === '#document';
+}
+
 function semanticSnapshotBoundsWithinClippingAncestors(
   document, strings, nodeIndex, layoutByNode, candidateBounds
 ) {
@@ -3365,6 +3376,9 @@ function semanticSnapshotBoundsWithinClippingAncestors(
       if (!Number.isInteger(layoutIndex) || layoutIndex < 0 ||
           layoutIndex >= layoutStyles.length) {
         return {ok: false, visible: false};
+      }
+      if (semanticSnapshotUnstyledDocumentRoot(document, strings, current, layoutIndex)) {
+        return {ok: true, visible: true};
       }
       const visibility = semanticLayoutVisibility(
         strings, layoutStyles[layoutIndex], current === nodeIndex
@@ -3407,6 +3421,9 @@ function semanticSnapshotTargetAncestorsLayoutVisible(
     if (layoutIndex !== undefined) {
       if (!Number.isInteger(layoutIndex) || layoutIndex < 0 || layoutIndex >= layoutStyles.length) {
         return {ok: false, visible: false};
+      }
+      if (semanticSnapshotUnstyledDocumentRoot(document, strings, current, layoutIndex)) {
+        return {ok: true, visible: true};
       }
       const visibility = semanticLayoutVisibility(
         strings, layoutStyles[layoutIndex], current === targetIndex

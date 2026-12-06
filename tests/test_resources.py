@@ -4162,6 +4162,8 @@ class ResourceTests(unittest.TestCase):
                 resources.count_resources(read_only=True)
             with self.assertRaisesRegex(RuntimeError, "explicit initialization"):
                 resources.list_resources(read_only=True)
+            with self.assertRaisesRegex(RuntimeError, "explicit initialization"):
+                resources.grabowski_resource_list()
         gate.assert_not_called()
         self.assertFalse(self.database.exists())
         self.assertFalse(self.database.parent.exists())
@@ -4179,25 +4181,79 @@ class ResourceTests(unittest.TestCase):
                 resources.count_resources(read_only=True)
             with self.assertRaisesRegex(RuntimeError, "explicit schema migration"):
                 resources.list_resources(read_only=True)
+            with self.assertRaisesRegex(RuntimeError, "explicit schema migration"):
+                resources.grabowski_resource_list()
         gate.assert_not_called()
         self.assertEqual(before, self.database.read_bytes())
         self.assertEqual(before_stat.st_mtime_ns, self.database.stat().st_mtime_ns)
         self.assertEqual(before_files, sorted(p.name for p in self.database.parent.iterdir()))
 
-    def test_resource_list_denied_mutation_cannot_open_or_migrate_store(self) -> None:
+    def test_public_resource_list_quiescent_snapshot_never_migrates_or_writes(self) -> None:
+        owner = "operator:resource-list-quiescent"
+        key = "component:resource-list-quiescent"
+        acquired = resources.acquire_resources(owner, [key], purpose="list fixture")
+        before = self.database.read_bytes()
+        before_names = sorted(item.name for item in self.database.parent.iterdir())
         with (
             patch.object(
-                resources.operator,
-                "_require_operator_mutation",
-                side_effect=PermissionError("test mutation denied"),
+                resources.operator, "_require_operator_mutation",
+                side_effect=AssertionError("quiescent read reached mutation gate"),
             ) as gate,
-            patch.object(resources, "list_resources") as listing,
+            patch.object(
+                resources, "_database",
+                side_effect=AssertionError("observation opened mutable database"),
+            ) as mutable_open,
         ):
-            with self.assertRaisesRegex(PermissionError, "test mutation denied"):
-                resources.grabowski_resource_list()
-        gate.assert_called_once_with("resource_lease")
-        listing.assert_not_called()
-        self.assertFalse(self.database.exists())
+            for _ in range(2):
+                result = resources.grabowski_resource_list(owner_id=owner)
+                self.assertEqual(1, result["count"])
+                self.assertEqual(acquired["leases"], result["leases"])
+        gate.assert_not_called()
+        mutable_open.assert_not_called()
+        self.assertEqual(before, self.database.read_bytes())
+        self.assertEqual(before_names, sorted(item.name for item in self.database.parent.iterdir()))
+
+    def test_public_resource_list_retains_native_wal_admission(self) -> None:
+        resources._database().close()
+        keeper = sqlite3.connect(self.database)
+        try:
+            self.assertEqual("wal", keeper.execute("PRAGMA journal_mode=WAL").fetchone()[0])
+            keeper.execute("PRAGMA wal_autocheckpoint=0")
+            owner = "operator:resource-list-wal"
+            key = "component:resource-list-wal"
+            acquired = resources.acquire_resources(owner, [key], purpose="WAL fixture")
+            wal = Path(str(self.database) + "-wal")
+            shm = Path(str(self.database) + "-shm")
+            self.assertTrue(wal.is_file())
+            self.assertTrue(shm.is_file())
+            before = self.database.read_bytes()
+            before_wal = wal.read_bytes()
+            with (
+                patch.object(
+                    resources.operator, "_require_operator_mutation",
+                    side_effect=PermissionError("test WAL admission denied"),
+                ) as gate,
+                patch.object(
+                    resources.sqlite_store, "inventory_native_wal_readonly_sqlite",
+                    side_effect=AssertionError("denied reader opened native WAL"),
+                ) as reader,
+            ):
+                with self.assertRaisesRegex(PermissionError, "test WAL admission denied"):
+                    resources.grabowski_resource_list(owner_id=owner)
+                gate.assert_called_once_with("resource_lease")
+                reader.assert_not_called()
+            with patch.object(
+                resources, "_database",
+                side_effect=AssertionError("observation opened mutable database"),
+            ) as mutable_open:
+                for _ in range(2):
+                    result = resources.grabowski_resource_list(owner_id=owner)
+                    self.assertEqual(acquired["leases"], result["leases"])
+                mutable_open.assert_not_called()
+            self.assertEqual(before, self.database.read_bytes())
+            self.assertEqual(before_wal, wal.read_bytes())
+        finally:
+            keeper.close()
 
     def test_resource_schema_only_inventory_reports_migration_without_mutation(self) -> None:
         self._create_resource_schema_v1()
@@ -6490,6 +6546,7 @@ class ResourceTests(unittest.TestCase):
         persist_observation: bool = True,
         source_precondition: bool = False,
         source_precondition_drift: bool = False,
+        scheduler_target_state: str | None = None,
     ) -> dict[str, object]:
         state_root = self.root / "runtime-refresh"
         attempts_root = state_root / "attempts"
@@ -6621,6 +6678,9 @@ class ResourceTests(unittest.TestCase):
                 "lag_commits",
             )
         }
+        if scheduler_target_state is not None:
+            observation["scheduler_target_state"] = scheduler_target_state
+            target_payload["scheduler_target_state"] = scheduler_target_state
         target_sha256 = hashlib.sha256(
             (
                 json.dumps(
@@ -7073,8 +7133,11 @@ class ResourceTests(unittest.TestCase):
             "already_current", result["terminal_evidence"]["status"]
         )
 
-    def _native_no_effect_fixture(self, *, routine=False, status="already_current"):
-        fixture = self._runtime_refresh_fixture(status=status, effect_started=status == "deployed")
+    def _native_no_effect_fixture(self, *, routine=False, status="already_current", scheduler_target_state=None):
+        fixture = self._runtime_refresh_fixture(
+            status=status, effect_started=status == "deployed",
+            scheduler_target_state=scheduler_target_state,
+        )
         root = fixture["state_root"]
         old_path = fixture["result_path"]
         result = json.loads(old_path.read_text())
@@ -7245,6 +7308,21 @@ class ResourceTests(unittest.TestCase):
             self.assertEqual("complete", released["state"])
             self.assertEqual("deployed", released["terminal_evidence"]["status"])
             self.assertEqual(fixture["record"]["task_id"], released["terminal_evidence"]["task_id"])
+
+    def test_runtime_refresh_routine_scheduler_bound_deployed_releases(self):
+        fixture = self._native_no_effect_fixture(
+            routine=True, status="deployed", scheduler_target_state="source-not-current",
+        )
+        with self._native_no_effect_context(fixture):
+            released = resources.release_runtime_refresh_terminal_leases(
+                target_sha256=fixture["target_sha256"], result_sha256=fixture["result_sha256"],
+            )
+            self.assertEqual("complete", released["state"])
+            self.assertEqual("deployed", released["terminal_evidence"]["status"])
+            replay = resources.release_runtime_refresh_terminal_leases(
+                target_sha256=fixture["target_sha256"], result_sha256=fixture["result_sha256"],
+            )
+            self.assertEqual("no_change", replay["state"])
 
     def test_runtime_refresh_routine_failed_receipt_releases_native_binding(self):
         fixture = self._native_no_effect_fixture(routine=True, status="failed")

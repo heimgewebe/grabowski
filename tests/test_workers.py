@@ -443,6 +443,15 @@ function makeSemanticSnapshot(spec, child = null) {
     return index;
   };
   const makeDocument = (documentSpec) => {
+    if (readVisibleTextScenario) {
+      // Real CDP includes an unstyled #document layout row, above HTML elements.
+      documentSpec = [
+        {parent: -1, backendNodeId: 9000 + documentSpec[0].backendNodeId,
+          nodeName: '#document', nodeType: 9, emptyStyle: true},
+        ...documentSpec.map((node, i) => ({...node, parent: node.parent + 1,
+          emptyStyle: scenario === 'read-visible-text-empty-element-style' && i === 0})),
+      ];
+    }
     const nodes = {
       parentIndex: [], nodeType: [], nodeName: [], backendNodeId: [], attributes: [],
       contentDocumentIndex: {index: [], value: []},
@@ -456,7 +465,7 @@ function makeSemanticSnapshot(spec, child = null) {
       nodes.attributes.push((node.attributes || []).map(stringIndex));
       if (node.layout === false) return;
       layout.nodeIndex.push(nodeIndex);
-      layout.styles.push([
+      layout.styles.push(node.emptyStyle ? [] : [
         stringIndex(node.visibility || 'visible'),
         stringIndex(node.opacity === undefined ? '1' : node.opacity),
         stringIndex(node.contentVisibility || 'visible'),
@@ -488,7 +497,7 @@ function makeSemanticSnapshot(spec, child = null) {
         child.ownerNodeIndex >= spec.length || !Array.isArray(child.spec)) {
       throw new Error('invalid child semantic snapshot fixture');
     }
-    documents[0].nodes.contentDocumentIndex.index.push(child.ownerNodeIndex);
+    documents[0].nodes.contentDocumentIndex.index.push(child.ownerNodeIndex + (readVisibleTextScenario ? 1 : 0));
     documents[0].nodes.contentDocumentIndex.value.push(1);
     documents.push(makeDocument(child.spec));
   }
@@ -5184,6 +5193,7 @@ globalThis.fetch = async () => ({
         for scenario, scope in (
             ("read-visible-text", {**selection, "expected_origin": "https://other.invalid"}),
             ("read-visible-text-wrong-root", selection),
+            ("read-visible-text-empty-element-style", selection),
             ("read-visible-text-navigation-drift", selection),
         ):
             with self.subTest(scenario=scenario, scope=scope):
