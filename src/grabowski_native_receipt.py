@@ -321,9 +321,14 @@ def _lifecycle_bytes(task: dict[str, Any]) -> bytes:
     raise RuntimeError("bound terminal lifecycle receipt is missing")
 
 
-def _publish(receipts: Path, raw: bytes) -> Path:
+def _publish(receipts: Path, raw: bytes, *, staging_sha256: str | None = None) -> Path:
     digest = hashlib.sha256(raw).hexdigest()
-    target = receipts / ("day2-" + digest + ".json")
+    if staging_sha256 is None:
+        target = receipts / ("day2-" + digest + ".json")
+    else:
+        if not isinstance(staging_sha256, str) or not _SHA.fullmatch(staging_sha256):
+            raise ValueError("invalid native staging receipt identity")
+        target = receipts / ("staging-" + staging_sha256 + ".json")
     fd, temporary = tempfile.mkstemp(prefix=".day2-", dir=receipts)
     try:
         with os.fdopen(fd, "wb") as handle:
@@ -664,7 +669,8 @@ def stage_plan(parameters: dict[str, str] | None) -> dict[str, Any]:
                   "reserve host and canonical build evidence",
                   "compile independently verified next-boot request",
                   "dispatch exact native executor and validate staging receipt",
-                  "on response loss observe manager before exact receipt readback"],
+                  "on response loss observe manager before exact receipt readback",
+                  "persist the validated staging receipt in the existing receipt directory"],
         "reboot": False,
         "promotion": False,
     }
@@ -997,6 +1003,27 @@ def stage(operator: Any, privileged: Any, parameters: dict[str, str] | None) -> 
         effect_unconfirmed = True
         result = _dispatch_stage(operator, privileged, prepared, authority)
         effect_unconfirmed = not result["success"] and result.get("effect_started") is not False
+        if result["success"]:
+            # The broker result has already been checked against the exact
+            # build, authority and plan by _stage_result (including readback).
+            # Persist that same evidence before returning it or releasing the
+            # reservation. No new authority and no second activation request.
+            try:
+                staging = result["staging_receipt"]
+                staging_raw = json.dumps(staging, sort_keys=True, separators=(",", ":"),
+                                         ensure_ascii=False, allow_nan=False).encode()
+                staging_path = _publish(receipts, staging_raw,
+                                        staging_sha256=staging["receipt_sha256"])
+            except Exception as exc:
+                # A known successful boot effect stays known even if the
+                # operator-side durable copy fails. Keep the original result
+                # available for reconciliation, never repeat activation.
+                result.update(staging_receipt_persisted=False,
+                              staging_receipt_persistence_error_type=type(exc).__name__)
+            else:
+                result.update(staging_receipt_persisted=True,
+                              staging_receipt_path=str(staging_path),
+                              staging_receipt_sha256=hashlib.sha256(staging_raw).hexdigest())
         if effect_unconfirmed:
             result["lease_owner_id"] = owner
             result["lease_expires_at_unix"] = lease_expires

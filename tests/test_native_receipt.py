@@ -954,6 +954,8 @@ class NativeStageTests(unittest.TestCase):
         target = "/nix/store/" + "b" * 32 + "-nixos-system-heim-pc-target"
         receipt = {"source_revision": REV, "system_closure": prior if already_current else target}
         receipt_bytes = raw(receipt)
+        receipts = op.HOME / ".local/state/heim-pc/managed-builds/native-nix/receipts"
+        receipts.mkdir(parents=True, exist_ok=True)
         snapshots = []
         def acquire(owner, keys, **kwargs):
             snapshots.extend({"resource_key": key, "owner_id": owner,
@@ -1058,13 +1060,58 @@ class NativeStageTests(unittest.TestCase):
         factory.assert_called_once()
         fake.sendall.assert_called_once()
 
+    def _confirmed_stage(self):
+        staging = {"request_id": self.request_id}
+        staging["receipt_sha256"] = native._canonical_digest(staging)
+        return {"success": True, "effect_started": True, "status": "next_boot_staged",
+                "staging_receipt": staging}
+
+    def test_confirmed_stage_is_durably_persisted_in_existing_directory(self):
+        staged = self._confirmed_stage()
+        result, release, snapshots, factory, _ = self._stage_with_real_client(
+            broker_ready=True, dispatch_result=staged)
+        receipt = result["staging_receipt"]
+        expected = (Path(self.temp.name) / ".local/state/heim-pc/managed-builds/native-nix/receipts"
+                    / ("staging-" + receipt["receipt_sha256"] + ".json"))
+        self.assertTrue(result["success"])
+        self.assertTrue(result["staging_receipt_persisted"])
+        self.assertEqual(result["staging_receipt_path"], str(expected))
+        self.assertEqual(result["staging_receipt_sha256"], native._canonical_digest(receipt))
+        self.assertEqual(json.loads(expected.read_bytes()), receipt)
+        self.assertEqual(expected.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(list(expected.parent.glob("day2-*.json")), [])
+        release.assert_called_once()
+        factory.assert_not_called()
+        # A repeated evidence save is idempotent, not a second activation.
+        self.assertEqual(native._publish(expected.parent, expected.read_bytes(),
+                         staging_sha256=receipt["receipt_sha256"]), expected)
+        with self.assertRaises(RuntimeError):
+            native._publish(expected.parent, b"conflicting evidence",
+                            staging_sha256=receipt["receipt_sha256"])
+        self.assertEqual(json.loads(expected.read_bytes()), receipt)
+
+    def test_confirmed_stage_survives_failed_persistence(self):
+        staged = self._confirmed_stage()
+        receipt = dict(staged["staging_receipt"])
+        with patch.object(native, "_publish", side_effect=OSError("fixture disk failure")) as publish:
+            result, release, snapshots, factory, _ = self._stage_with_real_client(
+                broker_ready=True, dispatch_result=staged)
+        self.assertTrue(result["success"])
+        self.assertIs(result["effect_started"], True)
+        self.assertFalse(result["staging_receipt_persisted"])
+        self.assertEqual(result["staging_receipt_persistence_error_type"], "OSError")
+        self.assertEqual(result["staging_receipt"], receipt)
+        publish.assert_called_once()
+        release.assert_called_once()
+        factory.assert_not_called()
+
     def test_confirmed_stage_receipt_survives_failed_lease_closeout(self):
-        staged = {"success": True, "effect_started": True, "status": "next_boot_staged",
-                  "staging_receipt": {"request_id": self.request_id}}
+        staged = self._confirmed_stage()
         result, release, snapshots, factory, _ = self._stage_with_real_client(
             broker_ready=True, dispatch_result=staged, release_error=True)
         self.assertTrue(result["success"])
         self.assertEqual(result["staging_receipt"]["request_id"], self.request_id)
+        self.assertTrue(result["staging_receipt_persisted"])
         self.assertIs(result["lease_release_verified"], False)
         self.assertEqual(result["lease_owner_id"], snapshots[0]["owner_id"])
         release.assert_called_once()
