@@ -1165,6 +1165,65 @@ def _staged_boot_receipt(receipts: Path, live: dict[str, str]) -> tuple[Path, by
     return matching[0] if matching else None
 
 
+def _staged_build_receipt(receipts: Path, staging: dict[str, Any]) -> tuple[Path, bytes, dict[str, Any]] | None:
+    """Resolve the exact build bound by the staged effect, never today's main.
+
+    This is identity selection, not independent provenance or promotion
+    authority. The native promotion compiler must still verify its inputs.
+    """
+    digest = staging.get("build_receipt_sha256")
+    if not isinstance(digest, str) or not _SHA.fullmatch(digest):
+        raise ReceiptInventoryError("staging receipt lacks its exact build binding")
+    if receipts.is_symlink() or not receipts.is_dir():
+        raise ReceiptInventoryError("native build receipt directory is unavailable")
+    matching = []
+    for path in sorted(receipts.glob("day2-*.json")):
+        raw = _read(path)
+        build = _json_bytes(raw)
+        if _canonical_digest(build) != digest:
+            continue
+        if (path.name != "day2-" + hashlib.sha256(raw).hexdigest() + ".json"
+                or type(build.get("schema_version")) is not int
+                or build["schema_version"] != 2
+                or build.get("kind") != "heim_pc.nixos_build_receipt"
+                or build.get("result") != "succeeded"
+                or build.get("profile") != "native-nix"
+                or build.get("effect_class") != "build"
+                or build.get("effect_scope") != "boot-critical"
+                or build.get("activation_authorized") is not False
+                or build.get("source_revision") != staging["source_revision"]
+                or build.get("system_closure") != staging["system_closure"]):
+            raise ReceiptInventoryError("staged build receipt identity is inconsistent")
+        matching.append((path, raw, build))
+    if len(matching) > 1:
+        raise ReceiptInventoryError("ambiguous exact staged build receipt bytes")
+    return matching[0] if matching else None
+
+
+def _promotion_build_binding(receipts: Path, staging: dict[str, Any]) -> dict[str, Any]:
+    """Expose the server-resolved input without claiming a new proof or effect."""
+    try:
+        selected = _staged_build_receipt(receipts, staging)
+        if selected is None:
+            return {"status": "build_receipt_required"}
+        path, raw, build = selected
+        if _read(path) != raw:
+            raise ReceiptInventoryError("staged build receipt changed during selection")
+        return {
+            "status": "bound", "receipt_path": str(path),
+            "receipt_file_sha256": hashlib.sha256(raw).hexdigest(),
+            "receipt_sha256": _canonical_digest(build),
+            "source_revision": build["source_revision"],
+            "system_closure": build["system_closure"],
+            "provenance_verified": False, "promotion_authorized": False,
+        }
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+        # Keep a valid boot observation even when its separate build evidence
+        # needs reconciliation. Never silently substitute another revision.
+        return {"status": "receipt_inventory_reconciliation_required",
+                "error_type": type(exc).__name__}
+
+
 def _prepare_observation(repo: Path, live: dict[str, str], raw: bytes,
                          staging: dict[str, Any]) -> dict[str, Any]:
     prepare = Path(live["booted"]) / "sw/bin/heim-pc-nixos-day2-prepare"
@@ -1312,7 +1371,8 @@ def observe(operator: Any, privileged: Any, parameters: dict[str, str] | None) -
                     raise RuntimeError("native post-boot identity changed during observation")
                 outcome = result("boot_observed", system_closure=live["booted"],
                                  source_revision=staging["source_revision"],
-                                 observation=observation)
+                                 observation=observation,
+                                 promotion_build=_promotion_build_binding(receipts, staging))
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError,
             subprocess.SubprocessError) as exc:
         # The observer never mutates boot state. Unknown readback is not a
