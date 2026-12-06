@@ -2748,6 +2748,10 @@ def _runtime_refresh_terminal_material(
                 "lag_commits",
             )
         }
+        # Bureau includes scheduler_target_state in current target identities.
+        # Historical observations predate that field; verify their original shape.
+        if "scheduler_target_state" in observation:
+            target_payload["scheduler_target_state"] = observation["scheduler_target_state"]
         observed_target_sha256 = hashlib.sha256(
             (_canonical_json(target_payload) + "\n").encode("utf-8")
         ).hexdigest()
