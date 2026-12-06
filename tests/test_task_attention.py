@@ -1821,6 +1821,154 @@ class TaskAttentionTests(unittest.TestCase):
         output.assert_not_called()
         probe.assert_not_called()
 
+    def _publish_completed_output_fixture(
+        self, record: dict[str, object], projection: dict[str, object],
+        manifest: dict[str, object], *, corrupt_completion: bool = False,
+    ) -> int:
+        binding = attention._task_binding(record)
+        task_id = str(binding["task_id"])
+        record_sha256 = projection["archived_task_bindings"][task_id]["record_sha256"]
+        archive_binding = attention._task_output_cleanup_archive_binding(
+            manifest, record_sha256=record_sha256
+        )
+        projection_binding = {
+            "task_id": task_id,
+            **projection["archived_task_bindings"][task_id],
+        }
+        boundary = attention._task_retention_boundary(
+            record, minimum_age_seconds=attention.TASK_OUTPUT_MINIMUM_RETENTION_SECONDS
+        )
+        material = {
+            "schema_version": 1,
+            "task_binding": binding,
+            "lifecycle_receipt_sha256": record["lifecycle_receipt_sha256"],
+            "retention_boundary_unix": boundary,
+            "archive": archive_binding,
+            "projection": projection_binding,
+            "inventory": self._cleanup_inventory(record),
+        }
+        intent_path, completion_path = attention._task_output_cleanup_paths(binding)
+        intent, intent_sha, _ = attention._task_output_cleanup_publish(
+            intent_path, {
+                "schema_version": 1,
+                "kind": attention.TASK_OUTPUT_CLEANUP_INTENT_KIND,
+                "material": material,
+                "material_sha256": attention._sha256_json(material),
+                "created_at_unix": boundary,
+            }
+        )
+        attention._task_output_cleanup_publish(
+            completion_path, {
+                "schema_version": 1,
+                "kind": attention.TASK_OUTPUT_CLEANUP_COMPLETION_KIND,
+                "task_binding": binding,
+                "intent_receipt_sha256": intent["receipt_sha256"],
+                "intent_file_sha256": intent_sha,
+                "material_sha256": "1" * 64 if corrupt_completion else intent["material_sha256"],
+                "delete_result_sha256": "2" * 64,
+                "mutation_state": "performed",
+                "post_state": "absent",
+                "completed_at_unix": boundary + 1,
+            }
+        )
+        return boundary
+
+    def test_archived_output_reconcile_completed_replays_need_no_live_probes(self) -> None:
+        records, projection, manifest = self._automatic_cleanup_fixture(2)
+        boundaries = [
+            self._publish_completed_output_fixture(record, projection, manifest)
+            for record in records
+        ]
+        with (
+            patch.object(tasks, "_task_current_projection", return_value=projection) as project,
+            patch.object(lifecycle_archive, "verify_task_archive_segment", return_value={"manifest": manifest}),
+            patch.object(attention, "_task_output_cleanup_now_unix", return_value=max(boundaries) + 10),
+            patch.object(attention, "_task_output_cleanup_all_attempts_after_archive",
+                         side_effect=AssertionError("completed output reentered effect traversal")) as cleanup,
+            patch.object(attention, "_require_host_authenticated_archive_retirement") as retirement,
+            patch.object(attention, "_assert_no_live_task_process") as process,
+            patch.object(tasks, "_task_output_cleanup_run") as output,
+        ):
+            result = attention.reconcile_archived_task_outputs(limit=2)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["counts"]["deleted"], 2)
+        self.assertEqual(result["counts"]["errors"], 0)
+        self.assertEqual(project.call_count, 1)
+        for item in result["results"]:
+            self.assertEqual(item["reason"], "already_completed")
+            self.assertTrue(item["attempt_results"][0]["idempotent_replay"])
+            self.assertIn("current_output_absence", item["attempt_results"][0]["does_not_establish"])
+        cleanup.assert_not_called()
+        retirement.assert_not_called()
+        process.assert_not_called()
+        output.assert_not_called()
+
+    def test_archived_output_reconcile_corrupt_completion_is_not_success(self) -> None:
+        records, projection, manifest = self._automatic_cleanup_fixture(1)
+        boundary = self._publish_completed_output_fixture(
+            records[0], projection, manifest, corrupt_completion=True
+        )
+        with (
+            patch.object(tasks, "_task_current_projection", return_value=projection),
+            patch.object(lifecycle_archive, "verify_task_archive_segment", return_value={"manifest": manifest}),
+            patch.object(attention, "_task_output_cleanup_now_unix", return_value=boundary + 10),
+            patch.object(attention, "_task_output_cleanup_all_attempts_after_archive") as cleanup,
+        ):
+            result = attention.reconcile_archived_task_outputs(limit=1)
+        self.assertEqual(result["status"], "degraded")
+        self.assertEqual(result["counts"]["errors"], 1)
+        self.assertEqual(result["counts"]["deleted"], 0)
+        self.assertIn("material binding", result["results"][0]["error"])
+        cleanup.assert_not_called()
+
+    def test_completed_replay_does_not_create_receipt_root_or_skip_partial_cycle(self) -> None:
+        records, projection, manifest = self._automatic_cleanup_fixture(1)
+        record = records[0]
+        task_id = str(record["task_id"])
+        archive_binding = attention._task_output_cleanup_archive_binding(
+            manifest, record_sha256=projection["archived_task_bindings"][task_id]["record_sha256"]
+        )
+        projection_binding = {
+            "task_id": task_id,
+            **projection["archived_task_bindings"][task_id],
+        }
+        receipt_root = self.database.with_suffix(".output-cleanup")
+        self.assertFalse(receipt_root.exists())
+        self.assertIsNone(attention._task_output_cleanup_completed_replay(
+            record, archive_binding=archive_binding, projection=projection_binding
+        ))
+        self.assertFalse(receipt_root.exists())
+        self._publish_completed_output_fixture(record, projection, manifest)
+        second_attempt = attention._task_output_attempt_record(
+            {**record, "attempt": 2}, 2
+        )
+        self.assertIsNone(attention._task_output_cleanup_completed_replay(
+            second_attempt, archive_binding=archive_binding, projection=projection_binding
+        ))
+
+    def test_archived_output_reconcile_missing_completion_refreshes_binding(self) -> None:
+        records, projection, manifest = self._automatic_cleanup_fixture(1)
+        task_id = str(records[0]["task_id"])
+        changed = {
+            **projection,
+            "archived_task_bindings": {
+                task_id: {
+                    **projection["archived_task_bindings"][task_id],
+                    "switch_sha256": "7" * 64,
+                },
+            },
+        }
+        with (
+            patch.object(tasks, "_task_current_projection", side_effect=[projection, changed]),
+            patch.object(lifecycle_archive, "verify_task_archive_segment", return_value={"manifest": manifest}),
+            patch.object(attention, "_task_output_cleanup_all_attempts_after_archive") as cleanup,
+        ):
+            result = attention.reconcile_archived_task_outputs(limit=1)
+        self.assertEqual(result["status"], "degraded")
+        self.assertEqual(result["counts"]["errors"], 1)
+        self.assertIn("projection binding changed", result["results"][0]["error"])
+        cleanup.assert_not_called()
+
     def test_archived_output_reconcile_component_lease_blocks_parallel_run(self) -> None:
         foreign_owner = "operator:test-parallel-output-reconcile"
         tasks.resources.acquire_resources(

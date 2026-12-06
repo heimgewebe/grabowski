@@ -1536,8 +1536,10 @@ def _existing_task_projection_binding(
     task_id: str,
     *,
     expected_record_sha256: str,
+    projection: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    projection = tasks._task_current_projection()
+    if projection is None:
+        projection = tasks._task_current_projection()
     bindings = projection.get("archived_task_bindings")
     if not isinstance(bindings, dict):
         raise TaskAttentionIntegrityError("task archive current projection is invalid")
@@ -1606,16 +1608,18 @@ TASK_OUTPUT_CLEANUP_COMPLETION_KIND = "grabowski_task_output_cleanup_completion"
 TASK_OUTPUT_CLEANUP_PROBE_TOKEN = "0" * 64
 
 
-def _task_output_cleanup_root() -> Path:
+def _task_output_cleanup_root(*, create: bool = True) -> Path:
     root = tasks.TASK_DB.with_suffix(".output-cleanup")
     if not root.is_absolute():
         raise TaskAttentionIntegrityError("task output cleanup root must be absolute")
-    _ensure_private_directory(root, create=True)
+    _ensure_private_directory(root, create=create)
     return root
 
 
-def _task_output_cleanup_paths(binding: dict[str, Any]) -> tuple[Path, Path]:
-    root = _task_output_cleanup_root()
+def _task_output_cleanup_paths(
+    binding: dict[str, Any], *, create: bool = True
+) -> tuple[Path, Path]:
+    root = _task_output_cleanup_root(create=create)
     stem = f"{binding['task_id']}.a{binding['attempt']}"
     return root / f"{stem}.intent.json", root / f"{stem}.completion.json"
 
@@ -1815,6 +1819,114 @@ def _task_output_cleanup_validate_completion(
         )
     if completion.get("post_state") != "absent":
         raise TaskAttentionIntegrityError("task output cleanup completion post-state is invalid")
+
+
+def _task_output_cleanup_completed_replay(
+    record: dict[str, Any],
+    *,
+    archive_binding: dict[str, Any],
+    projection: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Read an existing bounded, fully completed attempt cycle; never perform effects.
+
+    An immutable completion describes the historical deletion, not current
+    absence or restart exclusion. Missing completions retain the normal live
+    retirement, process, lease and deletion checks. No new completion index.
+    """
+    binding = _task_binding(record)
+    final_attempt = int(binding["attempt"])
+    if final_attempt > TASK_OUTPUT_CLEANUP_ATTEMPT_BATCH_SIZE:
+        return None
+    attempts = [
+        _task_output_attempt_record(record, attempt)
+        for attempt in range(1, final_attempt + 1)
+    ]
+    try:
+        paths = [
+            _task_output_cleanup_paths(_task_binding(item), create=False)
+            for item in attempts
+        ]
+    except FileNotFoundError:
+        return None
+    if not all(completion_path.exists() for _, completion_path in paths):
+        return None
+    results: list[dict[str, Any]] = []
+    boundaries: list[int] = []
+    for item, (intent_path, completion_path) in zip(attempts, paths):
+        if not intent_path.exists():
+            raise TaskAttentionIntegrityError(
+                "task output cleanup completion exists without its intent"
+            )
+        attempt_binding = _task_binding(item)
+        lifecycle_receipt = item.get("lifecycle_receipt_sha256")
+        if not isinstance(lifecycle_receipt, str) or SHA256_RE.fullmatch(lifecycle_receipt) is None:
+            raise TaskAttentionIntegrityError(
+                "task output cleanup lifecycle receipt is unavailable"
+            )
+        intent, intent_file_sha256 = _task_output_cleanup_read_receipt(
+            intent_path, kind=TASK_OUTPUT_CLEANUP_INTENT_KIND
+        )
+        inventory = _task_output_cleanup_validate_intent(
+            intent, expected_prefix={
+                "schema_version": 1,
+                "task_binding": attempt_binding,
+                "lifecycle_receipt_sha256": lifecycle_receipt,
+                "archive": archive_binding,
+                "projection": _task_output_cleanup_projection_binding(projection),
+            },
+        )
+        boundary = intent["material"].get("retention_boundary_unix")
+        minimum = _task_retention_boundary(
+            item, minimum_age_seconds=TASK_OUTPUT_MINIMUM_RETENTION_SECONDS
+        )
+        if type(boundary) is not int or boundary < minimum:
+            raise TaskAttentionIntegrityError(
+                "task output cleanup intent retention boundary is invalid"
+            )
+        if _task_output_cleanup_now_unix() < boundary:
+            return None
+        completion, completion_file_sha256 = _task_output_cleanup_read_receipt(
+            completion_path, kind=TASK_OUTPUT_CLEANUP_COMPLETION_KIND
+        )
+        _task_output_cleanup_validate_completion(completion, intent=intent)
+        boundaries.append(boundary)
+        results.append({
+            "status": "deleted",
+            "attempt": int(attempt_binding["attempt"]),
+            "idempotent_replay": True,
+            "task_binding": attempt_binding,
+            "intent_receipt_sha256": intent["receipt_sha256"],
+            "intent_file_sha256": intent_file_sha256,
+            "completion_receipt_sha256": completion["receipt_sha256"],
+            "completion_file_sha256": completion_file_sha256,
+            "inventory": inventory,
+            "mutation_state": completion["mutation_state"],
+            "post_state": "absent",
+            "does_not_establish": ["current_output_absence", "new_cleanup_effect"],
+        })
+    return {
+        "status": "deleted",
+        "reason": "already_completed",
+        "task_binding": binding,
+        "attempt_count": final_attempt,
+        "attempt_batch_size": TASK_OUTPUT_CLEANUP_ATTEMPT_BATCH_SIZE,
+        "attempts_scanned": final_attempt,
+        "attempt_cursor_before": None,
+        "attempt_cursor_after": None,
+        "attempt_cycle_completed": True,
+        "attempt_results": results,
+        "counts": {"deleted": final_attempt, "deferred": 0, "not_present": 0, "errors": 0},
+        "retention_boundary_unix": min(boundaries),
+        "retention_boundaries_unix": boundaries,
+        "eligible_at_unix": None,
+        "deleted_attempts": [item["attempt"] for item in results],
+        "not_present_attempts": [],
+        "idempotent_replay": True,
+        **({
+            "intent_receipt_sha256": results[0]["intent_receipt_sha256"],
+            "completion_receipt_sha256": results[0]["completion_receipt_sha256"],
+        } if final_attempt == 1 else {}),
+    }
 
 
 def _task_output_cleanup_after_archive_unlocked(
@@ -2612,7 +2724,7 @@ def _reconcile_archived_task_outputs_owned(
                     "task output cleanup task record drifted from projection"
                 )
             projection_binding = _existing_task_projection_binding(
-                task_id, expected_record_sha256=record_sha256
+                task_id, expected_record_sha256=record_sha256, projection=projection
             )
             if projection_binding is None:
                 raise TaskAttentionIntegrityError(
@@ -2634,12 +2746,31 @@ def _reconcile_archived_task_outputs_owned(
                 record,
                 minimum_age_seconds=TASK_OUTPUT_MINIMUM_RETENTION_SECONDS,
             )
-            cleanup = _task_output_cleanup_all_attempts_after_archive(
+            cleanup = _task_output_cleanup_completed_replay(
                 record,
                 archive_binding=archive_binding,
                 projection=projection_binding,
-                retention_boundary_unix=proposed_retention_boundary_unix,
             )
+            if cleanup is None:
+                # The batch snapshot is sufficient only for historical readback.
+                # Any possible effect keeps the fresh projection check.
+                fresh_binding = _existing_task_projection_binding(
+                    task_id, expected_record_sha256=record_sha256
+                )
+                if (
+                    fresh_binding is None
+                    or _task_output_cleanup_projection_binding(fresh_binding)
+                    != _task_output_cleanup_projection_binding(projection_binding)
+                ):
+                    raise TaskAttentionConflictError(
+                        "task output cleanup projection binding changed during reconcile"
+                    )
+                cleanup = _task_output_cleanup_all_attempts_after_archive(
+                    record,
+                    archive_binding=archive_binding,
+                    projection=fresh_binding,
+                    retention_boundary_unix=proposed_retention_boundary_unix,
+                )
             status = str(cleanup.get("status"))
             if status not in {"deleted", "deferred", "not_present", "error"}:
                 raise TaskAttentionIntegrityError(
