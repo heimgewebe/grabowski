@@ -10706,6 +10706,41 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(result["scanned"], 0)
         observe.assert_not_called()
 
+    def test_reconcile_refresh_candidate_page_bulk_reads_terminal_evidence(self) -> None:
+        terminal_tasks = [self._start()["task"] for _ in range(3)]
+        for record in terminal_tasks:
+            tasks._set_state(
+                record["task_id"],
+                "failed",
+                observation={"state": "failed", "source": "refresh-bulk-evidence"},
+            )
+        missing_id = str(terminal_tasks[-1]["task_id"])
+        with sqlite3.connect(self.resource_database) as connection:
+            connection.execute(
+                "DELETE FROM task_terminalizations WHERE task_id=?", (missing_id,)
+            )
+            connection.commit()
+
+        with patch.object(
+            tasks.resources,
+            "task_terminalization_records",
+            wraps=tasks.resources.task_terminalization_records,
+        ) as bulk_read, patch.object(
+            tasks.resources,
+            "task_terminalization_record",
+            side_effect=AssertionError("candidate selection must not reread each row"),
+        ):
+            page = tasks._reconcile_task_candidate_page(3)
+
+        self.assertEqual(3, page["examined"])
+        self.assertEqual([missing_id], [row["task_id"] for row in page["rows"]])
+        bulk_read.assert_called_once()
+        self.assertEqual(
+            {str(record["task_id"]) for record in terminal_tasks},
+            set(bulk_read.call_args.args[0]),
+        )
+        self.assertTrue(bulk_read.call_args.kwargs["include_projection"])
+
     def test_reconcile_check_bulk_reads_terminal_evidence_once_per_page(self) -> None:
         terminal_tasks = [self._start()["task"] for _ in range(3)]
         for index, record in enumerate(terminal_tasks):
