@@ -429,9 +429,21 @@ from the exact top-level origin, using the existing visibility and
 value-bearing/contenteditable subtree checks. It does not expose AX names
 or values, hidden text, embedded documents, raw DOM, selectors, cookies or
 browser storage. Ordinary observations do not include these text nodes.
-The adapter returns at most 80 labels of at most 160 characters, checks at
-most 512 candidate text nodes, and rejects origin/navigation drift or
-failed visibility proof rather than reporting a successful partial scan.
+One DOM/layout snapshot supplies both text identity and text evidence.
+The snapshot document must match the browser's main-frame identity and
+exact requested origin; only that frame's designMode is checked before
+and after capture. Other frames and the accessibility tree are not needed
+for this text-only projection. The adapter returns at most 80 labels of at
+most 160 characters and checks at most 512 candidate text layout nodes.
+Every returned label retains the visibility, geometry, paint and sensitive
+ancestor proofs. Unprovable individual candidates are omitted, not exposed.
+The public text-only observation includes
+`text_coverage: {inspected, unverified, truncated}`. A nonzero
+`unverified` or true `truncated` explicitly means partial coverage, including
+when zero labels were returned. Neither those omissions nor an empty
+filtered result establish absence of matching content. Origin/navigation
+drift and unavailable snapshot, root or layout structure still fail the
+whole observation; the latter three report content-free result categories.
 The existing opaque element/snapshot identifiers cannot authorize an
 action with a text filter. Use a separate ordinary observation for any
 explicitly authorized interaction. Browser audit remains content-free.
