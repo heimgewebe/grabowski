@@ -215,16 +215,16 @@ class SelfReviewDepthPolicyTests(unittest.TestCase):
         self.assertFalse(result["review_sources"]["external_review_required"])
         self.assertFalse(result["review_sources"]["claude_cli_required"])
 
-    def test_large_documentation_change_requires_two_iterations(self) -> None:
-        state = _state("docs/large-guide.md", additions=600)
-        blocked = gate.evaluate_review_gate(
-            state,
-            self_review=_self_review("docs/large-guide.md", iterations=1),
-        )
-        self.assertEqual(blocked["verdict"], "BLOCK")
-        self.assertEqual(blocked["complexity"]["review_tier"], "standard")
-        self.assertTrue(blocked["complexity"]["large_documentation_change"])
-        self.assertTrue(_has_failure(blocked, "minimum 2"), blocked["failures"])
+    def test_large_documentation_change_allows_substantive_single_standard_review(self) -> None:
+        path = "docs/large-guide.md"
+        state = _state(path, additions=600)
+        review = _self_review(path, iterations=1)
+        review["review_iterations"][0]["evidence_refs"] = [f"{path}:L10-L25"]
+        result = gate.evaluate_review_gate(state, self_review=review)
+        self.assertEqual(result["verdict"], "PASS", result["failures"])
+        self.assertEqual(result["complexity"]["review_tier"], "standard")
+        self.assertTrue(result["complexity"]["large_documentation_change"])
+        self.assertEqual(result["complexity"]["minimum_self_review_iterations"], 1)
 
     def test_very_small_code_change_requires_one_iteration(self) -> None:
         state = _state("src/tiny_feature.py", additions=4, deletions=1)
@@ -236,20 +236,71 @@ class SelfReviewDepthPolicyTests(unittest.TestCase):
         self.assertEqual(result["complexity"]["review_tier"], "very_small")
         self.assertEqual(result["complexity"]["minimum_self_review_iterations"], 1)
 
-    def test_standard_change_requires_two_iterations(self) -> None:
-        state = _state("src/feature.py", additions=45)
-        blocked = gate.evaluate_review_gate(
-            state,
-            self_review=_self_review("src/feature.py", iterations=1),
-        )
+    def test_standard_change_allows_one_substantive_record(self) -> None:
+        path = "src/feature.py"
+        state = _state(path, additions=45)
+        review = _self_review(path, iterations=1)
+        review["review_iterations"][0]["evidence_refs"] = [f"{path}:L10-L25"]
+        passed = gate.evaluate_review_gate(state, self_review=review)
+        self.assertEqual(passed["verdict"], "PASS", passed["failures"])
+        self.assertEqual(passed["complexity"]["review_tier"], "standard")
+        self.assertEqual(passed["complexity"]["minimum_self_review_iterations"], 1)
+        audit = gate.build_self_review_audit(state, passed, review)
+        self.assertEqual(audit["minimum_review_iterations"], 1)
+        self.assertEqual(audit["actual_review_iterations"], 1)
+        self.assertEqual(audit["review_policy_version"], 5)
+
+    def test_single_standard_record_needs_concrete_current_source_reference(self) -> None:
+        path = "src/feature.py"
+        state = _state(path, additions=45)
+        for refs in ([], ["unrelated.py:L1"], [f"{path}:L25-L10"],
+                     [f"{path}:{'c' * 40}:L10"], ["PASS"]):
+            with self.subTest(refs=refs):
+                review = _self_review(path, iterations=1)
+                review["review_iterations"][0]["evidence_refs"] = refs
+                result = gate.evaluate_review_gate(state, self_review=review)
+                self.assertEqual(result["verdict"], "BLOCK")
+                self.assertTrue(_has_failure(result, "current changed-source evidence reference"))
+
+    def test_single_standard_record_needs_substance_complete_focus_and_binding(self) -> None:
+        path = "src/feature.py"
+        state = _state(path, additions=45)
+        for failure, mutate in (
+            ("substantive summary", lambda r: r["review_iterations"][0].update(summary="PASS")),
+            ("review_focus missing", lambda r: r.update(review_focus=["correctness"])),
+            ("diff_sha256 mismatch", lambda r: r.update(diff_sha256="9" * 64)),
+        ):
+            with self.subTest(failure=failure):
+                review = _self_review(path, iterations=1)
+                review["review_iterations"][0]["evidence_refs"] = [f"{path}:L1-L5"]
+                mutate(review)
+                result = gate.evaluate_review_gate(state, self_review=review)
+                self.assertEqual(result["verdict"], "BLOCK")
+                self.assertTrue(_has_failure(result, failure), result["failures"])
+
+    def test_standard_material_first_finding_requires_targeted_followup(self) -> None:
+        path = "src/feature.py"
+        state = _state(path, additions=45)
+        review = _self_review(path, iterations=1, material_after_first=1)
+        review["review_iterations"][0]["evidence_refs"] = [f"{path}:L1-L5"]
+        blocked = gate.evaluate_review_gate(state, self_review=review)
         self.assertEqual(blocked["verdict"], "BLOCK")
         self.assertTrue(_has_failure(blocked, "minimum 2"), blocked["failures"])
-        passed = gate.evaluate_review_gate(
-            state,
-            self_review=_self_review("src/feature.py", iterations=2),
-        )
-        self.assertEqual(passed["verdict"], "PASS")
-        self.assertEqual(passed["complexity"]["review_tier"], "standard")
+        self.assertEqual(blocked["complexity"]["review_tier"], "standard")
+
+    def test_single_standard_review_cannot_replace_ci_or_escalated_risk(self) -> None:
+        path = "src/feature.py"
+        state = _state(path, additions=45)
+        review = _self_review(path, iterations=1)
+        review["review_iterations"][0]["evidence_refs"] = [f"{path}:L1-L5"]
+        state["checks"][0]["bucket"] = "fail"
+        result = gate.evaluate_review_gate(state, self_review=review)
+        self.assertEqual(result["verdict"], "BLOCK")
+        self.assertTrue(result["review_sources"]["self_review_gate_valid"])
+        review["uncertainty"] = 0.6
+        result = gate.evaluate_review_gate(state, self_review=review)
+        self.assertEqual(result["complexity"]["review_tier"], "high_critical")
+        self.assertTrue(_has_failure(result, "minimum 5"))
 
     def test_important_repository_requires_three_iterations_without_external_review(self) -> None:
         state = _state(

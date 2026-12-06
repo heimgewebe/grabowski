@@ -8429,13 +8429,18 @@ def _cleanup_plan_sha256(body: dict[str, Any]) -> str:
     return _sha256_json(authorization_material)
 
 
-def _review_source_paths(state_root: Path | None = None) -> set[str]:
-    """Observe checkout paths still required by the existing review verifier.
+def _review_source_paths(
+    state_root: Path | None = None, *, checkout_path: Path | None = None,
+    repo: Path | None = None, expected_head: str | None = None,
+    verified_recovery_refs: list[dict[str, Any]] | None = None,
+) -> set[str]:
+    """Observe review dependencies; prove independence only for one candidate.
 
-    A started first-party session (including historical signed findings) or
-    legacy execution plan can require its original physical checkout. An
-    unstarted first-party plan alone carries no signed semantic evidence.
-    This is a retention observation, not review admission or signature proof.
+    The default inventory remains cheap and conservative. Only an expired,
+    fully verified committed PR review may release its physical source, and
+    only if the checkout head whose recovery ref is preserved contains the
+    exact reviewed base and head. Active, frozen and legacy sources remain
+    protected. This is retention evidence, not review or cleanup authority.
     """
     root = state_root if state_root is not None else Path.home() / ".local/state/grabowski"
 
@@ -8467,15 +8472,100 @@ def _review_source_paths(state_root: Path | None = None) -> set[str]:
         return value
 
     result: set[str] = set()
+    target = str(checkout_path) if checkout_path is not None else None
+    precise = (
+        target is not None and repo is not None
+        and isinstance(expected_head, str)
+        and re.fullmatch(r"[0-9a-f]{40}", expected_head) is not None
+    )
+    # Only the native cleanup plan/effect supplies verified archive refs.
+    # An object ID alone (including a detached HEAD) is not durable retention.
+    precise = precise and any(
+        item.get("present") is True
+        and item.get("target") == expected_head
+        and item.get("observed_target") == expected_head
+        and isinstance(item.get("ref"), str)
+        and item["ref"].startswith(ARCHIVE_REF_ROOT + "/")
+        and item["ref"].endswith("/head")
+        for item in (verified_recovery_refs or [])
+    )
+    now = _now() if precise else 0
+    matching_sessions: list[tuple[str, dict[str, Any]]] = []
 
-    def add_source(value: dict[str, Any]) -> None:
+    def source_path(value: dict[str, Any]) -> str:
         path = value.get("worktree")
         if not isinstance(path, str) or not Path(path).is_absolute() or ".." in Path(path).parts:
             raise RuntimeError("Review source dependency path invalid")
-        result.add(str(Path(path)))
+        return str(Path(path))
 
-    # The signed session inventory includes completed, rejected and pending
-    # reviews. Verification reopens the original path even after session expiry.
+    def add_source(value: dict[str, Any]) -> None:
+        path = source_path(value)
+        if target is None or path == target:
+            result.add(path)
+
+    def independent(session_id: str, value: dict[str, Any]) -> bool:
+        # Keep the cheap exclusions ahead of cryptographic/Git work. Never
+        # infer independence merely from the stored PASS or from expiry.
+        if type(value.get("expires_at_unix")) is not int or value["expires_at_unix"] >= now:
+            return False
+        binding = value.get("binding")
+        if not isinstance(binding, dict) or binding.get("review_purpose") != "pull_request":
+            return False
+        batch_id = binding.get("review_batch_id")
+        if not isinstance(batch_id, str) or re.fullmatch(r"[0-9a-f]{32}", batch_id) is None:
+            return False
+        import grabowski_self_review_execution as review
+        try:
+            audit = record(root / "self-review-executions" / "batches" / (batch_id + ".json"),
+                           1024 * 1024)
+            if (
+                audit is None or audit.get("kind") != "grabowski_self_review_audit"
+                or audit.get("review_origin") != review.FIRST_PARTY_AUDIT_ORIGIN
+                or audit.get("gate_verdict") != "PASS"
+                or any(audit.get(key) != binding.get(key) for key in (
+                    "repo", "pr", "base_sha", "head_sha", "diff_sha256",
+                    "review_batch_id", "review_purpose",
+                ))
+            ):
+                return False
+            refs = audit.get("review_pass_receipts")
+            if (
+                not isinstance(refs, list) or len(refs) != len(review.REQUIRED_AXES)
+                or any(not isinstance(ref, dict) or ref.get("session_id") != session_id
+                       for ref in refs)
+            ):
+                return False
+            # The normal archive/cleanup contract preserves an exact ref to
+            # expected_head. Prove that this ref also retains both review
+            # commits, rather than relying on loose objects or reflog grace.
+            for key in ("base_sha", "head_sha"):
+                commit = binding.get(key)
+                if (
+                    not isinstance(commit, str) or re.fullmatch(r"[0-9a-f]{40}", commit) is None
+                    or _git_read(repo, ["--no-replace-objects", "merge-base", "--is-ancestor",
+                                       commit, expected_head], check=False).returncode != 0
+                ):
+                    return False
+            signed, _ = review._load_first_party_session_record(
+                session_id, root=root / "first-party-self-reviews",
+                signers=review.TRUSTED_SIGNERS, root_owned_signers=True,
+                now_unix=now, require_fresh=False,
+            )
+            if signed != value:
+                return False
+            # The existing public verifier selects historical_objects for a
+            # first-party PR audit and reads the canonical repository, not
+            # the signed worktree path (which may already be absent).
+            return not review.review_receipt_errors(
+                audit, _receipts=root / "self-review-executions",
+                _first_party_root=root / "first-party-self-reviews",
+                _repository=repo, _now_unix=now,
+            )
+        except (RuntimeError, ValueError, TypeError, KeyError, OSError, subprocess.TimeoutExpired):
+            return False
+
+    # Collect only the target's sessions for the expensive proof. The
+    # inventory mode still reports all potential protection paths.
     for directory in entries(root / "first-party-self-reviews" / "sessions"):
         if re.fullmatch(r"[0-9a-f]{32}", directory.name) is None:
             continue
@@ -8483,7 +8573,10 @@ def _review_source_paths(state_root: Path | None = None) -> set[str]:
         if value is not None:
             if value.get("kind") != "grabowski_first_party_semantic_review_session_v1":
                 raise RuntimeError("Review source dependency session kind invalid")
-            add_source(value)
+            if precise and source_path(value) == target:
+                matching_sessions.append((directory.name, value))
+            else:
+                add_source(value)
 
     # Older role/task-based reviews use the stored execution plan during sealing
     # and verification. Do not pin a source for a first-party plan alone.
@@ -8496,6 +8589,10 @@ def _review_source_paths(state_root: Path | None = None) -> set[str]:
                 add_source(value)
             elif value.get("kind") != "grabowski_first_party_review_plan":
                 raise RuntimeError("Review source dependency plan kind invalid")
+    # Any legacy or non-independent session protects the entire source.
+    if precise and target not in result and matching_sessions:
+        if not all(independent(session_id, value) for session_id, value in matching_sessions):
+            result.add(target)
     return result
 
 
@@ -8553,7 +8650,10 @@ def _cleanup_plan(
     remote = _remote_secured_observation(record, verify_github_pull_ref=False)
     remote_secured = bool(remote.get("remote_secured"))
     dirty = status.get("dirty") is not False
-    review_source_required = str(checkout) in _review_source_paths()
+    review_source_required = str(checkout) in _review_source_paths(
+        checkout_path=checkout, repo=top_level, expected_head=record.get("head"),
+        verified_recovery_refs=verified_refs,
+    )
     command = ["git", "-C", str(top_level), "worktree", "remove", str(checkout)]
     body = {
         "schema_version": CLEANUP_PLAN_SCHEMA_VERSION,
@@ -8765,7 +8865,16 @@ def grabowski_checkout_cleanup(
         },
     )
     try:
-        if str(checkout) in _review_source_paths():
+        # Refresh the existing recovery invariant under the effect lease.
+        verified_refs = _verify_recovery_refs(
+            Path(current_plan["repo"]), current_plan["recovery_refs"],
+        )
+        if not verified_refs or not all(item["present"] for item in verified_refs):
+            raise RuntimeError("Checkout recovery refs are missing or mismatched")
+        if str(checkout) in _review_source_paths(
+            checkout_path=checkout, repo=Path(current_plan["repo"]),
+            expected_head=current_plan["head"], verified_recovery_refs=verified_refs,
+        ):
             raise RuntimeError("Checkout is required by existing review source evidence")
         uncertainty_fence = _persist_checkout_operation_uncertainty(
             lease=lease,

@@ -1755,14 +1755,18 @@ def grabowski_bureau_acceptance_authenticate(
 @mcp.tool(name="grabowski_bureau_task_propose", annotations=MUTATING)
 def grabowski_bureau_task_propose(
     task_json: dict[str, Any],
-    publishing_task_id: str,
+    publishing_task_id: str | None = None,
     candidate_id: str = "",
     event_id: int = 0,
     unresolved_fields: list[str] | None = None,
     placeholder_justification: str = "",
     registry_root: str = "",
 ) -> dict[str, Any]:
-    """Create an immutable Bureau task proposal artifact without changing Registry or Queue truth."""
+    """Create an immutable target-bound Bureau proposal.
+
+    The optional legacy publishing_task_id selects only an existing exact
+    proposal; new proposals derive publication identity inside Bureau.
+    """
     resolved_root = _resolve_registry_root(registry_root)
     operator._require_operator_mutation("bureau_mutation", path=resolved_root)
     resolved_root = _prepare_registry_root(
@@ -1774,7 +1778,6 @@ def grabowski_bureau_task_propose(
         raise ValueError("task_json must be an object")
     request = {
         "task_json": task_json,
-        "publishing_task_id": publishing_task_id,
         "candidate_id": candidate_id,
         "event_id": event_id,
         "unresolved_fields": sorted(set(unresolved_fields or [])),
@@ -1784,11 +1787,26 @@ def grabowski_bureau_task_propose(
     }
     proposal_id = _sha256(_canonical_json(request))
     directory = _proposal_directory(proposal_id)
+    legacy_replay_only = False
+    if publishing_task_id is not None:
+        # Keep exact old request identities readable; never send a legacy
+        # publisher to Bureau when creating a new proposal.
+        legacy_request = {**request, "publishing_task_id": publishing_task_id}
+        legacy_id = _sha256(_canonical_json(legacy_request))
+        legacy_directory = _proposal_directory(legacy_id)
+        if os.path.lexists(legacy_directory / "plan.json"):
+            proposal_id, directory = legacy_id, legacy_directory
+            legacy_replay_only = True
+        elif any(
+            os.path.lexists(legacy_directory / name)
+            for name in ("publication-receipt.json", "lease-binding.json", "proposal-result.json")
+        ):
+            raise RuntimeError("legacy proposal evidence exists without its exact plan")
     task_path = directory / "task.json"
     plan_path = directory / "plan.json"
     result_path = directory / "proposal-result.json"
     _write_bound_json(task_path, task_json)
-    if plan_path.exists():
+    if legacy_replay_only or os.path.lexists(plan_path):
         if plan_path.is_symlink() or not plan_path.is_file():
             raise RuntimeError("proposal plan is not a regular file")
         os.chmod(plan_path, 0o600)
@@ -1835,8 +1853,6 @@ def grabowski_bureau_task_propose(
         "operator-task-propose",
         "--task-json",
         str(task_path),
-        "--publishing-task-id",
-        publishing_task_id,
         "--write-plan",
         str(plan_path),
     ]

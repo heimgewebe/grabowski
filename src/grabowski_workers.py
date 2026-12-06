@@ -235,6 +235,29 @@ def _executable(
     return resolved
 
 
+def _configured_canonical_chrome() -> Path | None:
+    """Resolve the unique explicitly declared stable operator browser."""
+    candidates = [
+        item for item in os.environ.get("GRABOWSKI_BROWSER_EXECUTABLES", "").split(os.pathsep)
+        if item
+    ]
+    if len(candidates) != 1:
+        return None
+    try:
+        executable = _executable(
+            candidates[0], environment_name="GRABOWSKI_BROWSER_EXECUTABLES", defaults=()
+        )
+    except (OSError, RuntimeError, ValueError):
+        return None
+    adapter = _browser_adapter_policy(executable, require_supported=False)
+    if (
+        adapter.get("family") != "chrome-stable"
+        or adapter.get("selection_role") != "canonical-operator"
+    ):
+        return None
+    return executable
+
+
 def _reject_browser_profile_symlink_components(
     candidate: Path, *, allow_missing_leaf: bool = False
 ) -> None:
@@ -635,7 +658,9 @@ def _browser_control_recovery(record: dict[str, Any], control_state: str) -> dic
     }
 
 
-def _browser_cdp_target_health(record: dict[str, Any]) -> dict[str, Any]:
+def _browser_cdp_target_health(
+    record: dict[str, Any], *, require_single: bool = False
+) -> dict[str, Any]:
     adapter = _browser_record_adapter(record)
     if adapter.get("protocol") != "cdp":
         return {"state": "not_applicable"}
@@ -669,7 +694,8 @@ def _browser_cdp_target_health(record: dict[str, Any]) -> dict[str, Any]:
                 and endpoint.port == port
             ):
                 matches += 1
-        return {"state": "ready" if matches >= 1 else "target_unavailable"}
+        ready = matches == 1 if require_single else matches >= 1
+        return {"state": "ready" if ready else "target_unavailable"}
     except (OSError, ValueError, json.JSONDecodeError, UnicodeDecodeError):
         return {"state": "target_unavailable"}
     finally:
@@ -3640,7 +3666,7 @@ async function captureSemanticVisibleSnapshot() {
   }
 }
 
-function semanticVisibleTextFromSnapshot(snapshot, backendNodeId) {
+function semanticVisibleTextFromSnapshot(snapshot, backendNodeId, expectedOrigin = null) {
   const strings = snapshot && Array.isArray(snapshot.strings) ? snapshot.strings : null;
   const documents = snapshot && Array.isArray(snapshot.documents) ? snapshot.documents : null;
   if (!strings || !documents || documents.length < 1 || documents.length > 32) {
@@ -3658,6 +3684,19 @@ function semanticVisibleTextFromSnapshot(snapshot, backendNodeId) {
     selected = {document, documentIndex, targetIndex};
   }
   if (selected === null) return {ok: false, name: ''};
+  if (expectedOrigin !== null) {
+    const ownership = semanticSnapshotContentDocumentOwners(documents);
+    if (!ownership.ok) return {ok: false, name: ''};
+    const root = documents[ownership.rootDocumentIndex];
+    const documentUrl = semanticSnapshotString(strings, root.documentURL, 4096);
+    try {
+      if (!documentUrl || new URL(documentUrl).origin !== expectedOrigin) {
+        return {ok: false, name: ''};
+      }
+    } catch { return {ok: false, name: ''}; }
+    // Text observation never crosses into embedded documents.
+    if (selected.documentIndex !== ownership.rootDocumentIndex) return {ok: true, name: ''};
+  }
   const embeddingVisibility = semanticSnapshotEmbeddingChainVisible(
     documents, strings, selected.documentIndex
   );
@@ -3668,6 +3707,25 @@ function semanticVisibleTextFromSnapshot(snapshot, backendNodeId) {
   const nodeCount = nodes.backendNodeId.length;
   const targetNode = semanticSnapshotNode(document, strings, selected.targetIndex);
   if (!targetNode || targetNode.backendNodeId !== backendNodeId) return {ok: false, name: ''};
+  if (expectedOrigin !== null) {
+    if (targetNode.nodeType !== 3) return {ok: true, name: ''};
+    // A text-node target does not include enclosing SVG in its subtree.
+    // HTML paint properties cannot establish SVG fill/stroke visibility.
+    let index = selected.targetIndex;
+    const visited = new Set();
+    for (let depth = 0; index !== -1; depth += 1) {
+      if (depth >= 256 || visited.has(index) ||
+          !Number.isInteger(index) || index < 0 || index >= nodeCount ||
+          !Array.isArray(nodes.parentIndex) || nodes.parentIndex.length !== nodeCount) {
+        return {ok: false, name: ''};
+      }
+      visited.add(index);
+      const ancestor = semanticSnapshotNode(document, strings, index);
+      if (!ancestor) return {ok: false, name: ''};
+      if (ancestor.localName === 'svg') return {ok: true, name: ''};
+      index = nodes.parentIndex[index];
+    }
+  }
   if (semanticDomTextSubtreeBlocked(targetNode)) return {ok: true, name: ''};
   const hiddenAncestor = semanticSnapshotHasHiddenAncestor(
     document, strings, selected.targetIndex
@@ -3914,6 +3972,7 @@ function semanticRole(node) {
 async function readElements() {
   const tree = await call('Accessibility.getFullAXTree');
   const selection = request.observation_filter || null;
+  const textOnly = selection && selection.role === 'text';
   let inspected = 0;
   const elements = [];
   const seen = new Set();
@@ -3928,6 +3987,24 @@ async function readElements() {
     if (!node || node.ignored === true || !Number.isInteger(node.backendDOMNodeId)) continue;
     if (node.backendDOMNodeId <= 0 || seen.has(node.backendDOMNodeId)) continue;
     const role = semanticRole(node);
+    if (textOnly) {
+      if (role !== 'StaticText') continue;
+      if (++inspected > 512) throw new Error('protocol');
+      seen.add(node.backendDOMNodeId);
+      // Do not use AX names, values, attributes or arbitrary DOM content for text.
+      // Reuse the rendered-text visibility and sensitive-subtree proof.
+      const captured = await observedSnapshotProvider();
+      if (!captured.ok) throw new Error('protocol');
+      const naming = semanticVisibleTextFromSnapshot(
+        captured.snapshot, node.backendDOMNodeId, selection.expected_origin
+      );
+      if (!naming.ok) throw new Error('protocol');
+      if (!naming.name || (selection.name_contains &&
+          !naming.name.toLowerCase().includes(selection.name_contains.toLowerCase()))) continue;
+      elements.push({backend_node_id: String(node.backendDOMNodeId), role: 'text',
+        name: naming.name, navigation_target_sha256: null});
+      continue;
+    }
     if (!semanticRoles.has(role)) continue;
     seen.add(node.backendDOMNodeId);
     if (selection && selection.role && selection.role !== role) continue;
@@ -4012,6 +4089,12 @@ async function readState() {
   if (stateResponse.exceptionDetails) throw new Error('protocol');
   const state = stateResponse.result ? stateResponse.result.value : undefined;
   if (!state || typeof state.origin !== 'string') throw new Error('protocol');
+  const textOnly = request.observation_filter && request.observation_filter.role === 'text';
+  if (textOnly && state.origin !== request.observation_filter.expected_origin) throw new Error('protocol');
+  const elements = await readElements();
+  if (textOnly && JSON.stringify(identity) !== JSON.stringify(await readNavigationIdentity())) {
+    throw new Error('protocol');
+  }
   return {
     origin: state.origin,
     ready_state: String(state.ready_state || ''),
@@ -4019,7 +4102,7 @@ async function readState() {
     main_frame_id: identity.main_frame_id,
     loader_id: identity.loader_id,
     navigation_entry_id: identity.navigation_entry_id,
-    elements: await readElements(),
+    elements,
     ...(request.observation_filter ? {observation_filter: request.observation_filter} : {}),
   };
 }
@@ -4647,17 +4730,25 @@ def _bounded_browser_elements(raw: Any) -> list[dict[str, Any]]:
 def _normalize_browser_observation_filter(
     value: dict[str, str] | None,
 ) -> dict[str, str] | None:
-    """Select only existing bounded semantic roles and public names."""
+    """Select bounded public labels or explicit origin-bound rendered text."""
     if value is None:
         return None
-    if not isinstance(value, dict) or not value or set(value) - {"role", "name_contains"}:
+    if not isinstance(value, dict) or not value or set(value) - {"role", "name_contains", "expected_origin"}:
         raise ValueError("observation_filter requires role and/or name_contains")
     result: dict[str, str] = {}
     if "role" in value:
         role = value["role"]
-        if not isinstance(role, str) or role not in BROWSER_OBSERVATION_ROLES:
+        if not isinstance(role, str) or (role not in BROWSER_OBSERVATION_ROLES and role != "text"):
             raise ValueError("observation_filter role is unsupported")
         result["role"] = role
+    if result.get("role") == "text":
+        origin = _validate_browser_navigation_target(value.get("expected_origin"))
+        parsed = urlsplit(origin)
+        if origin != f"{parsed.scheme}://{parsed.netloc}":
+            raise ValueError("text observation requires an exact HTTP(S) origin")
+        result["expected_origin"] = origin
+    elif "expected_origin" in value:
+        raise ValueError("expected_origin is only supported for text observation")
     if "name_contains" in value:
         name = value["name_contains"]
         if (
@@ -4892,6 +4983,8 @@ class ChromeCDPAdapter(CDPAdapter):
         if self._observation_filter is not None:
             role = self._observation_filter.get("role")
             name = self._observation_filter.get("name_contains")
+            if role == "text" and state["origin"] != self._observation_filter["expected_origin"]:
+                raise _BrowserSemanticError("protocol")
             if any(
                 (role is not None and row["role"] != role)
                 or (name is not None and name.lower() not in row["name"].lower())
@@ -5544,6 +5637,8 @@ def browser_semantic_act(
     record = _browser_semantic_preflight(identifier)
     handle_key = _browser_semantic_handle_key(record)
     selection = _normalize_browser_observation_filter(observation_filter)
+    if selection and selection.get("role") == "text":
+        raise ValueError("text observation is read-only and cannot authorize actions")
     action = _browser_action(identifier, snapshot_id, intent, handle_key)
 
     try:
@@ -6075,6 +6170,8 @@ def browser_semantic_gateway(
         }
         return result
 
+    if selection and selection.get("role") == "text":
+        raise ValueError("text observation is read-only and cannot authorize actions")
     if snapshot_id is None or action_kind is None:
         raise ValueError("act requires snapshot_id and action_kind")
     if not _is_browser_snapshot_id(snapshot_id):
@@ -6378,10 +6475,94 @@ def _browser_start_bidi_worker(
     return result
 
 
-def browser_start(
-    executable: str,
+def _managed_browser_ensure(
     *,
-    port: int,
+    binary: Path,
+    adapter: dict[str, Any],
+    extra: list[str],
+    persistent_profile: str,
+    runtime: int,
+) -> dict[str, Any]:
+    # Validate launch arguments before creating or reopening the profile.
+    _browser_adapter_launch_preflight(adapter, port=1024, args=extra)
+    profile, _ = _browser_profile(
+        "managed", persistent_profile, allow_managed_operator_profile=True
+    )
+    profile_key = f"browser-profile:{profile}"
+    lease = resources.inspect_resource(profile_key)
+    if lease is not None:
+        owner = str(lease.get("owner_id", ""))
+        if not owner.startswith("worker:"):
+            raise PermissionError("managed browser profile has a different lease owner")
+        worker_id = owner.removeprefix("worker:")
+        record = _row(worker_id)
+        if record["kind"] != "browser" or record["profile_path"] != str(profile):
+            raise PermissionError("managed browser profile lease does not match worker")
+        public = worker_status(worker_id, expected_kind="browser")
+        if public["state"] in WORKER_HISTORY_STATES:
+            if resources.inspect_resource(profile_key, read_only=True) is not None:
+                raise RuntimeError("terminal managed browser profile lease remains held")
+        else:
+            port = record["port"]
+            _browser_adapter_launch_preflight(adapter, port=port, args=extra)
+            expected_argv = _browser_adapter_launch_argv(
+                adapter, executable=binary, port=port, profile=profile, args=extra
+            )
+            if (
+                public["state"] != "running"
+                or public.get("control_plane", {}).get("outcome", {}).get("control_state") != "ready"
+                or json.loads(record["argv_json"]) != expected_argv
+                or record["runtime_seconds"] != runtime
+                or _browser_cdp_target_health(record, require_single=True)["state"] != "ready"
+            ):
+                raise RuntimeError("managed browser worker is not ready or launch identity differs")
+            for key in (profile_key, f"port:{port}"):
+                current = resources.inspect_resource(key, read_only=True)
+                if current is None or current.get("owner_id") != owner:
+                    raise RuntimeError("managed browser worker lease changed")
+            return {"worker": public, "launcher": public["launcher"], "reused": True}
+
+    # A missing/expired lease is not proof that its former process stopped.
+    # Check only active records of this exact profile, never a bounded global list.
+    connection = _read_database()
+    if connection is not None:
+        try:
+            states = tuple(sorted(WORKER_ACTIVE_STATES))
+            placeholders = ",".join("?" for _ in states)
+            active = connection.execute(
+                f"SELECT worker_id FROM workers WHERE kind=? AND profile_path=? "
+                f"AND state IN ({placeholders})",
+                ("browser", str(profile), *states),
+            ).fetchall()
+        finally:
+            connection.close()
+        for row in active:
+            current = worker_status(row["worker_id"], expected_kind="browser")
+            if current["state"] not in WORKER_HISTORY_STATES:
+                raise RuntimeError("active managed browser worker lacks a live profile lease")
+
+    # Ask the OS for a loopback port candidate. Native worker admission still
+    # acquires the exclusive profile/port leases; a concurrent launch must
+    # fail closed rather than silently take over the profile.
+    for _ in range(8):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as candidate:
+            candidate.bind(("127.0.0.1", 0))
+            port = candidate.getsockname()[1]
+            if resources.inspect_resource(f"port:{port}", read_only=True) is None:
+                break
+    else:
+        raise RuntimeError("no unleased loopback port candidate available")
+    result = _browser_start_cdp_worker(
+        binary=binary, adapter=adapter, port=port, extra=extra,
+        persistent_profile=str(profile), managed_operator_profile=True, runtime=runtime,
+    )
+    return {**result, "reused": False}
+
+
+def browser_start(
+    executable: str | None = None,
+    *,
+    port: int | None = None,
     args: list[str] | None = None,
     persistent_profile: str | None = None,
     operator_profile: str | None = None,
@@ -6398,6 +6579,9 @@ def browser_start(
             "use an ephemeral primary and standby"
         )
     managed_operator_profile = operator_profile is not None
+    on_demand = executable is None and port is None and managed_operator_profile
+    if not on_demand and (executable is None or port is None):
+        raise ValueError("executable and port are required unless ensuring a named operator profile")
     if operator_profile is not None:
         persistent_profile = str(_operator_browser_profile_path(operator_profile))
     if runtime_seconds is None:
@@ -6407,6 +6591,18 @@ def browser_start(
             else 3600
         )
     runtime = operator._job_runtime(runtime_seconds)
+    if on_demand:
+        binary = _configured_canonical_chrome()
+        if binary is None:
+            raise PermissionError("no unique explicitly configured canonical Chrome executable")
+        assert persistent_profile is not None
+        return _managed_browser_ensure(
+            binary=binary,
+            adapter=_browser_adapter_policy(binary),
+            extra=_validate_args(args),
+            persistent_profile=persistent_profile,
+            runtime=runtime,
+        )
     binary = _executable(
         executable,
         environment_name="GRABOWSKI_BROWSER_EXECUTABLES",
@@ -6613,7 +6809,22 @@ def _reconcile_stopped_record(
     terminalization = observation.get("terminalization")
     if isinstance(terminalization, dict):
         unit_reset = terminalization.get("unit_reset")
-        if isinstance(unit_reset, dict) and _terminalization_settled(observation):
+        # A legacy "not-required" without a native probe did not establish
+        # that a successful stop also cleared the unit's failed marker.
+        reset_unobserved = (
+            isinstance(unit_reset, dict)
+            and unit_reset.get("status") == "not-required"
+            and not any(
+                isinstance(unit_reset.get(key), dict)
+                and unit_reset[key].get("status") == "not-failed"
+                for key in ("probe", "readback")
+            )
+        )
+        if (
+            isinstance(unit_reset, dict)
+            and _terminalization_settled(observation)
+            and not reset_unobserved
+        ):
             if not _browser_private_cleanup_pending(record):
                 return record, observation
             terminalization = dict(terminalization)
@@ -6637,7 +6848,7 @@ def _reconcile_stopped_record(
             terminalization["unit_reset"] = _reset_failed_unit(
                 record,
                 observation,
-                probe_current=not isinstance(unit_reset, dict),
+                probe_current=True,
             )
             stored = _update(
                 record["worker_id"], "stopped", observation=observation
@@ -6738,7 +6949,7 @@ def worker_stop(worker_id: str, *, expected_kind: str | None = None) -> dict[str
         observation["terminalization"] = terminalization
         if _terminalization_core_complete(terminalization):
             terminalization["unit_reset"] = _reset_failed_unit(
-                stored, observation
+                stored, observation, probe_current=True
             )
         stored = _update(worker_id, state, observation=observation)
     return {"worker": _public(stored), "result": result}
@@ -7030,8 +7241,8 @@ def _audit(operation: str, result: dict[str, Any]) -> None:
 
 @mcp.tool(name="grabowski_browser_worker_start", annotations=MUTATING)
 def grabowski_browser_worker_start(
-    executable: str,
-    port: int,
+    executable: str | None = None,
+    port: int | None = None,
     args: list[str] | None = None,
     persistent_profile: str | None = None,
     operator_profile: str | None = None,
@@ -7042,7 +7253,10 @@ def grabowski_browser_worker_start(
 
     operator_profile resolves only below the dedicated managed profile root and is
     mutually exclusive with a raw persistent_profile. Named operator profiles use
-    a bounded six-hour default runtime when runtime_seconds is omitted.
+    a bounded six-hour default runtime when runtime_seconds is omitted. Omit both
+    executable and port to ensure a named operator profile on demand: resolve the
+    unique declared stable Chrome, reuse an exact healthy leased worker or start
+    with a loopback port candidate. Explicit executable/port calls remain starts.
 
     Supplying ``chromedriver_executable`` does not select BiDi directly. Grabowski first
     starts the canonical Chrome/CDP worker and returns it when the CDP endpoint becomes
@@ -7119,7 +7333,9 @@ def grabowski_browser_worker_semantic(
     retry/readback authority come from the server-owned semantic catalog.
     Optional CDP observation_filter selects by role and/or bounded name_contains;
     pass the same filter on act to revalidate the scoped snapshot. It never
-    accepts raw selectors, DOM values or protocol requests.
+    accepts raw selectors, DOM values or protocol requests. Explicit observe
+    with role=text and expected_origin returns bounded rendered text from the
+    top-level document only; that snapshot cannot authorize actions.
     """
     operator._require_operator_capability("browser_worker")
     return browser_semantic_gateway(

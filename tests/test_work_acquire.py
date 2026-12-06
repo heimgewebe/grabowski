@@ -82,6 +82,8 @@ class WorkAcquireTests(unittest.TestCase):
             }.items():
                 stack.enter_context(patch.object(base, key, value))
             expected = base._append_audit_with_digest(event)
+            other = {**event, "lane_id": "c" * 32, "terminal_transition_sha256": "d" * 64}
+            other_digest = base._append_audit_with_digest(other)
             for index in range(30):
                 base._append_audit({"operation": "unrelated", "index": index,
                                     "payload": "x" * 120})
@@ -93,9 +95,25 @@ class WorkAcquireTests(unittest.TestCase):
             self.assertEqual(expected, work_acquire._find_terminal_closeout_audit(event))
             self.assertIsNone(work_acquire._find_terminal_closeout_audit(
                 {**event, "state": "different"}))
+            import grabowski_audit_query as query
+
+            missing = {**other, "state": "not-observed"}
+            with patch.object(query, "capture_verified_audit_snapshot",
+                              wraps=query.capture_verified_audit_snapshot) as capture:
+                lookup = work_acquire._terminal_closeout_audit_lookup([event, other, missing])
+                self.assertEqual(expected, lookup(event))
+                self.assertEqual(other_digest, lookup(other))
+                self.assertIsNone(lookup(missing))
+                with self.assertRaisesRegex(RuntimeError, "changed after batch"):
+                    lookup({**event, "state": "changed"})
+                capture.assert_called_once()
             # Duplicate transitions across the verified archived and active
-            # segments must still fail rather than select the newest receipt.
+            # segments must still fail, without blocking a distinct event.
             base._append_audit_with_digest(event)
+            lookup = work_acquire._terminal_closeout_audit_lookup([event, other])
+            self.assertEqual(other_digest, lookup(other))
+            with self.assertRaisesRegex(RuntimeError, "duplicate transition"):
+                lookup(event)
             with self.assertRaisesRegex(RuntimeError, "duplicate transition"):
                 work_acquire._find_terminal_closeout_audit(event)
 
@@ -8260,6 +8278,112 @@ class WorkAcquireTests(unittest.TestCase):
         self.assertEqual(stored["terminal_closeout"]["checkout_physical_identity"], physical)
         self.assertNotIn("terminal_closeout_pending", stored)
 
+    def test_terminal_pending_retry_reanchors_only_witnessed_device_remap(self) -> None:
+        params = self.parameters()
+        inputs, receipt = self.store_lane(params)
+        lane_id = str(inputs["lane_id"])
+        with work_acquire._lane_lock(lane_id) as path:
+            current = work_acquire._read_state(path)
+            assert current is not None
+            current["worktree_receipt"] = {
+                "lifecycle": {"checkout_path": str(self.target)}
+            }
+            receipt = work_acquire._write_state(path, current)
+        physical = work_acquire.physical_checkout
+        witness = {
+            k: {"filesystem_uuid": "1" * 32, "handle_type": 77,
+                "file_handle": f"{i:016x}"}
+            for i, k in enumerate(("root", "git_dir", "common_dir"), 1)
+        }
+
+        def identity(device, *, witness_value=witness, inode_delta=0, split=False):
+            material = {
+                "schema_version": 1,
+                "kind": physical.KIND,
+                "root": {"path": str(self.target), "device": device, "inode": 2},
+                "git_dir": {"path": str(self.root / "git-dir"),
+                            "device": device + int(split), "inode": 3 + inode_delta},
+                "common_dir": {"path": str(self.repo / ".git"),
+                               "device": device, "inode": 4},
+            }
+            digest = physical._identity_sha256(material)
+            value = {**material, "physical_identity_sha256": digest}
+            if witness_value is not None:
+                value["historical_witness"] = witness_value
+                value["historical_witness_sha256"] = physical._historical_witness_digest(
+                    digest, witness_value
+                )
+            return value
+
+        old = identity(50)
+        fresh = identity(53)
+        assessment = self.terminal_assessment(lane_id, 200)
+        with (
+            patch.object(physical, "capture_physical_checkout_identity", return_value=old),
+            patch.object(work_acquire, "_converge_terminal_checkout_lifecycle",
+                         side_effect=RuntimeError("interrupted closeout")),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "interrupted closeout"):
+                work_acquire.persist_terminal_closeout(
+                    lane_id, assessment,
+                    expected_receipt_sha256=str(receipt["receipt_sha256"]),
+                )
+        pending = work_acquire._read_state(self.state / f"{lane_id}.json")
+        assert pending is not None
+        self.assertEqual(old, pending["terminal_closeout_pending"]["checkout_physical_identity"])
+        self.assertNotIn("terminal_closeout", pending)
+        # Exact within-call verification must not acquire historical permission.
+        with patch.object(physical, "capture_physical_checkout_identity", return_value=fresh):
+            with self.assertRaisesRegex(RuntimeError, "physical checkout identity changed"):
+                work_acquire._terminal_checkout_physical_identity(pending, expected=old)
+
+        # Refuse replacement, witness loss, incoherent remaps and inode changes.
+        other_witness = {**witness, "root": {**witness["root"], "file_handle": "f" * 16}}
+        for observed in (identity(53, witness_value=other_witness),
+                         identity(53, witness_value=None),
+                         identity(53, inode_delta=1), identity(53, split=True)):
+            with (
+                self.subTest(observed=observed),
+                patch.object(physical, "capture_physical_checkout_identity", return_value=observed),
+                patch.object(work_acquire, "_converge_terminal_checkout_lifecycle") as converge,
+                patch.object(work_acquire, "_converge_terminal_resource_leases") as release,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "terminal managed checkout physical identity is invalid"):
+                    work_acquire.persist_terminal_closeout(
+                        lane_id, assessment, expected_receipt_sha256=str(pending["receipt_sha256"]),
+                    )
+                converge.assert_not_called()
+                release.assert_not_called()
+                self.assertEqual(pending, work_acquire._read_state(self.state / f"{lane_id}.json"))
+
+        # A second object replacement between historical verification and the
+        # fresh witnessed capture must not authorize any lifecycle effect.
+        with (
+            patch.object(physical, "capture_physical_checkout_identity",
+                         side_effect=[fresh, identity(53, witness_value=other_witness)]),
+            patch.object(work_acquire, "_converge_terminal_checkout_lifecycle") as converge,
+            patch.object(work_acquire, "_converge_terminal_resource_leases") as release,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "changed during historical readback"):
+                work_acquire.persist_terminal_closeout(
+                    lane_id, assessment, expected_receipt_sha256=str(pending["receipt_sha256"]),
+                )
+            converge.assert_not_called()
+            release.assert_not_called()
+            self.assertEqual(pending, work_acquire._read_state(self.state / f"{lane_id}.json"))
+
+        with (
+            patch.object(physical, "capture_physical_checkout_identity", return_value=fresh),
+            patch.object(work_acquire, "_converge_terminal_checkout_lifecycle", return_value=None),
+            patch.object(work_acquire, "_converge_terminal_resource_leases", return_value=None),
+        ):
+            stored = work_acquire.persist_terminal_closeout(
+                lane_id, assessment, expected_receipt_sha256=str(pending["receipt_sha256"]),
+            )
+        self.assertNotIn("terminal_closeout_pending", stored)
+        self.assertEqual(fresh, stored["terminal_closeout"]["checkout_physical_identity"])
+        self.assertEqual(receipt["receipt_sha256"], stored["terminal_closeout"]["expected_receipt_sha256"])
+
     def test_candidate_adopted_defers_resource_release_until_publication_closeout(self) -> None:
         params = self.parameters()
         inputs, receipt = self.store_lane(params)
@@ -9083,9 +9207,11 @@ class WorkAcquireTests(unittest.TestCase):
             return "a" * 64
         def lookup_audit(event):
             return audits.get(event["terminal_transition_sha256"])
-        def invoke(number=1845, origin="opened"):
+        def invoke(number=1845, origin="opened", *, selector_only=False, **overrides):
+            arguments = {} if selector_only else dict(params)
+            arguments.update(overrides)
             return work_acquire.grabowski_work_acquire(
-                **params, terminal_closeout={"published_pr": {
+                **arguments, terminal_closeout={"published_pr": {
                     "lane_id": lane_id, "pr_number": number, "pr_origin": origin,
                 }},
             )
@@ -9153,6 +9279,24 @@ class WorkAcquireTests(unittest.TestCase):
             mocks["acquire"].assert_not_called()
             self.assertGreaterEqual(mocks["coordination"].call_count, 2)
 
+    def test_native_published_pr_selector_derives_lane_and_preserves_legacy_replay(self) -> None:
+        with self.native_pr_closeout_fixture() as (invoke, path, receipt, mocks, _release):
+            for overrides in ({"repo": str(self.repo)}, {"write_paths": ["other.py"]},
+                              {"scoped_writer_actor": "other"}, {"ttl_seconds": 120}):
+                with self.subTest(overrides=overrides), self.assertRaises((ValueError, RuntimeError)):
+                    invoke(selector_only=True, **overrides)
+                self.assertEqual(receipt, work_acquire._read_state(path))
+            mocks["release"].assert_not_called()
+            result = invoke(selector_only=True)
+            self.assertEqual("pr_opened", result["terminal_closeout"]["closeout_state"])
+            self.assertEqual(receipt["lane_id"], result["lane_id"])
+            mocks["mutation"].assert_called_with(
+                "resource_lease", path=str(self.target), repo=str(self.repo)
+            )
+            self.assertTrue(invoke()["replayed"])
+            self.assertTrue(invoke(selector_only=True)["replayed"])
+            mocks["acquire"].assert_not_called()
+
     def test_native_published_pr_closeout_rejects_dirty_active_or_drifted_readback(self) -> None:
         for failure, message in (
             ("clean", "dirty checkout"),
@@ -9171,7 +9315,7 @@ class WorkAcquireTests(unittest.TestCase):
                     original = mocks["git"].side_effect
                     mocks["git"].side_effect = lambda repo, argv: ({"returncode": 0, "stdout": "bad-ref"} if argv[0] == "ls-remote" else original(repo, argv))
                 with self.assertRaisesRegex(RuntimeError, message):
-                    invoke()
+                    invoke(selector_only=True)
                 self.assertEqual(receipt, work_acquire._read_state(path))
                 mocks["lifecycle"].assert_not_called()
                 mocks["release"].assert_not_called()

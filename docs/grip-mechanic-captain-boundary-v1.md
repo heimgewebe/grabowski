@@ -13,6 +13,15 @@ Date: 2026-07-07 (updated 2026-08-23: private-repo exact-base CAS fallback)
 
 ## PR settlement preparation
 
+For an ordinary authorized PR merge, call `captain-run` with `prepare_pr_settlement`
+and `allow_mutation=true`. The MCP ingress resolves the selector with the
+existing read-only preparation, then audits and dispatches the derived request
+through the ordinary Captain actor, lease and atomic merge guard. No client
+relay of the prepared evidence is needed. A preparation refusal has no merge
+effect. The separate `captain-settlement-prepare` remains available for
+read-only inspection and compatibility with callers supplying an explicit
+prepared request.
+
 `captain-settlement-prepare` is read-only and derives one ordinary Captain execution request from the exact selected PR, review and live evidence. Its `prepare_pr_settlement` selector requires `actor_id` and `purpose`, with optional `lease_owner_id`. Supplying the existing `review_batch_id` selects the immutable, authenticated high-critical batch. Without a batch ID, `local_repo` must select the exact PR worktree: the adapter reads the documented untracked `.review-audits/pr-<PR>-self-review.json` and any existing `pr-<PR>-self-review-audit.json` from that directory, without accepting arbitrary paths or caller-provided audit data.
 
 The installed review gate re-evaluates the existing self-review against complete current PR file evidence and the exact head, base and diff. This derives the actual policy tier and depth for `documentation`, `very_small`, `standard` and `important_repo`; a high-critical classification still requires the sealed batch. Any existing audit must agree with the re-evaluated evidence, and an existing explicit independent-review requirement is preserved. No additional review iteration is created or claimed, and no local audit is overwritten. Tracked, symlinked, non-owner-controlled, stale, malformed or insufficient evidence fails closed. All existing Captain preflight and atomic merge guard requirements remain in force; preparation neither authorizes nor executes the merge.

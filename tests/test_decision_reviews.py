@@ -1360,6 +1360,66 @@ class DecisionReviewReconciliationTests(unittest.TestCase):
                     outcome["errors"],
                 )
 
+    def test_optional_failed_finalizer_only_job_has_no_published_review(self) -> None:
+        import grabowski_merge_guard as merge_guard
+        for mode in ("exact", "extra_output", "stderr", "wrong_receipt", "succeeded", "malformed_role"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
+                jobs = Path(temporary) / "jobs"
+                jobs.mkdir(mode=0o700)
+                failed = make_job(
+                    jobs, suffix="a88888888888", slot="independent-claude",
+                    terminal_status="succeeded" if mode == "succeeded" else "failed",
+                    review_result=None, review_role=True, attempt_bound=True, attempt_epoch=2,
+                )
+                role = failed / reviews.REVIEW_ROLE_ATTEMPT_RECEIPT_NAME
+                if mode == "malformed_role":
+                    write_private(role, "{")
+                else:
+                    role.unlink()
+                final = json.loads((failed / "finalization.json").read_text())
+                if mode == "wrong_receipt":
+                    final["final_status"] = "succeeded"
+                transcript = json.dumps({
+                    "created": False, "reason": "notification_not_requested",
+                    "finalization": {"created": True, "receipt": final},
+                }) + "\n"
+                if mode == "extra_output":
+                    transcript += reviews.RESULT_PREFIX + json.dumps(
+                        result("independent-claude", "REJECT_THIS_REVISION", 1)
+                    ) + "\n"
+                write_private(failed / "stdout.log", transcript)
+                if mode == "stderr":
+                    write_private(failed / "stderr.log", "unresolved review output")
+                outcome = self.reconcile(jobs)
+                optional = merge_guard.decision_review_blocking_errors(
+                    outcome, independent_required=False,
+                )
+                required = merge_guard.decision_review_blocking_errors(
+                    outcome, independent_required=True,
+                )
+                self.assertTrue(required["errors"])
+                if mode == "exact":
+                    self.assertEqual(outcome["attempts"][0]["classification"],
+                                     "finalized_without_published_review")
+                    self.assertEqual(optional["errors"], [])
+                    self.assertEqual(optional["status"], "optional_unavailable")
+                    self.assertEqual(merge_guard.independent_review_reconciliation_summary(
+                        outcome
+                    )["pass_count"], 0)
+                    make_job(
+                        jobs, suffix="b99999999999", slot="independent-other",
+                        terminal_status="succeeded",
+                        review_result=result("independent-other", "REJECT_THIS_REVISION", 1),
+                    )
+                    rejected = merge_guard.decision_review_blocking_errors(
+                        self.reconcile(jobs), independent_required=False,
+                    )
+                    self.assertTrue(any("material_reject" in err for err in rejected["errors"]))
+                else:
+                    self.assertTrue(optional["errors"])
+                    self.assertNotEqual(outcome["attempts"][0]["classification"],
+                                        "finalized_without_published_review")
+
     def test_v2_oauth_401_never_overrides_historical_material_reject(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             jobs = Path(temporary) / "jobs"

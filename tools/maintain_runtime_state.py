@@ -3927,10 +3927,19 @@ def _apply_periodic_worktree_hygiene(
         grip_runner = grabowski_grips.run_grip
 
     remaining = max_actions
+    # Failed candidates also consume a shared per-cycle budget. Use the
+    # existing two-hour schedule as a stateless rotation; each repository
+    # gets the first opportunity, independent of preceding failures.
+    remaining_candidates = max_actions
+    candidate_count_known = True
+    cycle = int(time.time()) // (2 * 60 * 60)
+    start = cycle % len(repos)
+    scan_epoch = cycle // len(repos)
+    ordered_repos = repos[start:] + repos[:start]
     receipts: list[dict[str, Any]] = []
     action_count = 0
-    for repo in repos:
-        if remaining <= 0:
+    for repo in ordered_repos:
+        if remaining <= 0 or remaining_candidates <= 0:
             break
         receipt = grip_runner(
             "worktree-hygiene-reconcile",
@@ -3942,6 +3951,8 @@ def _apply_periodic_worktree_hygiene(
                 "include_terminal_owners": include_terminal_owners,
                 "allowed_checkout_roots": roots,
                 "max_actions": remaining,
+                "max_candidates": remaining_candidates,
+                "scan_epoch": scan_epoch,
                 "confirmation": "reconcile-terminal-worktrees",
             },
             allow_mutation=True,
@@ -3964,8 +3975,19 @@ def _apply_periodic_worktree_hygiene(
             raise RuntimeError("worktree hygiene receipt has invalid action count")
         if actions > remaining:
             raise RuntimeError("worktree hygiene exceeded the cycle action bound")
+        attempts = output.get("candidate_attempts") if isinstance(output, dict) else None
+        if attempts is None and status == "blocked":
+            # A preflight refusal can precede candidate observation. Do not
+            # invent a count or spend an unproven remaining budget.
+            candidate_count_known = False
+            action_count += actions
+            receipts.append(receipt)
+            break
+        if type(attempts) is not int or not 0 <= attempts <= remaining_candidates:
+            raise RuntimeError("worktree hygiene receipt has invalid candidate count")
         action_count += actions
         remaining -= actions
+        remaining_candidates -= attempts
         receipts.append(receipt)
 
     blocked_hygiene = any(item["status"] == "blocked" for item in receipts)
@@ -3977,6 +3999,8 @@ def _apply_periodic_worktree_hygiene(
         "mutated": action_count > 0,
         "actions": action_count,
         "maximum_actions": max_actions,
+        "candidate_attempts": max_actions - remaining_candidates if candidate_count_known else None,
+        "maximum_candidates": max_actions,
         "repositories": repos,
         "allowed_checkout_roots": roots,
         "owner_id": owner_id,

@@ -13,6 +13,7 @@ import sys
 from typing import Any
 
 SCHEMA_VERSION = 1
+RESERVED_EXECUTOR_AUTHORITY_MODE = "reserved_executor"
 RESERVED_TASK_COMMAND = "grabowski-bureau-runtime-refresh-apply"
 EXECUTOR_MODULE = "grabowski_bureau_runtime_refresh_executor"
 CANONICAL_BUREAU_REFRESH = Path("/home/alex/.local/bin/bureau-runtime-refresh")
@@ -285,8 +286,8 @@ def _executor_parser(*, prog: str) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog=prog, add_help=False)
     parser.add_argument("--intent", required=True)
     parser.add_argument("--expected-intent-sha256", required=True)
-    parser.add_argument("--lease-owner", required=True)
-    parser.add_argument("--lease-task-id", required=True)
+    parser.add_argument("--lease-owner", default="")
+    parser.add_argument("--lease-task-id", default="")
     return parser
 
 
@@ -326,9 +327,10 @@ def _validate_request_values(
 ) -> dict[str, str]:
     if SHA256_RE.fullmatch(expected_intent_sha256) is None:
         raise BureauRuntimeRefreshExecutorError("expected intent SHA-256 is invalid")
+    lease_owner = lease_owner or f"runtime-refresh:{expected_intent_sha256[:16]}"
     if OWNER_RE.fullmatch(lease_owner) is None:
         raise BureauRuntimeRefreshExecutorError("lease owner is invalid")
-    if not lease_task_id or len(lease_task_id.encode("utf-8")) > 256 or "\x00" in lease_task_id:
+    if len(lease_task_id.encode("utf-8")) > 256 or "\x00" in lease_task_id:
         raise BureauRuntimeRefreshExecutorError("lease task id is invalid")
     path = Path(intent).expanduser()
     if not path.is_absolute() or ".." in path.parts:
@@ -383,7 +385,12 @@ def load_bound_intent(request: dict[str, str]) -> dict[str, Any]:
         raise BureauRuntimeRefreshExecutorError("intent contract is unsupported")
     if intent.get("state_root") != str(CANONICAL_STATE_ROOT):
         raise BureauRuntimeRefreshExecutorError("intent state root is noncanonical")
-    if intent.get("approval_task_id") != request["lease_task_id"]:
+    if reserved_executor_intent(intent):
+        if request["lease_task_id"]:
+            raise BureauRuntimeRefreshExecutorError("routine refresh cannot select a Bureau task")
+        if request["lease_owner"] != f"runtime-refresh:{expected[:16]}":
+            raise BureauRuntimeRefreshExecutorError("routine refresh lease owner differs from intent")
+    elif not request["lease_task_id"] or intent.get("approval_task_id") != request["lease_task_id"]:
         raise BureauRuntimeRefreshExecutorError("lease task id differs from intent authority")
     prefix = intent.get("prefix")
     main_commit = intent.get("main_commit")
@@ -397,7 +404,63 @@ def load_bound_intent(request: dict[str, str]) -> dict[str, Any]:
     return intent
 
 
+def reserved_executor_intent(intent: dict[str, Any]) -> bool:
+    if "authority_mode" not in intent:
+        return False
+    if intent["authority_mode"] != RESERVED_EXECUTOR_AUTHORITY_MODE or any(
+        field in intent for field in (
+            "approval_task_id", "authority_task_spec", "authority_state_store",
+            "source_precondition", "runtime_approval",
+        )
+    ):
+        raise BureauRuntimeRefreshExecutorError("routine intent has conflicting authority fields")
+    return True
+
+
+def reserved_executor_contract() -> dict[str, Any]:
+    # The existing executor contract remains; the unrelated StateStore write
+    # requirement is absent because routine releases never mutate task authority.
+    contract = {
+        **EXPECTED_RUNTIME_EXECUTION_CONTEXT,
+        "required_writable_intent_roots": [
+            field for field in EXPECTED_RUNTIME_EXECUTION_CONTEXT["required_writable_intent_roots"]
+            if field != AUTHORITY_MUTATION_ROOT_FIELD
+        ],
+    }
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "contract": contract,
+        "execution_contract_sha256": _sha256_json(contract),
+    }
+
+
 def validate_authority_execution_contract(intent: dict[str, Any]) -> dict[str, Any]:
+    if reserved_executor_intent(intent):
+        # The installed Bureau owns canonical target/resource derivation. Validate
+        # through it before acquiring leases, not through candidate source code.
+        digest = intent.get("intent_sha256")
+        if not isinstance(digest, str) or SHA256_RE.fullmatch(digest) is None:
+            raise BureauRuntimeRefreshExecutorError("routine intent digest is invalid")
+        try:
+            checked = subprocess.run(
+                [
+                    str(_validate_bureau_launcher()),
+                    "--state-root", str(CANONICAL_STATE_ROOT),
+                    "--manifest", str(CANONICAL_STATE_ROOT.parent.parent.parent / "share/bureau/deployment-manifest.json"),
+                    "validate-intent", "--intent", str(CANONICAL_INTENTS_ROOT / f"{digest}.json"),
+                ],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            observed = json.loads(checked.stdout)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise BureauRuntimeRefreshExecutorError(
+                "installed Bureau routine intent validator is unavailable"
+            ) from exc
+        if checked.returncode != 0 or observed != intent:
+            raise BureauRuntimeRefreshExecutorError(
+                "installed Bureau did not validate the exact routine intent and resource scope"
+            )
+        return reserved_executor_contract()
     authority_state = intent.get("authority_state_store")
     authority_task = intent.get("authority_task_spec")
     if not isinstance(authority_state, dict) or not isinstance(authority_task, dict):
@@ -517,8 +580,7 @@ def build_executor_command(request: dict[str, str], *, runtime_python: Path) -> 
         request["expected_intent_sha256"],
         "--lease-owner",
         request["lease_owner"],
-        "--lease-task-id",
-        request["lease_task_id"],
+        *(["--lease-task-id", request["lease_task_id"]] if request["lease_task_id"] else []),
     ]
 
 
@@ -557,6 +619,8 @@ def _intent_mutation_roots(intent: dict[str, Any]) -> dict[str, Path]:
                 f"intent mutation root {field} is not absolute and normalized"
             )
         roots[field] = path.resolve(strict=False)
+    if reserved_executor_intent(intent):
+        return roots
     authority = intent.get("authority_state_store")
     authority_root = authority.get("state_root") if isinstance(authority, dict) else None
     if not isinstance(authority_root, str) or not authority_root or "\x00" in authority_root:
@@ -679,10 +743,12 @@ def execution_context_preflight(
         "schema_version": SCHEMA_VERSION,
         "kind": "grabowski_bureau_runtime_refresh_execution_context_preflight",
         "intent_sha256": request["expected_intent_sha256"],
-        "approval_task_id": intent["approval_task_id"],
         "target_sha256": intent["target_sha256"],
-        "authority_revision": authority_contract["revision"],
-        "authority_spec_sha256": authority_contract["spec_sha256"],
+        **({"authority_mode": RESERVED_EXECUTOR_AUTHORITY_MODE} if reserved_executor_intent(intent) else {
+            "approval_task_id": intent["approval_task_id"],
+            "authority_revision": authority_contract["revision"],
+            "authority_spec_sha256": authority_contract["spec_sha256"],
+        }),
         "execution_contract_sha256": authority_contract["execution_contract_sha256"],
         "task_identity": task_identity,
         "mutation_roots": root_evidence,
@@ -754,7 +820,7 @@ def main(argv: list[str] | None = None) -> int:
             "--lease-owner",
             request["lease_owner"],
             "--lease-task-id",
-            request["lease_task_id"],
+            evidence["task_identity"]["task_id"] if reserved_executor_intent(intent) else request["lease_task_id"],
         ],
     )
     return 127

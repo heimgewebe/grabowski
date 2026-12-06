@@ -2,42 +2,27 @@
 
 Status: active
 
-## Best-effort Claude subscription review (2026-11-11)
+## External review is explicit (2026-12-05)
 
-When a managed PR starts its signed first-party five-axis review session,
-Grabowski also attempts one **decision-bound, read-only** Claude Opus 5.5
-review of that exact repository/PR/base/head/diff.  The attempt uses the
-existing canonical reviewer role and private durable-job registry, not GitHub
-review-body text, an API key, a secondary writer, or a paid credit route.
-A per-revision lock and registry readback prevent repeated automatic requests
-for the same Claude slot.  The session-start response reports
-`claude_advisory.state` as `dispatched`, `already_attempted`,
-`unavailable`, `outcome_unknown`, or `not_applicable`.
+Starting a signed first-party review session does not launch a provider,
+create a decision-bound reviewer slot, acquire a provider lock, or scan the
+review job inventory. The compatibility response `claude_advisory` reports
+`not_applicable` with `external_review_requires_explicit_request`.
 
-This is a **review-attempt policy**, not
-`independent_review_required=true`: missing quota, revoked subscription,
-unavailable CLI, or a provider's verified pre-result limit cannot fabricate
-PASS or block the required five authenticated self-review axes.  Existing
-decision-bound rules still retain real material REJECTs and unresolved
-review findings; the operator must assess genuine findings before merge.
-A running review may temporarily delay a merge under the existing decision-job
-semantics; provider availability never authorizes bypassing CI, self-review,
-recovery, or unresolved findings.  No new Grok route is executable because the provider pool is
-owner-disabled; historical route identities stay for old signed receipts.  No API usage credits, additional pay-as-you-go,
-or automatic overage are authorized.
+The required exact-revision first-party review and CI remain unchanged.
+Use the existing explicit independent review job path only where the task
+actually requires an independent decision. Optional plain external review
+tools remain available for a deliberate second opinion; verify actual
+findings against source and tests. No additional quota or usage credits are
+authorized by session creation.
 
-An authenticated V2 role receipt containing the complete, digest-bound exact
-revoked-OAuth 401 envelope, with one wrapper turn, zero API/model/tool activity,
-no semantic result and an absent HTTP-origin field, can establish only
-result-free unavailability. It does not establish first-party HTTP origin or
-a review PASS. Explicit unknown, null or proxy origin, ambiguous output and
-material findings remain blocking. Mandatory independent review still requires
-a real PASS; original job and role receipts remain unchanged.
-
-The automatic trigger currently covers signed first-party PR reviews; an
-ordinary self-review without such a session is unchanged.  This is not a
-claim that all critical PRs are automatically routed through Claude until
-the full delivery and live-provider journey is exercised.
+The retired automatic dispatch previously made an ostensibly optional
+provider a mandatory merge dependency. Existing decision-bound job origins,
+role receipts, material rejections and GitHub finding debt retain their
+original meaning and are not erased, reclassified, or waived by this change.
+The historical prompt is retained only for role-schema compatibility.
+Explicitly requested decision-bound review continues through the existing
+job-start binding and reconciliation path documented below.
 
 ## Decision
 
@@ -93,17 +78,52 @@ green tests nor pending implies approval.
 
 ## Depth policy
 
-| Review tier | Minimum iterations | Trigger |
+The policy counts substantive evidence records, not independent model launches or repeated readings of the same bytes. The legacy v5 field names `review_iterations`, `minimum_review_iterations` and `actual_review_iterations` retain their existing wire semantics. A single coherent inspection may produce several distinct semantic records. Further inspection is useful when a specific risk, contradiction, missing source range or finding warrants it; repeating an already established observation merely to fill a counter is not useful.
+
+| Review tier | Minimum evidence records | Trigger |
 | --- | ---: | --- |
 | `documentation` | 1 | ordinary documentation-only diff up to 500 changed lines and 15 files |
 | `very_small` | 1 | small uncomplicated code diff |
-| `standard` | 2 | other non-trivial diff or large documentation-only diff |
+| `standard` | 1 clean substantive record; 2 for legacy multi-record evidence or material first-review findings | other non-trivial diff or large documentation-only diff |
 | `important_repo` | 3 | non-documentation diff in `heimgewebe/weltgewebe` |
 | `high_critical` | 5 | high-critical path, large diff, high uncertainty, or many first-pass findings |
 
-The high-critical minimum is always five distinct, ordered semantic axes; no technical PASS task substitutes for any of them. Further genuinely distinct phases may be added as needed, but open material findings block independently of the number of iterations.
+A clean standard review may use one record with the existing required focus areas, complete reviewed-file set, exact head/base/diff binding, zero first-review material findings, a substantive summary, and at least one concrete line reference to a changed source path. A first-review material finding requires an additional record; concentrate that follow-up on the finding and affected behavior. High uncertainty and other critical risk triggers still escalate independently. The single-record alternative uses the existing ordinary self-review trust boundary; a reference identifies source for inspection but is not a new signed source-read proof. Existing two-record and deeper v5 audits retain their recorded floor and wire format. An older gate with the previous two-record minimum may reject new single-record standard evidence; deploy the compatible gate before relying on that alternative.
 
-Each iteration must re-read the current diff from a distinct angle. Recommended order:
+The high-critical minimum remains five distinct, ordered and authenticated semantic axes. No technical PASS task substitutes for any of them, and a single coherent inspection must not omit a material perspective. A focused additional or independent review remains appropriate where justified by the risk or unresolved evidence. Open material findings block independently of the number of records.
+
+Use a common understanding of the exact diff and relevant source across the
+semantic perspectives. Do not prescribe separate review runs or mechanically
+re-read the same ranges. In an authenticated first-party session, an axis report may set
+`"reuse_session_reads": true` when the controller actually has the previously
+returned source content available for the new analysis. The server binds the
+exact pre-submission signed read IDs from that same session; no new read receipt
+is fabricated. Read new or missing source ranges as needed, and re-read when
+context is unavailable. This does not reduce required semantic axes, distinct
+observations, canonical diff coverage, or the obligation to resolve material
+findings. Without the explicit reuse field, axis-local read requirements remain
+unchanged. Existing signed receipts retain their original semantics.
+
+For Commonworld pull requests, the first PASS axis may combine
+`coverage_reuse_batch_id` and `generated_mirror_coverage: true`. The
+verifier first revalidates the earlier complete directly reviewed batch
+and then checks exact generated release copies against the resulting
+coverage. Neither proof substitutes for current semantic observations,
+and both proof digests are bound to the resulting audit when used.
+Recursive inherited coverage, changed source identities, incomplete
+coverage and unresolved material findings remain rejected.
+
+These optional report fields extend the signed state format. Old readers
+that reject either field or their combination cannot safely verify that
+new state, including subsequent same-revision reviews of affected PRs.
+Deploy and verify the compatible reader before using the new report
+selectors; retain a verified reader-compatible runtime for rollback once
+new-format evidence is published. An older incompatible runtime may
+still be used for emergency recovery, but cannot certify those affected
+reviews until a compatible reader is restored. Never delete or rewrite
+signed review history to make a downgrade pass.
+
+Recommended order:
 
 1. correctness and contract changes;
 2. regression paths and compatibility;
@@ -111,7 +131,7 @@ Each iteration must re-read the current diff from a distinct angle. Recommended 
 4. security, authority, data integrity, and integration boundaries;
 5. mandatory adversarial countercheck for all high-critical work.
 
-A repeated summary without new inspection is not an iteration; normalized duplicate summaries are rejected. `uncertainty` must be a finite value from 0 to 1, and `material_findings_after_first_review` must equal iteration 1. Any change to repository, PR number, head or diff invalidates the evidence and restarts the loop.
+A repeated summary without a new substantive assessment is not a distinct evidence record; normalized duplicate summaries are rejected. Shared authenticated source reads are not a substitute for distinct judgments, but do not require another reading when the actual returned source remains available. `uncertainty` must be a finite value from 0 to 1, and `material_findings_after_first_review` must equal iteration 1. Any change to repository, PR number, head or diff invalidates the evidence and restarts the loop.
 
 ## Workflow
 

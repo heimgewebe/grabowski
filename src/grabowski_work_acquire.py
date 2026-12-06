@@ -533,12 +533,15 @@ def _terminal_checkout_physical_identity(
     record: dict[str, Any],
     *,
     expected: dict[str, Any] | None = None,
+    historical_pending: bool = False,
 ) -> dict[str, Any] | None:
     """Capture or verify the exact managed checkout bound to terminal evidence.
 
     Work Lanes without a managed checkout lifecycle remain valid for generic
     terminalization. Managed checkout lanes must preserve the physical root,
-    git-dir and common-dir device/inode identity across terminal retries.
+    git-dir and common-dir identity across terminal retries. Only a durable
+    pending intent may reanchor a witnessed historical device renumbering.
+    In-call comparisons still require the exact freshly observed identity.
     """
     worktree_receipt = record.get("worktree_receipt")
     lifecycle = (
@@ -574,6 +577,24 @@ def _terminal_checkout_physical_identity(
                 )
                 if verified["physical_identity_sha256"] != observed["physical_identity_sha256"]:
                     raise RuntimeError("terminal checkout changed during physical readback")
+        elif historical_pending:
+            verified = physical_checkout.verify_physical_checkout_identity(
+                expected, allow_historical_device_remap=True
+            )
+            if verified["physical_identity_sha256"] == expected["physical_identity_sha256"]:
+                observed = expected
+            else:
+                # The historical verifier establishes unchanged objects and
+                # coherent device remapping. Bind the current exact identity
+                # and the same stable witness, not a new unverified object.
+                observed = physical_checkout.capture_physical_checkout_identity(
+                    checkout_path, include_stable_witness=True
+                )
+                if (
+                    observed["physical_identity_sha256"] != verified["physical_identity_sha256"]
+                    or observed.get("historical_witness") != expected.get("historical_witness")
+                ):
+                    raise RuntimeError("terminal checkout changed during historical readback")
         else:
             observed = physical_checkout.verify_physical_checkout_identity(expected)
     except Exception as exc:
@@ -583,8 +604,9 @@ def _terminal_checkout_physical_identity(
     root = observed.get("root")
     if not isinstance(root, dict) or root.get("path") != checkout_path:
         raise RuntimeError("terminal managed checkout physical root drifted")
-    # Preserve the verified pending receipt's historical witness.
-    return expected if expected is not None else observed
+    # Keep the original receipt on exact comparisons; persist a freshly
+    # witnessed identity only after an authorized historical continuation.
+    return expected if expected is not None and not historical_pending else observed
 
 
 def _terminal_closeout_pending_assessment(
@@ -657,34 +679,65 @@ def _terminal_closeout_audit_event(
     return {**material, "terminal_transition_sha256": _sha(material)}
 
 
-def _find_terminal_closeout_audit(event: dict[str, Any]) -> str | None:
-    # Keep only one verified segment in memory. The audit chain grows across
-    # rotations; materializing all segment bytes and decoded records here
-    # stalls both terminal closeout and periodic worktree hygiene.
+def _terminal_closeout_audit_lookup(
+    events: list[dict[str, Any]],
+) -> Callable[[dict[str, Any]], str | None]:
+    """Resolve only exact requested events from one verified immutable view.
+
+    Memory is bounded by the requested events and one audit segment, not
+    the historical chain. A changed request cannot reuse this observation.
+    """
     import grabowski_audit_query as audit_query
 
-    snapshot = audit_query.capture_verified_audit_snapshot()
-    found: str | None = None
-    for segment in snapshot.segments:
-        data = audit_query._load_snapshot_segment(segment)
-        lines = data.splitlines()
-        if len(lines) != segment.records:
-            raise RuntimeError("verified audit segment record count changed")
-        for line in lines:
-            record = json.loads(line.decode("utf-8"))
-            if not isinstance(record, dict):
-                raise RuntimeError("verified audit chain yielded a non-object record")
-            if not all(record.get(key) == value for key, value in event.items()):
-                continue
-            if found is not None:
-                raise RuntimeError("terminal closeout audit contains duplicate transition records")
-            digest = record.get("record_sha256")
-            if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
-                raise RuntimeError("terminal closeout audit record digest is invalid")
-            found = digest
-        # Do not retain the previous segment while loading the next one.
-        del lines, data
-    return found
+    expected = {_sha(event): dict(event) for event in events}
+    by_transition: dict[str, list[str]] = {}
+    for key, event in expected.items():
+        transition = event.get("terminal_transition_sha256")
+        if not isinstance(transition, str) or re.fullmatch(r"[0-9a-f]{64}", transition) is None:
+            raise ValueError("terminal closeout audit transition digest is invalid")
+        by_transition.setdefault(transition, []).append(key)
+    found: dict[str, str] = {}
+    errors: dict[str, str] = {}
+    if expected:
+        snapshot = audit_query.capture_verified_audit_snapshot()
+        for segment in snapshot.segments:
+            data = audit_query._load_snapshot_segment(segment)
+            lines = data.splitlines()
+            if len(lines) != segment.records:
+                raise RuntimeError("verified audit segment record count changed")
+            for line in lines:
+                record = json.loads(line.decode("utf-8"))
+                if not isinstance(record, dict):
+                    raise RuntimeError("verified audit chain yielded a non-object record")
+                transition = record.get("terminal_transition_sha256")
+                if not isinstance(transition, str):
+                    continue
+                for key in by_transition.get(transition, ()):
+                    if not all(record.get(k) == v for k, v in expected[key].items()):
+                        continue
+                    if key in found or key in errors:
+                        errors[key] = "terminal closeout audit contains duplicate transition records"
+                        continue
+                    digest = record.get("record_sha256")
+                    if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+                        errors[key] = "terminal closeout audit record digest is invalid"
+                    else:
+                        found[key] = digest
+            del lines, data
+
+    def lookup(event: dict[str, Any]) -> str | None:
+        key = _sha(event)
+        if expected.get(key) != event:
+            raise RuntimeError("terminal closeout audit event changed after batch selection")
+        if key in errors:
+            raise RuntimeError(errors[key])
+        return found.get(key)
+
+    return lookup
+
+
+def _find_terminal_closeout_audit(event: dict[str, Any]) -> str | None:
+    return _terminal_closeout_audit_lookup([event])(event)
 
 
 def _ensure_terminal_closeout_audit(
@@ -1482,6 +1535,7 @@ def _persist_terminal_closeout_impl(
             terminal_physical_identity = _terminal_checkout_physical_identity(
                 record,
                 expected=(pending_physical if isinstance(pending_physical, dict) else None),
+                historical_pending=True,
             )
             if record.get("receipt_sha256") != expected_receipt_sha256:
                 raise RuntimeError(
@@ -5928,16 +5982,16 @@ def acquire_work(
 
 @mcp.tool(name="grabowski_work_acquire", annotations=MUTATING)
 def grabowski_work_acquire(
-    source_kind: str,
-    source_id: str,
-    controller_actor: str,
-    repo: str,
-    base_head: str,
-    branch: str,
-    target_path: str,
-    purpose: str,
-    retention_until_unix: int,
-    idempotency_key: str,
+    source_kind: str | None = None,
+    source_id: str | None = None,
+    controller_actor: str | None = None,
+    repo: str | None = None,
+    base_head: str | None = None,
+    branch: str | None = None,
+    target_path: str | None = None,
+    purpose: str | None = None,
+    retention_until_unix: int | None = None,
+    idempotency_key: str | None = None,
     resource_keys: list[str] | None = None,
     write_paths: list[str] | None = None,
     scoped_writer_actor: str | None = None,
@@ -5954,8 +6008,10 @@ def grabowski_work_acquire(
     operator_obligation, thread_focus, work_lane, direct, or direct-user.
     Direct sources bind checkout lifecycle evidence to the Work Lane itself.
     For an exact published PR on a direct controller lane, use terminal_closeout
-    with published_pr={lane_id, pr_number, pr_origin}; current checkout, publication,
-    liveness and the inner receipt CAS are derived by the server.
+    with published_pr={lane_id, pr_number, pr_origin}; omit acquisition arguments
+    to derive the exact lane identity from its stored receipt. Full legacy
+    acquisition arguments remain validated when supplied. Current checkout,
+    publication, liveness and the inner receipt CAS are derived by the server.
     """
     parameters = {
         "source_kind": source_kind,
@@ -5991,7 +6047,20 @@ def grabowski_work_acquire(
             lane_id = _text(
                 publication["lane_id"], "lane_id", pattern=re.compile(r"[0-9a-f]{32}\Z"),
             )
-            inputs = _closeout_inputs(parameters, lane_id)
+            if all(value is None for value in (
+                source_kind, source_id, controller_actor, repo, base_head, branch,
+                target_path, purpose, retention_until_unix, idempotency_key,
+            )):
+                if (
+                    resource_keys or write_paths or scoped_writer_actor is not None
+                    or scoped_writer_argv is not None or scoped_writer_runtime_seconds != 7200
+                    or system_convergence is not None or artifact_class != "implementation-worktree"
+                    or ttl_seconds != 7200
+                ):
+                    raise ValueError("published PR selector cannot include acquisition overrides")
+                inputs = _stored_lane_inputs(lane_id)
+            else:
+                inputs = _closeout_inputs(parameters, lane_id)
             operator._require_operator_mutation(
                 "resource_lease", path=inputs["target_path"], repo=inputs["repo"]
             )

@@ -526,6 +526,7 @@ def sandbox_argv(
     command: list[str],
     *,
     declared_command: list[str] | None = None,
+    probe_only: bool = False,
     additional_read_only: tuple[tuple[Path, Path], ...] = (),
     additional_read_only_data_fds: tuple[tuple[int, Path], ...] = (),
 ) -> list[str]:
@@ -544,7 +545,8 @@ def sandbox_argv(
         git_common_dir=common,
         extra_read_only=(*prepared.extra_read_only, *venv_read_only, *additional_read_only),
         extra_read_only_data_fds=additional_read_only_data_fds,
-        extra_read_write=prepared.extra_read_write,
+        # Executable/module discovery never needs writable provider credentials.
+        extra_read_write=() if probe_only else prepared.extra_read_write,
         extra_directories=(*prepared.extra_directories, *venv_directories),
     )
 
@@ -595,7 +597,7 @@ def _probe_json_for_declared_command(
     repo: Path, command: list[str], declared_command: list[str]
 ) -> tuple[dict[str, Any] | None, str | None, int | None]:
     return _probe_json_from_argv(
-        sandbox_argv(repo, command, declared_command=declared_command)
+        sandbox_argv(repo, command, declared_command=declared_command, probe_only=True)
     )
 
 

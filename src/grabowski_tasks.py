@@ -1261,27 +1261,42 @@ def _write_outcome_receipt(
             pass
     raise RuntimeError("Task lifecycle receipt could not be persisted")
 
-def _classify_observation(result: dict[str, Any], properties: dict[str, str]) -> str:
-    active = properties.get("ActiveState")
-    load = properties.get("LoadState")
-    unit_result = properties.get("Result")
-    exec_code = properties.get("ExecMainCode")
-    exec_status = properties.get("ExecMainStatus")
-    if unit_result == "success" and exec_status in {None, "", "0"}:
-        return "completed" if active not in {"active", "activating", "reloading"} else "running"
-    if active in {"active", "activating", "reloading"}:
-        return "running"
+def _classify_terminal_result(
+    unit_result: str | None, exec_code: str | None, exec_status: str | None,
+) -> str:
+    # The manager's service result includes stop/finalization failures, not
+    # merely the main process. In particular SIGTERM may be Result=success.
     if unit_result == "timeout":
         return "timed_out"
-    if unit_result in {"signal", "core-dump"} or exec_code in {"2", "3"}:
+    if unit_result in {"signal", "core-dump"} or exec_code in {"2", "3", "killed", "dumped"}:
         return "signalled"
-    if unit_result in {"exit-code", "resources", "protocol", "watchdog"} or active == "failed":
+    if unit_result in {"exit-code", "resources", "protocol", "watchdog", "oom-kill", "start-limit-hit"}:
         return "failed"
-    if result["returncode"] != 0 or load in {None, "not-found"}:
-        return "outcome_unknown"
-    if active in {"inactive", "deactivating"}:
-        return "completed" if unit_result in {None, "", "success"} else "failed"
+    if unit_result == "success" and exec_code in {"1", "exited"} and exec_status == "0":
+        return "completed"
     return "outcome_unknown"
+
+
+def _classify_observation(result: dict[str, Any], properties: dict[str, str]) -> str:
+    if (
+        result.get("returncode") != 0
+        or result.get("timed_out")
+        or result.get("outcome_unknown")
+        or result.get("stdout_truncated")
+    ):
+        return "outcome_unknown"
+    active = properties.get("ActiveState")
+    load = properties.get("LoadState")
+    if load not in {None, "", "not-found"} and active in {
+        "active", "activating", "reloading", "deactivating"
+    }:
+        return "running"
+    if load != "loaded" or active not in {"inactive", "failed"}:
+        return "outcome_unknown"
+    state = _classify_terminal_result(
+        properties.get("Result"), properties.get("ExecMainCode"), properties.get("ExecMainStatus")
+    )
+    return "outcome_unknown" if state == "completed" and active == "failed" else state
 
 
 TASK_SCHEMA_V5_COLUMN_SHAPES = {
@@ -2291,31 +2306,41 @@ def _runtime_refresh_prelaunch_lease_binding_request(
         raise ValueError(
             "Bureau runtime-refresh prelaunch intent digest no longer matches its payload"
         )
-    lease_task_id = request.get("lease_task_id")
-    if not isinstance(lease_task_id, str) or intent.get("approval_task_id") != lease_task_id:
-        raise ValueError(
-            "Bureau runtime-refresh prelaunch authority task differs from the intent"
-        )
-    intent_authority = intent.get("authority_task_spec")
-    authority_task_id = authority_contract.get("task_id")
-    authority_revision = authority_contract.get("revision")
-    authority_spec_sha256 = authority_contract.get("spec_sha256")
-    if (
-        not isinstance(intent_authority, dict)
-        or authority_task_id != lease_task_id
-        or intent_authority.get("task_id") != lease_task_id
-        or isinstance(authority_revision, bool)
-        or not isinstance(authority_revision, int)
-        or authority_revision < 1
-        or intent_authority.get("revision") != authority_revision
-        or not isinstance(authority_spec_sha256, str)
-        or bureau_runtime_refresh_executor.SHA256_RE.fullmatch(authority_spec_sha256) is None
-        or intent_authority.get("spec_sha256") != authority_spec_sha256
-        or intent_authority.get("state") not in {"ready", "active"}
-    ):
-        raise ValueError(
-            "Bureau runtime-refresh prelaunch authority binding is invalid"
-        )
+    routine = bureau_runtime_refresh_executor.reserved_executor_intent(intent)
+    if routine:
+        if request.get("lease_task_id") != "" or authority_contract != (
+            bureau_runtime_refresh_executor.reserved_executor_contract()
+        ):
+            raise ValueError("routine refresh execution contract is invalid")
+        lease_task_id = None
+        authority_revision = None
+        authority_spec_sha256 = None
+    else:
+        lease_task_id = request.get("lease_task_id")
+        if not isinstance(lease_task_id, str) or intent.get("approval_task_id") != lease_task_id:
+            raise ValueError(
+                "Bureau runtime-refresh prelaunch authority task differs from the intent"
+            )
+        intent_authority = intent.get("authority_task_spec")
+        authority_task_id = authority_contract.get("task_id")
+        authority_revision = authority_contract.get("revision")
+        authority_spec_sha256 = authority_contract.get("spec_sha256")
+        if (
+            not isinstance(intent_authority, dict)
+            or authority_task_id != lease_task_id
+            or intent_authority.get("task_id") != lease_task_id
+            or isinstance(authority_revision, bool)
+            or not isinstance(authority_revision, int)
+            or authority_revision < 1
+            or intent_authority.get("revision") != authority_revision
+            or not isinstance(authority_spec_sha256, str)
+            or bureau_runtime_refresh_executor.SHA256_RE.fullmatch(authority_spec_sha256) is None
+            or intent_authority.get("spec_sha256") != authority_spec_sha256
+            or intent_authority.get("state") not in {"ready", "active"}
+        ):
+            raise ValueError(
+                "Bureau runtime-refresh prelaunch authority binding is invalid"
+            )
     target_sha256 = intent.get("target_sha256")
     if (
         not isinstance(target_sha256, str)
@@ -2377,8 +2402,10 @@ def _runtime_refresh_prelaunch_lease_binding_request(
         "target_sha256": target_sha256,
         "lease_owner": lease_owner,
         "lease_task_id": lease_task_id,
-        "authority_revision": authority_revision,
-        "authority_spec_sha256": authority_spec_sha256,
+        **({} if routine else {
+            "authority_revision": authority_revision,
+            "authority_spec_sha256": authority_spec_sha256,
+        }),
         "task_id": task_id,
         "executor_unit": unit,
         "resource_keys": canonical_keys,
@@ -2437,7 +2464,8 @@ def _acquire_missing_runtime_refresh_prelaunch_leases(
             purpose=f"Bureau runtime-refresh prelaunch {request['intent_sha256'][:16]}",
             ttl_seconds=min(resources.MAX_TTL_SECONDS, remaining_seconds),
             metadata={
-                "approval_task_id": request["lease_task_id"],
+                **({"approval_task_id": request["lease_task_id"]}
+                   if request["lease_task_id"] is not None else {}),
                 "intent_sha256": request["intent_sha256"],
                 BUREAU_RUNTIME_REFRESH_PRELAUNCH_ACQUISITION_METADATA_KEY: acquisition_marker,
             },
@@ -2525,8 +2553,7 @@ def _runtime_refresh_prelaunch_acquisition_journal(
         or not isinstance(lease_owner, str)
         or bureau_runtime_refresh_executor.OWNER_RE.fullmatch(lease_owner) is None
         or lease_owner != f"runtime-refresh:{intent_sha256[:16]}"
-        or not isinstance(lease_task_id, str)
-        or not lease_task_id
+        or (lease_task_id is not None and (not isinstance(lease_task_id, str) or not lease_task_id))
         or not isinstance(raw_keys, list)
         or any(not isinstance(item, str) for item in raw_keys)
     ):
@@ -2600,8 +2627,7 @@ def _normalize_runtime_refresh_prelaunch_acquisition_journal(
         or not isinstance(owner, str)
         or bureau_runtime_refresh_executor.OWNER_RE.fullmatch(owner) is None
         or owner != f"runtime-refresh:{intent_sha256[:16]}"
-        or not isinstance(lease_task_id, str)
-        or not lease_task_id
+        or (lease_task_id is not None and (not isinstance(lease_task_id, str) or not lease_task_id))
         or not isinstance(raw_keys, list)
         or any(not isinstance(item, str) for item in raw_keys)
     ):
@@ -5824,13 +5850,57 @@ def _effective_observed_state(record: dict[str, Any], observed_state: str) -> st
     return stored_state if _is_terminal_state(stored_state) else observed_state
 
 
+def _task_launch_acknowledged(record: dict[str, Any]) -> bool:
+    # Not-found during an outstanding or ambiguous dispatch does not establish
+    # that the task cannot start later. Keep its existing fencing in place.
+    try:
+        launcher = json.loads(record.get("launcher_json") or "{}")
+    except (ValueError, TypeError):
+        return False
+    return (
+        isinstance(launcher, dict) and record.get("state") != "launching"
+        and type(launcher.get("returncode")) is int and launcher["returncode"] == 0
+        and not launcher.get("pending") and not launcher.get("timed_out")
+        and not launcher.get("outcome_unknown") and not launcher.get("launch_not_dispatched")
+    )
+
+
+def _confirmed_task_unit_absence(observation: dict[str, Any] | None) -> bool:
+    observation = observation or {}
+    probe, props = observation.get("probe"), observation.get("properties")
+    return (
+        isinstance(probe, dict) and isinstance(props, dict)
+        and type(probe.get("returncode")) is int
+        and probe["returncode"] in {0, 1, 3, 4}
+        and not probe.get("timed_out")
+        and not probe.get("outcome_unknown")
+        and not probe.get("stdout_truncated")
+        and props.get("LoadState") == "not-found"
+        and props.get("ActiveState") == "inactive"
+        and props.get("SubState") == "dead"
+        and props.get("Result") in {None, "", "success"}
+        and props.get("ExecMainCode") in {None, "", "0"}
+        and props.get("ExecMainStatus") in {None, "", "0"}
+    )
+
+
 @_serialize_task_mutation
 def _maintain_record_resources(
     record: dict[str, Any],
     state: str,
+    *,
+    observation: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     if state not in LEASE_MAINTENANCE_TASK_STATES:
         return None
+    if (
+        state == "outcome_unknown"
+        and _task_launch_acknowledged(record)
+        and _confirmed_task_unit_absence(observation)
+    ):
+        # The result remains unknown, but no supervised process exists to renew
+        # or reacquire a writer lease for. Existing leases retain their TTL.
+        return {"maintained": False, "mode": "not_renewed_confirmed_absence"}
     keys = _record_resource_keys(record)
     if not keys:
         return None
@@ -6871,8 +6941,11 @@ def _launch_argv(
         "--property=PrivateTmp=no",
         "--property=MemoryDenyWriteExecute=no",
         "--property=UMask=0077",
-        "--property=StandardOutput=null",
+        # User stdout/stderr are still captured by the existing wrapper;
+        # only the native post-hook needs the manager-owned journal stream.
+        "--property=StandardOutput=journal",
         "--property=StandardError=journal",
+        command_identity.task_terminal_post_property(record["argv_sha256"]),
         f"--property=LogRateLimitIntervalSec={TASK_LOG_RATE_LIMIT_INTERVAL_SECONDS}s",
         f"--property=LogRateLimitBurst={TASK_LOG_RATE_LIMIT_BURST}",
         f"--property=RuntimeMaxSec={record['runtime_seconds']}s",
@@ -8693,8 +8766,134 @@ def _set_state(
     chronik.record_task_state_safely(updated, state)
     return updated
 
+def _task_terminal_journal_evidence(
+    record: dict[str, Any], result: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Accept only a unique native journal result for this exact task attempt.
+
+    Journald metadata binds unit and invocation; same-UID code is not an
+    independent security boundary. Missing, truncated, malformed or conflicting
+    records establish no outcome. The journal may be rotated or unavailable.
+    """
+    if (
+        result.get("returncode") != 0 or result.get("timed_out")
+        or result.get("outcome_unknown") or result.get("stdout_truncated")
+    ):
+        return None
+    stdout = result.get("stdout")
+    if not isinstance(stdout, str):
+        return None
+    lines = stdout.splitlines()
+    if not 0 < len(lines) < command_identity.TASK_TERMINAL_JOURNAL_LINES:
+        return None
+    unit = _authoritative_unit(record)
+    unit_field = "_SYSTEMD_UNIT" if _is_root_systemd_backend(record) else "_SYSTEMD_USER_UNIT"
+    try:
+        launcher = json.loads(record.get("launcher_json") or "{}")
+        if not isinstance(launcher, dict):
+            return None
+        match = re.search(r"invocation ID: ([0-9a-fA-F]{32})\b", str(launcher.get("stderr", "")))
+        proofs = set()
+        for line in lines:
+            entry = json.loads(line)
+            if not isinstance(entry, dict):
+                return None
+            if (
+                entry.get(unit_field) != unit
+                or entry.get("_TRANSPORT") != "stdout"
+                or (_is_root_systemd_backend(record) and entry.get("_UID") != "0")
+            ):
+                return None
+            invocation = entry.get("_SYSTEMD_INVOCATION_ID")
+            if (
+                not isinstance(invocation, str) or re.fullmatch(r"[0-9a-f]{32}", invocation) is None
+                or invocation == "0"*32 or (match and invocation != match.group(1).lower())
+            ):
+                return None
+            timestamp = int(entry["__REALTIME_TIMESTAMP"])
+            if timestamp <= 0:
+                return None
+            # The journal's clock is host-local. Never compare its timestamp
+            # to the operator host's wall clock across SSH.
+            message = entry.get("MESSAGE")
+            if not isinstance(message, str):
+                return None
+            parsed = re.fullmatch(
+                re.escape(command_identity.TASK_TERMINAL_MESSAGE_PREFIX)
+                + r"argv_sha256=([0-9a-f]{64}) service_result=([a-z-]+) "
+                r"exit_code=([a-z-]*) exit_status=([A-Za-z0-9_-]*) invocation=([0-9a-f]{32})",
+                message,
+            )
+            if not parsed or parsed[1] != record["argv_sha256"] or parsed[5] != invocation:
+                return None
+            proofs.add((invocation, parsed[2], parsed[3], parsed[4]))
+        if len(proofs) != 1:
+            return None
+        invocation, service_result, exit_code, exit_status = proofs.pop()
+        return {
+            "source": "systemd-journal-terminal-v1", "unit": unit,
+            "invocation_id": invocation, "argv_sha256": record["argv_sha256"],
+            "service_result": service_result, "exit_code": exit_code, "exit_status": exit_status,
+        }
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def _resolve_collected_task_outcome(
+    record: dict[str, Any], observation: dict[str, Any], *, bound_local_user: bool = False,
+    effect_only: bool = False,
+) -> dict[str, Any]:
+    if (
+        observation["state"] != "outcome_unknown"
+        or _is_terminal_state(str(record.get("state")))
+        or not _confirmed_task_unit_absence(observation)
+    ):
+        return observation
+    if effect_only and _task_launch_acknowledged(record):
+        # The drain caller needs only absence of a live effect. It must not
+        # query the journal for a result that cannot change that decision.
+        # Ambiguous launches still need positive evidence of termination.
+        return observation
+    try:
+        launcher = json.loads(record.get("launcher_json") or "{}")
+        if (
+            not isinstance(launcher, dict)
+            or launcher.get(command_identity.TASK_TERMINAL_JOURNAL_BINDING) is not True
+        ):
+            # Legacy attempts cannot have this terminal marker. Do not query
+            # their journal indefinitely. New pending launches carry the same
+            # binding before dispatch, so crash recovery can still observe them.
+            return observation
+        unit = _authoritative_unit(record)
+        if _is_root_systemd_backend(record):
+            result = privileged.root_task_systemd_request(
+                _root_task_payload(
+                    record, "journal", max_lines=command_identity.TASK_TERMINAL_JOURNAL_LINES,
+                    terminal_result=True,
+                ), timeout_seconds=30, max_output_bytes=8192,
+            )
+        elif bound_local_user:
+            result = operator._run(
+                command_identity.task_terminal_journal_argv(unit, root=False),
+                cwd=operator.HOME, timeout_seconds=30, max_output_bytes=8192,
+            )
+        else:
+            resolved_host, _, _ = _resolve_task_dispatch_host(str(record["host"]))
+            result = fleet.run_fleet_task_terminal_journal(
+                resolved_host, unit, expected_target=_task_output_remote_target(record),
+                timeout_seconds=30, max_output_bytes=8192,
+            )["result"]
+        proof = _task_terminal_journal_evidence(record, result)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, PermissionError):
+        proof = None
+    if proof is not None:
+        state = _classify_terminal_result(proof["service_result"], proof["exit_code"], proof["exit_status"])
+        return {**observation, "state": state, "exit_evidence": proof}
+    return observation
+
+
 def _observe(
-    record: dict[str, Any], *, bound_local_user: bool = False
+    record: dict[str, Any], *, bound_local_user: bool = False, effect_only: bool = False
 ) -> dict[str, Any]:
     if bound_local_user and (
         _is_root_systemd_backend(record)
@@ -8720,18 +8919,18 @@ def _observe(
             "systemd_scope": _systemd_scope(record),
         }
         properties: dict[str, str] = {}
-        for line in result.get("stdout", "").splitlines():
+        for line in str(result.get("stdout") or "").splitlines():
             if "=" in line:
                 key, value = line.split("=", 1)
                 properties[key] = value
         state = "outcome_unknown" if result.get("outcome_unknown") else _classify_observation(result, properties)
-        return {
+        return _resolve_collected_task_outcome(record, {
             "state": state,
             "properties": properties,
             "probe": result,
             "observer": observer,
             "observed_at_unix": _now(),
-        }
+        }, effect_only=effect_only)
 
     command = [
         "systemctl",
@@ -8791,18 +8990,18 @@ def _observe(
                 "fallback_from": "fleet-dispatch-permission-denied",
             }
     properties: dict[str, str] = {}
-    for line in result.get("stdout", "").splitlines():
+    for line in str(result.get("stdout") or "").splitlines():
         if "=" in line:
             key, value = line.split("=", 1)
             properties[key] = value
     state = _classify_observation(result, properties)
-    return {
+    return _resolve_collected_task_outcome(record, {
         "state": state,
         "properties": properties,
         "probe": result,
         "observer": observer,
         "observed_at_unix": _now(),
-    }
+    }, bound_local_user=bound_local_user, effect_only=effect_only)
 
 
 
@@ -8863,12 +9062,18 @@ def recovery_active_task_effects(
     for row in rows:
         record = dict(row)
         try:
-            observation = _observe(record)
+            observation = _observe(record, effect_only=True)
         except Exception as exc:
             raise RuntimeError(
                 f"recovery_task_observation_unavailable:{record.get('task_id', 'unknown')}"
             ) from exc
         observed_state = str(observation.get("state") or "outcome_unknown")
+        if (
+            observed_state == "outcome_unknown"
+            and _task_launch_acknowledged(record)
+            and _confirmed_task_unit_absence(observation)
+        ):
+            continue
         if observed_state in active_states or observed_state == "outcome_unknown":
             effects.append(
                 "task:"
@@ -9886,6 +10091,7 @@ def grabowski_task_start(
         "launcher_json": _canonical_json(
             {
                 "pending": True,
+                command_identity.TASK_TERMINAL_JOURNAL_BINDING: True,
                 **(
                     {TASK_OUTPUT_LAUNCHER_BINDING_KEY: task_output_managed_from_attempt}
                     if task_output_managed_from_attempt is not None
@@ -9988,6 +10194,22 @@ def grabowski_task_start(
                     executor_lease_binding_request, executor_intent
                 )
             )
+            if bureau_runtime_refresh_executor.reserved_executor_intent(executor_intent):
+                # Exact operation reuse was already resolved above. With the
+                # resource set now exclusively owned, never launch a second
+                # executor for a previously recorded target attempt.
+                refresh_root = Path(executor_intent["state_root"])
+                attempt_root = refresh_root / "attempts" / executor_intent["target_sha256"]
+                no_effect = refresh_root / "no-effect-results" / (
+                    executor_intent["intent_sha256"] + ".json"
+                )
+                if any(os.path.lexists(path) for path in (
+                    attempt_root / "started.json", attempt_root / "result.json", no_effect,
+                )):
+                    raise _RuntimeRefreshPrelaunchDenied(
+                        "target_attempt_exists",
+                        "Bureau runtime-refresh already has an attempt or no-effect result",
+                    )
             executor_lease_binding_plan = (
                 resources.prepare_runtime_refresh_executor_lease_binding(
                     executor_lease_binding_request["lease_owner"],
@@ -10198,7 +10420,8 @@ def grabowski_task_start(
             and executor_request is not None
             and executor_intent is not None
             and executor_lease_binding is None
-            and executor_prelaunch_acquisition is None
+            and safe_acquisition_cleanup
+            and executor_acquisition_compensation_error is None
             and executor_lease_binding_journal is None
             and not task_resources
         ):
@@ -10209,6 +10432,7 @@ def grabowski_task_start(
         raise
     launcher = {
         **_launch(record),
+        command_identity.TASK_TERMINAL_JOURNAL_BINDING: True,
         **(
             {
                 TASK_OUTPUT_REMOTE_TARGET_BINDING_KEY: task_output_remote_target,
@@ -10412,7 +10636,7 @@ def _task_status_after_mutation_guard(
     record = _task_row_after_scope_snapshot(task_id, snapshot)
     observation = _observe(record)
     effective_state = _effective_observed_state(record, observation["state"])
-    lease_maintenance = _maintain_record_resources(record, effective_state)
+    lease_maintenance = _maintain_record_resources(record, effective_state, observation=observation)
     if lease_maintenance is not None:
         observation["lease_maintenance"] = lease_maintenance
     stored = _set_state(
@@ -10809,6 +11033,7 @@ def grabowski_task_resume(
             "launching",
             launcher={
                 "pending": True,
+                command_identity.TASK_TERMINAL_JOURNAL_BINDING: True,
                 **(
                     {
                         "coding_agent_pre_dispatch_admission": dict(
@@ -10863,7 +11088,7 @@ def grabowski_task_resume(
             lease_mode = (
                 "reconciled" if lease_result.get("preserved") else "reacquired"
             )
-    launcher = _launch(candidate)
+    launcher = {**_launch(candidate), command_identity.TASK_TERMINAL_JOURNAL_BINDING: True}
     if task_output_remote_target is not None:
         launcher = {
             **launcher,
@@ -13343,7 +13568,7 @@ def _reconcile_tasks_refresh_locked(
             denied.append(_reconcile_unknown_host(record, exc))
             continue
         effective_state = _effective_observed_state(record, observation["state"])
-        lease_maintenance = _maintain_record_resources(record, effective_state)
+        lease_maintenance = _maintain_record_resources(record, effective_state, observation=observation)
         if lease_maintenance is not None:
             observation["lease_maintenance"] = lease_maintenance
         stored = _set_state(
@@ -13564,7 +13789,7 @@ def reconcile_tasks_resume(
             continue
 
         effective_state = _effective_observed_state(record, observation["state"])
-        lease_maintenance = _maintain_record_resources(record, effective_state)
+        lease_maintenance = _maintain_record_resources(record, effective_state, observation=observation)
         if lease_maintenance is not None:
             observation["lease_maintenance"] = lease_maintenance
         stored = _set_state(

@@ -122,6 +122,35 @@ ephemere Primary-/Standby-Kombination zulässig; die Kombination aus
 `operator_profile` und `chromedriver_executable` wird vor Profilerstellung
 fail-closed abgewiesen.
 
+### Bedarfsgesteuerter Start und Wiederverwendung
+
+Bei benannten Operatorprofilen können `executable` und `port` gemeinsam
+weggelassen werden. Der Worker löst dann den genau einen ausdrücklich
+konfigurierten kanonischen Chrome-Stable aus der aktuellen
+`GRABOWSKI_BROWSER_EXECUTABLES`-Deklaration auf. Es gibt keinen PATH-Fallback
+und keine implizite Erweiterung der Allowlist.
+
+Beispiel für eine isolierte Web-App:
+
+```json
+{"operator_profile":"example-app","args":["--app=https://example.com/"]}
+```
+
+Der Start liefert zusätzlich `reused`. Ein vorhandener Worker wird nur
+wiederverwendet, wenn Startargumente, Runtime, Browseridentität, Profil und
+Port-Leases exakt übereinstimmen und ein eindeutiges CDP-Seitenziel erreichbar
+ist. Andernfalls wird ein nicht passender aktiver Worker nicht automatisch
+gestoppt oder übernommen. Bei fehlendem Lease wird vor dem Start der
+tatsächliche Zustand älterer aktiver Worker desselben Profils abgeglichen.
+Ein neuer Worker erhält einen vom Betriebssystem vorgeschlagenen Loopback-Port;
+die vorhandene atomare Lease-Admission bleibt maßgeblich. Eine konkurrierende
+Anforderung kann regulär abgewiesen werden. Die explizite bisherige
+`executable`/`port`-Startvariante bleibt unverändert.
+
+Der Aufruf behauptet weder erfolgreiche Provider-Anmeldung noch eine
+nachgewiesene fachliche Browseraktion. Die semantische Beobachtung bleibt der
+Nachweis für die tatsächlich erreichbare Oberfläche.
+
 ### Live-Policy-Aktivierung
 
 Der Runtime-Deploy ändert die produktive `~/.config/grabowski/access.json` absichtlich
@@ -392,6 +421,23 @@ raw selector or filter text is added to the public result or audit. A
 selected WebDriver-BiDi observation is explicitly unsupported until that
 adapter has an equivalent independently tested implementation; there is
 no silent fallback to a different or unfiltered scope.
+
+For explicitly requested visible page text, use **observe only** with
+`{"role":"text","expected_origin":"https://example.com"}` and optionally
+`name_contains`. This is a bounded CDP projection of rendered text nodes
+from the exact top-level origin, using the existing visibility and
+value-bearing/contenteditable subtree checks. It does not expose AX names
+or values, hidden text, embedded documents, raw DOM, selectors, cookies or
+browser storage. Ordinary observations do not include these text nodes.
+The adapter returns at most 80 labels of at most 160 characters, checks at
+most 512 candidate text nodes, and rejects origin/navigation drift or
+failed visibility proof rather than reporting a successful partial scan.
+The existing opaque element/snapshot identifiers cannot authorize an
+action with a text filter. Use a separate ordinary observation for any
+explicitly authorized interaction. Browser audit remains content-free.
+This projection is not a full conversation export or a completeness claim;
+application pagination, virtualization and the observation bounds still
+apply.
 
 An action can change an element outside the selected slice without changing
 that slice's snapshot. For example, `press_enter` on a textbox can produce
