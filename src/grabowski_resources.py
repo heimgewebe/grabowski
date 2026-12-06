@@ -2748,6 +2748,10 @@ def _runtime_refresh_terminal_material(
                 "lag_commits",
             )
         }
+        # Bureau includes scheduler_target_state in current target identities.
+        # Historical observations predate that field; verify their original shape.
+        if "scheduler_target_state" in observation:
+            target_payload["scheduler_target_state"] = observation["scheduler_target_state"]
         observed_target_sha256 = hashlib.sha256(
             (_canonical_json(target_payload) + "\n").encode("utf-8")
         ).hexdigest()
@@ -9137,12 +9141,13 @@ def grabowski_resource_list(
         # Inventory may copy an active WAL to a temporary file.
         operator._require_operator_mutation("resource_lease")
         return _resource_schema_inventory()
-    # Ordinary listings can initialize or migrate the resource store.
-    operator._require_operator_mutation("resource_lease")
+    # Ordinary observations must not initialize or migrate authoritative state.
+    # The existing coherent snapshot independently retains native WAL/SHM
+    # admission when SQLite needs to update shared read marks.
     leases = list_resources(
         owner_id=owner_id,
         include_expired=include_expired,
         limit=limit,
-        read_only=False,
+        read_only=True,
     )
     return {"database": str(RESOURCE_DB), "count": len(leases), "leases": leases}

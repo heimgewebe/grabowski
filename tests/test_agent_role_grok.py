@@ -1103,6 +1103,52 @@ class GrokReviewRoleTests(unittest.TestCase):
         self.assertEqual(role.CLAUDE_REVIEW_SCHEMA, semantic_schema)
         self.assertIn("review_batch_id", semantic_schema["properties"])
 
+    def test_targeted_claude_schema_is_explicit_and_never_ordinary_pass(self) -> None:
+        route = (
+            "/opt/grabowski-external/claude", "--model", "claude-opus-5-5",
+            "--effort", "high", "--permission-mode", "plan", "Review refutation",
+        )
+        actual, _ = role._claude_json_review_command(
+            route, expected_head="a" * 40, expected_base_head="b" * 40,
+            review_diff=b"diff", decision_bound=True, refutation_mode=True,
+        )
+        schema = json.loads(actual[actual.index("--json-schema") + 1])
+        self.assertEqual({"verdict", "findings", "refutations"}, set(schema["required"]))
+        self.assertFalse(schema["additionalProperties"])
+        envelope = self._clean_claude_success_envelope()
+        self.assertIsNotNone(role._extract_claude_review_document(
+            json.dumps(envelope).encode(), refutation_mode=True,
+        )[1])
+        envelope["structured_output"]["refutations"] = [{
+            "finding_sha256": "a" * 64, "assessment": "Specific source reasoning",
+            "evidence_refs": ["source.py:L1-L2"],
+        }]
+        doc, error, _ = role._extract_claude_review_document(
+            json.dumps(envelope).encode(), refutation_mode=True,
+        )
+        self.assertIsNone(error)
+        self.assertIn("refutations", json.loads(doc))
+        self.assertIsNotNone(role._extract_claude_review_document(
+            json.dumps(envelope).encode(),
+        )[1])
+        with self.assertRaisesRegex(RuntimeError, "decision-bound"):
+            role._claude_json_review_command(
+                route, expected_head="a" * 40, expected_base_head="b" * 40,
+                review_diff=b"diff", refutation_mode=True,
+            )
+
+    def test_targeted_grok_prompt_retains_toolless_boundary(self) -> None:
+        actual, prompt = role._grok_streaming_review_command(
+            ("/opt/grabowski-external/grok", "--model", "grok-4.6", "-p", "Refutation"),
+            expected_head="a" * 40, expected_base_head="b" * 40,
+            review_diff=b"diff", refutation_mode=True,
+        )
+        self.assertIn(b"verdict, findings and refutations", prompt)
+        self.assertIn(b"do not use tools", prompt)
+        self.assertIn("--disable-web-search", actual)
+        self.assertIn("--no-subagents", actual)
+        self.assertNotIn(b"exactly one JSON object containing verdict", prompt)
+
     def test_claude_decision_bound_review_uses_narrow_schema_for_custom_prompt(self) -> None:
         route = (
             "/opt/grabowski-external/claude", "--model", "claude-opus-5-5",

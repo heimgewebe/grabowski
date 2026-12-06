@@ -442,7 +442,17 @@ function makeSemanticSnapshot(spec, child = null) {
     if (index < 0) { index = strings.length; strings.push(text); }
     return index;
   };
-  const makeDocument = (documentSpec) => {
+  const makeDocument = (documentSpec, frameName) => {
+    if (readVisibleTextScenario) {
+      // Real CDP includes an unstyled #document layout row, above HTML elements.
+      documentSpec = [
+        {parent: -1, backendNodeId: 9000 + documentSpec[0].backendNodeId,
+          nodeName: '#document', nodeType: 9, emptyStyle: true},
+        ...documentSpec.map((node, i) => ({...node, parent: node.parent + 1,
+          emptyStyle: (scenario === 'read-visible-text-empty-element-style' && i === 0) ||
+            (scenario === 'read-visible-text-partial' && node.backendNodeId === 102)})),
+      ];
+    }
     const nodes = {
       parentIndex: [], nodeType: [], nodeName: [], backendNodeId: [], attributes: [],
       contentDocumentIndex: {index: [], value: []},
@@ -456,7 +466,7 @@ function makeSemanticSnapshot(spec, child = null) {
       nodes.attributes.push((node.attributes || []).map(stringIndex));
       if (node.layout === false) return;
       layout.nodeIndex.push(nodeIndex);
-      layout.styles.push([
+      layout.styles.push(node.emptyStyle ? [] : [
         stringIndex(node.visibility || 'visible'),
         stringIndex(node.opacity === undefined ? '1' : node.opacity),
         stringIndex(node.contentVisibility || 'visible'),
@@ -480,23 +490,35 @@ function makeSemanticSnapshot(spec, child = null) {
     const contentHeight = Math.max(800, ...layout.bounds.map((box) => Number(box[1]) + Number(box[3])));
     const documentURL = stringIndex(scenario === 'read-visible-text-wrong-root'
       ? 'https://other.invalid/' : 'https://before.invalid/messages');
-    return {nodes, layout, contentWidth, contentHeight, documentURL};
+    if (scenario === 'read-visible-text-invalid-layout' && frameName === 'main-frame') {
+      layout.nodeIndex[1] = layout.nodeIndex[0];
+    }
+    const frameId = stringIndex(
+      scenario === 'read-visible-text-wrong-frame' && frameName === 'main-frame'
+        ? 'foreign-frame' : frameName);
+    return {nodes, layout, contentWidth, contentHeight, documentURL, frameId};
   };
-  const documents = [makeDocument(spec)];
+  const documents = [makeDocument(spec, 'main-frame')];
   if (child) {
     if (!Number.isInteger(child.ownerNodeIndex) || child.ownerNodeIndex < 0 ||
         child.ownerNodeIndex >= spec.length || !Array.isArray(child.spec)) {
       throw new Error('invalid child semantic snapshot fixture');
     }
-    documents[0].nodes.contentDocumentIndex.index.push(child.ownerNodeIndex);
+    documents[0].nodes.contentDocumentIndex.index.push(child.ownerNodeIndex + (readVisibleTextScenario ? 1 : 0));
     documents[0].nodes.contentDocumentIndex.value.push(1);
-    documents.push(makeDocument(child.spec));
+    documents.push(makeDocument(child.spec, 'child-frame'));
   }
   return {strings, documents};
 }
 
 function fallbackSnapshot() {
   const marker = 'se' + 'cret';
+  if (scenario === 'read-visible-text-capped') return makeSemanticSnapshot([
+    {parent: -1, backendNodeId: 101, nodeName: 'DIV'},
+    ...Array.from({length: 513}, (_, i) => ({
+      parent: 0, backendNodeId: 1000 + i, nodeName: '#text', layoutText: 'Visible ' + i,
+    })),
+  ]);
   if (readVisibleTextScenario) return makeSemanticSnapshot([
     {parent: -1, backendNodeId: 101, nodeName: 'DIV'},
     {parent: 0, backendNodeId: 102, nodeName: '#text', layoutText: 'Bitte bis Montag anrufen'},
@@ -788,7 +810,8 @@ class FakeWebSocket {
         const validFrame = params.frameId === 'main-frame' ||
           ((readChildDesignModeFallbackScenario || readEmbeddingOpacityFallbackScenario || readVisibleTextScenario) && params.frameId === 'child-frame');
         if (!validFrame || params.worldName !== 'grabowski-semantic-design-mode-v1' ||
-            params.grantUniveralAccess !== false) {
+            params.grantUniveralAccess !== false ||
+            (scenario === 'read-visible-text-child-unavailable' && params.frameId === 'child-frame')) {
           fail();
           return;
         }
@@ -810,7 +833,8 @@ class FakeWebSocket {
             return;
           }
           const enabled = readDesignModeFallbackScenario ||
-            (readChildDesignModeFallbackScenario && contextId === 902);
+            (readChildDesignModeFallbackScenario && contextId === 902) ||
+            (scenario === 'read-visible-text-root-editable' && contextId === 901);
           reply({result: {value: enabled ? 'on' : 'off'}});
           return;
         }
@@ -821,6 +845,10 @@ class FakeWebSocket {
         return;
       }
       case 'Accessibility.getFullAXTree':
+        if (scenario === 'read-visible-text-ax-unavailable') {
+          fail();
+          return;
+        }
         if (readVisibleTextScenario) {
           reply({nodes: [102, 104, 106, 108, 109, 110, 112, 115, 202].map(id => ({
             backendDOMNodeId: id, ignored: false, role: {value: 'StaticText'},
@@ -5176,6 +5204,29 @@ globalThis.fetch = async () => ({
         self.assertEqual(len(rows[1]["name"]), 160)
         self.assertNotIn("secret", json.dumps(rows))
         self.assertTrue(all(row["navigation_target_sha256"] is None for row in rows))
+        self.assertEqual(payload["state"]["text_coverage"], {
+            "inspected": 7, "unverified": 0, "truncated": False
+        })
+        for scenario in ("read-visible-text-ax-unavailable", "read-visible-text-child-unavailable"):
+            with self.subTest(scenario=scenario):
+                execution, payload = self._run_browser_semantic_node(scenario, observation_filter=selection)
+                self.assertEqual(execution.returncode, 0, execution.stderr)
+                self.assertEqual([r["name"] for r in payload["state"]["elements"]],
+                                 [r["name"] for r in rows])
+                self.assertEqual(payload["state"]["text_coverage"]["unverified"], 0)
+        execution, payload = self._run_browser_semantic_node(
+            "read-visible-text-partial", observation_filter=selection
+        )
+        self.assertEqual(execution.returncode, 0, execution.stderr)
+        self.assertEqual([r["name"] for r in payload["state"]["elements"]], [rows[1]["name"]])
+        self.assertEqual(payload["state"]["text_coverage"]["unverified"], 1)
+        self.assertNotIn("secret", json.dumps(payload["state"]["elements"]))
+        execution, payload = self._run_browser_semantic_node(
+            "read-visible-text-empty-element-style", observation_filter=selection
+        )
+        self.assertEqual(execution.returncode, 0, execution.stderr)
+        self.assertEqual(payload["state"]["elements"], [])
+        self.assertGreater(payload["state"]["text_coverage"]["unverified"], 0)
         execution, payload = self._run_browser_semantic_node(
             "read-visible-text", observation_filter={**selection, "name_contains": "MONTAG"}
         )
@@ -5184,6 +5235,9 @@ globalThis.fetch = async () => ({
         for scenario, scope in (
             ("read-visible-text", {**selection, "expected_origin": "https://other.invalid"}),
             ("read-visible-text-wrong-root", selection),
+            ("read-visible-text-wrong-frame", selection),
+            ("read-visible-text-root-editable", selection),
+            ("read-visible-text-invalid-layout", selection),
             ("read-visible-text-navigation-drift", selection),
         ):
             with self.subTest(scenario=scenario, scope=scope):
@@ -5191,6 +5245,63 @@ globalThis.fetch = async () => ({
                 self.assertNotEqual(execution.returncode, 0)
                 self.assertFalse(payload["ok"])
                 self.assertIsNone(payload["state"])
+
+    def test_visible_text_coverage_reports_both_bounds(self) -> None:
+        selection = {"role": "text", "expected_origin": "https://before.invalid"}
+        execution, payload = self._run_browser_semantic_node(
+            "read-visible-text-capped", observation_filter=selection
+        )
+        self.assertEqual(execution.returncode, 0, execution.stderr)
+        self.assertEqual(len(payload["state"]["elements"]), 80)
+        self.assertEqual(payload["state"]["text_coverage"], {
+            "inspected": 80, "unverified": 0, "truncated": True
+        })
+        execution, payload = self._run_browser_semantic_node(
+            "read-visible-text-capped",
+            observation_filter={**selection, "name_contains": "unmatched"},
+        )
+        self.assertEqual(execution.returncode, 0, execution.stderr)
+        self.assertEqual(payload["state"]["elements"], [])
+        self.assertEqual(payload["state"]["text_coverage"], {
+            "inspected": 512, "unverified": 0, "truncated": True
+        })
+        for scenario, expected in (
+            ("read-visible-text-root-editable", "text-snapshot-unavailable"),
+            ("read-visible-text-wrong-frame", "text-root-unavailable"),
+            ("read-visible-text-invalid-layout", "text-layout-unavailable"),
+        ):
+            with self.subTest(scenario=scenario):
+                execution, payload = self._run_browser_semantic_node(
+                    scenario, observation_filter=selection
+                )
+                self.assertNotEqual(execution.returncode, 0)
+                self.assertEqual(payload["result_code"], expected)
+                self.assertIsNone(payload["state"])
+
+    def test_visible_text_coverage_public_contract(self) -> None:
+        selection = {"role": "text", "expected_origin": "https://before.invalid"}
+        coverage = {"inspected": 7, "unverified": 2, "truncated": True}
+        raw = {
+            "origin": "https://before.invalid", "ready_state": "complete",
+            "title": "Synthetic", "main_frame_id": "main-frame", "loader_id": "loader",
+            "navigation_entry_id": "1", "elements": [],
+            "observation_filter": selection, "text_coverage": coverage,
+        }
+        state = workers._bounded_browser_state(raw)
+        self.assertEqual(state["text_coverage"], coverage)
+        observation = workers._browser_observation("a" * 20, state, b"k" * 32)
+        public = workers._browser_public_observation(observation)
+        self.assertEqual(public["text_coverage"], coverage)
+        self.assertNotIn("origin", public)
+        self.assertNotIn("title", public)
+        for malformed in (None, {}, {"inspected": 1, "unverified": 2, "truncated": False},
+                          {"inspected": 513, "unverified": 0, "truncated": False},
+                          {"inspected": True, "unverified": 0, "truncated": False},
+                          {"inspected": 1, "unverified": 0, "truncated": 1}):
+            with self.subTest(coverage=malformed), self.assertRaises(workers._BrowserSemanticError):
+                workers._bounded_browser_state({**raw, "text_coverage": malformed})
+        with self.assertRaises(workers._BrowserSemanticError):
+            workers._bounded_browser_state({**raw, "observation_filter": None})
 
     def test_visible_text_scope_cannot_authorize_actions(self) -> None:
         selection = {"role": "text", "expected_origin": "https://before.invalid"}

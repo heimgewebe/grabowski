@@ -2795,6 +2795,9 @@ BROWSER_SEMANTIC_RESULT_CODES = {
     "navigation-uncorrelated",
     "stale-snapshot",
     "unsupported-op",
+    "text-snapshot-unavailable",
+    "text-root-unavailable",
+    "text-layout-unavailable",
 }
 BROWSER_SEMANTIC_OUTCOME_CODES = {
     "ok",
@@ -2807,6 +2810,9 @@ BROWSER_SEMANTIC_OUTCOME_CODES = {
     "observation_failed",
     "outcome_unknown",
     "protocol",
+    "text_snapshot_unavailable",
+    "text_root_unavailable",
+    "text_layout_unavailable",
 }
 _BROWSER_NODE_RESULT_TO_OUTCOME = {
     "target-discovery": "target_unavailable",
@@ -2817,6 +2823,9 @@ _BROWSER_NODE_RESULT_TO_OUTCOME = {
     "navigation-error": "navigation_failed",
     "navigation-uncorrelated": "outcome_unknown",
     "stale-snapshot": "stale_snapshot",
+    "text-snapshot-unavailable": "text_snapshot_unavailable",
+    "text-root-unavailable": "text_root_unavailable",
+    "text-layout-unavailable": "text_layout_unavailable",
 }
 BROWSER_SEMANTIC_NODE_SOURCE = r"""
 import fs from 'node:fs';
@@ -3343,6 +3352,17 @@ function semanticLayoutBoundsWithinClipping(candidateBounds, clippingBounds, cli
   return {ok: true, visible: true};
 }
 
+// Chrome includes the document's layout root but gives it no computed CSS
+// styles. It is not a CSS element or text node. The document geometry is
+// checked separately; never waive missing styles for any styled descendant.
+function semanticSnapshotUnstyledDocumentRoot(document, strings, nodeIndex, layoutIndex) {
+  const styles = document.layout.styles[layoutIndex];
+  if (!Array.isArray(styles) || styles.length !== 0 ||
+      document.nodes.parentIndex[nodeIndex] !== -1) return false;
+  const node = semanticSnapshotNode(document, strings, nodeIndex);
+  return !!node && node.nodeType === 9 && node.localName === '#document';
+}
+
 function semanticSnapshotBoundsWithinClippingAncestors(
   document, strings, nodeIndex, layoutByNode, candidateBounds
 ) {
@@ -3365,6 +3385,9 @@ function semanticSnapshotBoundsWithinClippingAncestors(
       if (!Number.isInteger(layoutIndex) || layoutIndex < 0 ||
           layoutIndex >= layoutStyles.length) {
         return {ok: false, visible: false};
+      }
+      if (semanticSnapshotUnstyledDocumentRoot(document, strings, current, layoutIndex)) {
+        return {ok: true, visible: true};
       }
       const visibility = semanticLayoutVisibility(
         strings, layoutStyles[layoutIndex], current === nodeIndex
@@ -3407,6 +3430,9 @@ function semanticSnapshotTargetAncestorsLayoutVisible(
     if (layoutIndex !== undefined) {
       if (!Number.isInteger(layoutIndex) || layoutIndex < 0 || layoutIndex >= layoutStyles.length) {
         return {ok: false, visible: false};
+      }
+      if (semanticSnapshotUnstyledDocumentRoot(document, strings, current, layoutIndex)) {
+        return {ok: true, visible: true};
       }
       const visibility = semanticLayoutVisibility(
         strings, layoutStyles[layoutIndex], current === targetIndex
@@ -3597,10 +3623,17 @@ function semanticFrameIds(frameTree) {
   return frameIds.length > 0 ? {ok: true, frameIds} : {ok: false, frameIds: null};
 }
 
-async function readSemanticDesignModes() {
+async function readSemanticDesignModes(rootFrameId = null) {
   try {
     const frameTree = await call('Page.getFrameTree');
-    const frames = semanticFrameIds(frameTree && frameTree.frameTree);
+    const tree = frameTree && frameTree.frameTree;
+    // A root-only text observation does not read or trust any child document.
+    // In particular, an inaccessible cross-process iframe must not prevent
+    // proof of designMode for the root itself.
+    const frames = rootFrameId === null ? semanticFrameIds(tree) : {
+      ok: !!tree && !!tree.frame && tree.frame.id === rootFrameId,
+      frameIds: [rootFrameId],
+    };
     if (!frames.ok) return {ok: false, values: null};
     const values = [];
     for (const frameId of frames.frameIds) {
@@ -3644,9 +3677,9 @@ function semanticDesignModesAllOff(observation) {
   );
 }
 
-async function captureSemanticVisibleSnapshot() {
+async function captureSemanticVisibleSnapshot(rootFrameId = null) {
   try {
-    const designModesBefore = await readSemanticDesignModes();
+    const designModesBefore = await readSemanticDesignModes(rootFrameId);
     if (!semanticDesignModesAllOff(designModesBefore)) {
       return {ok: false, snapshot: null};
     }
@@ -3655,7 +3688,7 @@ async function captureSemanticVisibleSnapshot() {
       includePaintOrder: false,
       includeDOMRects: false,
     });
-    const designModesAfter = await readSemanticDesignModes();
+    const designModesAfter = await readSemanticDesignModes(rootFrameId);
     if (!semanticDesignModesAllOff(designModesAfter) ||
         JSON.stringify(designModesAfter.values) !== JSON.stringify(designModesBefore.values)) {
       return {ok: false, snapshot: null};
@@ -3666,48 +3699,37 @@ async function captureSemanticVisibleSnapshot() {
   }
 }
 
-function semanticVisibleTextFromSnapshot(snapshot, backendNodeId, expectedOrigin = null) {
+function semanticVisibleTextFromSnapshot(snapshot, backendNodeId, textContext = null) {
   const strings = snapshot && Array.isArray(snapshot.strings) ? snapshot.strings : null;
   const documents = snapshot && Array.isArray(snapshot.documents) ? snapshot.documents : null;
   if (!strings || !documents || documents.length < 1 || documents.length > 32) {
     return {ok: false, name: ''};
   }
-  let selected = null;
-  for (let documentIndex = 0; documentIndex < documents.length; documentIndex += 1) {
-    const document = documents[documentIndex];
-    const nodes = document && document.nodes ? document.nodes : null;
-    const backendNodeIds = nodes && Array.isArray(nodes.backendNodeId) ? nodes.backendNodeId : null;
-    if (!backendNodeIds || backendNodeIds.length > 50000) return {ok: false, name: ''};
-    const targetIndex = backendNodeIds.indexOf(backendNodeId);
-    if (targetIndex < 0) continue;
-    if (selected !== null) return {ok: false, name: ''};
-    selected = {document, documentIndex, targetIndex};
+  let selected = textContext === null ? null : textContext.selected;
+  if (textContext === null) {
+    for (let documentIndex = 0; documentIndex < documents.length; documentIndex += 1) {
+      const document = documents[documentIndex];
+      const nodes = document && document.nodes ? document.nodes : null;
+      const backendNodeIds = nodes && Array.isArray(nodes.backendNodeId) ? nodes.backendNodeId : null;
+      if (!backendNodeIds || backendNodeIds.length > 50000) return {ok: false, name: ''};
+      const targetIndex = backendNodeIds.indexOf(backendNodeId);
+      if (targetIndex < 0) continue;
+      if (selected !== null) return {ok: false, name: ''};
+      selected = {document, documentIndex, targetIndex};
+    }
+    if (selected === null) return {ok: false, name: ''};
+    const embeddingVisibility = semanticSnapshotEmbeddingChainVisible(
+      documents, strings, selected.documentIndex
+    );
+    if (!embeddingVisibility.ok) return {ok: false, name: ''};
+    if (!embeddingVisibility.visible) return {ok: true, name: ''};
   }
-  if (selected === null) return {ok: false, name: ''};
-  if (expectedOrigin !== null) {
-    const ownership = semanticSnapshotContentDocumentOwners(documents);
-    if (!ownership.ok) return {ok: false, name: ''};
-    const root = documents[ownership.rootDocumentIndex];
-    const documentUrl = semanticSnapshotString(strings, root.documentURL, 4096);
-    try {
-      if (!documentUrl || new URL(documentUrl).origin !== expectedOrigin) {
-        return {ok: false, name: ''};
-      }
-    } catch { return {ok: false, name: ''}; }
-    // Text observation never crosses into embedded documents.
-    if (selected.documentIndex !== ownership.rootDocumentIndex) return {ok: true, name: ''};
-  }
-  const embeddingVisibility = semanticSnapshotEmbeddingChainVisible(
-    documents, strings, selected.documentIndex
-  );
-  if (!embeddingVisibility.ok) return {ok: false, name: ''};
-  if (!embeddingVisibility.visible) return {ok: true, name: ''};
   const document = selected.document;
   const nodes = document.nodes;
   const nodeCount = nodes.backendNodeId.length;
   const targetNode = semanticSnapshotNode(document, strings, selected.targetIndex);
   if (!targetNode || targetNode.backendNodeId !== backendNodeId) return {ok: false, name: ''};
-  if (expectedOrigin !== null) {
+  if (textContext !== null) {
     if (targetNode.nodeType !== 3) return {ok: true, name: ''};
     // A text-node target does not include enclosing SVG in its subtree.
     // HTML paint properties cannot establish SVG fill/stroke visibility.
@@ -3753,13 +3775,15 @@ function semanticVisibleTextFromSnapshot(snapshot, backendNodeId, expectedOrigin
       layoutBounds.length !== layoutNodeIndexes.length || layoutText.length !== layoutNodeIndexes.length) {
     return {ok: false, name: ''};
   }
-  const layoutByNode = new Map();
-  for (let index = 0; index < layoutNodeIndexes.length; index += 1) {
-    const nodeIndex = layoutNodeIndexes[index];
-    if (!Number.isInteger(nodeIndex) || nodeIndex < 0 || nodeIndex >= nodeCount || layoutByNode.has(nodeIndex)) {
-      return {ok: false, name: ''};
+  const layoutByNode = textContext === null ? new Map() : textContext.layoutByNode;
+  if (textContext === null) {
+    for (let index = 0; index < layoutNodeIndexes.length; index += 1) {
+      const nodeIndex = layoutNodeIndexes[index];
+      if (!Number.isInteger(nodeIndex) || nodeIndex < 0 || nodeIndex >= nodeCount || layoutByNode.has(nodeIndex)) {
+        return {ok: false, name: ''};
+      }
+      layoutByNode.set(nodeIndex, index);
     }
-    layoutByNode.set(nodeIndex, index);
   }
 
   const targetVisibility = semanticSnapshotTargetAncestorsLayoutVisible(
@@ -3770,7 +3794,12 @@ function semanticVisibleTextFromSnapshot(snapshot, backendNodeId, expectedOrigin
 
   const pieces = [];
   let visitedTextLayouts = 0;
-  for (let layoutIndex = 0; layoutIndex < layoutNodeIndexes.length; layoutIndex += 1) {
+  // A text observation selects a leaf layout row from the same snapshot.
+  // Legacy element-name fallback still checks its bounded subtree.
+  const firstLayoutIndex = textContext === null ? 0 : layoutByNode.get(selected.targetIndex);
+  const endLayoutIndex = textContext === null ? layoutNodeIndexes.length : firstLayoutIndex + 1;
+  if (!Number.isInteger(firstLayoutIndex)) return {ok: false, name: ''};
+  for (let layoutIndex = firstLayoutIndex; layoutIndex < endLayoutIndex; layoutIndex += 1) {
     const nodeIndex = layoutNodeIndexes[layoutIndex];
     const ancestry = semanticSnapshotPathToTarget(
       nodes.parentIndex, nodeIndex, selected.targetIndex, nodeCount
@@ -3969,10 +3998,74 @@ function semanticRole(node) {
   return role === 'searchbox' ? 'textbox' : role;
 }
 
+async function readTextElements(identity, selection) {
+  // One native DOM/layout snapshot owns text identity and text evidence.
+  // Do not join a changing accessibility tree with a later DOM snapshot.
+  const captured = await captureSemanticVisibleSnapshot(identity.main_frame_id);
+  if (!captured.ok) throw new Error('text-snapshot-unavailable');
+  const snapshot = captured.snapshot;
+  const strings = snapshot && Array.isArray(snapshot.strings) ? snapshot.strings : null;
+  const documents = snapshot && Array.isArray(snapshot.documents) ? snapshot.documents : null;
+  if (!strings || !documents || documents.length < 1 || documents.length > 32) {
+    throw new Error('text-root-unavailable');
+  }
+  const roots = documents.filter((document) => document &&
+    semanticSnapshotString(strings, document.frameId, 256) === identity.main_frame_id);
+  if (roots.length !== 1) throw new Error('text-root-unavailable');
+  const document = roots[0];
+  const documentUrl = semanticSnapshotString(strings, document.documentURL, 4096);
+  try {
+    if (!documentUrl || new URL(documentUrl).origin !== selection.expected_origin) {
+      throw new Error('text-root-unavailable');
+    }
+  } catch { throw new Error('text-root-unavailable'); }
+  const info = semanticSnapshotLayoutIndexMap(document);
+  const nodes = document.nodes;
+  const layout = document.layout;
+  if (!info.ok || !Array.isArray(nodes.nodeType) || !Array.isArray(nodes.parentIndex) ||
+      nodes.nodeType.length !== nodes.backendNodeId.length ||
+      nodes.parentIndex.length !== nodes.backendNodeId.length ||
+      !Array.isArray(layout.text) || layout.text.length !== layout.nodeIndex.length ||
+      new Set(nodes.backendNodeId).size !== nodes.backendNodeId.length) {
+    throw new Error('text-layout-unavailable');
+  }
+  const elements = [];
+  let inspected = 0;
+  let unverified = 0;
+  let truncated = false;
+  for (const [targetIndex] of info.layoutByNode) {
+    if (nodes.nodeType[targetIndex] !== 3) continue;
+    if (inspected >= 512 || elements.length >= 80) {
+      truncated = true;
+      break;
+    }
+    inspected += 1;
+    const backendNodeId = nodes.backendNodeId[targetIndex];
+    if (!Number.isSafeInteger(backendNodeId) || backendNodeId <= 0) {
+      unverified += 1;
+      continue;
+    }
+    const naming = semanticVisibleTextFromSnapshot(snapshot, backendNodeId, {
+      selected: {document, targetIndex},
+      layoutByNode: info.layoutByNode,
+    });
+    // No failed proof can publish text. An unrelated unverified candidate
+    // must not erase already proven text; make omissions explicit to callers.
+    if (!naming.ok) {
+      unverified += 1;
+      continue;
+    }
+    if (!naming.name || (selection.name_contains &&
+        !naming.name.toLowerCase().includes(selection.name_contains.toLowerCase()))) continue;
+    elements.push({backend_node_id: String(backendNodeId), role: 'text',
+      name: naming.name, navigation_target_sha256: null});
+  }
+  return {elements, text_coverage: {inspected, unverified, truncated}};
+}
+
 async function readElements() {
   const tree = await call('Accessibility.getFullAXTree');
   const selection = request.observation_filter || null;
-  const textOnly = selection && selection.role === 'text';
   let inspected = 0;
   const elements = [];
   const seen = new Set();
@@ -3987,24 +4080,6 @@ async function readElements() {
     if (!node || node.ignored === true || !Number.isInteger(node.backendDOMNodeId)) continue;
     if (node.backendDOMNodeId <= 0 || seen.has(node.backendDOMNodeId)) continue;
     const role = semanticRole(node);
-    if (textOnly) {
-      if (role !== 'StaticText') continue;
-      if (++inspected > 512) throw new Error('protocol');
-      seen.add(node.backendDOMNodeId);
-      // Do not use AX names, values, attributes or arbitrary DOM content for text.
-      // Reuse the rendered-text visibility and sensitive-subtree proof.
-      const captured = await observedSnapshotProvider();
-      if (!captured.ok) throw new Error('protocol');
-      const naming = semanticVisibleTextFromSnapshot(
-        captured.snapshot, node.backendDOMNodeId, selection.expected_origin
-      );
-      if (!naming.ok) throw new Error('protocol');
-      if (!naming.name || (selection.name_contains &&
-          !naming.name.toLowerCase().includes(selection.name_contains.toLowerCase()))) continue;
-      elements.push({backend_node_id: String(node.backendDOMNodeId), role: 'text',
-        name: naming.name, navigation_target_sha256: null});
-      continue;
-    }
     if (!semanticRoles.has(role)) continue;
     seen.add(node.backendDOMNodeId);
     if (selection && selection.role && selection.role !== role) continue;
@@ -4091,7 +4166,9 @@ async function readState() {
   if (!state || typeof state.origin !== 'string') throw new Error('protocol');
   const textOnly = request.observation_filter && request.observation_filter.role === 'text';
   if (textOnly && state.origin !== request.observation_filter.expected_origin) throw new Error('protocol');
-  const elements = await readElements();
+  const observation = textOnly
+    ? await readTextElements(identity, request.observation_filter)
+    : {elements: await readElements()};
   if (textOnly && JSON.stringify(identity) !== JSON.stringify(await readNavigationIdentity())) {
     throw new Error('protocol');
   }
@@ -4102,7 +4179,7 @@ async function readState() {
     main_frame_id: identity.main_frame_id,
     loader_id: identity.loader_id,
     navigation_entry_id: identity.navigation_entry_id,
-    elements,
+    ...observation,
     ...(request.observation_filter ? {observation_filter: request.observation_filter} : {}),
   };
 }
@@ -4496,7 +4573,7 @@ try {
     throw new Error('unsupported-op');
   }
 } catch (error) {
-  const code = ['transport', 'protocol', 'target-discovery', 'element-contract', 'navigation-error', 'navigation-uncorrelated', 'stale-snapshot'].includes(error.message)
+  const code = ['transport', 'protocol', 'target-discovery', 'element-contract', 'navigation-error', 'navigation-uncorrelated', 'stale-snapshot', 'text-snapshot-unavailable', 'text-root-unavailable', 'text-layout-unavailable'].includes(error.message)
     ? error.message : 'protocol';
   emit({schema_version: 1, ok: false, result_code: code, state: null}, 1);
 }
@@ -4765,6 +4842,19 @@ def _normalize_browser_observation_filter(
 def _bounded_browser_state(raw: dict[str, Any]) -> dict[str, Any]:
     """Trim CDP-sourced readback to the private bounded material we hash."""
     selection = _normalize_browser_observation_filter(raw.get("observation_filter"))
+    coverage = raw.get("text_coverage")
+    if selection and selection.get("role") == "text":
+        if (
+            not isinstance(coverage, dict)
+            or set(coverage) != {"inspected", "unverified", "truncated"}
+            or type(coverage["inspected"]) is not int
+            or type(coverage["unverified"]) is not int
+            or not 0 <= coverage["unverified"] <= coverage["inspected"] <= 512
+            or type(coverage["truncated"]) is not bool
+        ):
+            raise _BrowserSemanticError("protocol")
+    elif coverage is not None:
+        raise _BrowserSemanticError("protocol")
     return {
         "origin": str(raw.get("origin") or "")[:512],
         "ready_state": str(raw.get("ready_state") or "")[:32],
@@ -4774,6 +4864,7 @@ def _bounded_browser_state(raw: dict[str, Any]) -> dict[str, Any]:
         "navigation_entry_id": str(raw.get("navigation_entry_id") or "")[:128],
         "elements": _bounded_browser_elements(raw.get("elements")),
         **({"observation_filter": selection} if selection is not None else {}),
+        **({"text_coverage": coverage} if coverage is not None else {}),
     }
 
 
@@ -5319,6 +5410,7 @@ def _browser_snapshot_id(
         "elements": state["elements"],
         **({"observation_filter": state["observation_filter"]}
            if "observation_filter" in state else {}),
+        **({"text_coverage": state["text_coverage"]} if "text_coverage" in state else {}),
     }
     return _browser_mac(BROWSER_SNAPSHOT_ID_PREFIX, handle_key, payload)
 
@@ -5413,6 +5505,7 @@ def _browser_observation(
         "origin": state["origin"],
         "ready_state": state["ready_state"],
         "title": state["title"],
+        **({"text_coverage": state["text_coverage"]} if "text_coverage" in state else {}),
         "elements": [
             {
                 "element_id": _browser_element_id(
@@ -5852,6 +5945,8 @@ def _browser_public_observation(
         "snapshot_id": observation["snapshot_id"],
         "observed_at_unix": observation["observed_at_unix"],
         "ready_state": observation["ready_state"],
+        **({"text_coverage": observation["text_coverage"]}
+           if "text_coverage" in observation else {}),
         "elements": [
             {
                 "element_id": element["element_id"],
@@ -7334,8 +7429,9 @@ def grabowski_browser_worker_semantic(
     Optional CDP observation_filter selects by role and/or bounded name_contains;
     pass the same filter on act to revalidate the scoped snapshot. It never
     accepts raw selectors, DOM values or protocol requests. Explicit observe
-    with role=text and expected_origin returns bounded rendered text from the
-    top-level document only; that snapshot cannot authorize actions.
+    with role=text and expected_origin returns bounded rendered text from one
+    top-level document snapshot, with text_coverage counts and truncation.
+    Unverified text is omitted, and the snapshot cannot authorize actions.
     """
     operator._require_operator_capability("browser_worker")
     return browser_semantic_gateway(
