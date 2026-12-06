@@ -78,7 +78,9 @@ green tests nor pending implies approval.
 
 ## Depth policy
 
-| Review tier | Minimum iterations | Trigger |
+The policy counts substantive evidence records, not independent model launches or repeated readings of the same bytes. The legacy v5 field names `review_iterations`, `minimum_review_iterations` and `actual_review_iterations` retain their existing wire semantics. A single coherent inspection may produce several distinct semantic records. Further inspection is useful when a specific risk, contradiction, missing source range or finding warrants it; repeating an already established observation merely to fill a counter is not useful.
+
+| Review tier | Minimum evidence records | Trigger |
 | --- | ---: | --- |
 | `documentation` | 1 | ordinary documentation-only diff up to 500 changed lines and 15 files |
 | `very_small` | 1 | small uncomplicated code diff |
@@ -86,10 +88,11 @@ green tests nor pending implies approval.
 | `important_repo` | 3 | non-documentation diff in `heimgewebe/weltgewebe` |
 | `high_critical` | 5 | high-critical path, large diff, high uncertainty, or many first-pass findings |
 
-The high-critical minimum is always five distinct, ordered semantic axes; no technical PASS task substitutes for any of them. Further genuinely distinct phases may be added as needed, but open material findings block independently of the number of iterations.
+The high-critical minimum remains five distinct, ordered and authenticated semantic axes. No technical PASS task substitutes for any of them, and a single coherent inspection must not omit a material perspective. A focused additional or independent review remains appropriate where justified by the risk or unresolved evidence. Open material findings block independently of the number of records.
 
-Each iteration must re-examine the current diff from a distinct angle. In an
-authenticated first-party session, an axis report may set
+Use a common understanding of the exact diff and relevant source across the
+semantic perspectives. Do not prescribe separate review runs or mechanically
+re-read the same ranges. In an authenticated first-party session, an axis report may set
 `"reuse_session_reads": true` when the controller actually has the previously
 returned source content available for the new analysis. The server binds the
 exact pre-submission signed read IDs from that same session; no new read receipt
@@ -126,7 +129,7 @@ Recommended order:
 4. security, authority, data integrity, and integration boundaries;
 5. mandatory adversarial countercheck for all high-critical work.
 
-A repeated summary without new inspection is not an iteration; normalized duplicate summaries are rejected. `uncertainty` must be a finite value from 0 to 1, and `material_findings_after_first_review` must equal iteration 1. Any change to repository, PR number, head or diff invalidates the evidence and restarts the loop.
+A repeated summary without a new substantive assessment is not a distinct evidence record; normalized duplicate summaries are rejected. Shared authenticated source reads are not a substitute for distinct judgments, but do not require another reading when the actual returned source remains available. `uncertainty` must be a finite value from 0 to 1, and `material_findings_after_first_review` must equal iteration 1. Any change to repository, PR number, head or diff invalidates the evidence and restarts the loop.
 
 ## Workflow
 
