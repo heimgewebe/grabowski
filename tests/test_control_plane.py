@@ -1271,7 +1271,7 @@ class PrivilegedBrokerTests(unittest.TestCase):
         self.assertNotIn("--expand-environment=no", argv)
         self.assertIn("--slice=grabowski-root-tasks.slice", argv)
         self.assertIn("--property=StandardOutput=journal", argv)
-        self.assertTrue(any(item.startswith(("--property=ExecStopPost=-/usr/bin/printf ", "--property=ExecStopPost=-/run/current-system/sw/bin/printf ")) for item in argv))
+        self.assertTrue(any(item.startswith(("--property=ExecStopPost=-/usr/bin/awk ", "--property=ExecStopPost=-/run/current-system/sw/bin/awk ")) for item in argv))
         self.assertIn("--property=LogRateLimitIntervalSec=30s", argv)
         self.assertIn("--property=LogRateLimitBurst=1000", argv)
         self.assertNotIn("--user", argv)
