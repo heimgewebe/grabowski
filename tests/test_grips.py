@@ -24219,7 +24219,9 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
                  "device_remap_archive", "device_remap_cleanup", "device_remap_no_witness",
                  "exact_witness_archive",
                  "device_remap_replaced_witness", "device_remap_incoherent", "physical_root_drift",
-                 "original_owner_drift",
+                 "original_owner_drift", "protected_reuse", "protected_reuse_missing",
+                 "protected_reuse_wrong_generation", "protected_reuse_opt_in",
+                 "protected_reuse_physical_drift",
                  "binding_drift", "unsafe_plan", "opened", "updated", "successor",
                  "followup", "unknown", "no_change", "deployed", "merged_opened",
                  "source_false", "source_absent", "merged_source_false", "owned_opened",
@@ -24285,6 +24287,46 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
                     original["owner_id"] = "lane:" + "e" * 32
                 lane = {"lane_id": "b" * 32, "receipt_sha256": "c" * 64,
                         "worktree_receipt": {"lifecycle": original}}
+                successor_lane = None
+                if case.startswith("protected_reuse"):
+                    source_id = "e" * 32
+                    binding["source"] = {"kind": "work_lane", "id": source_id}
+                    original["owner_id"] = "lane:" + source_id
+                    original["identity"] = {
+                        "checkout_key": item["checkout_key"], "generation_id": "prior"
+                    }
+                    lane["lane_id"] = source_id
+                    successor_lifecycle = {
+                        **binding,
+                        "automatic_cleanup_authorized": case == "protected_reuse_opt_in",
+                        "identity": {
+                            "checkout_key": item["checkout_key"], "generation_id": "successor",
+                            "action": "terminal_reuse", "state": "active",
+                            "prior_generation_id": "wrong" if case == "protected_reuse_wrong_generation" else "prior",
+                        },
+                        "physical_checkout": deepcopy(physical),
+                    }
+                    if case == "protected_reuse_physical_drift":
+                        drifted = successor_lifecycle["physical_checkout"]
+                        drifted["git_dir"]["inode"] += 1
+                        drifted["physical_identity_sha256"] = physical_checkout._identity_sha256({
+                            k: v for k, v in drifted.items() if k != "physical_identity_sha256"
+                        })
+                    if case != "protected_reuse_missing":
+                        successor_lane = {
+                            "lane_id": "b" * 32,
+                            "inputs": {
+                                "lease_owner_id": owner, "target_path": path,
+                                "branch": self.BRANCH, "source": binding["source"],
+                            },
+                            "worktree_receipt": {"lifecycle": successor_lifecycle},
+                        }
+
+                def lane_read(receipt_path):
+                    if case.startswith("protected_reuse") and receipt_path.stem == "b" * 32:
+                        return successor_lane
+                    return lane
+
                 evidence = {"evidence_sha256": "d" * 64, "lane_receipt_sha256": "c" * 64,
                             "terminal_state": "pr_merged"}
                 terminal_states = {"opened": "pr_opened", "updated": "pr_updated",
@@ -24346,7 +24388,7 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
                     patch("grabowski_checkout_terminal_sources.source_terminal_evidence",
                           side_effect=RuntimeError("source unavailable") if case == "source_error" else None,
                           return_value=evidence) as terminal_evidence,
-                    patch("grabowski_work_acquire._read_state", return_value=lane),
+                    patch("grabowski_work_acquire._read_state", side_effect=lane_read),
                     patch("grabowski_physical_checkout.capture_physical_checkout_identity",
                           return_value=observed) as capture,
                     patch("grabowski_checkouts.grabowski_checkout_archive",
@@ -24363,8 +24405,22 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
                                             allow_mutation=True, command_runner=FakeGit(),
                                             github_runner=github_runner)
                 status = result["receipt"]["status"]
-                if case in {"physical_root_drift", "original_owner_drift"}:
+                if case in {"physical_root_drift", "original_owner_drift",
+                            "protected_reuse_missing", "protected_reuse_wrong_generation",
+                            "protected_reuse_opt_in"}:
                     capture.assert_not_called()
+                if case.startswith("protected_reuse"):
+                    terminal_evidence.assert_not_called()
+                    archive.assert_not_called()
+                    cleanup.assert_not_called()
+                    if case == "protected_reuse":
+                        self.assertEqual("passed", status)
+                        self.assertFalse(result["output"]["errors"])
+                        self.assertIn("successor_automatic_cleanup_not_authorized",
+                                      [entry["reason"] for entry in result["output"]["skipped"]])
+                    else:
+                        self.assertEqual("blocked", status)
+                        self.assertTrue(result["output"]["errors"])
                 if case in {"physical_root_drift", "original_owner_drift", "physical_drift",
                             "device_remap_no_witness", "device_remap_replaced_witness",
                             "device_remap_incoherent", "source_false", "source_absent",
