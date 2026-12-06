@@ -837,6 +837,33 @@ def _observe_stage_manager(prepared: dict[str, Any], authority: dict[str, Any]) 
             "properties": observed}
 
 
+def _broker_failure_diagnostic(response: dict[str, Any]) -> dict[str, Any]:
+    """Retain bounded, already redacted client diagnostics, never the request or stdout.
+
+    These are explanatory observations only, not a pre-effect refusal proof.
+    The canonical power client has already redacted its broker response and stderr.
+    """
+    diagnostic: dict[str, Any] = {}
+    broker = response.get("broker_response")
+    if isinstance(broker, dict):
+        if type(broker.get("returncode")) is int:
+            diagnostic["returncode"] = broker["returncode"]
+        for key in ("error", "stderr"):
+            value = broker.get(key)
+            if isinstance(value, str) and value.strip():
+                diagnostic[key] = value[-1024:]
+                if len(value) > 1024:
+                    diagnostic[key + "_truncated"] = True
+    if type(response.get("broker_client_timed_out")) is bool:
+        diagnostic["client_timed_out"] = response["broker_client_timed_out"]
+    transport = response.get("stderr")
+    if isinstance(transport, str) and transport.strip():
+        diagnostic["client_stderr"] = transport[-1024:]
+        if len(transport) > 1024:
+            diagnostic["client_stderr_truncated"] = True
+    return diagnostic
+
+
 def _dispatch_stage(operator: Any, privileged: Any, prepared: dict[str, Any],
                     authority: dict[str, Any]) -> dict[str, Any]:
     """One activation attempt; reconcile an uncertain result using the existing executor."""
@@ -866,6 +893,7 @@ def _dispatch_stage(operator: Any, privileged: Any, prepared: dict[str, Any],
                 "activation_authorized": True, "request_id": prepared["request_id"],
                 "broker_request_id": response.get("request_id"),
                 "broker_error_type": response.get("error_type"),
+                "broker_diagnostic": _broker_failure_diagnostic(response),
                 "boot_proven": False, "promotion_complete": False,
                 "reconciliation_required": False}
     result = _stage_result(response, authority, prepared)
@@ -891,11 +919,14 @@ def _dispatch_stage(operator: Any, privileged: Any, prepared: dict[str, Any],
             reconciled = result
         if reconciled["success"]:
             return {**reconciled, "recovered_staging_readback": True,
-                    "initial_broker_request_id": response.get("request_id")}
+                    "initial_broker_request_id": response.get("request_id"),
+                    "initial_broker_diagnostic": _broker_failure_diagnostic(response)}
     return {**result, "manager_observation": manager,
             "readback_attempted": readback_attempted,
             "broker_error_type": response.get("error_type"),
+            "broker_diagnostic": _broker_failure_diagnostic(response),
             "readback_error_type": observed.get("error_type"),
+            "readback_broker_diagnostic": _broker_failure_diagnostic(observed),
             "readback_broker_request_id": observed.get("request_id"),
             "reconciliation_required": True,
             "recovery_binding": {
