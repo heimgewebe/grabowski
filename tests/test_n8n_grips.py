@@ -68,8 +68,20 @@ class N8nGripContractTests(unittest.TestCase):
             and node.func.value.id == "grabowski_grips"
             and node.func.attr == "grip_run"
         ]
-        self.assertEqual(1, len(grip_calls))
-        grip_keywords = {item.arg: item.value for item in grip_calls[0].keywords}
+        # Captain's fixed read-only preparation is not a dynamic provider
+        # dispatch. Every other grip call must retain the n8n dispatcher.
+        preparations = [
+            call for call in grip_calls
+            if call.args and isinstance(call.args[0], ast.Constant)
+            and call.args[0].value == "captain-settlement-prepare"
+        ]
+        for call in preparations:
+            keywords = {item.arg: item.value for item in call.keywords}
+            self.assertIsInstance(keywords["allow_mutation"], ast.Constant)
+            self.assertIs(keywords["allow_mutation"].value, False)
+        dynamic_calls = [call for call in grip_calls if call not in preparations]
+        self.assertEqual(1, len(dynamic_calls))
+        grip_keywords = {item.arg: item.value for item in dynamic_calls[0].keywords}
         dispatcher = grip_keywords["n8n_provider_dispatcher"]
         self.assertIsInstance(dispatcher, ast.Name)
         self.assertEqual("_n8n_provider_dispatcher", dispatcher.id)
