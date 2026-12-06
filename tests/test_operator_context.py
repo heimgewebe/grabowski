@@ -753,10 +753,13 @@ print(json.dumps(runtime.resolve_host_capability({intent!r}), sort_keys=True))
         worker_functions = [
             node for node in ast.parse(worker_path.read_text(encoding="utf-8")).body
             if isinstance(node, ast.FunctionDef)
-            and node.name == "_browser_adapter_policy"
+            and node.name in {
+                "_browser_adapter_policy", "_configured_canonical_chrome",
+                "_configured_executables", "_executable",
+            }
         ]
-        assert len(worker_functions) == 1
-        policy_ns = {"Path": Path, "Any": object}
+        assert len(worker_functions) == 4
+        policy_ns = {"Path": Path, "Any": object, "os": os, "stat": stat}
         worker_ast = ast.fix_missing_locations(
             ast.Module(body=worker_functions, type_ignores=[])
         )
@@ -771,7 +774,7 @@ print(json.dumps(runtime.resolve_host_capability({intent!r}), sort_keys=True))
         # Substitute only module loading, not classifier behavior: the exact
         # worker policy function was compiled above from its real source.
         classifier_module = ModuleType("grabowski_workers")
-        classifier_module._browser_adapter_policy = policy_ns["_browser_adapter_policy"]
+        classifier_module._configured_canonical_chrome = policy_ns["_configured_canonical_chrome"]
 
         def resolve(contract):
             with mock.patch.dict(sys.modules, {"grabowski_workers": classifier_module}):
