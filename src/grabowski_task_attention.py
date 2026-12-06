@@ -2875,13 +2875,21 @@ def reconcile_archived_task_outputs(
             lease_owner=owner,
         )
     finally:
-        release = _release_owned_archive_resources(
-            owner, [TASK_OUTPUT_CLEANUP_RECONCILE_RESOURCE]
-        )
-        if release.get("status") not in {"released", "not_required"}:
+        # This invocation acquired a unique owner and exactly one component
+        # lease above. Release that lease in the existing owner-checked SQL
+        # transaction, rather than doing a separate public-style inspection
+        # that may migrate the store and run external mutation admission.
+        # Missing is idempotent; another owner is an explicit conflict and
+        # is never released. Public mutation admission and all per-task
+        # deletion/retirement checks are unchanged.
+        try:
+            tasks.resources.release_resources(
+                owner, [TASK_OUTPUT_CLEANUP_RECONCILE_RESOURCE]
+            )
+        except Exception as exc:
             raise TaskAttentionError(
                 "task output cleanup reconcile resource release failed"
-            )
+            ) from exc
 
 
 def _require_host_authenticated_archive_retirement(record: dict[str, Any]) -> None:
