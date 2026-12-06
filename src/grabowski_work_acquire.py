@@ -533,12 +533,15 @@ def _terminal_checkout_physical_identity(
     record: dict[str, Any],
     *,
     expected: dict[str, Any] | None = None,
+    historical_pending: bool = False,
 ) -> dict[str, Any] | None:
     """Capture or verify the exact managed checkout bound to terminal evidence.
 
     Work Lanes without a managed checkout lifecycle remain valid for generic
     terminalization. Managed checkout lanes must preserve the physical root,
-    git-dir and common-dir device/inode identity across terminal retries.
+    git-dir and common-dir identity across terminal retries. Only a durable
+    pending intent may reanchor a witnessed historical device renumbering.
+    In-call comparisons still require the exact freshly observed identity.
     """
     worktree_receipt = record.get("worktree_receipt")
     lifecycle = (
@@ -574,6 +577,24 @@ def _terminal_checkout_physical_identity(
                 )
                 if verified["physical_identity_sha256"] != observed["physical_identity_sha256"]:
                     raise RuntimeError("terminal checkout changed during physical readback")
+        elif historical_pending:
+            verified = physical_checkout.verify_physical_checkout_identity(
+                expected, allow_historical_device_remap=True
+            )
+            if verified["physical_identity_sha256"] == expected["physical_identity_sha256"]:
+                observed = expected
+            else:
+                # The historical verifier establishes unchanged objects and
+                # coherent device remapping. Bind the current exact identity
+                # and the same stable witness, not a new unverified object.
+                observed = physical_checkout.capture_physical_checkout_identity(
+                    checkout_path, include_stable_witness=True
+                )
+                if (
+                    observed["physical_identity_sha256"] != verified["physical_identity_sha256"]
+                    or observed.get("historical_witness") != expected.get("historical_witness")
+                ):
+                    raise RuntimeError("terminal checkout changed during historical readback")
         else:
             observed = physical_checkout.verify_physical_checkout_identity(expected)
     except Exception as exc:
@@ -583,8 +604,9 @@ def _terminal_checkout_physical_identity(
     root = observed.get("root")
     if not isinstance(root, dict) or root.get("path") != checkout_path:
         raise RuntimeError("terminal managed checkout physical root drifted")
-    # Preserve the verified pending receipt's historical witness.
-    return expected if expected is not None else observed
+    # Keep the original receipt on exact comparisons; persist a freshly
+    # witnessed identity only after an authorized historical continuation.
+    return expected if expected is not None and not historical_pending else observed
 
 
 def _terminal_closeout_pending_assessment(
@@ -1513,6 +1535,7 @@ def _persist_terminal_closeout_impl(
             terminal_physical_identity = _terminal_checkout_physical_identity(
                 record,
                 expected=(pending_physical if isinstance(pending_physical, dict) else None),
+                historical_pending=True,
             )
             if record.get("receipt_sha256") != expected_receipt_sha256:
                 raise RuntimeError(
