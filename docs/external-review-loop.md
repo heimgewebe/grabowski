@@ -84,9 +84,11 @@ The policy counts substantive evidence records, not independent model launches o
 | --- | ---: | --- |
 | `documentation` | 1 | ordinary documentation-only diff up to 500 changed lines and 15 files |
 | `very_small` | 1 | small uncomplicated code diff |
-| `standard` | 2 | other non-trivial diff or large documentation-only diff |
+| `standard` | 1 clean substantive record; 2 for legacy multi-record evidence or material first-review findings | other non-trivial diff or large documentation-only diff |
 | `important_repo` | 3 | non-documentation diff in `heimgewebe/weltgewebe` |
 | `high_critical` | 5 | high-critical path, large diff, high uncertainty, or many first-pass findings |
+
+A clean standard review may use one record with the existing required focus areas, complete reviewed-file set, exact head/base/diff binding, zero first-review material findings, a substantive summary, and at least one concrete line reference to a changed source path. A first-review material finding requires an additional record; concentrate that follow-up on the finding and affected behavior. High uncertainty and other critical risk triggers still escalate independently. The single-record alternative uses the existing ordinary self-review trust boundary; a reference identifies source for inspection but is not a new signed source-read proof. Existing two-record and deeper v5 audits retain their recorded floor and wire format. An older gate with the previous two-record minimum may reject new single-record standard evidence; deploy the compatible gate before relying on that alternative.
 
 The high-critical minimum remains five distinct, ordered and authenticated semantic axes. No technical PASS task substitutes for any of them, and a single coherent inspection must not omit a material perspective. A focused additional or independent review remains appropriate where justified by the risk or unresolved evidence. Open material findings block independently of the number of records.
 

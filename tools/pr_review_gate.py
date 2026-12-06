@@ -1438,7 +1438,7 @@ def classify_complexity(
         minimum_self_review_iterations = 3
     elif large_documentation_change:
         review_tier = "standard"
-        minimum_self_review_iterations = 2
+        minimum_self_review_iterations = 1
     elif docs_only:
         review_tier = "documentation"
         minimum_self_review_iterations = 1
@@ -1447,7 +1447,22 @@ def classify_complexity(
         minimum_self_review_iterations = 1
     else:
         review_tier = "standard"
-        minimum_self_review_iterations = 2
+        minimum_self_review_iterations = 1
+
+    # A clean, substantive single standard record is an alternative to the
+    # legacy two-record evidence shape. Retain the old floor for existing
+    # multi-record reviews so their v5 audits re-evaluate without rewriting.
+    # A concrete material finding requires targeted follow-up; uncertainty
+    # or many findings already escalates to the critical tier.
+    if review_tier == "standard" and isinstance(self_review, dict):
+        iterations = self_review.get("review_iterations")
+        first_material = self_review.get("material_findings_after_first_review")
+        if (
+            type(first_material) is not int or first_material != 0
+            or not isinstance(iterations, list) or len(iterations) != 1
+            or not isinstance(iterations[0], dict)
+        ):
+            minimum_self_review_iterations = 2
 
     depth_reasons = list(high_critical_reasons)
     if important_repo and not docs_only and not high_critical_reasons:
@@ -2127,6 +2142,41 @@ def _valid_iteration(item: Any) -> bool:
     if isinstance(material, bool) or not isinstance(material, int) or material < 0:
         return False
     return True
+
+
+def _single_standard_review_errors(iteration: dict[str, Any], pr: dict[str, Any]) -> list[str]:
+    """Require substantive source-anchored evidence, not a second summary counter.
+
+    This is the existing ordinary-review trust boundary, not a new signed
+    first-party proof. The surrounding gate still checks all focus areas,
+    complete reviewed paths, exact revision/diff, findings and required CI.
+    """
+    failures: list[str] = []
+    summary = iteration.get("summary")
+    if (
+        not isinstance(summary, str)
+        or len(" ".join(summary.split())) < MIN_SUBSTANTIVE_REVIEW_SUMMARY_CHARS
+    ):
+        failures.append("single standard review lacks a substantive summary")
+    paths, path_errors = _current_pr_paths_failures(pr)
+    changed = {_normalized_review_path(path) for path in paths}
+    revisions = (None, pr.get("baseRefOid"), pr.get("headRefOid"))
+    refs = iteration.get("evidence_refs")
+    anchored = False
+    if isinstance(refs, list) and all(isinstance(ref, str) for ref in refs):
+        for ref in refs:
+            match = review_provenance.REF.fullmatch(ref)
+            if (
+                match is not None
+                and _normalized_review_path(match["path"]) in changed
+                and match["source_revision"] in revisions
+                and int(match["end"] or match["start"]) >= int(match["start"])
+            ):
+                anchored = True
+                break
+    if path_errors or not anchored:
+        failures.append("single standard review lacks a current changed-source evidence reference")
+    return failures
 
 
 def _normalized_review_path(value: str) -> str | None:
@@ -4320,6 +4370,12 @@ def evaluate_review_gate(
             ]
             if len(iteration_summaries) == len(iterations) and len(set(iteration_summaries)) != len(iteration_summaries):
                 self_review_failures.append("self-review iteration summaries must be distinct")
+            if (
+                complexity["review_tier"] == "standard"
+                and len(iterations) == 1
+                and isinstance(iterations[0], dict)
+            ):
+                self_review_failures.extend(_single_standard_review_errors(iterations[0], pr))
             if complexity["review_tier"] == "high_critical":
                 observed_axes = [
                     item.get("axis") if isinstance(item, dict) else None

@@ -400,6 +400,20 @@ class ReviewEvidenceCiEvaluationTests(unittest.TestCase):
         )
         self.assertEqual(failures, [])
 
+    def test_clean_single_standard_and_historical_two_record_projections_pass(self) -> None:
+        complexity = self._complexity()
+        self.assertEqual(complexity["review_tier"], "standard")
+        self.assertEqual(complexity["minimum_self_review_iterations"], 1)
+        for depth in (1, 2):
+            with self.subTest(depth=depth):
+                projection = ci.build_status_projection(_audit_bytes(
+                    minimum_review_iterations=depth, actual_review_iterations=depth,
+                ))
+                self.assertEqual([], ci.evaluate_status_projection(
+                    projection, repo_name="heimgewebe/grabowski", pr=_pr(),
+                    diff_sha256="b" * 64, complexity=complexity,
+                ))
+
     def test_stale_head_is_blocked(self) -> None:
         projection = ci.build_status_projection(_audit_bytes(head_sha="d" * 40))
         failures = ci.evaluate_status_projection(
