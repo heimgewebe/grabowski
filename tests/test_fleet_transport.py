@@ -5,6 +5,7 @@ import importlib.util
 import inspect
 import json
 import os
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -45,6 +46,7 @@ def _load_fleet_module(root: Path):
     fake = types.ModuleType("grabowski_operator_core")
     fake.mcp = _FakeMcp()
     fake.HOME = root
+    fake.STATE_DIR = root / ".local" / "state" / "grabowski"
     fake.READ_ONLY = object()
     fake.MUTATING = object()
     fake.DEFAULT_TIMEOUT = 60
@@ -91,6 +93,77 @@ class FleetTransportGateTests(unittest.TestCase):
         contract = core._synchronous_public_contract(surface="test")
         self.assertTrue(contract["server_owned_limits"])
         self.assertFalse(contract["client_selected_timeout_supported"])
+
+    def test_local_output_pattern_accepts_only_legacy_and_managed_roots(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            module, fake = _load_fleet_module(Path(tmp))
+            leaf = ".grabowski-task-output-" + "a" * 24 + "-a2"
+            pattern = module._task_output_directory_pattern(module.fleet_host("local"))
+            for root in (fake.HOME, fake.STATE_DIR / "task-output"):
+                match = pattern.fullmatch(str(root / leaf))
+                self.assertIsNotNone(match)
+                assert match is not None
+                self.assertEqual(match.groups(), ("a" * 24, "2"))
+            for path in (
+                fake.STATE_DIR / leaf,
+                fake.STATE_DIR / "task-output-other" / leaf,
+                fake.STATE_DIR / "task-output" / ".." / leaf,
+                fake.STATE_DIR / "task-output" / (leaf + "/stdout.log"),
+                fake.STATE_DIR / "task-output" / (leaf + "-extra"),
+            ):
+                self.assertIsNone(pattern.fullmatch(str(path)))
+            remote = {"transport": "ssh", "task_home": str(fake.HOME)}
+            remote_pattern = module._task_output_directory_pattern(remote)
+            self.assertIsNotNone(remote_pattern.fullmatch(str(fake.HOME / leaf)))
+            self.assertIsNone(remote_pattern.fullmatch(str(fake.STATE_DIR / "task-output" / leaf)))
+
+    def test_local_managed_output_cleanup_runs_exact_embedded_program(self) -> None:
+        from grabowski_tasks import TASK_OUTPUT_CLEANUP_CODE
+
+        with tempfile.TemporaryDirectory() as tmp:
+            module, fake = _load_fleet_module(Path(tmp))
+            task_id = "a" * 24
+            parent = fake.STATE_DIR / "task-output"
+            parent.mkdir(parents=True, mode=0o700)
+            directory = parent / (".grabowski-task-output-" + task_id + "-a2")
+            directory.mkdir(mode=0o700)
+            for name, content in (("stdout.log", b"fixture output"), ("stderr.log", b"")):
+                path = directory / name
+                path.write_bytes(content)
+                path.chmod(0o600)
+
+            def run_fixture(command, **kwargs):
+                completed = subprocess.run(
+                    command, cwd=kwargs["cwd"], timeout=kwargs["timeout_seconds"],
+                    capture_output=True, text=True, check=False,
+                )
+                return {
+                    "returncode": completed.returncode, "stdout": completed.stdout,
+                    "stderr": completed.stderr, "timed_out": False,
+                }
+
+            fake._run.side_effect = run_fixture
+            command = [sys.executable, "-c", TASK_OUTPUT_CLEANUP_CODE]
+            with patch.object(module, "TASK_OUTPUT_READ_PYTHON", sys.executable):
+                inspect = module.run_fleet_task_output_cleanup(
+                    "local",
+                    [*command, "inspect", str(directory), "0" * 64, "-", "-", "-1", "-1"],
+                    timeout_seconds=10, max_output_bytes=65536,
+                )
+                self.assertEqual(inspect["result"]["returncode"], 0, inspect["result"])
+                self.assertEqual((inspect["task_id"], inspect["attempt"]), (task_id, 2))
+                inventory = json.loads(inspect["result"]["stdout"])["streams"]
+                deleted = module.run_fleet_task_output_cleanup(
+                    "local",
+                    [*command, "delete", str(directory), "1" * 64,
+                     inventory["stdout"]["sha256"], inventory["stderr"]["sha256"],
+                     str(inventory["stdout"]["bytes"]), str(inventory["stderr"]["bytes"])],
+                    timeout_seconds=10, max_output_bytes=65536,
+                )
+                self.assertEqual(deleted["result"]["returncode"], 0, deleted["result"])
+                self.assertEqual(json.loads(deleted["result"]["stdout"])["post_state"], "absent")
+                self.assertFalse(directory.exists())
+                self.assertTrue(parent.is_dir())
 
     def test_explicit_posix_ssh_task_home_is_validated_and_bound(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
