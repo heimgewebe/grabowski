@@ -887,6 +887,33 @@ class NativeStageTests(unittest.TestCase):
         self.assertEqual(calls[0].kwargs["argv"], self.prepared["argv"])
         self.assertEqual(calls[1].kwargs["argv"], self.prepared["readback_argv"])
 
+    def test_stage_preserves_bounded_redacted_broker_failure_without_authority(self):
+        op = Mock()
+        priv = self._dispatched_mock([
+            {"success": False, "broker_client_timed_out": False,
+             "broker_response": {"error": "broker refused exact request",
+                                 "stdout": "not for diagnostic projection",
+                                 "request_bundle": "not for diagnostic projection"}},
+            {"success": False, "broker_response": {
+                "returncode": 1, "stderr": "x"*2048 + "no staging receipt",
+                "stdout": "not for diagnostic projection"}},
+        ])
+        with patch.object(native, "_observe_stage_manager",
+                          return_value={"state": "collected", "unit": self.prepared["unit"]}):
+            result = native._dispatch_stage(op, priv, self.prepared, self.authority)
+        self.assertEqual(result["broker_diagnostic"], {
+            "error": "broker refused exact request", "client_timed_out": False})
+        diagnostic = result["readback_broker_diagnostic"]
+        self.assertEqual(diagnostic["returncode"], 1)
+        self.assertTrue(diagnostic["stderr"].endswith("no staging receipt"))
+        self.assertEqual(len(diagnostic["stderr"]), 1024)
+        self.assertIs(diagnostic["stderr_truncated"], True)
+        self.assertNotIn("stdout", diagnostic)
+        self.assertNotIn("request_bundle", result["broker_diagnostic"])
+        self.assertIsNone(result["effect_started"])
+        self.assertTrue(result["reconciliation_required"])
+        self.assertEqual(priv._run_power_command.call_count, 2)
+
     def test_manager_present_or_unknown_never_starts_same_name_readback(self):
         for state in ("present", "unknown"):
             with self.subTest(state=state):
