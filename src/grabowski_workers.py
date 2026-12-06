@@ -235,6 +235,29 @@ def _executable(
     return resolved
 
 
+def _configured_canonical_chrome() -> Path | None:
+    """Resolve the unique explicitly declared stable operator browser."""
+    candidates = [
+        item for item in os.environ.get("GRABOWSKI_BROWSER_EXECUTABLES", "").split(os.pathsep)
+        if item
+    ]
+    if len(candidates) != 1:
+        return None
+    try:
+        executable = _executable(
+            candidates[0], environment_name="GRABOWSKI_BROWSER_EXECUTABLES", defaults=()
+        )
+    except (OSError, RuntimeError, ValueError):
+        return None
+    adapter = _browser_adapter_policy(executable, require_supported=False)
+    if (
+        adapter.get("family") != "chrome-stable"
+        or adapter.get("selection_role") != "canonical-operator"
+    ):
+        return None
+    return executable
+
+
 def _reject_browser_profile_symlink_components(
     candidate: Path, *, allow_missing_leaf: bool = False
 ) -> None:
@@ -635,7 +658,9 @@ def _browser_control_recovery(record: dict[str, Any], control_state: str) -> dic
     }
 
 
-def _browser_cdp_target_health(record: dict[str, Any]) -> dict[str, Any]:
+def _browser_cdp_target_health(
+    record: dict[str, Any], *, require_single: bool = False
+) -> dict[str, Any]:
     adapter = _browser_record_adapter(record)
     if adapter.get("protocol") != "cdp":
         return {"state": "not_applicable"}
@@ -669,7 +694,8 @@ def _browser_cdp_target_health(record: dict[str, Any]) -> dict[str, Any]:
                 and endpoint.port == port
             ):
                 matches += 1
-        return {"state": "ready" if matches >= 1 else "target_unavailable"}
+        ready = matches == 1 if require_single else matches >= 1
+        return {"state": "ready" if ready else "target_unavailable"}
     except (OSError, ValueError, json.JSONDecodeError, UnicodeDecodeError):
         return {"state": "target_unavailable"}
     finally:
@@ -6378,10 +6404,94 @@ def _browser_start_bidi_worker(
     return result
 
 
-def browser_start(
-    executable: str,
+def _managed_browser_ensure(
     *,
-    port: int,
+    binary: Path,
+    adapter: dict[str, Any],
+    extra: list[str],
+    persistent_profile: str,
+    runtime: int,
+) -> dict[str, Any]:
+    # Validate launch arguments before creating or reopening the profile.
+    _browser_adapter_launch_preflight(adapter, port=1024, args=extra)
+    profile, _ = _browser_profile(
+        "managed", persistent_profile, allow_managed_operator_profile=True
+    )
+    profile_key = f"browser-profile:{profile}"
+    lease = resources.inspect_resource(profile_key)
+    if lease is not None:
+        owner = str(lease.get("owner_id", ""))
+        if not owner.startswith("worker:"):
+            raise PermissionError("managed browser profile has a different lease owner")
+        worker_id = owner.removeprefix("worker:")
+        record = _row(worker_id)
+        if record["kind"] != "browser" or record["profile_path"] != str(profile):
+            raise PermissionError("managed browser profile lease does not match worker")
+        public = worker_status(worker_id, expected_kind="browser")
+        if public["state"] in WORKER_HISTORY_STATES:
+            if resources.inspect_resource(profile_key, read_only=True) is not None:
+                raise RuntimeError("terminal managed browser profile lease remains held")
+        else:
+            port = record["port"]
+            _browser_adapter_launch_preflight(adapter, port=port, args=extra)
+            expected_argv = _browser_adapter_launch_argv(
+                adapter, executable=binary, port=port, profile=profile, args=extra
+            )
+            if (
+                public["state"] != "running"
+                or public.get("control_plane", {}).get("outcome", {}).get("control_state") != "ready"
+                or json.loads(record["argv_json"]) != expected_argv
+                or record["runtime_seconds"] != runtime
+                or _browser_cdp_target_health(record, require_single=True)["state"] != "ready"
+            ):
+                raise RuntimeError("managed browser worker is not ready or launch identity differs")
+            for key in (profile_key, f"port:{port}"):
+                current = resources.inspect_resource(key, read_only=True)
+                if current is None or current.get("owner_id") != owner:
+                    raise RuntimeError("managed browser worker lease changed")
+            return {"worker": public, "launcher": public["launcher"], "reused": True}
+
+    # A missing/expired lease is not proof that its former process stopped.
+    # Check only active records of this exact profile, never a bounded global list.
+    connection = _read_database()
+    if connection is not None:
+        try:
+            states = tuple(sorted(WORKER_ACTIVE_STATES))
+            placeholders = ",".join("?" for _ in states)
+            active = connection.execute(
+                f"SELECT worker_id FROM workers WHERE kind=? AND profile_path=? "
+                f"AND state IN ({placeholders})",
+                ("browser", str(profile), *states),
+            ).fetchall()
+        finally:
+            connection.close()
+        for row in active:
+            current = worker_status(row["worker_id"], expected_kind="browser")
+            if current["state"] not in WORKER_HISTORY_STATES:
+                raise RuntimeError("active managed browser worker lacks a live profile lease")
+
+    # Ask the OS for a loopback port candidate. Native worker admission still
+    # acquires the exclusive profile/port leases; a concurrent launch must
+    # fail closed rather than silently take over the profile.
+    for _ in range(8):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as candidate:
+            candidate.bind(("127.0.0.1", 0))
+            port = candidate.getsockname()[1]
+            if resources.inspect_resource(f"port:{port}", read_only=True) is None:
+                break
+    else:
+        raise RuntimeError("no unleased loopback port candidate available")
+    result = _browser_start_cdp_worker(
+        binary=binary, adapter=adapter, port=port, extra=extra,
+        persistent_profile=str(profile), managed_operator_profile=True, runtime=runtime,
+    )
+    return {**result, "reused": False}
+
+
+def browser_start(
+    executable: str | None = None,
+    *,
+    port: int | None = None,
     args: list[str] | None = None,
     persistent_profile: str | None = None,
     operator_profile: str | None = None,
@@ -6398,6 +6508,9 @@ def browser_start(
             "use an ephemeral primary and standby"
         )
     managed_operator_profile = operator_profile is not None
+    on_demand = executable is None and port is None and managed_operator_profile
+    if not on_demand and (executable is None or port is None):
+        raise ValueError("executable and port are required unless ensuring a named operator profile")
     if operator_profile is not None:
         persistent_profile = str(_operator_browser_profile_path(operator_profile))
     if runtime_seconds is None:
@@ -6407,6 +6520,18 @@ def browser_start(
             else 3600
         )
     runtime = operator._job_runtime(runtime_seconds)
+    if on_demand:
+        binary = _configured_canonical_chrome()
+        if binary is None:
+            raise PermissionError("no unique explicitly configured canonical Chrome executable")
+        assert persistent_profile is not None
+        return _managed_browser_ensure(
+            binary=binary,
+            adapter=_browser_adapter_policy(binary),
+            extra=_validate_args(args),
+            persistent_profile=persistent_profile,
+            runtime=runtime,
+        )
     binary = _executable(
         executable,
         environment_name="GRABOWSKI_BROWSER_EXECUTABLES",
@@ -7045,8 +7170,8 @@ def _audit(operation: str, result: dict[str, Any]) -> None:
 
 @mcp.tool(name="grabowski_browser_worker_start", annotations=MUTATING)
 def grabowski_browser_worker_start(
-    executable: str,
-    port: int,
+    executable: str | None = None,
+    port: int | None = None,
     args: list[str] | None = None,
     persistent_profile: str | None = None,
     operator_profile: str | None = None,
@@ -7057,7 +7182,10 @@ def grabowski_browser_worker_start(
 
     operator_profile resolves only below the dedicated managed profile root and is
     mutually exclusive with a raw persistent_profile. Named operator profiles use
-    a bounded six-hour default runtime when runtime_seconds is omitted.
+    a bounded six-hour default runtime when runtime_seconds is omitted. Omit both
+    executable and port to ensure a named operator profile on demand: resolve the
+    unique declared stable Chrome, reuse an exact healthy leased worker or start
+    with a loopback port candidate. Explicit executable/port calls remain starts.
 
     Supplying ``chromedriver_executable`` does not select BiDi directly. Grabowski first
     starts the canonical Chrome/CDP worker and returns it when the CDP endpoint becomes
