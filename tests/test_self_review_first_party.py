@@ -7,6 +7,7 @@ import secrets
 import json
 import os
 import copy
+import contextlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -311,17 +312,17 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
             self._submit(started, report)
         audit, receipts = self._seal_direct(plan)
         self.assertEqual("PASS", audit["gate_verdict"])
-        kwargs = dict(_receipts=receipts, _signers=self.signers, _first_party_root=self.state,
-                      _root_owned_signers=False, _now_unix=self.now)
-        self.assertEqual([], review.review_receipt_errors(audit, **kwargs))
+        self.assertEqual([], self._receipt_errors(audit, receipts, mirror_fixture=True))
         for item in audit["review_pass_receipts"]:
             self.assertEqual(prior_id, item["coverage_reuse_batch_id"])
             for field in ("coverage_reuse_sha256", "generated_mirror_coverage_sha256"):
                 self.assertRegex(item[field], r"^[a-f0-9]{64}$")
-        for field in ("coverage_reuse_sha256", "generated_mirror_coverage_sha256"):
-            forged = copy.deepcopy(audit)
-            forged["review_pass_receipts"][0][field] = "0" * 64
-            self.assertTrue(review.review_receipt_errors(forged, **kwargs))
+        # A routing-test mock must not turn either forged proof into a PASS.
+        with mock.patch.object(review, "review_receipt_errors", return_value=[]):
+            for field in ("coverage_reuse_sha256", "generated_mirror_coverage_sha256"):
+                forged = copy.deepcopy(audit)
+                forged["review_pass_receipts"][0][field] = "0" * 64
+                self.assertTrue(self._receipt_errors(forged, receipts, mirror_fixture=True), field)
 
     def test_generated_mirror_opt_in_is_signed_and_recomputed_at_seal(self) -> None:
         self._generated_mirror_fixture()
@@ -1091,7 +1092,8 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
         )
         return audit, receipts
 
-    def _receipt_errors(self, audit: dict, receipts: Path) -> list[str]:
+    def _receipt_errors(self, audit: dict, receipts: Path, *,
+                        mirror_fixture: bool = False) -> list[str]:
         # Other suites explicitly mock the module-level public verifier for
         # unrelated routing tests. A security-negative test must execute the
         # actual source verifier even after a leaked test mock.
@@ -1103,11 +1105,19 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
             raise AssertionError("real source verifier could not be loaded")
         actual = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(actual)
-        return actual.review_receipt_errors(
-            audit, _receipts=receipts, _signers=self.signers,
-            _first_party_root=self.state,
-            _root_owned_signers=False, _now_unix=self.now,
-        )
+        # The generated-mirror fixture has its own synthetic pinned contract
+        # and registry. Propagate only those test constants, never a mocked
+        # verification function, to the independently loaded source module.
+        pins = {
+            "_COMMONWORLD_MIRROR_CONTRACT": review._COMMONWORLD_MIRROR_CONTRACT,
+            "_COMMONWORLD_MIRROR_REGISTRY": review._COMMONWORLD_MIRROR_REGISTRY,
+        } if mirror_fixture else {}
+        with mock.patch.multiple(actual, **pins) if pins else contextlib.nullcontext():
+            return actual.review_receipt_errors(
+                audit, _receipts=receipts, _signers=self.signers,
+                _first_party_root=self.state,
+                _root_owned_signers=False, _now_unix=self.now,
+            )
 
     def _read(self, started: dict, axis: str, read_kind: str, path: str,
               revision: str, first: int, last: int,
