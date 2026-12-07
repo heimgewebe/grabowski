@@ -2310,6 +2310,265 @@ def promote(operator: Any, privileged: Any, parameters: dict[str, str] | None) -
             "final_activation_receipt_established": False}
 
 
+
+APP_RELEASE_OPERATION = "native-nix-app-release"
+_APP_PROFILE = Path("/nix/var/nix/profiles/grabowski-operator")
+
+
+def _app_retry_reason(parameters: dict[str, str] | None) -> str:
+    if parameters in (None, {}):
+        return ""
+    if (not isinstance(parameters, dict) or set(parameters) != {"retry_reason"}
+            or not isinstance(parameters["retry_reason"], str)):
+        raise ValueError("native app release accepts only an explicit retry_reason")
+    reason = " ".join(parameters["retry_reason"].split())
+    if not reason or len(reason) > 512:
+        raise ValueError("native app release retry_reason must explain changed conditions")
+    return reason
+
+
+def app_release_plan(parameters: dict[str, str] | None) -> dict[str, Any]:
+    _app_retry_reason(parameters)
+    return {
+        "name": APP_RELEASE_OPERATION,
+        "description": "Converge the native Grabowski application profile to protected main without a system rollout.",
+        "parameter_names": ["retry_reason (optional; explicit retry of a known failed task after changed conditions)"],
+        "effect": "application_release",
+        "steps": ["observe native serving profile and protected main",
+                  "reuse the existing exact managed operator build",
+                  "converge the existing root-owned release unit through a host-leased task",
+                  "verify the live serving release and unchanged approved system"],
+        "reboot": False,
+        "does_not_establish": ["system rollout", "external platform publication"],
+    }
+
+
+def _protected_app_revision(operator: Any) -> str:
+    revision = _command_output(operator.grabowski_github(
+        ["api", "repos/heimgewebe/grabowski/branches/main", "--jq", ".commit.sha"]
+    )).strip()
+    if not _REV.fullmatch(revision):
+        raise RuntimeError("protected operator main observation is invalid")
+    return revision
+
+
+def _app_package_release(path: Path) -> dict[str, Any]:
+    if not re.fullmatch(r"/nix/store/[0-9a-z]{32}-grabowski-operator-[0-9a-f]{8}", str(path)):
+        raise RuntimeError("native application package identity invalid")
+    release = _json_bytes(_read(path / "share/grabowski/nixos-release.json"))
+    revision = release.get("source_revision")
+    if (type(release.get("schema_version")) is not int or release["schema_version"] != 1
+            or not isinstance(revision, str) or not _REV.fullmatch(revision)
+            or not path.name.endswith("-" + revision[:8])
+            or not isinstance(release.get("release_id"), str)
+            or not release["release_id"].startswith(revision[:8] + "-nixos-lock")
+            or release.get("entrypoint") != "bin/grabowski-operator"):
+        raise RuntimeError("native application package release mismatch")
+    return release
+
+
+def _app_build_plan(repo: Path, revision: str, target: str) -> tuple[list[str], dict[str, Any]]:
+    argv = ["python3", "-B", "scripts/managed_build.py", "native-nix",
+            "--repo", str(repo), "--revision", revision, "--ref", "refs/heads/main", "--operator"]
+    outcome = subprocess.run([*argv, "--dry-run"], cwd=repo, env=_subprocess_environment(repo),
+                             capture_output=True, timeout=60, check=False)
+    if outcome.returncode not in (0, 3):
+        raise RuntimeError("native operator build planning failed")
+    plan = _json_bytes(outcome.stdout)
+    state = repo.parent.parent / ".local/state/heim-pc/managed-builds/native-nix"
+    identity = plan.get("identity_sha256")
+    if (plan.get("kind") != "heim_pc.native_nix_build_plan"
+            or plan.get("source_revision") != revision or plan.get("source_ref") != "refs/heads/main"
+            or plan.get("repository_root") != str(repo) or plan.get("target") != "grabowski-operator-pinned"
+            or plan.get("operator_revision") != target
+            or not isinstance(identity, str) or not _SHA.fullmatch(identity)
+            or plan.get("state_root") != str(state)
+            or plan.get("receipt") != str(state / "receipts" / (identity + ".json"))
+            or plan.get("out_link") != str(state / "roots" / identity)
+            or plan.get("active_fence") != str(state / "active.json")
+            or not isinstance(plan.get("blocked"), bool)
+            or (outcome.returncode == 3) != plan["blocked"]):
+        raise RuntimeError("native operator build plan drifted")
+    return argv, plan
+
+
+def _app_build_package(plan: dict[str, Any]) -> Path | None:
+    """Reuse the producer's exact receipt and realized root; the root release
+    implementation still independently selects and validates its Nix candidate.
+    A local receipt does not authorize activation.
+    """
+    path = Path(plan["receipt"])
+    try:
+        receipt = _json_bytes(_read(path))
+    except FileNotFoundError:
+        return None
+    bound = ("identity_sha256", "source_revision", "source_ref", "source_authority",
+             "lock_sha256", "nix_executable", "policy_sha256", "target",
+             "operator_revision", "operator_release_id", "operator_lock_sha256")
+    closure = receipt.get("closure")
+    if (type(receipt.get("schema_version")) is not int or receipt["schema_version"] != 2
+            or receipt.get("kind") != "heim_pc.native_nix_operator_build_receipt"
+            or receipt.get("status") != "success" or receipt.get("activation_authorized") is not False
+            or any(key not in plan or receipt.get(key) != plan[key] for key in bound)
+            or not isinstance(closure, dict) or closure.get("gc_root") != plan["out_link"]):
+        raise RuntimeError("native operator build receipt mismatch")
+    package = Path(plan["out_link"]).resolve(strict=True)
+    release = _app_package_release(package)
+    if (closure.get("package_path") != str(package) or closure.get("release") != release
+            or release["source_revision"] != plan["operator_revision"]
+            or release["release_id"] != plan["operator_release_id"]
+            or release.get("runtime_lock_sha256") != plan["operator_lock_sha256"]):
+        raise RuntimeError("native operator build package mismatch")
+    return package
+
+
+def _app_task(operator: Any, *, argv: list[str], cwd: Path, keys: list[str],
+              revision: str, fingerprint: str, purpose: str,
+              runtime_seconds: int, start_allowed: bool = True,
+              retry_reason: str = "") -> dict[str, Any] | None:
+    # Keep one existing Task identity per exact phase. Do not rely on the
+    # generic short successful-reuse window for a lost release response.
+    # An explicit retry uses the Task owner's existing predecessor-bound
+    # contract; an unknown effect is never automatically repeated.
+    identity = {"repository_head": revision, "source_fingerprint_sha256": fingerprint,
+                "purpose": purpose, "scope_sha256": _canonical_digest(keys)}
+    normalized = tasks._normalize_task_operation_identity(identity, cwd=str(cwd))
+    prior = tasks._latest_task_for_operation_identity(normalized["operation_identity_sha256"])
+    retry = {}
+    if prior is not None:
+        observed = tasks.grabowski_task_status(str(prior["task_id"]))
+        if (not start_allowed or not retry_reason or observed["state"] != "failed"
+                or prior.get("resume_policy") != "manual"):
+            return observed
+        # The same explanation must not authorize repeated failed attempts.
+        # The existing Task owner binds the original terminal receipt and
+        # verified lease release under its mutation lock.
+        launcher = json.loads(prior.get("launcher_json") or "{}")
+        previous_retry = launcher.get("operation_retry_binding") or {}
+        if previous_retry.get("force_new_reason") == retry_reason:
+            return observed
+        retry = {"supersedes_task_id": observed["task_id"], "force_new_reason": retry_reason}
+    if not start_allowed:
+        return None
+    operator._require_operator_mutation("terminal_execute", path=str(cwd), host="heim-pc")
+    for key in keys:
+        operator._require_operator_mutation("resource_lease", host="heim-pc",
+                                           path=key[5:] if key.startswith("path:") else None)
+    # The task owner performs atomic identity deduplication and resource
+    # admission. No local alternate process or release ledger.
+    result = tasks.grabowski_task_start(
+        host="heim-pc", argv=argv, cwd=str(cwd), runtime_seconds=runtime_seconds,
+        resource_keys=keys, resume_policy="manual", operation_identity=identity,
+        chronik_outbox=True, chronik_operation="deploy", chronik_component="grabowski",
+        **retry)
+    return result["task"]
+
+
+def _app_release_manager(live: dict[str, str]) -> dict[str, str]:
+    command = [str(Path(live["booted"]) / "sw/bin/systemctl"), "show",
+               "grabowski-operator-release@update.service", "--no-pager",
+               "--property=LoadState,ActiveState,SubState,Result"]
+    outcome = subprocess.run(command, cwd="/", capture_output=True, timeout=15, check=False)
+    if outcome.returncode != 0:
+        raise RuntimeError("native release manager observation failed")
+    fields = dict(line.split("=", 1) for line in outcome.stdout.decode("utf-8").splitlines())
+    if (set(fields) != {"LoadState", "ActiveState", "SubState", "Result"}
+            or fields["LoadState"] != "loaded"):
+        raise RuntimeError("native release unit is not available")
+    return fields
+
+
+def app_release(operator: Any, parameters: dict[str, str] | None) -> dict[str, Any]:
+    retry_reason = _app_retry_reason(parameters)
+    operator._require_operator_mutation("power_execute", host="heim-pc")
+    if operator._trusted_owner_mode() is not True:
+        raise PermissionError("native application update requires trusted owner")
+    target = _protected_app_revision(operator)
+    live = _live_boot_identity()
+    def result(status: str, **fields: Any) -> dict[str, Any]:
+        return {"operation": APP_RELEASE_OPERATION, "status": status, "operator_revision": target,
+                "success": status == "already_current", "reboot_requested": False,
+                "system_activation_requested": False, **fields}
+    if any(live[key] != live["approved"] for key in ("current", "booted", "profile")):
+        return result("approved_system_required")
+    manager = _app_release_manager(live)
+    if manager["ActiveState"] in ("activating", "active", "deactivating", "reloading"):
+        return result("release_pending", manager=manager)
+    if manager["ActiveState"] not in ("inactive", "failed"):
+        return result("release_reconciliation_required", manager=manager)
+    profile = _APP_PROFILE.resolve(strict=True)
+    release = _app_package_release(profile)
+    acceptance = _functional_promotion_acceptance(live)
+    if (acceptance["repo_head"] != release["source_revision"]
+            or acceptance["release_id"] != release["release_id"]):
+        return result("native_profile_runtime_mismatch")
+    if release["source_revision"] == target:
+        if manager["ActiveState"] != "inactive" or manager["Result"] != "success":
+            return result("release_reconciliation_required", manager=manager)
+        if (_protected_app_revision(operator) != target or _live_boot_identity() != live
+                or _APP_PROFILE.resolve(strict=True) != profile or _app_release_manager(live) != manager):
+            return result("release_target_changed")
+        return result("already_current", release_id=release["release_id"], package_path=str(profile),
+                      functional_acceptance=acceptance, effect_started=False)
+    home = operator.HOME
+    repo = home / "repos/heim-pc"
+    revision = _protected_revision(operator)
+    operator._require_operator_mutation("terminal_execute", path=str(repo), repo=str(repo), host="heim-pc")
+    try:
+        if not _checkout_matches(operator, repo, revision):
+            # The existing protected-sync grip acquires the checkout/branch
+            # resources itself and rejects overlapping active build leases.
+            # Do not introduce a second lock or an unguarded Git write.
+            sync = _sync_checkout(repo, revision)
+            if sync.get("status") != "passed":
+                return result("checkout_sync_required", sync=sync)
+            _assert_source(operator, repo, revision)
+        argv, plan = _app_build_plan(repo, revision, target)
+        package = _app_build_package(plan)
+        if package is None:
+            build = _app_task(operator, argv=argv, cwd=repo,
+                              keys=sorted(["path:" + str(repo), "path:" + plan["state_root"]]),
+                              revision=revision, fingerprint=plan["identity_sha256"],
+                              purpose="native operator package build", runtime_seconds=5700,
+                              start_allowed=not plan["blocked"] and not os.path.lexists(plan["active_fence"]),
+                              retry_reason=retry_reason)
+            if build is None:
+                return result("build_budget_blocked" if plan["blocked"] else "build_reconciliation_required")
+            if build["state"] in _ACTIVE:
+                return result("build_pending", task_id=build["task_id"])
+            if build["state"] != "completed":
+                return result("build_reconciliation_required", task_id=build["task_id"], task_state=build["state"])
+            package = _app_build_package(plan)
+            if package is None:
+                return result("build_receipt_required", task_id=build["task_id"])
+        if os.path.lexists(plan["active_fence"]):
+            return result("build_reconciliation_required")
+        # Exact upstream target and approved boot must still match. The
+        # root-owned unit independently resolves protected main and refuses an
+        # unrealized/invalid derivation, or rolls back failed release health.
+        if (_protected_app_revision(operator) != target or _protected_revision(operator) != revision
+                or _live_boot_identity() != live or _APP_PROFILE.resolve(strict=True) != profile
+                or _app_release_manager(live) != manager):
+            return result("release_target_changed")
+        operator._require_operator_mutation("power_execute", host="heim-pc")
+        command = ["sudo", "-n", "/run/current-system/sw/bin/systemctl",
+                   "start", "grabowski-operator-release@update.service"]
+        release_task = _app_task(operator, argv=command, cwd=home, keys=["host:heim-pc"],
+                                revision=target, fingerprint=_canonical_digest({
+                                    "package": str(package), "system": live["booted"], "previous": str(profile)}),
+                                purpose="native operator application release", runtime_seconds=600,
+                                retry_reason=retry_reason)
+        if release_task["state"] in _ACTIVE:
+            return result("release_pending", task_id=release_task["task_id"], package_path=str(package))
+        # A previous serving process cannot attest its own successor. Never
+        # turn a successful exit into a release proof or launch another unit.
+        return result("release_observation_required" if release_task["state"] == "completed"
+                      else "release_reconciliation_required", task_id=release_task["task_id"],
+                      task_state=release_task["state"], package_path=str(package))
+    except resources.ResourceConflict:
+        return result("resources_busy")
+
+
 def observe(operator: Any, privileged: Any, parameters: dict[str, str] | None) -> dict[str, Any]:
     observe_plan(parameters)
     verify_promotion = parameters == {"promotion_evidence": "verify"}
