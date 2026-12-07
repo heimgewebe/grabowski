@@ -321,14 +321,19 @@ def _lifecycle_bytes(task: dict[str, Any]) -> bytes:
     raise RuntimeError("bound terminal lifecycle receipt is missing")
 
 
-def _publish(receipts: Path, raw: bytes, *, staging_sha256: str | None = None) -> Path:
+def _publish(receipts: Path, raw: bytes, *, staging_sha256: str | None = None,
+             promotion_sha256: str | None = None) -> Path:
     digest = hashlib.sha256(raw).hexdigest()
-    if staging_sha256 is None:
+    if staging_sha256 is not None and promotion_sha256 is not None:
+        raise ValueError("ambiguous native receipt kind")
+    if staging_sha256 is None and promotion_sha256 is None:
         target = receipts / ("day2-" + digest + ".json")
     else:
-        if not isinstance(staging_sha256, str) or not _SHA.fullmatch(staging_sha256):
-            raise ValueError("invalid native staging receipt identity")
-        target = receipts / ("staging-" + staging_sha256 + ".json")
+        kind, identity = (("staging", staging_sha256) if staging_sha256 is not None
+                          else ("promotion", promotion_sha256))
+        if not isinstance(identity, str) or not _SHA.fullmatch(identity):
+            raise ValueError("invalid native " + kind + " receipt identity")
+        target = receipts / (kind + "-" + identity + ".json")
     fd, temporary = tempfile.mkstemp(prefix=".day2-", dir=receipts)
     try:
         with os.fdopen(fd, "wb") as handle:
@@ -1371,6 +1376,11 @@ def _validated_observation(response: dict[str, Any], staging: dict[str, Any],
     if response.get("success") is not True or not isinstance(response.get("broker_response"), dict):
         raise RuntimeError("native post-boot observation unconfirmed")
     result = _json_bytes(response["broker_response"]["stdout"].encode())
+    return _validate_observation(result, staging, live)
+
+
+def _validate_observation(result: dict[str, Any], staging: dict[str, Any],
+                          live: dict[str, str]) -> dict[str, Any]:
     state = dict(staging["boot_state_after"], current=live["booted"],
                  booted=live["booted"], oneshot=None)
     expected = {
@@ -1399,6 +1409,359 @@ def _validated_observation(response: dict[str, Any], staging: dict[str, Any],
             or result.get("receipt_sha256") != _canonical_digest(
                 {k: v for k, v in result.items() if k != "receipt_sha256"})):
         raise RuntimeError("native post-boot observation binding mismatch")
+    return result
+
+
+def _prepare_promotion(repo: Path, live: dict[str, str], receipt_raw: bytes,
+                       staging_raw: bytes, observation: dict[str, Any],
+                       binding: dict[str, Any], authority: dict[str, Any],
+                       expected_authority_sha256: str) -> dict[str, Any]:
+    """Compile the exact booted promotion request; never issue authority.
+
+    Only an independently authorized, reserved caller may supply the authority
+    binding. The technical evidence returned by observe() is not that authority.
+    This adapter has no public mutation ingress.
+    """
+    build = _json_bytes(receipt_raw)
+    staging = _json_bytes(staging_raw)
+    _validate_promotion_inputs(live, receipt_raw, build, staging, observation,
+                               binding, authority, expected_authority_sha256)
+    prepare = Path(live["booted"]) / "sw/bin/heim-pc-nixos-day2-prepare"
+    request = {
+        "receipt_text": receipt_raw.decode("utf-8"),
+        "authority_text": json.dumps(authority, sort_keys=True),
+        "staging_receipt_text": staging_raw.decode("utf-8"),
+        "observation_text": json.dumps(observation, sort_keys=True),
+        "expected_authority_sha256": expected_authority_sha256,
+        "expected_source_artifact_sha256": binding["source_artifact_sha256"],
+        "expected_staging_receipt_sha256": _canonical_digest(staging),
+        "expected_observation_sha256": _canonical_digest(observation),
+        "reserved_target": "host:heim-pc",
+    }
+    outcome = subprocess.run(
+        [str(prepare), "prepare-promotion"], input=json.dumps(request).encode(),
+        cwd="/", env=_subprocess_environment(repo), capture_output=True,
+        timeout=30, check=False,
+    )
+    if outcome.returncode != 0:
+        raise RuntimeError("immutable promotion preparation rejected bound inputs")
+    prepared = _json_bytes(outcome.stdout)
+    _promotion_argv(prepared, live, build, staging, observation, authority,
+                    expected_authority_sha256)
+    if _live_boot_identity() != live:
+        raise RuntimeError("testboot identity changed during promotion preparation")
+    return prepared
+
+
+def _validate_promotion_inputs(live: dict[str, str], receipt_raw: bytes,
+                               build: dict[str, Any], staging: dict[str, Any],
+                               observation: dict[str, Any], binding: dict[str, Any],
+                               authority: dict[str, Any], expected_authority_sha256: str) -> None:
+    # A separately bound authority is mandatory; neither compiler output nor
+    # a caller's assertion that the boot was successful can substitute for it.
+    if (not isinstance(expected_authority_sha256, str)
+            or not _SHA.fullmatch(expected_authority_sha256)
+            or not isinstance(authority, dict)
+            or _canonical_digest(authority) != expected_authority_sha256):
+        raise RuntimeError("independently bound promotion authority required")
+    if (live["current"] != live["booted"] or live["profile"] != live["booted"]
+            or live["approved"] == live["booted"] or live["boot_id"] == staging.get("staging_boot_id")):
+        raise RuntimeError("promotion requires exact unapproved testboot")
+    # Reuse the existing native observer contract, including its age and
+    # self-digest checks. This is structural validation, not authentication.
+    _validate_observation(observation, staging, live)
+    expected_binding = {
+        "status": "verified", "provenance_verified": True,
+        "promotion_authorized": False, "observed_boot_id": live["boot_id"],
+        "receipt_sha256": _canonical_digest(build),
+        "receipt_file_sha256": hashlib.sha256(receipt_raw).hexdigest(),
+        "source_revision": staging["source_revision"], "system_closure": live["booted"],
+    }
+    if (any(binding.get(key) != value for key, value in expected_binding.items())
+            or binding.get("provenance_verified") is not True
+            or binding.get("promotion_authorized") is not False
+            or not isinstance(binding.get("source_artifact_sha256"), str)
+            or not _SHA.fullmatch(binding["source_artifact_sha256"])
+            or build.get("activation_authorized") is not False
+            or build.get("source_revision") != staging["source_revision"]
+            or build.get("system_closure") != live["booted"]
+            or staging.get("build_receipt_sha256") != expected_binding["receipt_sha256"]):
+        raise RuntimeError("independently verified staged build binding required")
+    proof = binding.get("provenance")
+    if (not isinstance(proof, dict)
+            or proof.get("kind") != "heim_pc.day2_verified_build_provenance"
+            or proof.get("activation_authorized") is not False
+            or proof.get("source_revision") != build["source_revision"]
+            or proof.get("system_closure") != live["booted"]
+            or proof.get("build_receipt_sha256") != expected_binding["receipt_file_sha256"]
+            or not isinstance(proof.get("verified_predicate_sha256"), str)
+            or not _SHA.fullmatch(proof["verified_predicate_sha256"])):
+        raise RuntimeError("booted promotion provenance is not bound")
+    expected = {
+        "schema_version": 2, "kind": "heim_pc.nixos_persistent_promotion_authority_v2",
+        "effect_class": "persistent-promotion", "target": "host:heim-pc", "source_revision": build["source_revision"],
+        "source_artifact_sha256": binding["source_artifact_sha256"],
+        "system_closure": live["booted"], "prior_closure": live["approved"],
+        "prior_persistent_state_sha256": observation["persistent_state_sha256"],
+        "build_receipt_sha256": _canonical_digest(build),
+        "control_release_digest": build["control_release_set"]["digest"],
+    }
+    if (type(authority.get("schema_version")) is not int
+            or any(authority.get(key) != value for key, value in expected.items())):
+        raise RuntimeError("promotion authority does not bind tested target")
+    try:
+        issued = datetime.fromisoformat(authority["issued_at"].replace("Z", "+00:00"))
+        expires = datetime.fromisoformat(authority["expires_at"].replace("Z", "+00:00"))
+        if (not issued <= datetime.now(timezone.utc) < expires
+                or not 0 < (expires - issued).total_seconds() <= 7200):
+            raise ValueError("outside authority window")
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise RuntimeError("promotion authority not currently valid") from exc
+
+
+def _promotion_argv(prepared: dict[str, Any], live: dict[str, str],
+                    build: dict[str, Any], staging: dict[str, Any],
+                    observation: dict[str, Any], authority: dict[str, Any],
+                    authority_digest: str) -> list[str]:
+    """Accept only the existing immutable compiler's exact promotion protocol."""
+    argv = prepared.get("argv")
+    request_id = prepared.get("request_id")
+    if (not isinstance(request_id, str)
+            or not re.fullmatch(r"promote-[0-9a-f]{48}", request_id)
+            or not isinstance(argv, list) or not all(isinstance(x, str) for x in argv)):
+        raise RuntimeError("native promotion manager request invalid")
+    unit = "heim-pc-nixos-day2-" + request_id + ".service"
+    prefix = [
+        str((Path(live["booted"]) / "sw/bin/systemd-run").resolve(strict=True)),
+        "--system", "--wait", "--collect", "--pipe", "--unit=" + unit,
+        "--property=Type=exec", "--property=Slice=system.slice",
+        "--property=Restart=no", "--property=KillMode=mixed",
+        "--property=RuntimeMaxSec=infinity", "--property=TimeoutStopSec=infinity", "--",
+        str((Path(live["booted"]) / "sw/bin/heim-pc-nixos-activation-executor").resolve(strict=True)),
+    ]
+    if (prepared.get("unit") != unit or prepared.get("cwd") != "/"
+            or prepared.get("timeout_seconds") != 3600
+            or prepared.get("preflight_boot_id") != live["boot_id"]
+            or prepared.get("observation_sha256") != _canonical_digest(observation)
+            or any(prepared.get(key) is not False for key in (
+                "activation_authorized", "persistent_promotion_authorized",
+                "functional_acceptance_established", "effect_started"))
+            or argv[:len(prefix)] != prefix or len(argv) != len(prefix) + 19):
+        raise RuntimeError("native promotion command outside fixed protocol")
+    bundle = _json_bytes(argv[-1].encode())
+    plan = bundle.get("plan.json")
+    if (set(bundle) != {"build-receipt.json", "authority.json", "plan.json", "staging-receipt.json"}
+            or bundle.get("build-receipt.json") != build
+            or bundle.get("authority.json") != authority
+            or bundle.get("staging-receipt.json") != staging
+            or not isinstance(plan, dict)
+            or type(plan.get("schema_version")) is not int or plan["schema_version"] != 2
+            or plan.get("kind") != "heim_pc.nixos_persistent_promotion_plan_v2"
+            or plan.get("effect_class") != "persistent-promotion"
+            or plan.get("executor_authority") != "successor-task-typed-persistent-promotion-only"
+            or any(plan.get(key) != authority.get(key) for key in (
+                "target", "source_revision", "source_artifact_sha256", "system_closure",
+                "prior_closure", "build_receipt_sha256", "control_release_digest",
+                "prior_persistent_state_sha256", "recovery_path", "issued_at", "expires_at"))
+            or plan.get("authority_sha256") != authority_digest
+            or any(plan.get(key) is not False for key in (
+                "source_reevaluation_allowed", "branch_resolution_allowed",
+                "lock_resolution_allowed", "remote_input_resolution_allowed"))):
+        raise RuntimeError("native promotion request bundle binding mismatch")
+    digest = _canonical_digest(plan)
+    binding = [
+        "--request-id", request_id,
+        "--expected-build-receipt-sha256", _canonical_digest(build),
+        "--expected-authority-sha256", authority_digest,
+        "--expected-plan-sha256", digest, "--expected-target", "host:heim-pc",
+        "--expected-source-artifact-sha256", authority["source_artifact_sha256"],
+        "--expected-staging-receipt-sha256", _canonical_digest(staging),
+        "--expected-observed-boot-id", live["boot_id"],
+    ]
+    if (request_id != "promote-" + digest[:48] or prepared.get("plan_sha256") != digest
+            or argv != [*prefix, "execute-persistent-promotion", *binding, "--request-bundle-json", argv[-1]]
+            or prepared.get("readback_argv") != [*prefix, "read-promotion-receipt", *binding]):
+        raise RuntimeError("native promotion exact dispatch binding mismatch")
+    return argv
+
+
+def _validated_promotion_result(response: dict[str, Any], prepared: dict[str, Any],
+                                live: dict[str, str], authority: dict[str, Any],
+                                staging: dict[str, Any]) -> dict[str, Any]:
+    """Validate the original execution receipt, not a reconstruction from today's profile."""
+    if response.get("success") is not True or not isinstance(response.get("broker_response"), dict):
+        raise RuntimeError("native promotion response unconfirmed")
+    result = _json_bytes(response["broker_response"]["stdout"].encode())
+    expected = {
+        "schema_version": 1, "kind": "heim_pc.nixos_activation_runtime_execution_v1",
+        "result": "executed", "operation": "persistent-promotion", "mode": "boot-critical-approved",
+        "request_id": prepared["request_id"], "target": "host:heim-pc",
+        "source_revision": authority["source_revision"], "system_closure": live["booted"],
+        "prior_closure": live["approved"], "build_receipt_sha256": authority["build_receipt_sha256"],
+        "authority_sha256": _canonical_digest(authority), "plan_sha256": prepared["plan_sha256"],
+        "staging_receipt_sha256": _canonical_digest(staging), "boot_id": live["boot_id"],
+        "pre_persistent_state_sha256": authority["prior_persistent_state_sha256"],
+        "named_approved_promoted": True, "profile_mutated": False,
+        "transaction_gc_roots_released": True, "final_activation_receipt_established": False,
+        "independent_runtime_readback_established": False,
+        "persistent_state_observation_provenance_established": False,
+    }
+    if (type(result.get("schema_version")) is not int
+            or any(result.get(key) != value for key, value in expected.items())
+            or any(result.get(key) is not value for key, value in expected.items()
+                   if isinstance(value, bool))
+            or result.get("receipt_sha256") != _canonical_digest(
+                {k: v for k, v in result.items() if k != "receipt_sha256"})):
+        raise RuntimeError("native promotion result does not bind original request")
+    return result
+
+
+def _dispatch_bound_promotion(
+    operator: Any, privileged: Any, repo: Path, receipts: Path,
+    live: dict[str, str], build_path: Path, staging_path: Path,
+    observation: dict[str, Any], authority: dict[str, Any],
+    expected_authority_sha256: str, owner: str, snapshots: list[dict[str, Any]],
+    verify_admission: Callable[..., None],
+) -> dict[str, Any]:
+    """Internal integration seam for an already independently authorized promotion.
+
+    The canonical caller must retain the host/receipt lease, independently
+    establish functional acceptance for this boot, and bind the authority
+    before invoking this seam. verify_admission must recheck the independent
+    acceptance and authority against the exact resolved inputs; it is not an
+    MCP parameter. The live host and receipt leases are checked separately.
+    A known effect is never made unknown by a failed operator-side copy.
+    """
+    if not callable(verify_admission):
+        raise PermissionError("independent promotion admission required")
+    keys = {"host:heim-pc", "path:" + str(receipts.parent)}
+    if (not isinstance(snapshots, list) or len(snapshots) != len(keys)
+            or any(not isinstance(item, dict) or item.get("owner_id") != owner
+                   or item.get("resource_key") not in keys
+                   or type(item.get("expires_at_unix")) is not int for item in snapshots)
+            or {item["resource_key"] for item in snapshots} != keys):
+        raise PermissionError("exact promotion lease required")
+    expected_leases = {item["resource_key"]: item for item in snapshots}
+
+    def require_lease() -> None:
+        if (min(item["expires_at_unix"] for item in snapshots) <= datetime.now(timezone.utc).timestamp()
+                or resources.inspect_resources(sorted(keys)) != expected_leases):
+            raise PermissionError("promotion lease absent, expired or changed")
+
+    operator._require_operator_mutation("power_execute", host="heim-pc")
+    require_lease()
+    if _live_boot_identity() != live:
+        raise RuntimeError("testboot changed before promotion preparation")
+    receipt_raw, staging_raw = _read(build_path), _read(staging_path)
+    build, staging = _json_bytes(receipt_raw), _json_bytes(staging_raw)
+    if _staged_boot_receipt(receipts, live) != (staging_path, staging_raw, staging):
+        raise RuntimeError("exact retained staging receipt required")
+    binding = _verified_promotion_build_binding(repo, receipts, live, staging)
+    if binding.get("receipt_path") != str(build_path):
+        raise RuntimeError("exact retained build receipt required")
+    verify_admission(live, binding, observation, authority, expected_authority_sha256)
+    prepared = _prepare_promotion(repo, live, receipt_raw, staging_raw, observation,
+                                  binding, authority, expected_authority_sha256)
+
+    def require_unchanged() -> None:
+        require_lease()
+        verify_admission(live, binding, observation, authority, expected_authority_sha256)
+        if (_live_boot_identity() != live or _read(build_path) != receipt_raw
+                or _read(staging_path) != staging_raw):
+            raise RuntimeError("promotion input or testboot changed before dispatch")
+        _validate_promotion_inputs(live, receipt_raw, build, staging, observation,
+                                   binding, authority, expected_authority_sha256)
+        operator._require_operator_mutation("power_execute", host="heim-pc")
+        require_lease()
+
+    def invoke(argv: list[str], timeout: int, justification: str,
+               dispatch_state: Any = None) -> dict[str, Any]:
+        try:
+            response = privileged._run_power_command(
+                argv=argv, cwd="/", timeout_seconds=timeout, justification=justification,
+                dispatch_state=dispatch_state)
+            return response if isinstance(response, dict) else {"success": False}
+        except Exception as exc:
+            return {"success": False, "error_type": type(exc).__name__}
+
+    def parse(response: dict[str, Any]) -> dict[str, Any] | None:
+        try:
+            return _validated_promotion_result(response, prepared, live, authority, staging)
+        except (RuntimeError, ValueError, TypeError, KeyError, AttributeError):
+            return None
+
+    require_unchanged()
+    argv = _promotion_argv(prepared, live, build, staging, observation,
+                           authority, expected_authority_sha256)
+    dispatch = privileged._PowerDispatchState()
+    response = invoke(argv, 3600, "Execute independently authorized exact tested Heim-PC promotion.",
+                      dispatch)
+    result = {
+        "status": "promotion_unconfirmed", "success": False, "effect_started": None,
+        "effect_attempted": dispatch.attempted is not False,
+        "request_id": prepared["request_id"], "broker_request_id": response.get("request_id"),
+        "final_activation_receipt_established": False,
+        "recovery_binding": {
+            "request_id": prepared["request_id"], "target": "host:heim-pc",
+            "system_closure": live["booted"], "observed_boot_id": live["boot_id"],
+            "build_receipt_sha256": _canonical_digest(build),
+            "staging_receipt_sha256": _canonical_digest(staging),
+            "authority_sha256": expected_authority_sha256,
+            "source_artifact_sha256": authority["source_artifact_sha256"],
+            "plan_sha256": prepared["plan_sha256"],
+        },
+    }
+    if dispatch.attempted is False:
+        return {**result, "status": "promotion_not_started", "effect_started": False,
+                "reconciliation_required": False,
+                "broker_diagnostic": _broker_failure_diagnostic(response)}
+    receipt = parse(response)
+    if receipt is None:
+        # Never dispatch the promotion again. Only PID 1's collection of the
+        # exact service permits its same-name, effect-free receipt readback.
+        manager = _observe_stage_manager(prepared, {"prior_closure": live["booted"]})
+        result.update(manager_observation=manager, readback_attempted=False,
+                      broker_diagnostic=_broker_failure_diagnostic(response))
+        if manager["state"] == "collected":
+            try:
+                # The original authority may have expired or Approved may
+                # have changed due to the actual effect. Readback is not a
+                # second promotion; only require the same boot, current
+                # operator policy and the caller's retained coordination.
+                require_lease()
+                if _live_boot_identity()["boot_id"] != live["boot_id"]:
+                    raise RuntimeError("tested boot changed before promotion readback")
+                operator._require_operator_mutation("power_execute", host="heim-pc")
+                result["readback_attempted"] = True
+                observed = invoke(prepared["readback_argv"], 60,
+                                  "Read original root-owned promotion receipt; no mutation retry.")
+                receipt = parse(observed)
+                result["readback_broker_diagnostic"] = _broker_failure_diagnostic(observed)
+                if receipt is not None:
+                    result["recovered_promotion_readback"] = True
+            except Exception as exc:
+                result["readback_error_type"] = type(exc).__name__
+    if receipt is None:
+        return {**result, "reconciliation_required": True}
+
+    # The effect is known. The copy is not authority and must preserve the
+    # original validated object, even if the durable copy fails.
+    result.update(status="promotion_executed", success=True, effect_started=True,
+                  reconciliation_required=False, promotion_receipt=receipt)
+    try:
+        require_lease()
+        content = json.dumps(receipt, sort_keys=True, separators=(",", ":"),
+                             ensure_ascii=False, allow_nan=False).encode()
+        target = _publish(receipts, content, promotion_sha256=receipt["receipt_sha256"])
+    except Exception as exc:
+        result.update(promotion_receipt_persisted=False,
+                      promotion_receipt_persistence_error_type=type(exc).__name__)
+    else:
+        result.update(promotion_receipt_persisted=True,
+                      promotion_receipt_path=str(target),
+                      promotion_receipt_file_sha256=hashlib.sha256(content).hexdigest())
+    # Final functional acceptance and the distinct native persistent-state
+    # observer are still required. This result proves only the executor effect.
     return result
 
 

@@ -1547,5 +1547,284 @@ class NativePostBootObservationTests(unittest.TestCase):
                 native._promotion_source_archive_digest(self.home / "repos/heim-pc", self.live, "main")
 
 
+    def promotion_fixture(self):
+        from datetime import datetime, timedelta, timezone
+        build = dict(self.build, control_release_set={"digest": "1" * 64})
+        receipt_raw = raw(build)
+        staging = dict(self.staging, build_receipt_sha256=native._canonical_digest(build))
+        staging.pop("receipt_sha256")
+        staging["receipt_sha256"] = native._canonical_digest(staging)
+        observation = self.proof()
+        observation["staging_receipt_sha256"] = native._canonical_digest(staging)
+        observation.pop("receipt_sha256")
+        observation["receipt_sha256"] = native._canonical_digest(observation)
+        binding = {
+            "status": "verified", "provenance_verified": True,
+            "promotion_authorized": False, "observed_boot_id": self.boot_id,
+            "receipt_sha256": native._canonical_digest(build),
+            "receipt_file_sha256": hashlib.sha256(receipt_raw).hexdigest(),
+            "source_revision": REV, "system_closure": self.current,
+            "source_artifact_sha256": "f" * 64,
+            "provenance": {
+                "kind": "heim_pc.day2_verified_build_provenance",
+                "activation_authorized": False, "source_revision": REV,
+                "system_closure": self.current,
+                "build_receipt_sha256": hashlib.sha256(receipt_raw).hexdigest(),
+                "verified_predicate_sha256": "e" * 64,
+            },
+        }
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        authority = {
+            "schema_version": 2, "kind": "heim_pc.nixos_persistent_promotion_authority_v2",
+            "effect_class": "persistent-promotion", "target": "host:heim-pc",
+            "source_revision": REV, "source_artifact_sha256": "f" * 64,
+            "system_closure": self.current, "prior_closure": self.approved,
+            "prior_persistent_state_sha256": observation["persistent_state_sha256"],
+            "build_receipt_sha256": native._canonical_digest(build),
+            "control_release_digest": "1" * 64, "recovery_path": "retain-approved-and-recovery",
+            "issued_at": (now - timedelta(seconds=1)).isoformat(),
+            "expires_at": (now + timedelta(minutes=5)).isoformat(),
+        }
+        digest = native._canonical_digest(authority)
+        plan = dict(authority, kind="heim_pc.nixos_persistent_promotion_plan_v2",
+                    authority_sha256=digest, executor_authority="successor-task-typed-persistent-promotion-only",
+                    source_reevaluation_allowed=False, branch_resolution_allowed=False,
+                    lock_resolution_allowed=False, remote_input_resolution_allowed=False)
+        plan_digest = native._canonical_digest(plan)
+        request_id = "promote-" + plan_digest[:48]
+        unit = "heim-pc-nixos-day2-" + request_id + ".service"
+        prefix = [
+            self.current + "/sw/bin/systemd-run",
+            "--system", "--wait", "--collect", "--pipe", "--unit=" + unit,
+            "--property=Type=exec", "--property=Slice=system.slice",
+            "--property=Restart=no", "--property=KillMode=mixed",
+            "--property=RuntimeMaxSec=infinity", "--property=TimeoutStopSec=infinity",
+            "--", self.current + "/sw/bin/heim-pc-nixos-activation-executor",
+        ]
+        args = [
+            "--request-id", request_id, "--expected-build-receipt-sha256", native._canonical_digest(build),
+            "--expected-authority-sha256", digest, "--expected-plan-sha256", plan_digest,
+            "--expected-target", "host:heim-pc", "--expected-source-artifact-sha256", "f" * 64,
+            "--expected-staging-receipt-sha256", native._canonical_digest(staging),
+            "--expected-observed-boot-id", self.boot_id,
+        ]
+        bundle = {"build-receipt.json": build, "authority.json": authority,
+                  "plan.json": plan, "staging-receipt.json": staging}
+        prepared = {
+            "request_id": request_id, "unit": unit,
+            "argv": [*prefix, "execute-persistent-promotion", *args,
+                     "--request-bundle-json", json.dumps(bundle)],
+            "readback_argv": [*prefix, "read-promotion-receipt", *args],
+            "cwd": "/", "timeout_seconds": 3600, "plan_sha256": plan_digest,
+            "observation_sha256": native._canonical_digest(observation),
+            "preflight_boot_id": self.boot_id, "activation_authorized": False,
+            "persistent_promotion_authorized": False, "functional_acceptance_established": False,
+            "effect_started": False,
+        }
+        return build, receipt_raw, staging, observation, binding, authority, digest, prepared
+
+    def test_promotion_prepares_only_exact_externally_bound_authority(self):
+        build, receipt_raw, staging, observation, binding, authority, digest, prepared = self.promotion_fixture()
+        with patch.object(native.Path, "resolve", autospec=True, side_effect=lambda path, **_: path), \
+                patch.object(native, "_live_boot_identity", return_value=self.live), \
+                patch.object(native.subprocess, "run", return_value=Mock(returncode=0, stdout=raw(prepared))) as run:
+            result = native._prepare_promotion(self.home / "repos/heim-pc", self.live,
+                        receipt_raw, raw(staging), observation, binding, authority, digest)
+            self.assertEqual(prepared, result)
+            self.assertFalse(result["persistent_promotion_authorized"])
+            self.assertFalse(result["functional_acceptance_established"])
+            self.assertEqual(run.call_args.args[0],
+                             [self.current + "/sw/bin/heim-pc-nixos-day2-prepare", "prepare-promotion"])
+            request = json.loads(run.call_args.kwargs["input"])
+            self.assertEqual(request["expected_authority_sha256"], digest)
+            self.assertEqual(request["expected_staging_receipt_sha256"], native._canonical_digest(staging))
+            self.assertEqual(request["expected_observation_sha256"], native._canonical_digest(observation))
+            self.assertEqual(request["expected_source_artifact_sha256"], binding["source_artifact_sha256"])
+            self.assertEqual(json.loads(request["receipt_text"]), build)
+
+    def test_promotion_refuses_missing_expired_or_mismatched_independent_inputs(self):
+        build, receipt_raw, staging, observation, binding, authority, digest, prepared = self.promotion_fixture()
+        expired = dict(authority, issued_at="2000-01-01T00:00:00+00:00",
+                       expires_at="2000-01-01T00:05:00+00:00")
+        wrong = dict(authority, prior_closure=self.recovery)
+        for live, evidence, auth, auth_digest in (
+            (self.live, binding, authority, ""),
+            (self.live, binding, authority, "0" * 64),
+            (self.live, binding, expired, native._canonical_digest(expired)),
+            (self.live, binding, wrong, native._canonical_digest(wrong)),
+            (self.live, dict(binding, provenance_verified=False), authority, digest),
+            (self.live, dict(binding, observed_boot_id=self.stage_id), authority, digest),
+            (dict(self.live, approved=self.current), binding, authority, digest),
+        ):
+            with self.subTest(live=live, evidence=evidence, authority=auth), \
+                    patch.object(native.subprocess, "run") as run:
+                with self.assertRaises(RuntimeError):
+                    native._prepare_promotion(self.home / "repos/heim-pc", live,
+                              receipt_raw, raw(staging), observation, evidence, auth, auth_digest)
+                run.assert_not_called()
+
+    def test_promotion_command_cannot_change_executor_target_or_replay(self):
+        build, receipt_raw, staging, observation, binding, authority, digest, prepared = self.promotion_fixture()
+        with patch.object(native.Path, "resolve", autospec=True, side_effect=lambda path, **_: path):
+            self.assertEqual(prepared["argv"], native._promotion_argv(
+                prepared, self.live, build, staging, observation, authority, digest))
+            variants = [
+                dict(prepared, readback_argv=prepared["argv"]),
+                dict(prepared, preflight_boot_id=self.stage_id),
+                dict(prepared, functional_acceptance_established=True),
+                dict(prepared, plan_sha256="0" * 64),
+                dict(prepared, argv=["/tmp/manager", *prepared["argv"][1:]]),
+                dict(prepared, argv=[*prepared["argv"][:-1], json.dumps({"plan.json": {}})]),
+            ]
+            for bad in variants:
+                with self.subTest(bad=bad), self.assertRaises(RuntimeError):
+                    native._promotion_argv(bad, self.live, build, staging, observation, authority, digest)
+
+    def promotion_receipt(self, build, staging, authority, digest, prepared):
+        receipt = {
+            "schema_version": 1, "kind": "heim_pc.nixos_activation_runtime_execution_v1",
+            "result": "executed", "operation": "persistent-promotion", "mode": "boot-critical-approved",
+            "request_id": prepared["request_id"], "target": "host:heim-pc",
+            "source_revision": REV, "system_closure": self.current, "prior_closure": self.approved,
+            "build_receipt_sha256": native._canonical_digest(build),
+            "authority_sha256": digest, "plan_sha256": prepared["plan_sha256"],
+            "staging_receipt_sha256": native._canonical_digest(staging), "boot_id": self.boot_id,
+            "pre_persistent_state_sha256": authority["prior_persistent_state_sha256"],
+            "named_approved_promoted": True, "profile_mutated": False,
+            "transaction_gc_roots_released": True, "final_activation_receipt_established": False,
+            "independent_runtime_readback_established": False,
+            "persistent_state_observation_provenance_established": False,
+        }
+        receipt["receipt_sha256"] = native._canonical_digest(receipt)
+        return receipt
+
+    def test_promotion_result_is_original_bound_receipt_not_just_success(self):
+        build, receipt_raw, staging, observation, binding, authority, digest, prepared = self.promotion_fixture()
+        receipt = self.promotion_receipt(build, staging, authority, digest, prepared)
+        self.assertEqual(receipt, native._validated_promotion_result(self.response(receipt),
+                            prepared, self.live, authority, staging))
+        for key, value in (("named_approved_promoted", 1), ("boot_id", self.stage_id),
+                           ("plan_sha256", "0" * 64), ("profile_mutated", True),
+                           ("prior_closure", self.recovery), ("final_activation_receipt_established", True)):
+            bad = dict(receipt, **{key: value})
+            bad.pop("receipt_sha256")
+            bad["receipt_sha256"] = native._canonical_digest(bad)
+            with self.subTest(key=key), self.assertRaises(RuntimeError):
+                native._validated_promotion_result(self.response(bad),
+                            prepared, self.live, authority, staging)
+        with self.assertRaises(RuntimeError):
+            native._validated_promotion_result({"success": False},
+                            prepared, self.live, authority, staging)
+
+
+    def run_promotion(self, *, failure=None, lease_drift=False, deny=False, persist_fail=False):
+        from datetime import datetime, timezone
+        build, receipt_raw, staging, observation, binding, authority, digest, prepared = self.promotion_fixture()
+        self.path.unlink()
+        staging_path = self.store(staging)
+        build_path = self.store_build(build)
+        binding["receipt_path"] = str(build_path)
+        receipt = self.promotion_receipt(build, staging, authority, digest, prepared)
+        keys = ["host:heim-pc", "path:" + str(self.receipts.parent)]
+        owner = "operator:test-promotion"
+        snapshots = [{"resource_key": key, "owner_id": owner,
+                      "expires_at_unix": int(datetime.now(timezone.utc).timestamp()) + 600}
+                     for key in keys]
+        lease_map = {row["resource_key"]: row for row in snapshots}
+        dispatch = Mock(attempted=False)
+        self.priv._PowerDispatchState.return_value = dispatch
+        admission = Mock(side_effect=PermissionError("no independent acceptance") if deny else None)
+
+        def invoke(**kwargs):
+            if kwargs["argv"] == prepared["argv"]:
+                if failure == "not_sent":
+                    return {"success": False}
+                dispatch.attempted = True
+                if failure:
+                    return {"success": False}
+                return self.response(receipt)
+            self.assertEqual(kwargs["argv"], prepared["readback_argv"])
+            return self.response(receipt) if failure == "lost_response" else {"success": False}
+
+        self.priv._run_power_command.side_effect = invoke
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(native.Path, "resolve", autospec=True, side_effect=lambda path, **_: path))
+            stack.enter_context(patch.object(native, "_live_boot_identity", return_value=self.live))
+            inspect = stack.enter_context(patch.object(native.resources, "inspect_resources", return_value=lease_map))
+            if lease_drift:
+                inspect.side_effect = [lease_map, {}]
+            stack.enter_context(patch.object(native, "_verified_promotion_build_binding", return_value=binding))
+            stack.enter_context(patch.object(native, "_prepare_promotion", return_value=prepared))
+            stack.enter_context(patch.object(native, "_observe_stage_manager",
+                          return_value={"state": "present" if failure == "running" else "collected"}))
+            if persist_fail:
+                stack.enter_context(patch.object(native, "_publish", side_effect=OSError("disk")))
+            if deny or lease_drift:
+                with self.assertRaises(PermissionError):
+                    native._dispatch_bound_promotion(self.op, self.priv, self.home / "repos/heim-pc",
+                        self.receipts, self.live, build_path, staging_path, observation, authority,
+                        digest, owner, snapshots, admission)
+                self.priv._run_power_command.assert_not_called()
+                return None, receipt, prepared, admission
+            result = native._dispatch_bound_promotion(self.op, self.priv, self.home / "repos/heim-pc",
+                        self.receipts, self.live, build_path, staging_path, observation, authority,
+                        digest, owner, snapshots, admission)
+        return result, receipt, prepared, admission
+
+    def test_promotion_dispatch_persists_original_receipt_without_final_acceptance_claim(self):
+        result, receipt, prepared, admission = self.run_promotion()
+        self.assertEqual("promotion_executed", result["status"])
+        self.assertTrue(result["success"])
+        self.assertTrue(result["promotion_receipt_persisted"])
+        self.assertFalse(result["final_activation_receipt_established"])
+        self.assertEqual(receipt, result["promotion_receipt"])
+        path = Path(result["promotion_receipt_path"])
+        self.assertEqual("promotion-" + receipt["receipt_sha256"] + ".json", path.name)
+        self.assertEqual(receipt, json.loads(path.read_bytes()))
+        self.priv._run_power_command.assert_called_once()
+        self.assertEqual(prepared["argv"], self.priv._run_power_command.call_args.kwargs["argv"])
+        self.assertEqual(2, admission.call_count)
+
+    def test_promotion_dispatch_reconciles_lost_response_without_replay(self):
+        result, receipt, prepared, _ = self.run_promotion(failure="lost_response")
+        self.assertTrue(result["success"])
+        self.assertTrue(result["recovered_promotion_readback"])
+        self.assertEqual(receipt, result["promotion_receipt"])
+        self.assertEqual([prepared["argv"], prepared["readback_argv"]],
+                         [c.kwargs["argv"] for c in self.priv._run_power_command.call_args_list])
+
+    def test_promotion_dispatch_never_replays_when_outcome_unknown(self):
+        result, _, prepared, _ = self.run_promotion(failure="running")
+        self.assertFalse(result["success"])
+        self.assertIsNone(result["effect_started"])
+        self.assertTrue(result["reconciliation_required"])
+        self.assertFalse(result["readback_attempted"])
+        self.priv._run_power_command.assert_called_once()
+        self.assertEqual(prepared["argv"], self.priv._run_power_command.call_args.kwargs["argv"])
+
+    def test_promotion_dispatch_denied_acceptance_or_drift_has_no_effect(self):
+        self.run_promotion(deny=True)
+        self.priv._run_power_command.assert_not_called()
+
+    def test_promotion_dispatch_lease_drift_has_no_effect(self):
+        self.run_promotion(lease_drift=True)
+        self.priv._run_power_command.assert_not_called()
+
+    def test_promotion_dispatch_distinguishes_unsent_request(self):
+        result, _, _, _ = self.run_promotion(failure="not_sent")
+        self.assertEqual("promotion_not_started", result["status"])
+        self.assertFalse(result["effect_started"])
+        self.assertFalse(result["reconciliation_required"])
+        self.priv._run_power_command.assert_called_once()
+
+    def test_promotion_copy_failure_preserves_known_execution(self):
+        result, receipt, _, _ = self.run_promotion(persist_fail=True)
+        self.assertTrue(result["success"])
+        self.assertTrue(result["effect_started"])
+        self.assertFalse(result["promotion_receipt_persisted"])
+        self.assertEqual(receipt, result["promotion_receipt"])
+        self.priv._run_power_command.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()
