@@ -2146,6 +2146,128 @@ class CentralTransportGateTests(unittest.TestCase):
         self.assertTrue(first_result["called"])
         self.assertTrue(second_result["called"])
 
+    def test_ordinary_task_lists_repeat_without_mutation_replay(self) -> None:
+        operator = self.configured_operator()
+        context = types.SimpleNamespace(client_id="same-mcp-client")
+        cases = (
+            {},
+            {"view": "minimal", "limit": 10},
+            {"view": "standard", "state": "running", "schema_only": False},
+            {"view": "evidence", "state": "attention"},
+            {"view": "concise"},
+            {"view": "full"},
+        )
+        with (
+            mock.patch.object(
+                operator.grabowski_transport_roundtrip, "consume_verified",
+                side_effect=AssertionError("readonly task list consumed replay"),
+            ) as consume_verified,
+            mock.patch.object(
+                operator.grabowski_effect_interceptor, "admit_mutation",
+                side_effect=AssertionError("readonly task list admitted mutation"),
+            ) as admit_mutation,
+        ):
+            for arguments in cases:
+                with self.subTest(arguments=arguments):
+                    for _ in range(2):
+                        result = asyncio.run(
+                            operator.mcp._tool_manager.call_tool(
+                                "grabowski_task_list", arguments, context
+                            )
+                        )
+                        self.assertTrue(result["called"])
+        consume_verified.assert_not_called()
+        admit_mutation.assert_not_called()
+        self.assertEqual(operator._deployment_admission_active_tool_calls(), 0)
+
+    def test_task_list_special_or_unknown_modes_keep_mutation_admission(self) -> None:
+        operator = self.configured_operator()
+        cases = (
+            {"schema_only": True},
+            {"schema_only": "false"},
+            {"view": "managed_cargo_evidence"},
+            {"view": "unknown"},
+            {"view": []},
+            {"unknown": True},
+        )
+        for arguments in cases:
+            with self.subTest(arguments=arguments):
+                self.assertFalse(operator._operator_gate_read_only(
+                    "grabowski_task_list", arguments, self.mutating_tool()
+                ))
+        self.assertFalse(operator._operator_gate_read_only(
+            "grabowski_task_list", {}, types.SimpleNamespace(annotations=None)
+        ))
+        for arguments in ({"schema_only": True}, {"view": "managed_cargo_evidence"}):
+            with self.subTest(arguments=arguments), mock.patch.object(
+                operator.grabowski_transport_roundtrip, "consume_verified",
+                side_effect=roundtrip.TransportRoundtripRequired("handshake required"),
+            ) as consume_verified:
+                with self.assertRaises(RuntimeError):
+                    asyncio.run(operator.mcp._tool_manager.call_tool(
+                        "grabowski_task_list", arguments,
+                        types.SimpleNamespace(client_id="same-mcp-client"),
+                    ))
+                consume_verified.assert_called_once()
+
+    def test_ordinary_resource_lists_repeat_without_mutation_replay(self) -> None:
+        operator = self.configured_operator()
+        context = types.SimpleNamespace(client_id="same-mcp-client")
+        cases = (
+            {},
+            {"owner_id": None, "include_expired": False, "limit": 200},
+            {"owner_id": "operator:example", "limit": 10, "schema_only": False},
+            {"include_expired": True, "limit": 1000},
+        )
+        with (
+            mock.patch.object(
+                operator.grabowski_transport_roundtrip, "consume_verified",
+                side_effect=AssertionError("readonly resource list consumed replay"),
+            ) as consume_verified,
+            mock.patch.object(
+                operator.grabowski_effect_interceptor, "admit_mutation",
+                side_effect=AssertionError("readonly resource list admitted mutation"),
+            ) as admit_mutation,
+        ):
+            for arguments in cases:
+                with self.subTest(arguments=arguments):
+                    for _ in range(2):
+                        result = asyncio.run(
+                            operator.mcp._tool_manager.call_tool(
+                                "grabowski_resource_list", arguments, context
+                            )
+                        )
+                        self.assertTrue(result["called"])
+        consume_verified.assert_not_called()
+        admit_mutation.assert_not_called()
+        self.assertEqual(operator._deployment_admission_active_tool_calls(), 0)
+
+    def test_resource_list_special_or_unknown_modes_keep_mutation_admission(self) -> None:
+        operator = self.configured_operator()
+        for arguments in (
+            {"schema_only": True}, {"schema_only": "false"},
+            {"schema_only": None}, {"include_expired": 1},
+            {"limit": 0}, {"limit": 1001}, {"limit": True},
+            {"limit": "10"}, {"owner_id": []}, {"unknown": True},
+        ):
+            with self.subTest(arguments=arguments):
+                self.assertFalse(operator._operator_gate_read_only(
+                    "grabowski_resource_list", arguments, self.mutating_tool()
+                ))
+        self.assertFalse(operator._operator_gate_read_only(
+            "grabowski_resource_list", {}, types.SimpleNamespace(annotations=None)
+        ))
+        with mock.patch.object(
+            operator.grabowski_transport_roundtrip, "consume_verified",
+            side_effect=roundtrip.TransportRoundtripRequired("handshake required"),
+        ) as consume_verified:
+            with self.assertRaises(RuntimeError):
+                asyncio.run(operator.mcp._tool_manager.call_tool(
+                    "grabowski_resource_list", {"schema_only": True},
+                    types.SimpleNamespace(client_id="same-mcp-client"),
+                ))
+            consume_verified.assert_called_once()
+
     def test_registered_read_only_grip_requires_exact_roundtrip(self) -> None:
         operator = self.configured_operator()
         context = types.SimpleNamespace(client_id=None)

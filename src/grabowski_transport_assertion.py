@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import tempfile
 import time
 from typing import Any, Iterator
 
@@ -18,12 +19,18 @@ ASSERTION_VERSION = "signed-one-call-v1"
 ASSERTION_AUDIENCE = "grabowski-mcp"
 ASSERTION_MAX_AGE_SECONDS = 90
 ASSERTION_CLOCK_SKEW_SECONDS = 30
-# Historical compatibility constant. Durable replay remains monotone for
-# opaque mutation surfaces. Domain-delegated task starts consume the exact
-# signed request id once, while fresh logical retries skip body/session replay
-# quarantine and reconcile in the task layer.
+# Historical compatibility constant for the remaining opaque mutation surfaces.
 REPLAY_RETENTION_SECONDS = 900
-DOMAIN_REPLAY_DELEGATED_TO_SEMANTICS = frozenset({"grabowski_task_start"})
+# Only surfaces with a durable domain-owned duplicate/reconciliation contract.
+# Task starts reuse normalized execution identities; Bureau candidate record
+# and close use source-bound idempotency keys and transactional predecessor CAS.
+# Terminal Bureau release binds an immutable run, terminal readback and exact
+# lease lineage; a completed release is reconciled from its own result record.
+DOMAIN_REPLAY_DELEGATED_TO_SEMANTICS = frozenset({
+    "grabowski_task_start",
+    "grabowski_bureau_candidate_record",
+    "grabowski_bureau_pickup_release",
+})
 CONSUMPTION_KIND = "grabowski_transport_one_call_consumption"
 STATE_ROOT = Path.home() / ".local/state/grabowski/transport-one-call"
 LOCK_PATH = STATE_ROOT / ".lock"
@@ -323,7 +330,7 @@ def _validate_private_file(meta: os.stat_result, label: str) -> None:
 
 
 @contextmanager
-def _state_lock() -> Iterator[None]:
+def _state_lock() -> Iterator[int]:
     _ensure_private_directory(STATE_ROOT)
     flags = os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
     created = False
@@ -338,7 +345,7 @@ def _state_lock() -> Iterator[None]:
             os.fsync(fd)
             _fsync_directory(STATE_ROOT)
         fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        yield fd
     finally:
         try:
             fcntl.flock(fd, fcntl.LOCK_UN)
@@ -1078,6 +1085,255 @@ def _consume_replay_filter(
                 os.close(fd)
 
 
+# Exact, expiry-bound state for operations whose domain owns logical retries.
+# This sibling directory deliberately does not alter the legacy inventory:
+# old runtimes retain their own replay evidence on rollback. A signed request
+# cannot cross source generations because its authenticated runtime binding
+# includes the immutable release and repository head.
+EXACT_REPLAY_MAX_BYTES = 16 * 1024 * 1024
+EXACT_REPLAY_STATE_NAME = "requests.json"
+EXACT_REPLAY_LOCK_ANCHOR = b"grabowski-exact-replay-v2-initialized\n"
+
+
+def _exact_replay_root() -> Path:
+    return STATE_ROOT.with_name(STATE_ROOT.name + "-exact-v2")
+
+
+def _read_exact_replay_state(root: Path) -> dict[str, Any]:
+    _validate_private_directory(root)
+    flags = os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(root / EXACT_REPLAY_STATE_NAME, flags)
+    except FileNotFoundError as exc:
+        raise TransportAssertionError("exact replay state missing from initialized root") from exc
+    with os.fdopen(fd, "rb") as stream:
+        _validate_private_file(os.fstat(stream.fileno()), "exact replay state")
+        raw = stream.read(EXACT_REPLAY_MAX_BYTES + 1)
+    if len(raw) > EXACT_REPLAY_MAX_BYTES:
+        raise TransportAssertionError("exact replay state exceeds size limit")
+    try:
+        envelope = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise TransportAssertionError("exact replay state is invalid JSON") from exc
+    if not isinstance(envelope, dict) or set(envelope) != {"state", "sha256"}:
+        raise TransportAssertionError("exact replay envelope mismatch")
+    state = envelope["state"]
+    if (
+        not isinstance(state, dict)
+        or set(state) != {"version", "highwater", "requests"}
+        or state["version"] != 2
+        or type(state["highwater"]) is not int
+        or state["highwater"] < 0
+        or not isinstance(state["requests"], dict)
+        or any(
+            _SHA256_RE.fullmatch(key) is None
+            or type(expiry) is not int
+            or expiry < state["highwater"]
+            or expiry > state["highwater"] + ASSERTION_CLOCK_SKEW_SECONDS + ASSERTION_MAX_AGE_SECONDS
+            for key, expiry in state["requests"].items()
+        )
+        or not isinstance(envelope["sha256"], str)
+        or not hmac.compare_digest(envelope["sha256"], _sha256_json(state))
+    ):
+        raise TransportAssertionError("exact replay state integrity mismatch")
+    return state
+
+
+def _write_exact_replay_state(root: Path, state: dict[str, Any]) -> None:
+    raw = _canonical_bytes({"state": state, "sha256": _sha256_json(state)})
+    if len(raw) > EXACT_REPLAY_MAX_BYTES:
+        raise TransportAssertionError("exact replay state capacity exceeded")
+    fd, name = tempfile.mkstemp(prefix=".requests-", dir=root)
+    path = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(path, root / EXACT_REPLAY_STATE_NAME)
+        _fsync_directory(root)
+    finally:
+        path.unlink(missing_ok=True)
+
+
+def _exact_replay_anchor_present(lock_fd: int) -> bool:
+    # Old runtimes use this same private lock inode without reading its bytes.
+    size = os.fstat(lock_fd).st_size
+    if size == 0:
+        return False
+    if size != len(EXACT_REPLAY_LOCK_ANCHOR) or _pread_exact(
+        lock_fd, size, 0, "exact replay lock anchor"
+    ) != EXACT_REPLAY_LOCK_ANCHOR:
+        raise TransportAssertionError("exact replay lock anchor is invalid")
+    return True
+
+
+def _install_exact_replay_anchor(lock_fd: int) -> None:
+    _pwrite_exact(lock_fd, EXACT_REPLAY_LOCK_ANCHOR, 0, "exact replay lock anchor")
+    os.fsync(lock_fd)
+
+
+def _consume_exact_request(
+    scope_sha256: str,
+    runtime_sha256: str,
+    request_id: str,
+    issued_at_unix: int,
+    now: int,
+    lock_fd: int,
+) -> None:
+    """Consume one exact request under the existing cross-process state lock.
+
+    A new authenticated runtime generation has a distinct replay namespace.
+    The persisted time high-water prevents expired packets becoming fresh
+    again after a wall-clock rollback, even across a process restart.
+    """
+    root = _exact_replay_root()
+    anchored = _exact_replay_anchor_present(lock_fd)
+    try:
+        root.lstat()
+    except FileNotFoundError:
+        if anchored:
+            raise TransportAssertionError("initialized exact replay state missing")
+        state: dict[str, Any] = {"version": 2, "highwater": now, "requests": {}}
+        initialize = True
+    else:
+        state = _read_exact_replay_state(root)
+        if not anchored:
+            # A complete, validated state may predate the anchor or survive a
+            # crash before the first receipt. Persist the anchor before effect.
+            _install_exact_replay_anchor(lock_fd)
+        initialize = False
+    effective_now = max(now, state["highwater"])
+    validate_assertion_freshness(
+        issued_at_unix=issued_at_unix, now_unix=effective_now
+    )
+    requests = {
+        key: expiry for key, expiry in state["requests"].items()
+        if expiry >= effective_now
+    }
+    key = _sha256_json({
+        "scope": scope_sha256,
+        "runtime": runtime_sha256,
+        "request_id": request_id,
+    })
+    if key in requests:
+        raise TransportAssertionReplay(
+            "signed one-call transport request was already consumed; reconcile target state"
+        )
+    requests[key] = issued_at_unix + ASSERTION_MAX_AGE_SECONDS
+    next_state = {"version": 2, "highwater": effective_now, "requests": requests}
+    if initialize:
+        # Publish the directory and its first complete state together, so a
+        # crash before initialization cannot leave an authoritative empty root.
+        staging = Path(tempfile.mkdtemp(prefix=".exact-replay-", dir=root.parent))
+        try:
+            _write_exact_replay_state(staging, next_state)
+            os.rename(staging, root)
+            _fsync_directory(root.parent)
+            # Publish both durable witnesses before any consumption receipt.
+            _install_exact_replay_anchor(lock_fd)
+        finally:
+            if staging.exists():
+                (staging / EXACT_REPLAY_STATE_NAME).unlink(missing_ok=True)
+                staging.rmdir()
+    else:
+        _write_exact_replay_state(root, next_state)
+
+
+def _sealed_captain_merge_selector(arguments: Any) -> bool:
+    """Recognize only a PR merge bound to an immutable sealed review batch.
+
+    This is transport classification, not authorization. Captain resolves
+    the batch, checks the live PR/CI, and revalidates the merge under its
+    existing exact-head/base and queue guard. A local-review selector without
+    a batch could resolve to a different revision on retry; keep it opaque.
+    """
+    if (
+        not isinstance(arguments, dict)
+        or set(arguments) - {
+            "name", "profile", "allow_mutation", "parameters", "reason", "user_intent",
+        }
+        or arguments.get("name") != "captain-run"
+        or arguments.get("profile") != "captain"
+        or arguments.get("allow_mutation") is not True
+    ):
+        return False
+    parameters = arguments.get("parameters")
+    if (
+        not isinstance(parameters, dict)
+        or set(parameters) - {
+            "actions", "local_repo", "prepare_pr_settlement", "allow_execution",
+            "trusted_owner_mode", "autonomy_policy", "independent_review_required",
+        }
+        or parameters.get("allow_execution") is not True
+    ):
+        return False
+    selector = parameters.get("prepare_pr_settlement")
+    if (
+        not isinstance(selector, dict)
+        or set(selector) - {"review_batch_id", "actor_id", "purpose", "lease_owner_id"}
+        or not isinstance(selector.get("review_batch_id"), str)
+        or re.fullmatch(r"[a-f0-9]{32}", selector["review_batch_id"]) is None
+    ):
+        return False
+    actions = parameters.get("actions")
+    if not isinstance(actions, list) or len(actions) != 1:
+        return False
+    action = actions[0]
+    if (
+        not isinstance(action, dict)
+        or set(action) - {
+            "action", "high_impact", "role", "target", "scope", "risk",
+            "target_change", "receipt_path", "irreversibility_record",
+        }
+        or action.get("action") != "pr-merge"
+        or action.get("high_impact") is not True
+        or action.get("role", "captain") != "captain"
+        or action.get("target_change") is not None
+    ):
+        return False
+    target = action.get("target")
+    return bool(
+        isinstance(target, dict)
+        and not set(target) - {"repo", "pr", "base", "merge_method"}
+        and isinstance(target.get("repo"), str)
+        and target["repo"]
+        and type(target.get("pr")) is int
+        and target["pr"] > 0
+        and isinstance(target.get("base"), str)
+        and target["base"]
+    )
+
+
+def _replay_policy_for_call(tool_name: str, arguments: Any) -> str:
+    if tool_name in DOMAIN_REPLAY_DELEGATED_TO_SEMANTICS:
+        return "domain_delegated"
+    if tool_name == "grip_run" and _sealed_captain_merge_selector(arguments):
+        return "domain_delegated"
+    # A fresh cleanup plan is a legitimate new observation. Its domain
+    # revalidates the archive, checkout, recovery refs and coordination and
+    # persists a short-lived plan; only the separately gated apply can remove.
+    # Do not delegate apply, coercible booleans or ambiguous mixed-mode calls.
+    if (
+        tool_name == "grabowski_checkout_cleanup"
+        and isinstance(arguments, dict)
+        and not set(arguments) - {
+            "repo", "checkout_path", "owner_id", "dry_run", "archive_id",
+            "expected_head", "expected_branch", "expected_physical_identity",
+            "plan_id", "expected_plan_sha256", "confirmation",
+            "reason", "user_intent",
+        }
+        and all(isinstance(arguments.get(key), str) and arguments[key]
+                for key in ("repo", "checkout_path", "owner_id"))
+        and arguments.get("dry_run", True) is True
+        and arguments.get("plan_id") is None
+        and arguments.get("expected_plan_sha256") is None
+        and arguments.get("confirmation", "") == ""
+    ):
+        return "domain_delegated"
+    return "durable_transport_replay"
+
+
 def consume_assertion(
     *,
     secret: str,
@@ -1093,6 +1349,7 @@ def consume_assertion(
     mac_sha256: str,
     session_id: str = "",
     now_unix: int | None = None,
+    arguments: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     scope_hash = _sha256(client_scope_sha256, "transport client scope hash")
     legacy_replay_scope_hash = _replay_scope_sha256(secret)
@@ -1124,59 +1381,67 @@ def consume_assertion(
     if not hmac.compare_digest(asserted_runtime_hash, runtime_hash):
         raise TransportAssertionError("transport assertion runtime binding mismatch")
 
-    replay_policy = (
-        "domain_delegated"
-        if material["tool_name"] in DOMAIN_REPLAY_DELEGATED_TO_SEMANTICS
-        else "durable_transport_replay"
-    )
-    with _state_lock():
-        for legacy_scope_hash, legacy_path in _legacy_tombstone_inventory(
-            scope_hash, material["request_id"]
-        ):
-            existing = _read_tombstone(legacy_path)
-            if existing is None:
-                continue
-            legacy = _validated_legacy_tombstone(
-                existing, legacy_scope_hash, legacy_path
-            )
-            same_target = (
-                legacy["tool_name"] == material["tool_name"]
-                and legacy["arguments_sha256"] == material["arguments_sha256"]
-                and legacy["body_sha256"] == material["body_sha256"]
-                and legacy["runtime_binding_sha256"]
-                == material["runtime_binding_sha256"]
-            )
-            if legacy["request_id"] == material["request_id"]:
-                if not same_target:
-                    raise TransportAssertionError(
-                        "transport request id was reused for different evidence"
-                    )
-                raise TransportAssertionReplay(
-                    "signed one-call transport request was already consumed; do not repeat the mutation; reconcile target state"
-                )
-            if (
-                replay_policy == "durable_transport_replay"
-                and legacy["body_sha256"] == material["body_sha256"]
-            ):
-                same_intent = (
-                    legacy["tool_name"] == material["tool_name"]
-                    and legacy["arguments_sha256"] == material["arguments_sha256"]
-                )
-                if not same_intent:
-                    raise TransportAssertionError(
-                        "transport request body was rebound to different legacy evidence"
-                    )
-                raise TransportAssertionReplay(
-                    "signed one-call transport request was already consumed; do not repeat the mutation; reconcile target state"
-                )
-
+    if arguments is not None and not hmac.compare_digest(
+        canonical_arguments_sha256(arguments), material["arguments_sha256"]
+    ):
+        raise TransportAssertionError("transport replay arguments digest mismatch")
+    replay_policy = _replay_policy_for_call(material["tool_name"], arguments)
+    with _state_lock() as lock_fd:
         if replay_policy == "domain_delegated":
-            # Keep the signed packet single-use even though a newly signed
-            # logical retry is delegated to normalized task semantics.
-            _consume_replay_filter(
-                ((legacy_replay_scope_hash, material["request_id"]),)
+            # Recheck after waiting for the cross-process lock. The initial
+            # freshness test is only admission to the state lookup, not to effect.
+            now = validate_assertion_freshness(
+                issued_at_unix=issued_at_unix,
+                now_unix=now_unix,
+            )
+            _consume_exact_request(
+                # The enrolled connector label can change without changing
+                # the credential or MAC. Bind exact packet consumption to
+                # the authenticated credential namespace, not that label.
+                legacy_replay_scope_hash, runtime_hash, material["request_id"],
+                issued_at_unix, now, lock_fd,
             )
         else:
+            for legacy_scope_hash, legacy_path in _legacy_tombstone_inventory(
+                scope_hash, material["request_id"]
+            ):
+                existing = _read_tombstone(legacy_path)
+                if existing is None:
+                    continue
+                legacy = _validated_legacy_tombstone(
+                    existing, legacy_scope_hash, legacy_path
+                )
+                same_target = (
+                    legacy["tool_name"] == material["tool_name"]
+                    and legacy["arguments_sha256"] == material["arguments_sha256"]
+                    and legacy["body_sha256"] == material["body_sha256"]
+                    and legacy["runtime_binding_sha256"]
+                    == material["runtime_binding_sha256"]
+                )
+                if legacy["request_id"] == material["request_id"]:
+                    if not same_target:
+                        raise TransportAssertionError(
+                            "transport request id was reused for different evidence"
+                        )
+                    raise TransportAssertionReplay(
+                        "signed one-call transport request was already consumed; do not repeat the mutation; reconcile target state"
+                    )
+                if (
+                    replay_policy == "durable_transport_replay"
+                    and legacy["body_sha256"] == material["body_sha256"]
+                ):
+                    same_intent = (
+                        legacy["tool_name"] == material["tool_name"]
+                        and legacy["arguments_sha256"] == material["arguments_sha256"]
+                    )
+                    if not same_intent:
+                        raise TransportAssertionError(
+                            "transport request body was rebound to different legacy evidence"
+                        )
+                    raise TransportAssertionReplay(
+                        "signed one-call transport request was already consumed; do not repeat the mutation; reconcile target state"
+                    )
+
             if session_id and _replay_filter_contains(
                 scope_hash,
                 _stable_scope_replay_id(material["body_sha256"]),
@@ -1229,7 +1494,7 @@ def consume_assertion(
             *(
                 [
                     "application-level duplicate suppression",
-                    "safe retry authority outside the durable task semantics",
+                    "safe retry authority outside the durable domain semantics",
                 ]
                 if replay_policy == "domain_delegated"
                 else ["safe replay after response loss"]

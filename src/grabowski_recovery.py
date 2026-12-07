@@ -1570,7 +1570,8 @@ NIXOS_RESTIC_ROOT_PROOF_PATH = Path(
 
 
 def _validated_nixos_root_proof(
-    payload: Any, *, not_before_unix: int, now: int, expected_backup_uuid: str
+    payload: Any, *, not_before_unix: int, now: int, expected_backup_uuid: str,
+    completed_reuse: bool = False,
 ) -> dict[str, Any]:
     """Accept only one complete proof bound to the fixed root NixOS oneshot."""
     fields = {
@@ -1591,7 +1592,10 @@ def _validated_nixos_root_proof(
     completed = payload["completed_at_unix"]
     snapshot_time = payload["snapshot_time_unix"]
     if not (not_before_unix <= started <= completed <= now + 5
-            and 0 <= now - completed <= 120
+            # A newly dispatched proof still has a narrow completion window.
+            # Reuse of an already successful unit is independently bound to the
+            # latest completed backup below; it does not refresh snapshot age.
+            and 0 <= now - completed <= (MAX_AGE_SECONDS if completed_reuse else 120)
             and 0 <= completed - snapshot_time <= MAX_AGE_SECONDS
             and 0 <= now - snapshot_time <= MAX_AGE_SECONDS):
         raise RuntimeError("NixOS root Restic proof is stale or out of order")
@@ -1615,7 +1619,7 @@ def _validated_nixos_root_proof(
 
 def _nixos_root_proof_read(
     *, not_before_unix: int, not_before_mtime_ns: int, now: int,
-    expected_backup_uuid: str,
+    expected_backup_uuid: str, completed_reuse: bool = False,
 ) -> dict[str, Any]:
     """Read bounded root-owned evidence without following an attacker symlink."""
     proof = NIXOS_RESTIC_ROOT_PROOF_PATH
@@ -1653,6 +1657,7 @@ def _nixos_root_proof_read(
         not_before_unix=not_before_unix,
         now=now,
         expected_backup_uuid=expected_backup_uuid,
+        completed_reuse=completed_reuse,
     )
 
 
@@ -1755,8 +1760,9 @@ def _nixos_existing_root_proof(*, now: int, expected_backup_uuid: str
             and state["ExecMainStatus"] == "0"):
         try:
             proof = _nixos_root_proof_read(
-                not_before_unix=now - 4800, not_before_mtime_ns=1,
+                not_before_unix=now - MAX_AGE_SECONDS, not_before_mtime_ns=1,
                 now=now, expected_backup_uuid=expected_backup_uuid,
+                completed_reuse=True,
             )
             _require_current_nixos_backup_proof(proof)
         except (OSError, RuntimeError, ValueError):
@@ -1836,14 +1842,37 @@ def _nixos_local_recovery_probe_locked(target_info: dict[str, Any]) -> dict[str,
         raise RuntimeError("NixOS Restic system timer is not enabled and active")
     snapshot_id = proof["snapshot_id"]
     snapshot_time = proof["snapshot_time_unix"]
+    # Record the actual proof completion, not the later transport/publication
+    # time. This satisfies the existing broker's proof-to-source timestamp
+    # binding even after a release transition, without minting new freshness.
+    marker_completed_at = proof["completed_at_unix"]
+    if not 0 <= completed_at - snapshot_time <= MAX_AGE_SECONDS:
+        raise RuntimeError("NixOS recovery snapshot became stale before publication")
+    if mode == "reuse":
+        # Before this change an already published record could be stamped a
+        # few seconds after the proof. Preserve that existing generation only
+        # if the root-validated canonical record still binds the same snapshot
+        # and proof; never advance it to the current wall clock.
+        previous = _canonical_server_marker()
+        previous_stamp = previous.get("generated_at_unix")
+        if (
+            previous.get("valid") is True
+            and previous.get("snapshot_id") == snapshot_id[:8]
+            and previous.get("snapshot_time_unix") == snapshot_time
+            and previous.get("target") == SERVER_RECOVERY_TARGET
+            and type(previous_stamp) is int
+            and marker_completed_at <= previous_stamp <= completed_at
+            and previous_stamp - marker_completed_at <= 120
+        ):
+            marker_completed_at = previous_stamp
     source_write = _write_server_marker(
-        completed_at_unix=completed_at,
+        completed_at_unix=marker_completed_at,
         snapshot_id=snapshot_id[:8],
         snapshot_time_unix=snapshot_time,
     )
     publication = privileged.publish_recovery_marker_reference(
         source_record_sha256=source_write["source_record_sha256"],
-        generated_at_unix=completed_at,
+        generated_at_unix=marker_completed_at,
     )
     if not publication.get("success"):
         raise RuntimeError(
