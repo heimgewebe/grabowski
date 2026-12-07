@@ -51,6 +51,9 @@ BROWSER_SEMANTIC_TEMP_NAME = re.compile(
     r"\.browser-semantic-[0-9a-f]{32}\.(?:json|mjs)\Z"
 )
 BROWSER_SEMANTIC_TEMP_CLEANUP_LIMIT = 256
+BROWSER_AUDIO_DOWNLOAD_NAME = ".audio-download"
+BROWSER_AUDIO_DOWNLOAD_MAX_BYTES = 32 * 1024 * 1024
+BROWSER_DOWNLOAD_GUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
 BROWSER_BIDI_SESSION_NAME = ".webdriver-bidi-session.json"
 BROWSER_BIDI_ADAPTER_ID = "chrome-webdriver-bidi"
 BROWSER_OPERATOR_PROFILE_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
@@ -1173,6 +1176,93 @@ def _cleanup_browser_bidi_session_file(directory: Path) -> dict[str, Any]:
     }
 
 
+def _browser_audio_directory(record: dict[str, Any]) -> Path:
+    directory = WORKER_STATE / "instances" / _validate_worker_id(record["worker_id"])
+    if Path(record["config_path"]).parent != directory or directory.resolve() != directory:
+        raise PermissionError("browser audio directory binding invalid")
+    metadata = directory.stat()
+    if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
+        raise PermissionError("browser audio directory is not private")
+    return directory / BROWSER_AUDIO_DOWNLOAD_NAME
+
+
+def _browser_audio_artifact(directory: Path, guid: Any, received_bytes: Any) -> dict[str, Any]:
+    if not isinstance(guid, str) or BROWSER_DOWNLOAD_GUID.fullmatch(guid) is None:
+        raise _BrowserSemanticError("protocol")
+    if type(received_bytes) is not int or not 0 < received_bytes <= BROWSER_AUDIO_DOWNLOAD_MAX_BYTES:
+        raise _BrowserSemanticError("protocol")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+    directory_fd = os.open(directory, flags)
+    try:
+        metadata = os.fstat(directory_fd)
+        if metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
+            raise PermissionError("browser audio directory is not private")
+        if os.listdir(directory_fd) != [guid]:
+            raise _BrowserSemanticError("protocol")
+        fd = os.open(guid, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+        try:
+            before = os.fstat(fd)
+            if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.geteuid()
+                    or before.st_nlink != 1 or before.st_mode & 0o077
+                    or before.st_size != received_bytes):
+                raise _BrowserSemanticError("protocol")
+            digest = hashlib.sha256()
+            header = os.read(fd, min(512, received_bytes))
+            # The first slice deliberately supports the common voice-message
+            # container only. A suggested filename or MIME claim is not proof.
+            if (len(header) < 47 or header[:4] != b"OggS" or header[4] != 0
+                    or not header[5] & 2 or header[26] < 1 or header[27] < 19):
+                raise _BrowserSemanticError("element-contract")
+            packet_offset = 27 + header[26]
+            if (packet_offset + 19 > len(header)
+                    or header[packet_offset:packet_offset + 8] != b"OpusHead"):
+                raise _BrowserSemanticError("element-contract")
+            digest.update(header)
+            count = len(header)
+            while count < received_bytes:
+                block = os.read(fd, min(65536, received_bytes - count))
+                if not block:
+                    raise _BrowserSemanticError("protocol")
+                digest.update(block)
+                count += len(block)
+            if os.read(fd, 1):
+                raise _BrowserSemanticError("protocol")
+            after = os.fstat(fd)
+            rebound = os.stat(guid, dir_fd=directory_fd, follow_symlinks=False)
+            identity = lambda st: (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            if identity(before) != identity(after) or identity(after) != identity(rebound):
+                raise _BrowserSemanticError("protocol")
+            if os.listdir(directory_fd) != [guid]:
+                raise _BrowserSemanticError("protocol")
+        finally:
+            os.close(fd)
+    finally:
+        os.close(directory_fd)
+    return {"path": str(directory / guid), "bytes": count,
+            "sha256": digest.hexdigest(), "media_type": "audio/ogg; codecs=opus",
+            "lifetime": "until_worker_stop"}
+
+
+def _cleanup_browser_private_artifacts(record: dict[str, Any]) -> dict[str, Any]:
+    directory = WORKER_STATE / "instances" / record["worker_id"]
+    result = _cleanup_browser_bidi_session_file(directory)
+    try:
+        audio = _browser_audio_directory(record)
+        metadata = audio.lstat()
+        if (not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid()
+                or metadata.st_mode & 0o077 or not shutil.rmtree.avoids_symlink_attacks):
+            raise PermissionError("browser audio cleanup binding invalid")
+        shutil.rmtree(audio)
+        result["removed"].append(str(audio))
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as exc:
+        result["errors"].append({"path": str(directory / BROWSER_AUDIO_DOWNLOAD_NAME),
+                                 "error": str(exc)})
+        result["status"] = "partial"
+    return result
+
+
 def _cleanup(record: dict[str, Any]) -> dict[str, Any]:
     removed: list[str] = []
     absent: list[str] = []
@@ -1194,10 +1284,10 @@ def _cleanup(record: dict[str, Any]) -> dict[str, Any]:
             absent.append(str(handle_key))
         except OSError as exc:
             errors.append({"path": str(handle_key), "error": str(exc)})
-        bidi_cleanup = _cleanup_browser_bidi_session_file(evidence_directory)
-        removed.extend(bidi_cleanup["removed"])
-        absent.extend(bidi_cleanup["already_absent"])
-        errors.extend(bidi_cleanup["errors"])
+        private_cleanup = _cleanup_browser_private_artifacts(record)
+        removed.extend(private_cleanup["removed"])
+        absent.extend(private_cleanup["already_absent"])
+        errors.extend(private_cleanup["errors"])
     for raw in json.loads(record["ephemeral_paths_json"]):
         path = Path(raw)
         if path == evidence_directory:
@@ -2797,6 +2887,11 @@ BROWSER_ACTION_CATALOG: dict[str, dict[str, Any]] = {
         "required_element_role": "button",
         "required_adapter_family": "cdp",
     },
+    "download_audio": {
+        "effect_class": "network_navigation",
+        "requires_element": True,
+        "required_adapter_family": "cdp",
+    },
     "fill_text": {
         "effect_class": "local_ui",
         "requires_element": True,
@@ -2911,6 +3006,47 @@ let receiptEmitted = false;
 const EXIT_FLUSH_TIMEOUT_MS = 1000;
 const pending = new Map();
 const sameDocumentNavigations = [];
+let audioDownload = null;
+const downloadGuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+function recordAudioDownloadEvent(message) {
+  if (!audioDownload) return;
+  const p = message.params || {};
+  if (message.method === 'Browser.downloadWillBegin') {
+    audioDownload.begins++;
+    if (typeof p.guid !== 'string' || !downloadGuidPattern.test(p.guid)) {
+      audioDownload.invalid = true;
+      return;
+    }
+    if (audioDownload.guids.size < 8) audioDownload.guids.add(p.guid);
+    let origin = null;
+    try {
+      const url = new URL(p.url);
+      if (['http:', 'https:', 'blob:'].includes(url.protocol)) origin = url.origin;
+    } catch {}
+    if (!audioDownload.dispatched || audioDownload.begins !== 1 ||
+        p.frameId !== audioDownload.frame || origin !== audioDownload.origin) {
+      audioDownload.invalid = true;
+      return;
+    }
+    audioDownload.guid = p.guid;
+  } else if (message.method === 'Browser.downloadProgress') {
+    if (p.guid !== audioDownload.guid || !Number.isSafeInteger(p.receivedBytes) ||
+        p.receivedBytes < 0 || p.receivedBytes > audioDownload.maxBytes ||
+        (Number.isFinite(p.totalBytes) && p.totalBytes > audioDownload.maxBytes)) {
+      audioDownload.invalid = true;
+      return;
+    }
+    if (p.state === 'canceled') audioDownload.invalid = true;
+    if (p.state === 'completed') {
+      if (p.receivedBytes <= 0 ||
+          (p.totalBytes > 0 && p.totalBytes !== p.receivedBytes)) {
+        audioDownload.invalid = true;
+      } else {
+        audioDownload.completed = p.receivedBytes;
+      }
+    }
+  }
+}
 const semanticRoles = new Set([
   'button', 'link', 'textbox', 'checkbox', 'radio', 'combobox', 'listbox',
   'option', 'slider', 'spinbutton', 'switch', 'tab', 'menuitem', 'treeitem',
@@ -2942,6 +3078,7 @@ async function connect(url) {
     ws.onmessage = (event) => {
       let message;
       try { message = JSON.parse(event.data); } catch { return; }
+      recordAudioDownloadEvent(message);
       if (message.method === 'Page.navigatedWithinDocument') {
         const params = message.params || {};
         if (typeof params.frameId === 'string' && params.frameId) {
@@ -4508,6 +4645,71 @@ try {
     }
     const state = await readState();
     emit({schema_version: 1, ok: true, result_code: 'ok', state}, 0);
+  } else if (request.op === 'download_audio') {
+    const before = await readState();
+    const expected = request.expected_element;
+    const selection = request.observation_filter;
+    if (!sameState(before, request.expected_state)) throw new Error('stale-snapshot');
+    if (!selection || !['button', 'menuitem'].includes(selection.role) ||
+        selection.expected_origin !== before.origin ||
+        before.elements.length !== 1 || !expected ||
+        expected.name !== selection.name_contains || expected.role !== selection.role ||
+        !sameElements(before.elements, [expected]) ||
+        typeof request.download_directory !== 'string' ||
+        !Number.isSafeInteger(request.download_max_bytes) || request.download_max_bytes <= 0) {
+      throw new Error('element-contract');
+    }
+    let objectId = null;
+    audioDownload = {frame: before.main_frame_id, origin: before.origin,
+      maxBytes: request.download_max_bytes, begins: 0, guid: null,
+      guids: new Set(), completed: null, invalid: false, dispatched: false};
+    let disarmed = false;
+    try {
+      await call('Browser.setDownloadBehavior', {behavior: 'allowAndName',
+        downloadPath: request.download_directory, eventsEnabled: true});
+      const identity = await readNavigationIdentity();
+      if (identity.main_frame_id !== before.main_frame_id ||
+          identity.loader_id !== before.loader_id ||
+          identity.navigation_entry_id !== before.navigation_entry_id) throw new Error('stale-snapshot');
+      objectId = await verifyElementImmediately(expected);
+      if (audioDownload.invalid || audioDownload.begins !== 0) throw new Error('protocol');
+      audioDownload.dispatched = true;
+      const clicked = await call('Runtime.callFunctionOn', {
+        objectId,
+        functionDeclaration: "function(role,origin) {if(!this||!this.isConnected||this.ownerDocument!==document||window!==window.top||location.origin!==origin||this.disabled||this.closest('[inert],[aria-disabled=true]'))return false;const tag=String(this.localName||'').toLowerCase();const type=String(this.type||'').toLowerCase();if((tag==='button'||tag==='input')&&this.form&&type!=='button')return false;const valid=role==='menuitem'?this.getAttribute('role')==='menuitem':tag==='button'||(tag==='input'&&type==='button')||this.getAttribute('role')==='button';if(!valid||!this.getClientRects().length)return false;this.click();return true;}",
+        arguments: [{value: expected.role}, {value: before.origin}],
+        returnByValue: true, awaitPromise: false, userGesture: true,
+      });
+      if (clicked.exceptionDetails || !clicked.result || clicked.result.value !== true) throw new Error('element-contract');
+      const deadline = Date.now() + Math.max(1000, request.timeout_ms - 2000);
+      while (!audioDownload.invalid && audioDownload.completed === null && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      if (audioDownload.invalid || audioDownload.completed === null ||
+          audioDownload.begins !== 1) throw new Error('protocol');
+    } finally {
+      if (audioDownload.invalid || audioDownload.completed === null) {
+        for (const guid of audioDownload.guids) {
+          try { await call('Browser.cancelDownload', {guid}); } catch {}
+        }
+      }
+      try {
+        await call('Browser.setDownloadBehavior', {behavior: 'deny', eventsEnabled: false});
+        disarmed = true;
+      } finally {
+        if (objectId !== null) {
+          try { await call('Runtime.releaseObject', {objectId}); } catch {}
+        }
+      }
+    }
+    if (!disarmed || audioDownload.invalid || audioDownload.begins !== 1 ||
+        audioDownload.completed === null) throw new Error('protocol');
+    const state = await readState();
+    if (state.origin !== before.origin || state.main_frame_id !== before.main_frame_id ||
+        state.loader_id !== before.loader_id || audioDownload.invalid ||
+        audioDownload.begins !== 1) throw new Error('protocol');
+    emit({schema_version: 1, ok: true, result_code: 'ok', state,
+      audio_download: {guid: audioDownload.guid, bytes: audioDownload.completed, disarmed: true}}, 0);
   } else if (['click_button', 'fill_text', 'press_enter'].includes(request.op)) {
     const before = await readState();
     if (!sameState(before, request.expected_state)) throw new Error('stale-snapshot');
@@ -5070,8 +5272,9 @@ def _normalize_browser_observation_filter(
         result["role"] = role
     if "expected_origin" in value and result.get("role") != "text":
         if result.get("role") not in {"textbox", "checkbox", "radio", "combobox", "listbox",
-                                      "slider", "spinbutton", "date", "datetime", "time", "month", "week"} or "name_contains" not in value:
-            raise ValueError("origin-bound native form observation requires field role and name")
+                                       "slider", "spinbutton", "date", "datetime", "time", "month", "week",
+                                       "button", "menuitem"} or "name_contains" not in value:
+            raise ValueError("origin-bound observation requires a supported role and name")
     if result.get("role") == "text" or "expected_origin" in value:
         origin = _validate_browser_navigation_target(value.get("expected_origin"))
         parsed = urlsplit(origin)
@@ -5357,6 +5560,31 @@ class ChromeCDPAdapter(CDPAdapter):
         if payload["ok"] is not True or not isinstance(payload.get("state"), dict):
             raise _BrowserSemanticError(payload.get("result_code") or "protocol")
         return self._selected_state(payload["state"])
+
+    def download_audio(
+        self, *, expected_state: dict[str, Any], expected_element: dict[str, Any]
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        directory = _browser_audio_directory(self._record)
+        # One private artifact slot per worker; no silent overwrite or
+        # indefinite private-media retention. Stop the worker after consumption.
+        directory.mkdir(mode=0o700, exist_ok=False)
+        if _row(self._record["worker_id"])["state"] not in WORKER_ACTIVE_STATES:
+            raise _BrowserSemanticError("protocol")
+        payload = self._run({
+            "op": "download_audio",
+            "expected_state": expected_state,
+            "expected_element": expected_element,
+            "download_directory": str(directory),
+            "download_max_bytes": BROWSER_AUDIO_DOWNLOAD_MAX_BYTES,
+        })
+        evidence = payload.get("audio_download")
+        if (payload["ok"] is not True or not isinstance(payload.get("state"), dict)
+                or not isinstance(evidence, dict) or set(evidence) != {"guid", "bytes", "disarmed"}
+                or evidence["disarmed"] is not True):
+            raise _BrowserSemanticError(payload.get("result_code") if payload["ok"] is not True else "protocol")
+        state = self._selected_state(payload["state"])
+        artifact = _browser_audio_artifact(directory, evidence["guid"], evidence["bytes"])
+        return state, artifact
 
     def navigate(
         self,
@@ -6013,9 +6241,11 @@ def browser_semantic_act(
             post_observation=None,
         )
 
-    if action_kind in BROWSER_NATIVE_FORM_ACTIONS:
+    if action_kind in BROWSER_NATIVE_FORM_ACTIONS or action_kind == "download_audio":
         if not selection or set(selection) != {"role", "name_contains", "expected_origin"}:
-            raise ValueError("native form action requires exact origin, role and field name")
+            raise ValueError("action requires exact origin, role and name")
+        if ((action_kind == "download_audio") != (selection["role"] in {"button", "menuitem"})):
+            raise ValueError("action role does not match the origin-bound operation")
         if (len(pre_observation["elements"]) != 1
                 or pre_observation["elements"][0]["name"] != selection["name_contains"]
                 or pre_observation["origin"] != selection["expected_origin"]):
@@ -6127,6 +6357,27 @@ def browser_semantic_act(
             effect_state="unknown", pre_observation=pre_observation,
             post_observation=None,
         )
+    if intent["action_kind"] == "download_audio":
+        if expected_element is None:
+            raise RuntimeError("audio download lost its selected element")
+        if _browser_audio_directory(record).exists():
+            return _browser_outcome(
+                action, ok=False, result_code="element_contract", effect_state="not_started",
+                pre_observation=pre_observation, post_observation=None,
+            )
+        # Any ambiguity once the native transfer is armed is handled by the
+        # public gateway: stop the owned worker rather than retry or expose bytes.
+        post_state, artifact = adapter.download_audio(
+            expected_state=fresh_state, expected_element=expected_element,
+        )
+        return {
+            **_browser_outcome(
+                action, ok=True, result_code="ok", effect_state="observed",
+                pre_observation=pre_observation,
+                post_observation=_browser_observation(identifier, post_state, handle_key),
+            ),
+            "artifact": artifact,
+        }
     if intent["action_kind"] == "read_state":
         post_state = fresh_state
         effect_state = "not_applicable"
@@ -6249,6 +6500,11 @@ def _browser_semantic_catalog() -> dict[str, Any]:
                 "requires_text_value": spec.get("requires_text_value", False),
                 **({"semantic_target_resolvable": True, "requires_exact_origin_role_name": True}
                    if action_kind in BROWSER_NATIVE_FORM_ACTIONS else {}),
+                **({"requires_exact_origin_role_name": True,
+                    "artifact_lifetime": "until_worker_stop",
+                    "max_artifact_bytes": BROWSER_AUDIO_DOWNLOAD_MAX_BYTES,
+                    "media_type": "audio/ogg; codecs=opus"}
+                   if action_kind == "download_audio" else {}),
                 "fixed_server_payload_sha256": spec.get(
                     "fixed_server_payload_sha256"
                 ),
@@ -6533,6 +6789,12 @@ def browser_semantic_gateway(
 
     if selection and selection.get("role") == "text":
         raise ValueError("text observation is read-only and cannot authorize actions")
+    if action_kind == "download_audio" and (
+            not selection or set(selection) != {"role", "name_contains", "expected_origin"}
+            or selection["role"] not in {"button", "menuitem"}):
+        raise ValueError("audio download requires an exact origin-bound button or menuitem")
+    if action_kind in BROWSER_NATIVE_FORM_ACTIONS and selection and selection.get("role") in {"button", "menuitem"}:
+        raise ValueError("native form action requires a field role")
     if action_kind in BROWSER_NATIVE_FORM_ACTIONS and snapshot_id is None and element_id is None:
         if not selection or set(selection) != {"role", "name_contains", "expected_origin"}:
             raise ValueError("native form action requires exact origin, role and field name")
@@ -6636,6 +6898,31 @@ def browser_semantic_gateway(
             "record_sha256": None,
         }
 
+    action_owner = None
+    action_lease_key = f"component:browser-action:{identifier}"
+    if effect_contract["admission"] == "implemented" and effect_contract["requires_operator_mutation"]:
+        action_owner = f"browser-action:{uuid.uuid4().hex}"
+        try:
+            ttl = (int(_row(identifier)["runtime_seconds"]) + 300
+                   if action_kind == "download_audio" else 2 * timeout_seconds + 60)
+            resources.acquire_resources(
+                action_owner, [action_lease_key],
+                purpose="snapshot-bound browser semantic action",
+                ttl_seconds=min(resources.MAX_TTL_SECONDS, ttl),
+                metadata={"worker_id": identifier},
+            )
+        except Exception:
+            result = _browser_semantic_public_result(
+                semantic_operation="act", worker_id=identifier, intent=action_kind,
+                effect_class=effect_class, ok=False, result_code="action_unavailable",
+                effect_state="not_started", requested_snapshot_id=snapshot_id,
+                requested_element_id=element_id, pre_action_snapshot_id=None,
+                post_action_snapshot_id=None, observation=None,
+                target_hmac_sha256=target_hmac_sha256,
+            )
+            result["audit"] = {"intent": intent_audit,
+                               "outcome": _browser_semantic_append_audit(result, phase="outcome")}
+            return result
     try:
         outcome = browser_semantic_act(
             identifier,
@@ -6699,6 +6986,25 @@ def browser_semantic_gateway(
             observation=outcome["observation"],
             target_hmac_sha256=outcome["target_hmac_sha256"],
         )
+        if action_kind == "download_audio" and outcome["ok"] is True:
+            result["artifact"] = outcome["artifact"]
+    release_action = True
+    if action_kind == "download_audio" and result["effect_state"] == "unknown":
+        # A dead runner may leave Browser.setDownloadBehavior armed. A normal
+        # worker stop is the existing authoritative fence, not a second retry.
+        release_action = False
+        try:
+            stopped = worker_stop(identifier, expected_kind="browser")["worker"]
+            release_action = stopped["state"] in WORKER_HISTORY_STATES
+        except Exception:
+            pass
+        result["download_cleanup"] = {"worker_terminal_confirmed": release_action}
+    if action_owner is not None and release_action:
+        try:
+            resources.release_resources(action_owner, [action_lease_key])
+        except Exception:
+            # The existing lease expires; never repeat the browser effect.
+            result["action_lease_release_confirmed"] = False
     result["audit"] = {
         "intent": intent_audit,
         "outcome": _browser_semantic_append_audit(result, phase="outcome"),
@@ -7160,19 +7466,16 @@ def _prior_observation_summary(record: dict[str, Any]) -> dict[str, Any] | None:
 def _browser_private_cleanup_pending(record: dict[str, Any]) -> bool:
     if record.get("kind") != "browser":
         return False
-    target = (
-        WORKER_STATE
-        / "instances"
-        / str(record["worker_id"])
-        / BROWSER_BIDI_SESSION_NAME
-    )
-    try:
-        os.lstat(target)
-    except FileNotFoundError:
-        return False
-    except OSError:
+    directory = WORKER_STATE / "instances" / str(record["worker_id"])
+    for name in (BROWSER_BIDI_SESSION_NAME, BROWSER_AUDIO_DOWNLOAD_NAME):
+        try:
+            os.lstat(directory / name)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
         return True
-    return True
+    return False
 
 
 def _reconcile_stopped_record(
@@ -7206,9 +7509,7 @@ def _reconcile_stopped_record(
                 return record, observation
             terminalization = dict(terminalization)
             terminalization["private_session_cleanup"] = (
-                _cleanup_browser_bidi_session_file(
-                    WORKER_STATE / "instances" / str(record["worker_id"])
-                )
+                _cleanup_browser_private_artifacts(record)
             )
             observation = {
                 **observation,
@@ -7264,9 +7565,7 @@ def worker_status(worker_id: str, *, expected_kind: str | None = None) -> dict[s
             if _browser_private_cleanup_pending(record):
                 terminalization = dict(terminalization)
                 terminalization["private_session_cleanup"] = (
-                    _cleanup_browser_bidi_session_file(
-                        WORKER_STATE / "instances" / str(record["worker_id"])
-                    )
+                    _cleanup_browser_private_artifacts(record)
                 )
                 observation = {
                     **observation,
