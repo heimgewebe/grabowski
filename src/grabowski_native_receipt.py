@@ -2378,6 +2378,21 @@ def _app_release_manager(live: dict[str, str]) -> dict[str, str]:
     return fields
 
 
+def _app_staged_release_supported(live: dict[str, str]) -> bool:
+    # During the migration of the existing root unit, do not launch a known
+    # incompatible old executor. This is capability discovery only: the
+    # root-owned executor is the sole authority on actual OneShot validity.
+    executable = Path(live["booted"]) / "sw/bin/heim-pc-nixos-activation-executor"
+    try:
+        outcome = subprocess.run([str(executable), "--help"], cwd="/",
+                                 capture_output=True, timeout=15, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("native staged application release capability unconfirmed") from exc
+    if outcome.returncode != 0 or len(outcome.stdout) > 65536:
+        raise RuntimeError("native staged application release capability unconfirmed")
+    return re.search(rb"\bobserve-application-release\b", outcome.stdout) is not None
+
+
 def app_release(operator: Any, parameters: dict[str, str] | None) -> dict[str, Any]:
     retry_reason = _app_retry_reason(parameters)
     operator._require_operator_mutation("power_execute", host="heim-pc")
@@ -2389,7 +2404,7 @@ def app_release(operator: Any, parameters: dict[str, str] | None) -> dict[str, A
         return {"operation": APP_RELEASE_OPERATION, "status": status, "operator_revision": target,
                 "success": status == "already_current", "reboot_requested": False,
                 "system_activation_requested": False, **fields}
-    if any(live[key] != live["approved"] for key in ("current", "booted", "profile")):
+    if any(live[key] != live["approved"] for key in ("current", "booted")):
         return result("approved_system_required")
     manager = _app_release_manager(live)
     if manager["ActiveState"] in ("activating", "active", "deactivating", "reloading"):
@@ -2410,6 +2425,12 @@ def app_release(operator: Any, parameters: dict[str, str] | None) -> dict[str, A
             return result("release_target_changed")
         return result("already_current", release_id=release["release_id"], package_path=str(profile),
                       functional_acceptance=acceptance, effect_started=False)
+    # A staged successor is not a running unapproved system. Retain the
+    # complete link/boot identity throughout preparation, but let the existing
+    # root release unit validate EFI selection, staging receipt and both ABIs
+    # under its native lock. Do not invent a second user-level admission gate.
+    if live["profile"] != live["approved"] and not _app_staged_release_supported(live):
+        return result("staged_system_executor_required", effect_started=False)
     home = operator.HOME
     repo = home / "repos/heim-pc"
     revision = _protected_revision(operator)
