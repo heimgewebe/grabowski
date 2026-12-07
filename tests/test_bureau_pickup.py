@@ -5454,7 +5454,7 @@ class BureauPickupTests(unittest.TestCase):
         self.assertEqual(["/tmp/repository"], scope["paths"])
         self.assertEqual(["write"], scope["effects"])
 
-    def read_scope_fixture(self, *, mode="read", isolation="none"):
+    def read_scope_fixture(self, *, mode="read", isolation="none", duplicate=False):
         repository = self.root / "read-repository"
         repository.mkdir()
 
@@ -5480,10 +5480,12 @@ class BureauPickupTests(unittest.TestCase):
         directory = self.registry_root / "registry" / "resources"
         directory.mkdir(parents=True)
         (directory / "repo.json").write_text(json.dumps(resource))
+        claim = {"resource": resource["id"], "mode": mode}
+        if isolation is not ...:
+            claim["isolation"] = isolation
         task = {
             "id": intent["task_id"], "state": "ready", "schema_version": 1,
-            "claims": [{"resource": resource["id"], "mode": mode,
-                        "isolation": isolation}],
+            "claims": [claim, dict(claim)] if duplicate else [claim],
         }
         intent["task_sha256"] = pickup._task_spec_revision_sha256(task)
         self.coordination_root.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -5697,6 +5699,44 @@ class BureauPickupTests(unittest.TestCase):
                 )
                 self.assertFalse(raised.exception.details["effect_started"])
 
+    def test_read_scope_accepts_omitted_isolation(self):
+        intent, key, head, _, _, _ = self.read_scope_fixture(isolation=...)
+        request = pickup._normalize_request(self.request(create_workspace=False))
+        groups = pickup._preflight_acquisition_groups(intent, request)
+        scope = groups[0]["metadata"]["scope_manifest"]
+        self.assertEqual(["read"], scope["effects"])
+        self.assertEqual(head, scope["head"])
+        self.assertEqual(
+            scope, pickup._derive_read_repository_scopes(intent, request)[key]
+        )
+
+    def assert_read_scope_rejects_claim(self, **claim_options):
+        intent, _, _, _, _, _ = self.read_scope_fixture(**claim_options)
+        request = pickup._normalize_request(self.request(create_workspace=False))
+        with self.assertRaisesRegex(
+            pickup.BureauPickupError, "repository-scope-required"
+        ) as raised:
+            pickup._preflight_acquisition_groups(intent, request)
+        self.assertEqual(
+            "unambiguous-read-claim-required", raised.exception.details["reason"]
+        )
+        self.assertFalse(raised.exception.details["effect_started"])
+
+    def test_read_scope_rejects_explicit_null_isolation(self):
+        self.assert_read_scope_rejects_claim(isolation=None)
+
+    def test_read_scope_rejects_invalid_isolation(self):
+        self.assert_read_scope_rejects_claim(isolation="invalid")
+
+    def test_read_scope_rejects_worktree_isolation(self):
+        self.assert_read_scope_rejects_claim(isolation="worktree")
+
+    def test_read_scope_rejects_duplicate_implicit_claim(self):
+        self.assert_read_scope_rejects_claim(isolation=..., duplicate=True)
+
+    def test_read_scope_rejects_implicit_write_claim(self):
+        self.assert_read_scope_rejects_claim(mode="write", isolation=...)
+
     def test_read_scope_rejects_ambiguous_resource_mapping(self):
         intent, _, _, resource, directory, _ = self.read_scope_fixture()
         (directory / "alias.json").write_text(
@@ -5769,7 +5809,7 @@ class BureauPickupTests(unittest.TestCase):
         rebind.assert_not_called()
 
     def test_read_scope_does_not_override_foreign_lease_conflict(self):
-        intent, key, _, _, _, _ = self.read_scope_fixture()
+        intent, key, _, _, _, _ = self.read_scope_fixture(isolation=...)
         request = pickup._normalize_request(self.request(create_workspace=False))
         groups = pickup._preflight_acquisition_groups(intent, request)
         with (
