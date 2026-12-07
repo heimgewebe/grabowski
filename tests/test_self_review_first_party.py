@@ -129,6 +129,8 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
             pins[path] = hashlib.sha256(data).hexdigest()
         registry = {"en": {"status": "released", "surface_files": {
             "index": "index.html", "method": "method.html", "proposal": "propose.html",
+        }, "release_evidence": {
+            "path": "docs/evidence/locale-releases/en.json", "sha256": "0"*64,
         }}}
         for name, value in (("_COMMONWORLD_MIRROR_CONTRACT", pins),
                             ("_COMMONWORLD_MIRROR_REGISTRY", review._digest(registry))):
@@ -258,6 +260,61 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
                 self._git("add", "-A")
                 self._git("commit", "-qm", variant)
                 self.head = self._git("rev-parse", "HEAD").strip()
+                session, diff, ranges = self._generated_mirror_input()
+                with self.assertRaises(review.ReviewExecutionRejected):
+                    review._verified_generated_mirror_coverage(self.repo, session, diff, ranges)
+
+    def test_generated_mirror_allows_evidence_digest_rotation_only(self) -> None:
+        self._generated_mirror_fixture()
+        baseline = self.head
+        selector = self.repo / review._COMMONWORLD_LOCALE_CONTRACT
+        original = json.loads(selector.read_text())
+
+        def change(variant: str) -> None:
+            self._git("reset", "--hard", baseline)
+            value = json.loads(json.dumps(original))
+            locale = value["locale_registry"]["en"]
+            evidence = locale["release_evidence"]
+            evidence["sha256"] = "a"*64
+            if variant == "path":
+                evidence["path"] = "docs/evidence/other.json"
+            elif variant == "malformed":
+                evidence["sha256"] = "not-a-digest"
+            elif variant == "wrong-type":
+                evidence["sha256"] = 123
+            elif variant == "missing":
+                del evidence["sha256"]
+            elif variant == "extra":
+                evidence["other"] = True
+            elif variant == "status":
+                locale["status"] = "candidate"
+            elif variant == "surface":
+                locale["surface_files"]["index"] = "other.html"
+            elif variant == "locale-field":
+                locale["other"] = True
+            selector.write_bytes(review._canonical(value) + b"\n")
+            self._git("add", review._COMMONWORLD_LOCALE_CONTRACT)
+            self._git("commit", "-qm", variant)
+            self.head = self._git("rev-parse", "HEAD").strip()
+
+        change("digest-only")
+        session, diff, ranges = self._generated_mirror_input()
+        proof = review._verified_generated_mirror_coverage(self.repo, session, diff, ranges)
+        self.assertNotEqual(proof["base_contract"][review._COMMONWORLD_LOCALE_CONTRACT],
+                            proof["head_contract"][review._COMMONWORLD_LOCALE_CONTRACT])
+        header = ("diff --git a/" + review._COMMONWORLD_LOCALE_CONTRACT
+                  + " b/" + review._COMMONWORLD_LOCALE_CONTRACT).encode()
+        first, last, _ = next(item for item in review._canonical_file_diff_blocks(diff)
+                              if item[2].split(b"\n", 1)[0] == header)
+        self.assertIn((first, last), ranges)
+        with self.assertRaises(review.ReviewExecutionRejected):
+            review._verified_generated_mirror_coverage(
+                self.repo, session, diff, [item for item in ranges if item != (first, last)],
+            )
+        for variant in ("path", "malformed", "wrong-type", "missing", "extra",
+                        "status", "surface", "locale-field"):
+            with self.subTest(variant=variant):
+                change(variant)
                 session, diff, ranges = self._generated_mirror_input()
                 with self.assertRaises(review.ReviewExecutionRejected):
                     review._verified_generated_mirror_coverage(self.repo, session, diff, ranges)
