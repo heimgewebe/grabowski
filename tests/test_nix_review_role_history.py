@@ -223,7 +223,7 @@ class NixReviewerHistoryTests(unittest.TestCase):
 
 
 class NixInstalledSystemGenerationTests(unittest.TestCase):
-    """Root-installed system profile closure is the trust anchor, not Nix hash shape."""
+    """Root-installed native app or system generations, not Nix hash shape."""
 
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -274,6 +274,57 @@ class NixInstalledSystemGenerationTests(unittest.TestCase):
             ))
             self.assertTrue(reviews._historical_nix_deployed_generation_contains(self.package))
             runner.assert_called_once()  # one immutable installed-generation snapshot
+
+    def test_retained_native_app_generation_is_exact_installation_authority(self):
+        older = self.profiles / "grabowski-operator-19-link"
+        older.symlink_to(self.package)
+        newer_package = self.store / ("f" * 32 + "-grabowski-operator-deadbeef")
+        newer_package.mkdir()
+        newer = self.profiles / "grabowski-operator-20-link"
+        newer.symlink_to(newer_package)
+        (self.profiles / "grabowski-operator").symlink_to(newer.name)
+        self.link.unlink()  # Independent app history needs no system rollout.
+        with mock.patch.object(reviews.subprocess, "run") as runner:
+            self.assertTrue(reviews._historical_nix_deployed_generation_contains(self.package))
+            self.assertTrue(reviews._historical_nix_deployed_generation_contains(newer_package))
+            older.unlink()
+            self.assertFalse(reviews._historical_nix_deployed_generation_contains(self.package))
+            runner.assert_not_called()
+
+    def test_native_app_authority_rejects_noncanonical_links_and_user_profiles(self):
+        self.link.unlink()
+        generation = self.profiles / "grabowski-operator-19-link"
+        alias = self.store / "untrusted-package-alias"
+        alias.symlink_to(self.package)
+        current = self.profiles / "grabowski-operator"
+        current.symlink_to(self.package)
+        user_profiles = self.profiles / "per-user" / "alex"
+        user_profiles.mkdir(parents=True)
+        (user_profiles / generation.name).symlink_to(self.package)
+        with mock.patch.object(reviews.subprocess, "run") as runner:
+            # Current selector alone, unrelated user profile and alias cannot
+            # replace the exact retained root installation generation.
+            self.assertFalse(reviews._historical_nix_deployed_generation_contains(self.package))
+            generation.symlink_to(alias)
+            self.assertFalse(reviews._historical_nix_deployed_generation_contains(self.package))
+            generation.unlink()
+            generation.write_text(str(self.package))
+            self.assertFalse(reviews._historical_nix_deployed_generation_contains(self.package))
+            generation.unlink()
+            generation.symlink_to(self.package)
+            self.profiles.chmod(0o777)
+            self.assertFalse(reviews._historical_nix_deployed_generation_contains(self.package))
+            self.profiles.chmod(0o755)
+            self.package.chmod(0o777)
+            self.assertFalse(reviews._historical_nix_deployed_generation_contains(self.package))
+            self.package.chmod(0o755)
+            self.assertTrue(reviews._historical_nix_deployed_generation_contains(self.package))
+            invalid = self.store / ("e" * 32 + "-grabowski-operator-deadbeef")
+            invalid.mkdir()
+            generation.unlink()
+            generation.symlink_to(invalid)
+            self.assertFalse(reviews._historical_nix_deployed_generation_contains(invalid))
+            runner.assert_not_called()
 
     def test_large_generation_history_keeps_recent_and_older_review_origins(self):
         older_system = self.system

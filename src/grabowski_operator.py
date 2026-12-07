@@ -8325,6 +8325,7 @@ def _start_job(
     notify_on_done: dict[str, Any] | None = None,
     *,
     decision_review_binding: dict[str, Any] | None = None,
+    registration_input_sha256: str | None = None,
     finalization_expected_head: str | None = None,
     reserved_unit: str | None = None,
     allow_reserved_runtime_deploy: bool = False,
@@ -8452,6 +8453,9 @@ def _start_job(
         )
         if review_provenance is not None:
             scope["decision_review_provenance"] = review_provenance
+            if (registration_input_sha256 is not None
+                and review_provenance["review_route"]["provider_family"] in {"anthropic", "xai"}):
+                scope["decision_review_input_sha256"] = registration_input_sha256
     # The origin record must name the tool that actually authorized the job, so
     # a reserved deploy started by the provenance repair lane is not attributed
     # to the ordinary self-deploy scheduler.  The value is constrained to the
@@ -8845,8 +8849,12 @@ def grabowski_job_start(
         path=str(working_directory),
         opaque_command=True,
     )
+    registration_evidence: dict[str, str] = {}
     normalized_binding = (
-        decision_reviews.normalize_binding(decision_review_binding)
+        decision_reviews.resolve_registration_binding(
+            argv, decision_review_binding, cwd=working_directory,
+            input_evidence=registration_evidence,
+        )
         if decision_review_binding is not None
         else None
     )
@@ -8864,6 +8872,7 @@ def grabowski_job_start(
             runtime_seconds=runtime_seconds,
             notify_on_done=notify_on_done,
             decision_review_binding=normalized_binding,
+            registration_input_sha256=registration_evidence.get("raw_sha256"),
         )
     result["decision_review_contract"] = decision_reviews.result_contract(
         normalized_binding

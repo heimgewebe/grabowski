@@ -3137,7 +3137,7 @@ class OperatorContractTests(unittest.TestCase):
                 "pr": 1444,
                 "head_sha": head,
                 "base_sha": base,
-                "diff_sha256": "f" * 64,
+                "diff_sha256": raw_sha,
                 "slot": "independent-claude",
             }
             argv = [
@@ -3154,7 +3154,12 @@ class OperatorContractTests(unittest.TestCase):
                 "--effort", "high", "--permission-mode", "plan",
                 "Review the bound immutable committed diff",
             ]
-            with patch.object(operator, "STATE_DIR", state), patch.object(
+            def observed_pr(_cwd, args):
+                content = (json.dumps({"headRefOid": head, "baseRefOid": base}).encode()
+                           if args[1] == "view" else agent_role.committed_diff(repo, base, head))
+                return {"returncode": 0, "stdout_bytes": content, "stderr_bytes": b""}
+
+            with patch("grabowski_grips._default_github_runner", side_effect=observed_pr), patch.object(operator, "STATE_DIR", state), patch.object(
                 operator, "JOBS_DIR", jobs
             ), patch.object(
                 operator.decision_reviews, "LOCKS_ROOT", locks
@@ -3187,6 +3192,20 @@ class OperatorContractTests(unittest.TestCase):
                     self.assertFalse(list((state / "decision-review-order").glob("*.json")))
                     launch.assert_not_called()
 
+                # A formally valid but unrelated decision digest must fail
+                # before allocating an origin or spawning a provider.
+                with patch(
+                    "grabowski_grips._default_github_runner",
+                    return_value={"returncode": 1, "stdout_bytes": b"", "stderr_bytes": b"not found"},
+                ):
+                    with self.assertRaisesRegex(ValueError, "diff identity mismatch"):
+                        operator.grabowski_job_start(
+                            argv, cwd=str(repo), runtime_seconds=60,
+                            decision_review_binding={**binding, "diff_sha256": "f" * 64},
+                        )
+                self.assertFalse(list(jobs.glob("grabowski-job-*/metadata.json")))
+                self.assertFalse(list((state / "decision-review-order").glob("*.json")))
+                launch.assert_not_called()
                 rejected(raw_sha)  # A raw committed Git diff is not the role fingerprint.
                 (repo / "untracked.txt").write_text("dirty", encoding="utf-8")
                 rejected(workspace_sha)
@@ -3221,6 +3240,8 @@ class OperatorContractTests(unittest.TestCase):
                 "stdout_truncated": False,
                 "stderr_truncated": False,
             }
+            from grabowski_pr_diff import github_pr_diff_identity_sha256
+            raw_diff = b"@@ -1 +1 @@ optional label\n-before\n+after\n"
             decision_binding = {
                 "schema_version": 1,
                 "kind": operator.decision_reviews.BINDING_KIND,
@@ -3228,7 +3249,7 @@ class OperatorContractTests(unittest.TestCase):
                 "pr": 350,
                 "head_sha": "a" * 40,
                 "base_sha": "b" * 40,
-                "diff_sha256": "c" * 64,
+                "diff_sha256": hashlib.sha256(raw_diff).hexdigest(),
                 "slot": "independent-claude-review",
             }
             review_command = [
@@ -3263,10 +3284,19 @@ class OperatorContractTests(unittest.TestCase):
                 "--",
                 *review_command,
             ]
-            with patch.object(operator, "STATE_DIR", state), patch.object(
+            def observed_pr(_cwd, args):
+                content = (json.dumps({"headRefOid": "a" * 40, "baseRefOid": "b" * 40}).encode()
+                           if args[1] == "view" else raw_diff)
+                return {"returncode": 0, "stdout_bytes": content, "stderr_bytes": b""}
+
+            with patch("grabowski_merge_guard._merge_guard_unique_merge_base",
+                       return_value=("b" * 40, [])), patch(
+                "grabowski_grips._default_github_runner", side_effect=observed_pr
+            ), patch.object(operator, "STATE_DIR", state), patch.object(
                 operator, "JOBS_DIR", jobs
             ), patch.object(
                 operator.decision_reviews, "LOCKS_ROOT", locks
+            ), patch("grabowski_agent_role.committed_diff", return_value=raw_diff
             ), patch("grabowski_agent_role.current_binding",
                      return_value=("a" * 40, "e" * 64, False)), patch.object(
                 operator.uuid, "uuid4", return_value=fake_uuid
@@ -3278,6 +3308,15 @@ class OperatorContractTests(unittest.TestCase):
                     decision_review_binding=decision_binding,
                 )
 
+            expected_diff = github_pr_diff_identity_sha256(raw_diff)
+            self.assertNotEqual(expected_diff, decision_binding["diff_sha256"])
+            self.assertEqual(job["scope"]["decision_bound_review"]["diff_sha256"], expected_diff)
+            self.assertEqual(job["origin"]["scope"]["decision_bound_review"]["diff_sha256"], expected_diff)
+            self.assertEqual(job["scope"]["decision_review_input_sha256"],
+                             hashlib.sha256(raw_diff).hexdigest())
+            self.assertEqual(job["origin"]["scope"]["decision_review_input_sha256"],
+                             hashlib.sha256(raw_diff).hexdigest())
+            self.assertEqual(job["decision_review_contract"]["required_result"]["diff_sha256"], expected_diff)
             provenance = job["scope"]["decision_review_provenance"]
             expected_path = jobs / job["unit"] / operator.decision_reviews.REVIEW_ROLE_ATTEMPT_RECEIPT_NAME
             self.assertEqual(provenance["schema_version"], 2)
@@ -3324,6 +3363,7 @@ class OperatorContractTests(unittest.TestCase):
             locks = state / "decision-review-locks"
             cwd = root / "cwd"
             cwd.mkdir(mode=0o700)
+            raw_diff = b"@@ -1 +1 @@\n-before\n+after\n"
             binding = {
                 "schema_version": 1,
                 "kind": operator.decision_reviews.BINDING_KIND,
@@ -3331,7 +3371,7 @@ class OperatorContractTests(unittest.TestCase):
                 "pr": 350,
                 "head_sha": "a" * 40,
                 "base_sha": "b" * 40,
-                "diff_sha256": "c" * 64,
+                "diff_sha256": hashlib.sha256(raw_diff).hexdigest(),
                 "slot": "independent-grok-review",
             }
             argv = [
@@ -3360,9 +3400,19 @@ class OperatorContractTests(unittest.TestCase):
             counter = iter(range(1, 100))
             def next_uuid():
                 return types.SimpleNamespace(hex=f"{next(counter):012x}" + ("f" * 20))
-            with patch.object(operator, "STATE_DIR", state), patch.object(
+            def observed_pr(_cwd, args):
+                content = (json.dumps({"headRefOid": "a" * 40, "baseRefOid": "b" * 40}).encode()
+                           if args[1] == "view" else raw_diff)
+                return {"returncode": 0, "stdout_bytes": content, "stderr_bytes": b""}
+
+            with patch("grabowski_merge_guard._merge_guard_unique_merge_base",
+                       return_value=("b" * 40, [])), patch(
+                "grabowski_grips._default_github_runner", side_effect=observed_pr
+            ), patch.object(operator, "STATE_DIR", state), patch.object(
                 operator, "JOBS_DIR", jobs
             ), patch.object(operator.decision_reviews, "LOCKS_ROOT", locks), patch(
+                "grabowski_agent_role.committed_diff", return_value=raw_diff,
+            ), patch(
                 "grabowski_agent_role.current_binding",
                 return_value=("a" * 40, "e" * 64, False),
             ), patch.object(
