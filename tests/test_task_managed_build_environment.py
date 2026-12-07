@@ -142,25 +142,58 @@ class ManagedCargoTaskEnvironmentTests(unittest.TestCase):
             _, invocations = self._bind(["cargo", "test"])
         self.assertEqual(invocations[0][0], str(resolved))
 
-    def test_direct_non_build_cargo_is_unchanged(self) -> None:
+    def test_direct_non_build_native_cargo_is_unchanged(self) -> None:
+        # Exercise the trusted system path branch on hosts without system Cargo.
+        with patch.object(tasks.grabowski_git_ssh, "_root_managed_resolution",
+                          return_value=Path(sys.executable).resolve()):
+            for args in (
+                ["metadata", "--format-version", "1", "--no-deps"],
+                ["tree", "--locked"],
+                ["fetch", "--locked"],
+                ["update", "--offline"],
+                ["generate-lockfile"],
+                ["--version"],
+            ):
+                command = ["/usr/bin/cargo", *args]
+                with self.subTest(command=command):
+                    result, invocations = self._bind(command)
+                    self.assertIs(result, command)
+                    self.assertEqual(invocations, [])
+
+    def test_unknown_cargo_identity_and_wrapper_remain_managed(self) -> None:
         for command in (
-            ["cargo", "metadata", "--format-version", "1", "--no-deps"],
-            ["cargo", "tree", "--locked"],
-            ["cargo", "fetch", "--locked"],
-            ["cargo", "update", "--offline"],
-            ["cargo", "generate-lockfile"],
-            ["cargo", "--version"],
+            ["cargo", "metadata"],
+            ["./cargo", "metadata"],
+            [str(self.root / "cargo"), "metadata"],
+            ["env", "PATH=/tmp", "/usr/bin/cargo", "metadata"],
         ):
             with self.subTest(command=command):
                 result, invocations = self._bind(command)
-                self.assertIs(result, command)
-                self.assertEqual(invocations, [])
+                self.assertEqual(result[5:], command)
+                self.assertEqual(len(invocations), 1)
 
     def test_passive_literal_report_does_not_prepare_build(self) -> None:
-        command = ["python3", "-c", "print('cargo test and make results')"]
+        command = [str(tasks.GRABOWSKI_RUNTIME_PYTHON), "-I", "-S", "-c",
+                   "print('cargo test and make results')"]
         result, invocations = self._bind(command)
         self.assertIs(result, command)
         self.assertEqual(invocations, [])
+
+    def test_unbound_python_and_wrapper_remain_managed(self) -> None:
+        report = "print('cargo test results')"
+        for command in (
+            ["python3", "-c", report],
+            ["./python3", "-c", report],
+            [str(tasks.GRABOWSKI_RUNTIME_PYTHON), "-c", report],
+            ["env", "PYTHONPATH=/tmp", str(tasks.GRABOWSKI_RUNTIME_PYTHON),
+             "-I", "-S", "-c", report],
+            [str(tasks.GRABOWSKI_RUNTIME_PYTHON), "-I", "-S", "-c",
+             "import subprocess; subprocess.run(['cargo', 'test'])"],
+        ):
+            with self.subTest(command=command):
+                result, invocations = self._bind(command)
+                self.assertEqual(result[5:], command)
+                self.assertEqual(len(invocations), 1)
 
     def test_dynamic_python_and_unknown_cargo_remain_managed(self) -> None:
         for command in (

@@ -3499,35 +3499,59 @@ def _bounded_script_mentions_cargo(candidate: Path, root: Path) -> bool:
     text = _bounded_regular_text(candidate, root)
     return text is not None and _text_may_invoke_cargo(text, root)
 
-def _command_may_invoke_cargo(command: list[str], *, cwd: str, root: Path) -> bool:
+def _native_nonbuild_cargo(command: list[str]) -> bool:
+    # Do not infer native Cargo identity from a basename or PATH lookup.
+    if command[0] not in {"/usr/bin/cargo", "/run/current-system/sw/bin/cargo"}:
+        return False
+    if not (
+        command[1:] in (["--version"], ["-V"])
+        or (
+            len(command) > 1
+            and command[1] in {
+                "metadata", "tree", "fetch", "update", "generate-lockfile",
+                "locate-project", "pkgid", "verify-project",
+            }
+        )
+    ):
+        return False
+    try:
+        resolved = grabowski_git_ssh._root_managed_resolution(Path(command[0]))
+    except (OSError, RuntimeError):
+        return False
+    return (
+        resolved.is_file() and os.access(resolved, os.X_OK)
+        and (
+            command[0] == "/usr/bin/cargo"
+            or resolved.is_relative_to(Path("/nix/store"))
+        )
+    )
+
+
+def _command_may_invoke_cargo(
+    command: list[str], *, cwd: str, root: Path, direct: bool = True,
+) -> bool:
     executable = Path(command[0]).name
     if executable == "cargo":
-        # Native commands without target-directory build effects need no cache.
-        # Unknown subcommands and wrapper/global-option forms stay conservative.
-        return not (
-            command[1:] in (["--version"], ["-V"])
-            or (
-                len(command) > 1
-                and command[1] in {
-                    "metadata", "tree", "fetch", "update", "generate-lockfile",
-                    "locate-project", "pkgid", "verify-project",
-                }
-            )
-        )
+        return not (direct and _native_nonbuild_cargo(command))
     if executable in {"just", "make"}:
         return _wrapper_definition_mentions_cargo(executable, root)
     if executable in {"env", "command"}:
         for index, item in enumerate(command[1:], start=1):
             if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", item):
                 continue
-            return _command_may_invoke_cargo(command[index:], cwd=cwd, root=root)
+            return _command_may_invoke_cargo(command[index:], cwd=cwd, root=root, direct=False)
         return False
-    if executable in SCRIPT_EXECUTABLES:
-        # Only a single literal print is provably passive here; do not strip
-        # arbitrary Python strings (they can contain executable argv).
-        if executable in {"python", "python3"} and len(command) == 3 and command[1] == "-c":
+    runtime_python = command[0] == str(GRABOWSKI_RUNTIME_PYTHON)
+    if executable in SCRIPT_EXECUTABLES or runtime_python:
+        # A direct, explicitly bound interpreter with isolated/no-site startup
+        # and a single literal print has no build effect. Unknown executables
+        # and env wrappers keep the previous conservative text classification.
+        if (
+            direct and runtime_python
+            and len(command) == 5 and command[1:4] == ["-I", "-S", "-c"]
+        ):
             try:
-                body = ast.parse(command[2]).body
+                body = ast.parse(command[4]).body
             except (SyntaxError, ValueError, RecursionError):
                 body = []
             if len(body) == 1 and isinstance(body[0], ast.Expr):
