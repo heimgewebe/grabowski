@@ -1767,7 +1767,10 @@ globalThis.fetch = async () => ({
                 first = workers.browser_start(operator_profile="test-app", args=args)["worker"]
             marker = Path(first["profile_path"]) / "synthetic-session-marker"
             marker.write_text("persistent", encoding="utf-8")
-            stopped = workers.worker_stop(first["worker_id"], expected_kind="browser")
+            with patch.object(workers.operator, "_run", return_value=inactive_unit_result()), patch.object(
+                workers, "_browser_native_listener_closed", return_value=True
+            ):
+                stopped = workers.worker_stop(first["worker_id"], expected_kind="browser")
             self.assertEqual(stopped["worker"]["state"], "stopped")
             with patch.dict(os.environ, {"GRABOWSKI_BROWSER_EXECUTABLES": str(second_binary)}):
                 second = workers.browser_start(operator_profile="test-app", args=args)
@@ -1963,7 +1966,10 @@ globalThis.fetch = async () => ({
             first = workers.browser_start(str(self.binary), port=9246, persistent_profile=str(profile), runtime_seconds=60)["worker"]
             marker = profile / "session-state-marker"
             marker.write_text("survives", encoding="utf-8")
-            stopped = workers.worker_stop(first["worker_id"], expected_kind="browser")
+            with patch.object(workers.operator, "_run", return_value=inactive_unit_result()), patch.object(
+                workers, "_browser_native_listener_closed", return_value=True
+            ):
+                stopped = workers.worker_stop(first["worker_id"], expected_kind="browser")
             self.assertEqual(stopped["worker"]["state"], "stopped")
             self.assertTrue(profile.is_dir())
             second = workers.browser_start(str(self.binary), port=9247, persistent_profile=str(profile), runtime_seconds=60)["worker"]
@@ -2068,6 +2074,48 @@ globalThis.fetch = async () => ({
             stopped = workers.worker_stop(worker["worker_id"], expected_kind="browser")
             self.assertEqual(stopped["worker"]["state"], "running")
         self.assertIsNotNone(workers.resources.inspect_resource("port:9249"))
+        with patch.object(workers.operator, "_run", return_value=terminal), patch.object(
+            workers, "_browser_native_listener_closed", return_value=True
+        ):
+            status = workers.worker_status(worker["worker_id"], expected_kind="browser")
+        self.assertEqual(status["state"], "completed")
+        for key in worker["lease_keys"]:
+            self.assertIsNone(workers.resources.inspect_resource(key))
+        self.assertTrue(profile.is_dir())
+
+    def test_native_persistent_profile_waits_for_confirmed_terminal_state(self) -> None:
+        profile_root = self.root / "browser-profiles"
+        profile_root.mkdir()
+        profile = profile_root / "provider"
+        with patch.object(workers.base, "_load_policy", return_value={}), patch.object(
+            workers.base, "_profile_values", return_value=[str(profile_root)]
+        ), patch.object(workers, "_executable", return_value=self.binary.resolve()), patch.object(
+            workers.operator, "_run", return_value=result()
+        ):
+            worker = workers.browser_start(
+                str(self.binary), port=9249, persistent_profile=str(profile), runtime_seconds=60
+            )["worker"]
+        # A closed listener does not prove that the profile-owning process
+        # has exited. The observation can fail during the browser's final flush.
+        terminal = inactive_unit_result()
+        probes = (
+            result(returncode=1),
+            result(stdout="LoadState=loaded\n"),
+            {**terminal, "timed_out": True},
+            {**terminal, "stdout_truncated": True},
+        )
+        for probe in probes:
+            with self.subTest(probe=probe), patch.object(
+                workers.operator, "_run", return_value=probe
+            ), patch.object(workers, "_browser_native_listener_closed", return_value=True):
+                status = workers.worker_status(worker["worker_id"], expected_kind="browser")
+                self.assertEqual(status["state"], "running")
+                self.assertEqual(status["control_plane"]["outcome"]["control_state"], "process_stopping")
+                with self.assertRaisesRegex(RuntimeError, "is stopping"):
+                    workers._browser_semantic_preflight(worker["worker_id"])
+                for key in worker["lease_keys"]:
+                    self.assertEqual(workers.resources.inspect_resource(key)["owner_id"],
+                                     f"worker:{worker['worker_id']}")
         with patch.object(workers.operator, "_run", return_value=terminal), patch.object(
             workers, "_browser_native_listener_closed", return_value=True
         ):

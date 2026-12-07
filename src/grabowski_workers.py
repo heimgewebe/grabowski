@@ -1506,9 +1506,21 @@ def _observe(record: dict[str, Any]) -> dict[str, Any]:
         state = "completed" if unit_result in {None, "", "success"} else "failed"
     else:
         state = "interrupted"
+    native_close = _browser_native_close(record)
+    # A refused TCP connection alone cannot prove that the profile-owning
+    # child has stopped writing. Unavailable or incomplete native status
+    # must keep the existing owner and reject new browser actions.
+    native_status_unknown = native_close and (
+        result["returncode"] != 0
+        or result.get("timed_out") is True
+        or result.get("stdout_truncated") is True
+        or load not in {"loaded", "not-found"}
+        or active not in {"active", "activating", "reloading", "deactivating", "inactive", "failed"}
+    )
     stopping = record.get("kind") == "browser" and (
         active == "deactivating"
-        or (state not in WORKER_ACTIVE_STATES and _browser_native_close(record)
+        or native_status_unknown
+        or (state not in WORKER_ACTIVE_STATES and native_close
             and not _browser_native_listener_closed(record))
     )
     if stopping:
