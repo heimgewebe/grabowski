@@ -2315,13 +2315,24 @@ APP_RELEASE_OPERATION = "native-nix-app-release"
 _APP_PROFILE = Path("/nix/var/nix/profiles/grabowski-operator")
 
 
+def _app_retry_reason(parameters: dict[str, str] | None) -> str:
+    if parameters in (None, {}):
+        return ""
+    if (not isinstance(parameters, dict) or set(parameters) != {"retry_reason"}
+            or not isinstance(parameters["retry_reason"], str)):
+        raise ValueError("native app release accepts only an explicit retry_reason")
+    reason = " ".join(parameters["retry_reason"].split())
+    if not reason or len(reason) > 512:
+        raise ValueError("native app release retry_reason must explain changed conditions")
+    return reason
+
+
 def app_release_plan(parameters: dict[str, str] | None) -> dict[str, Any]:
-    if parameters not in (None, {}):
-        raise ValueError("native app release takes no parameters; protected main is resolved on the server")
+    _app_retry_reason(parameters)
     return {
         "name": APP_RELEASE_OPERATION,
         "description": "Converge the native Grabowski application profile to protected main without a system rollout.",
-        "parameter_names": [],
+        "parameter_names": ["retry_reason (optional; explicit retry of a known failed task after changed conditions)"],
         "effect": "application_release",
         "steps": ["observe native serving profile and protected main",
                   "reuse the existing exact managed operator build",
@@ -2413,15 +2424,30 @@ def _app_build_package(plan: dict[str, Any]) -> Path | None:
 
 def _app_task(operator: Any, *, argv: list[str], cwd: Path, keys: list[str],
               revision: str, fingerprint: str, purpose: str,
-              runtime_seconds: int, start_allowed: bool = True) -> dict[str, Any] | None:
+              runtime_seconds: int, start_allowed: bool = True,
+              retry_reason: str = "") -> dict[str, Any] | None:
     # Keep one existing Task identity per exact phase. Do not rely on the
     # generic short successful-reuse window for a lost release response.
+    # An explicit retry uses the Task owner's existing predecessor-bound
+    # contract; an unknown effect is never automatically repeated.
     identity = {"repository_head": revision, "source_fingerprint_sha256": fingerprint,
                 "purpose": purpose, "scope_sha256": _canonical_digest(keys)}
     normalized = tasks._normalize_task_operation_identity(identity, cwd=str(cwd))
     prior = tasks._latest_task_for_operation_identity(normalized["operation_identity_sha256"])
+    retry = {}
     if prior is not None:
-        return tasks.grabowski_task_status(str(prior["task_id"]))
+        observed = tasks.grabowski_task_status(str(prior["task_id"]))
+        if (not start_allowed or not retry_reason or observed["state"] != "failed"
+                or prior.get("resume_policy") != "manual"):
+            return observed
+        # The same explanation must not authorize repeated failed attempts.
+        # The existing Task owner binds the original terminal receipt and
+        # verified lease release under its mutation lock.
+        launcher = json.loads(prior.get("launcher_json") or "{}")
+        previous_retry = launcher.get("operation_retry_binding") or {}
+        if previous_retry.get("force_new_reason") == retry_reason:
+            return observed
+        retry = {"supersedes_task_id": observed["task_id"], "force_new_reason": retry_reason}
     if not start_allowed:
         return None
     operator._require_operator_mutation("terminal_execute", path=str(cwd), host="heim-pc")
@@ -2432,8 +2458,9 @@ def _app_task(operator: Any, *, argv: list[str], cwd: Path, keys: list[str],
     # admission. No local alternate process or release ledger.
     result = tasks.grabowski_task_start(
         host="heim-pc", argv=argv, cwd=str(cwd), runtime_seconds=runtime_seconds,
-        resource_keys=keys, resume_policy="never", operation_identity=identity,
-        chronik_outbox=True, chronik_operation="deploy", chronik_component="grabowski")
+        resource_keys=keys, resume_policy="manual", operation_identity=identity,
+        chronik_outbox=True, chronik_operation="deploy", chronik_component="grabowski",
+        **retry)
     return result["task"]
 
 
@@ -2452,7 +2479,7 @@ def _app_release_manager(live: dict[str, str]) -> dict[str, str]:
 
 
 def app_release(operator: Any, parameters: dict[str, str] | None) -> dict[str, Any]:
-    app_release_plan(parameters)
+    retry_reason = _app_retry_reason(parameters)
     operator._require_operator_mutation("power_execute", host="heim-pc")
     if operator._trusted_owner_mode() is not True:
         raise PermissionError("native application update requires trusted owner")
@@ -2487,20 +2514,24 @@ def app_release(operator: Any, parameters: dict[str, str] | None) -> dict[str, A
     repo = home / "repos/heim-pc"
     revision = _protected_revision(operator)
     operator._require_operator_mutation("terminal_execute", path=str(repo), repo=str(repo), host="heim-pc")
-    if not _checkout_matches(operator, repo, revision):
-        sync = _sync_checkout(repo, revision)
-        if sync.get("status") != "passed":
-            return result("checkout_sync_required", sync=sync)
-        _assert_source(operator, repo, revision)
-    argv, plan = _app_build_plan(repo, revision, target)
     try:
+        if not _checkout_matches(operator, repo, revision):
+            # The existing protected-sync grip acquires the checkout/branch
+            # resources itself and rejects overlapping active build leases.
+            # Do not introduce a second lock or an unguarded Git write.
+            sync = _sync_checkout(repo, revision)
+            if sync.get("status") != "passed":
+                return result("checkout_sync_required", sync=sync)
+            _assert_source(operator, repo, revision)
+        argv, plan = _app_build_plan(repo, revision, target)
         package = _app_build_package(plan)
         if package is None:
             build = _app_task(operator, argv=argv, cwd=repo,
                               keys=sorted(["path:" + str(repo), "path:" + plan["state_root"]]),
                               revision=revision, fingerprint=plan["identity_sha256"],
                               purpose="native operator package build", runtime_seconds=5700,
-                              start_allowed=not plan["blocked"] and not os.path.lexists(plan["active_fence"]))
+                              start_allowed=not plan["blocked"] and not os.path.lexists(plan["active_fence"]),
+                              retry_reason=retry_reason)
             if build is None:
                 return result("build_budget_blocked" if plan["blocked"] else "build_reconciliation_required")
             if build["state"] in _ACTIVE:
@@ -2525,7 +2556,8 @@ def app_release(operator: Any, parameters: dict[str, str] | None) -> dict[str, A
         release_task = _app_task(operator, argv=command, cwd=home, keys=["host:heim-pc"],
                                 revision=target, fingerprint=_canonical_digest({
                                     "package": str(package), "system": live["booted"], "previous": str(profile)}),
-                                purpose="native operator application release", runtime_seconds=600)
+                                purpose="native operator application release", runtime_seconds=600,
+                                retry_reason=retry_reason)
         if release_task["state"] in _ACTIVE:
             return result("release_pending", task_id=release_task["task_id"], package_path=str(package))
         # A previous serving process cannot attest its own successor. Never

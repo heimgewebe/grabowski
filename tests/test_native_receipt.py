@@ -2154,7 +2154,7 @@ class NativeAppReleaseTests(unittest.TestCase):
                      "active_fence": str(self.state / "active.json"), "blocked": False}
 
     def run_release(self, *, target=OTHER, live=None, manager=None, package=None, task_state="running",
-                    drift=False, checkout=True):
+                    drift=False, checkout=True, sync_conflict=False):
         profile = Mock()
         profile.resolve.return_value = self.profile
         with ExitStack() as stack:
@@ -2168,7 +2168,9 @@ class NativeAppReleaseTests(unittest.TestCase):
             stack.enter_context(patch.object(native, "_functional_promotion_acceptance", return_value=self.acceptance))
             stack.enter_context(patch.object(native, "_protected_revision", return_value=REV))
             stack.enter_context(patch.object(native, "_checkout_matches", return_value=checkout))
-            sync = stack.enter_context(patch.object(native, "_sync_checkout", return_value={"status": "blocked"}))
+            sync = stack.enter_context(patch.object(native, "_sync_checkout", return_value={"status": "blocked"},
+                side_effect=native.resources.ResourceConflict("path:" + str(self.repo), "task:other", 123)
+                if sync_conflict else None))
             planner = stack.enter_context(patch.object(native, "_app_build_plan", return_value=(["build"], self.plan)))
             stack.enter_context(patch.object(native, "_app_build_package", return_value=package))
             task = stack.enter_context(patch.object(native, "_app_task",
@@ -2239,6 +2241,11 @@ class NativeAppReleaseTests(unittest.TestCase):
         sync.assert_called_once()
         planner.assert_not_called()
         task.assert_not_called()
+        result, planner, task, sync = self.run_release(checkout=False, sync_conflict=True)
+        self.assertEqual("resources_busy", result["status"])
+        sync.assert_called_once()
+        planner.assert_not_called()
+        task.assert_not_called()
 
     def test_native_app_release_reuses_exact_task_without_second_start(self):
         with patch.object(native.tasks, "_latest_task_for_operation_identity",
@@ -2251,6 +2258,42 @@ class NativeAppReleaseTests(unittest.TestCase):
             self.assertEqual("completed", result["state"])
             status.assert_called_once_with(TASK_ID)
             start.assert_not_called()
+
+    def test_native_app_release_retry_uses_existing_predecessor_binding(self):
+        prior = {"task_id": TASK_ID, "resume_policy": "manual", "launcher_json": "{}"}
+        observed = {"task_id": TASK_ID, "state": "failed"}
+        kwargs = dict(argv=["fixed"], cwd=self.home, keys=["host:heim-pc"],
+                      revision=OTHER, fingerprint=IDENTITY, purpose="native release",
+                      runtime_seconds=600)
+        reason = "corrected native package realization"
+        with patch.object(native.tasks, "_latest_task_for_operation_identity", return_value=prior), \
+                patch.object(native.tasks, "grabowski_task_status", autospec=True, return_value=observed), \
+                patch.object(native.tasks, "grabowski_task_start", autospec=True,
+                             return_value={"task": {"state": "running", "task_id": "e"*24}}) as start:
+            self.assertEqual(observed, native._app_task(self.op, **kwargs))
+            self.assertEqual(observed, native._app_task(self.op, **kwargs,
+                                                       retry_reason=reason, start_allowed=False))
+            start.assert_not_called()
+            self.assertEqual("running", native._app_task(self.op, **kwargs, retry_reason=reason)["state"])
+            self.assertEqual(TASK_ID, start.call_args.kwargs["supersedes_task_id"])
+            self.assertEqual(reason, start.call_args.kwargs["force_new_reason"])
+            self.assertEqual("manual", start.call_args.kwargs["resume_policy"])
+            self.assertNotIn("supersedes_receipt_sha256", start.call_args.kwargs)
+            start.reset_mock()
+            prior["launcher_json"] = json.dumps({"operation_retry_binding": {"force_new_reason": reason}})
+            self.assertEqual(observed, native._app_task(self.op, **kwargs, retry_reason=reason))
+            observed["state"] = "outcome_unknown"
+            self.assertEqual(observed, native._app_task(self.op, **kwargs,
+                                                       retry_reason="different conditions"))
+            start.assert_not_called()
+
+    def test_native_app_release_retry_intent_is_semantic_and_optional(self):
+        self.assertEqual("", native._app_retry_reason({}))
+        self.assertEqual("corrected package build", native._app_retry_reason(
+            {"retry_reason": " corrected  package build "}))
+        for invalid in ({"retry_reason": ""}, {"retry_reason": 4}, {"revision": REV}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                native.app_release_plan(invalid)
 
     def test_native_app_release_validates_exact_producer_receipt_and_gc_root(self):
         self.state.mkdir(parents=True)
