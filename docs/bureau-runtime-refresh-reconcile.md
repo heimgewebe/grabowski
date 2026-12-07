@@ -14,8 +14,10 @@ endpoint and canonical launcher are used, not caller-selected commands.
 Mutating MCP operations use the existing transport-roundtrip admission.
 Legacy authority closeout is itself a native, deduplicated Grabowski task.
 The installed Bureau CLI advertises routine compatibility through its existing
-command help. On older releases the historical explicit path remains available.
-This detection is not a grant of mutation authority.
+command help and live operator capability. Unsupported versions block new
+automatic refreshes rather than resurrecting standby tasks. Existing launched
+historical intents retain exact closeout/recovery; a prepared but unlaunched
+legacy intent is not reused. This detection is not a grant of mutation authority.
 
 The only local workflow state is a private checkpoint under existing
 Grabowski state. It contains the native intent digest, phase and actual
@@ -42,9 +44,9 @@ manual invocations.
   it must not coexist with an effect attempt. It is not a deployment. Routine
   results must match the native executor's exact persisted prelaunch lease
   snapshots; clear the pointer after terminal lifecycle and lease release.
-  Only historical explicit intents run authority closeout and require a ready
-  successor. A healthy current routine runtime is not degraded by an empty
-  standby inventory.
+  Only already-launched historical explicit intents run authority closeout;
+  they do not require a ready successor. A healthy current runtime does not
+  depend on the presence of legacy standby tasks.
 * A failed reserved executor without a result can release only its own
   unchanged leases through the native terminal pre-effect proof: exact
   task lifecycle receipt, bound intent, original lease snapshots and a

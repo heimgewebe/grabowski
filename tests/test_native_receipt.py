@@ -1212,6 +1212,15 @@ class NativePostBootObservationTests(unittest.TestCase):
                 "sysfail": "recovery.conf", "oneshot": "candidate.conf",
             },
         }
+        self.build = {
+            "schema_version": 2, "kind": "heim_pc.nixos_build_receipt",
+            "result": "succeeded", "profile": "native-nix",
+            "effect_class": "build", "effect_scope": "boot-critical",
+            "activation_authorized": False, "source_revision": REV,
+            "system_closure": self.current,
+        }
+        self.build_path = self.store_build(self.build)
+        self.staging["build_receipt_sha256"] = native._canonical_digest(self.build)
         self.path = self.store(self.staging)
         self.op = Mock(HOME=self.home)
         self.priv = Mock()
@@ -1222,6 +1231,52 @@ class NativePostBootObservationTests(unittest.TestCase):
         path = self.receipts / ("staging-" + receipt["receipt_sha256"] + ".json")
         path.write_bytes(raw(receipt))
         return path
+
+    def store_build(self, receipt, *, data=None):
+        data = raw(receipt) if data is None else data
+        path = self.receipts / ("day2-" + hashlib.sha256(data).hexdigest() + ".json")
+        path.write_bytes(data)
+        return path
+
+    def test_selects_exact_build_digest_not_latest_same_revision(self):
+        other = self.store_build(dict(self.build, other_build="unrelated"))
+        self.assertNotEqual(other, self.build_path)
+        path, data, build = native._staged_build_receipt(self.receipts, self.staging)
+        self.assertEqual((self.build_path, self.build_path.read_bytes(), self.build),
+                         (path, data, build))
+        self.op.grabowski_github.assert_not_called()
+
+    def test_build_binding_missing_malformed_ambiguous_or_mismatched(self):
+        self.build_path.unlink()
+        self.assertEqual("build_receipt_required",
+                         native._promotion_build_binding(self.receipts, self.staging)["status"])
+        self.store_build(self.build)
+        ambiguous = self.store_build(self.build, data=json.dumps(self.build).encode())
+        self.assertEqual("receipt_inventory_reconciliation_required",
+                         native._promotion_build_binding(self.receipts, self.staging)["status"])
+        ambiguous.unlink()
+        for key, value in (("source_revision", OTHER), ("system_closure", self.approved),
+                           ("activation_authorized", True), ("schema_version", True),
+                           ("effect_scope", "service"), ("result", "failed")):
+            with self.subTest(key=key):
+                bad = dict(self.build, **{key: value})
+                path = self.store_build(bad)
+                staging = dict(self.staging, build_receipt_sha256=native._canonical_digest(bad))
+                self.assertEqual("receipt_inventory_reconciliation_required",
+                                 native._promotion_build_binding(self.receipts, staging)["status"])
+                path.unlink()
+        self.assertEqual("receipt_inventory_reconciliation_required",
+                         native._promotion_build_binding(self.receipts, {})["status"])
+        self.build_path.rename(self.receipts / ("day2-" + "0"*64 + ".json"))
+        self.assertEqual("receipt_inventory_reconciliation_required",
+                         native._promotion_build_binding(self.receipts, self.staging)["status"])
+
+    def test_missing_build_does_not_invalidate_real_boot_observation(self):
+        self.build_path.unlink()
+        result = self.run_observe()
+        self.assertEqual("boot_observed", result["status"])
+        self.assertEqual("build_receipt_required", result["promotion_build"]["status"])
+        self.assertFalse(result["promotion_authorized"])
 
     def proof(self):
         from datetime import datetime, timezone
@@ -1350,6 +1405,12 @@ class NativePostBootObservationTests(unittest.TestCase):
         self.assertFalse(result["effect_started"])
         self.priv._run_power_command.assert_called_once()
         self.assertEqual(self.priv._run_power_command.call_args.kwargs["argv"], ["exact-observer"])
+        binding = result["promotion_build"]
+        self.assertEqual("bound", binding["status"])
+        self.assertEqual(str(self.build_path), binding["receipt_path"])
+        self.assertEqual(native._canonical_digest(self.build), binding["receipt_sha256"])
+        self.assertFalse(binding["provenance_verified"])
+        self.assertFalse(binding["promotion_authorized"])
 
     def test_observe_declines_missing_receipt_or_already_approved_or_drift(self):
         for live, status in (
