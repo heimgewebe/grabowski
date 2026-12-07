@@ -76,9 +76,28 @@ for line in sys.stdin:
     elif method == "account/rateLimits/read":
         response = {"jsonrpc": "2.0", "id": request["id"], "result": {
             "accountId": "other-account" if mode == "wrong_credential" else "expected-account",
-            "ordinaryUsageAllowed": False if mode == "quota_denied" else True,
+            "ordinaryUsageAllowed": False if mode in {"quota_denied", "quota_exhausted", "wrong_workspace_exhausted", "malformed_quota", "stale_quota"} else True,
             "rateLimits": {},
         }}
+        usage = response["result"]
+        if mode == "usage_missing":
+            usage.pop("ordinaryUsageAllowed")
+        elif mode == "usage_wrong_type":
+            usage["ordinaryUsageAllowed"] = 1
+        elif mode == "limits_wrong_type":
+            usage["rateLimits"] = []
+        elif mode in {"quota_exhausted", "wrong_workspace_exhausted", "malformed_quota", "stale_quota"}:
+            limit = {"limitId": "codex", "primary": {"usedPercent": 0, "resetsAt": int(time.time())+600,
+                "windowDurationMins": 300}, "secondary": {"usedPercent": 100, "resetsAt": int(time.time())+3600,
+                "windowDurationMins": 10080}}
+            if mode == "wrong_workspace_exhausted":
+                usage["accountId"] = "other-account"
+            elif mode == "malformed_quota":
+                limit["secondary"]["usedPercent"] = "100"
+            elif mode == "stale_quota":
+                limit["secondary"]["resetsAt"] = 1
+            usage["rateLimits"] = limit
+            usage["rateLimitsByLimitId"] = {"codex": limit}
     elif method == "model/list":
         item = {"id": "gpt-5.6-sol", "model": "gpt-5.6-sol", "hidden": False,
             "supportedReasoningEfforts": [{"reasoningEffort": "high"}]}
@@ -294,7 +313,33 @@ class CodexPreflightProtocolTests(unittest.TestCase):
         self.assert_denied("wrong_credential", "credential_workspace_mismatch")
 
     def test_quota_denial_blocks(self):
-        self.assert_denied("quota_denied", "remote_usage_unavailable")
+        for mode, expected in (
+            ("quota_denied", "remote_usage_denied"),
+            ("quota_exhausted", "remote_quota_exhausted"),
+            ("wrong_workspace_exhausted", "credential_workspace_mismatch"),
+            ("malformed_quota", "remote_usage_denied"),
+            ("stale_quota", "remote_usage_denied"),
+            ("usage_missing", "remote_usage_unavailable"),
+            ("usage_wrong_type", "remote_usage_unavailable"),
+            ("limits_wrong_type", "remote_usage_unavailable"),
+        ):
+            with self.subTest(mode=mode), mock.patch.object(
+                preflight._Rpc, "call", autospec=True, side_effect=preflight._Rpc.call
+            ) as calls:
+                with self.assertRaises(preflight.CodexPreflightDenied) as caught:
+                    self.probe(mode)
+                self.assertEqual(expected, caught.exception.code)
+                self.assertEqual("usage", caught.exception.phase)
+                self.assertEqual(["initialize", "account/read", "account/rateLimits/read"],
+                                 [call.args[2] for call in calls.call_args_list])
+                diagnostic = caught.exception.quota_diagnostic
+                if mode == "quota_exhausted":
+                    self.assertEqual(100, diagnostic["used_percent"])
+                    self.assertEqual(10080, diagnostic["window_minutes"])
+                    self.assertGreater(diagnostic["reset_at_unix"], 0)
+                    self.assertEqual({"used_percent", "window_minutes", "reset_at_unix"}, set(diagnostic))
+                else:
+                    self.assertIsNone(diagnostic)
 
     def test_exact_model_and_effort_match_or_block(self):
         self.assert_denied("wrong_model", "model_identity_mismatch")

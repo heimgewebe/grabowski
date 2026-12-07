@@ -775,10 +775,26 @@ class CodingAgentRouterCliTests(unittest.TestCase):
                              "providers": {"codex": provider}}}
         self.assertFalse(router._route_available(review, catalog, state)[0])
         self.assertTrue(router._route_available(writer, catalog, state)[0])
+        for code in ("remote_usage_unavailable", "remote_usage_denied", "remote_quota_exhausted"):
+            with self.subTest(code=code):
+                denial = cli.CodexPreflightDenied(code)
+                denial.phase = "usage"
+                if code == "remote_quota_exhausted":
+                    denial.quota_diagnostic = {"used_percent": 100, "window_minutes": 10080,
+                                               "reset_at_unix": 1796888950}
+                with mock.patch.object(cli, "observe_codex_model_inventory", side_effect=denial):
+                    inventory = cli._codex_review_inventory(catalog, available=True)
+                provider["review_model_inventory"] = inventory
+                self.assertEqual(code, inventory["reason"])
+                self.assertEqual(denial.quota_diagnostic, inventory.get("quota_diagnostic"))
+                self.assertFalse(router._route_available(review, catalog, state)[0])
+                self.assertTrue(router._route_available(writer, catalog, state)[0])
+                self.assertNotIn("codex", cli._provider_auth_attention({"providers": {"codex": provider}}))
         provider["review_model_inventory"] = {
             "status": "unavailable", "reason": "invalid_rpc_reply",
             "rpc_error_kind": "credential_rejected",
         }
+        self.assertEqual("sign_in_required", cli._provider_auth_attention({"providers": {"codex": provider}})["codex"])
         self.assertFalse(router._route_available(review, catalog, state)[0])
         provider["review_model_inventory"]["rpc_error_kind"] = "workspace_routing_timeout"
         available, reason = router._route_available(review, catalog, state)

@@ -37,7 +37,45 @@ class CodexPreflightDenied(RuntimeError):
         self.phase: str | None = None
         self.rpc_error_code: int | None = None
         self.rpc_error_kind: str | None = None
+        self.quota_diagnostic: dict[str, int] | None = None
         super().__init__(code)
+
+
+def _exhausted_main_window(limits: dict[str, Any]) -> dict[str, int] | None:
+    """Only numeric, current main-subscription evidence; no provider strings."""
+    by_limit = limits.get("rateLimitsByLimitId")
+    if by_limit is not None:
+        if not isinstance(by_limit, dict):
+            return None
+        value = by_limit.get("codex")
+    else:
+        value = limits.get("rateLimits")
+    if not isinstance(value, dict) or value.get("limitId") != "codex":
+        return None
+    exhausted = []
+    now = time.time()
+    for label in ("primary", "secondary"):
+        window = value.get(label)
+        if window is None and label == "secondary":
+            continue
+        if not isinstance(window, dict):
+            return None
+        used = window.get("usedPercent")
+        reset = window.get("resetsAt")
+        minutes = window.get("windowDurationMins")
+        if (
+            type(used) not in (int, float)
+            or not 0 <= used <= 100
+            or type(reset) is not int
+            or not 0 < reset <= 253402300799
+            or type(minutes) is not int
+            or minutes <= 0
+        ):
+            return None
+        if used == 100 and reset > now:
+            exhausted.append({"used_percent": 100, "reset_at_unix": reset,
+                              "window_minutes": minutes})
+    return max(exhausted, key=lambda row: row["reset_at_unix"], default=None)
 
 
 def _exact_reviewer_model(command: list[str], route: dict[str, Any]) -> tuple[str, str]:
@@ -316,10 +354,19 @@ def _check_protocol(argv: list[str], *, model: str | None, effort: str | None, d
         limits = rpc.call(3, "account/rateLimits/read", {
             "supportsLunaReserve": False, "excludeResetCreditDetails": True,
         })
-        if limits.get("ordinaryUsageAllowed") is not True or not isinstance(limits.get("rateLimits"), dict):
-            raise CodexPreflightDenied("remote_usage_unavailable")
         if limits.get("accountId") != routing["chatgptAccountId"]:
             raise CodexPreflightDenied("credential_workspace_mismatch")
+        allowed = limits.get("ordinaryUsageAllowed")
+        if allowed is False:
+            quota = (_exhausted_main_window(limits)
+                     if isinstance(limits.get("rateLimits"), dict) else None)
+            denial = CodexPreflightDenied(
+                "remote_quota_exhausted" if quota is not None else "remote_usage_denied"
+            )
+            denial.quota_diagnostic = quota
+            raise denial
+        if allowed is not True or not isinstance(limits.get("rateLimits"), dict):
+            raise CodexPreflightDenied("remote_usage_unavailable")
         phase = "models"
         cursor = None
         matched = False
