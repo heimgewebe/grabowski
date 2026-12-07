@@ -6229,6 +6229,61 @@ def _run_worktree_hygiene_reconcile(
                     if not isinstance(original, dict) or original.get("automatic_cleanup_authorized") is not True:
                         skipped.append({"path": path, "reason": "source_automatic_cleanup_not_authorized", "state": state})
                         continue
+                    # A terminal reuse can retain the historical lifecycle source
+                    # while the current owner has explicitly opted out. Recognize
+                    # only that exact protected successor; never inherit cleanup
+                    # permission from the prior generation. Archived candidates
+                    # and unverified owner mismatches retain the existing checks.
+                    if (
+                        state == "completed_retained"
+                        and original.get("owner_id") == f"lane:{source_id}"
+                        and original.get("owner_id") != candidate_owner
+                        and isinstance(candidate_owner, str)
+                        and re.fullmatch(r"lane:[0-9a-f]{32}", candidate_owner)
+                        and all(original.get(key) == binding.get(key) for key in
+                                ("checkout_key", "checkout_path", "expected_branch"))
+                    ):
+                        successor_id = candidate_owner.removeprefix("lane:")
+                        successor = work_acquire._read_state(
+                            work_acquire._state_root() / f"{successor_id}.json"
+                        )
+                        if isinstance(successor, dict) and successor.get("lane_id") == successor_id:
+                            successor_inputs = successor.get("inputs", {})
+                            current = successor.get("worktree_receipt", {}).get("lifecycle", {})
+                            prior_identity = original.get("identity", {})
+                            current_identity = current.get("identity", {})
+                            if (
+                                successor_inputs.get("lease_owner_id") == candidate_owner
+                                and successor_inputs.get("target_path") == path
+                                and successor_inputs.get("branch") == branch
+                                and successor_inputs.get("source") == source
+                                and current.get("source") == source
+                                and current.get("owner_id") == candidate_owner
+                                and all(current.get(key) == binding.get(key) for key in
+                                        ("checkout_key", "checkout_path", "expected_branch"))
+                                and current.get("automatic_cleanup_authorized") is False
+                                and current_identity.get("action") == "terminal_reuse"
+                                and current_identity.get("state") == "active"
+                                and current_identity.get("checkout_key") == item.get("checkout_key")
+                                and prior_identity.get("checkout_key") == item.get("checkout_key")
+                                and isinstance(prior_identity.get("generation_id"), str)
+                                and isinstance(current_identity.get("generation_id"), str)
+                                and current_identity.get("generation_id") != prior_identity.get("generation_id")
+                                and current_identity.get("prior_generation_id") == prior_identity.get("generation_id")
+                            ):
+                                import grabowski_physical_checkout as physical_checkout
+
+                                successor_physical = current.get("physical_checkout")
+                                if (
+                                    not isinstance(successor_physical, dict)
+                                    or successor_physical.get("root", {}).get("path") != path
+                                ):
+                                    raise RuntimeError("protected successor physical receipt differs")
+                                physical_checkout.verify_physical_checkout_identity(
+                                    successor_physical, allow_historical_device_remap=True
+                                )
+                                skipped.append({"path": path, "reason": "successor_automatic_cleanup_not_authorized", "state": state})
+                                continue
                     physical = original.get("physical_checkout")
                     if (
                         original.get("owner_id") != candidate_owner
