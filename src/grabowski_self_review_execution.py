@@ -2826,7 +2826,7 @@ _COMMONWORLD_MIRROR_CONTRACT = {
     "scripts/public_cache.py": "4da2bd6dd8267e644506ac7284090755e33ad3415c46b9c7caa1d0750e6f0cd7",
     "docs/architecture/release-snapshot-lifecycle.contract.json": "6fda74667864e8ca13ab8519b151e95e3d886428dca83b2f342b5f96b45b3e7b",
 }
-_COMMONWORLD_MIRROR_REGISTRY = "d68040f0c6b4da91192d9b929c550fb2f30fcad0ca62b0ca57cff3ecb2776fc2"
+_COMMONWORLD_MIRROR_REGISTRY = "971082a3f3ccb3e3a05313a4a7758cbb4734383eb0ca24fa3c179ac2c08e80d0"
 _COMMONWORLD_LOCALE_CONTRACT = "docs/architecture/locale-release.contract.json"
 _COMMONWORLD_MANIFEST = "assets/commonworld-page-builds.json"
 _COMMONWORLD_MIRROR_TREES = ("assets", "catalog", "contracts/commonworld", ".well-known")
@@ -2937,7 +2937,24 @@ def _mirror_contract(
             "untrusted or changed copy contract",
         )
     registry = json.loads(blobs[entries[_COMMONWORLD_LOCALE_CONTRACT][2]])["locale_registry"]
-    _mirror_require(_digest(registry) == _COMMONWORLD_MIRROR_REGISTRY, "changed locale selector")
+    # Evidence digests rotate with releases, but cannot select new pages.
+    # Preserve the entire remaining registry (including evidence paths); the
+    # actual contract blob and its changed diff remain bound and directly read.
+    _mirror_require(isinstance(registry, dict), "invalid locale selector")
+    selector = {}
+    for locale, item in registry.items():
+        _mirror_require(isinstance(item, dict), "invalid locale selector")
+        if "release_evidence" in item:
+            evidence = item["release_evidence"]
+            _mirror_require(
+                isinstance(evidence, dict) and set(evidence) == {"path", "sha256"}
+                and isinstance(evidence["sha256"], str)
+                and re.fullmatch(r"[a-f0-9]{64}", evidence["sha256"]) is not None,
+                "invalid locale release evidence digest",
+            )
+            item = {**item, "release_evidence": {**evidence, "sha256": "0"*64}}
+        selector[locale] = item
+    _mirror_require(_digest(selector) == _COMMONWORLD_MIRROR_REGISTRY, "changed locale selector")
     pages = {
         item["surface_files"][surface]
         for item in registry.values() if item["status"] in ("released", "candidate")
