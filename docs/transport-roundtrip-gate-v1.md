@@ -84,6 +84,14 @@ itself reconcile repetition safely.
   signed request can reconcile the exact terminal run and existing release result;
   the domain retains terminal readback, acquisition lineage, per-run locking and
   lease-generation CAS. A successor lease is never released by the old run.
+- A single Captain PR merge selected by an immutable sealed review batch
+  uses the exact request guard. A fresh signed logical retry can reach the
+  existing live PR, exact head/base, queue and atomic merge checks. Pending
+  and completed merges are reconciled without a duplicate dispatch; if the
+  exact merge is no longer authorized the domain still fails closed.
+  Local-review selectors without a sealed batch, saga/derived evidence,
+  mixed actions and unknown shapes remain opaque. This is not a generic
+  grip exception or a new merge authority.
 - Ordinary checkout-cleanup dry runs use the same exact, expiry-bound request
   state. The server derives this mode from the actual raw arguments and
   verifies their digest against the signed assertion. The domain creates a

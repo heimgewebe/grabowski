@@ -1240,8 +1240,75 @@ def _consume_exact_request(
         _write_exact_replay_state(root, next_state)
 
 
+def _sealed_captain_merge_selector(arguments: Any) -> bool:
+    """Recognize only a PR merge bound to an immutable sealed review batch.
+
+    This is transport classification, not authorization. Captain resolves
+    the batch, checks the live PR/CI, and revalidates the merge under its
+    existing exact-head/base and queue guard. A local-review selector without
+    a batch could resolve to a different revision on retry; keep it opaque.
+    """
+    if (
+        not isinstance(arguments, dict)
+        or set(arguments) - {
+            "name", "profile", "allow_mutation", "parameters", "reason", "user_intent",
+        }
+        or arguments.get("name") != "captain-run"
+        or arguments.get("profile") != "captain"
+        or arguments.get("allow_mutation") is not True
+    ):
+        return False
+    parameters = arguments.get("parameters")
+    if (
+        not isinstance(parameters, dict)
+        or set(parameters) - {
+            "actions", "local_repo", "prepare_pr_settlement", "allow_execution",
+            "trusted_owner_mode", "autonomy_policy", "independent_review_required",
+        }
+        or parameters.get("allow_execution") is not True
+    ):
+        return False
+    selector = parameters.get("prepare_pr_settlement")
+    if (
+        not isinstance(selector, dict)
+        or set(selector) - {"review_batch_id", "actor_id", "purpose", "lease_owner_id"}
+        or not isinstance(selector.get("review_batch_id"), str)
+        or re.fullmatch(r"[a-f0-9]{32}", selector["review_batch_id"]) is None
+    ):
+        return False
+    actions = parameters.get("actions")
+    if not isinstance(actions, list) or len(actions) != 1:
+        return False
+    action = actions[0]
+    if (
+        not isinstance(action, dict)
+        or set(action) - {
+            "action", "high_impact", "role", "target", "scope", "risk",
+            "target_change", "receipt_path", "irreversibility_record",
+        }
+        or action.get("action") != "pr-merge"
+        or action.get("high_impact") is not True
+        or action.get("role", "captain") != "captain"
+        or action.get("target_change") is not None
+    ):
+        return False
+    target = action.get("target")
+    return bool(
+        isinstance(target, dict)
+        and not set(target) - {"repo", "pr", "base", "merge_method"}
+        and isinstance(target.get("repo"), str)
+        and target["repo"]
+        and type(target.get("pr")) is int
+        and target["pr"] > 0
+        and isinstance(target.get("base"), str)
+        and target["base"]
+    )
+
+
 def _replay_policy_for_call(tool_name: str, arguments: Any) -> str:
     if tool_name in DOMAIN_REPLAY_DELEGATED_TO_SEMANTICS:
+        return "domain_delegated"
+    if tool_name == "grip_run" and _sealed_captain_merge_selector(arguments):
         return "domain_delegated"
     # A fresh cleanup plan is a legitimate new observation. Its domain
     # revalidates the archive, checkout, recovery refs and coordination and

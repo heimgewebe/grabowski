@@ -24,7 +24,10 @@ Der langlebige Replay-Filter trennt identische Bodies innerhalb eines stabilen C
 
 Für `grabowski_task_start`, `grabowski_bureau_candidate_record` und
 `grabowski_bureau_pickup_release` wird die historische
-Body-Quarantäne nicht geöffnet oder verändert. Der neue exakte Zustand im privaten
+Body-Quarantäne nicht geöffnet oder verändert. Dasselbe gilt für genau einen
+Captain-PR-Merge mit unveränderlicher versiegelter Review-Batch-ID, nicht für
+beliebige Grips oder dynamisch neu gebundene lokale Review-Selektoren.
+Der neue exakte Zustand im privaten
 Geschwisterverzeichnis `transport-one-call-exact-v2` verwendet dieselbe
 prozessübergreifende Sperre wie der bisherige Pfad. Er bindet Connector-Scope,
 authentifizierte Runtime-Generation und Request-ID, persistiert vor dem Effekt,
