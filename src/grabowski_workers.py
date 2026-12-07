@@ -4382,7 +4382,7 @@ function contextBindingFromSnapshot(snapshot, target, selection, identity) {
       selected:{document,targetIndex:textIndex},layoutByNode:info.layoutByNode,
     });
     if (!name.ok) return {ok:false};
-    if (name.name===selection.context_text_exact) matches.push(ids[textIndex]);
+    if (name.name.length < 160 && name.name===selection.context_text_exact) matches.push(ids[textIndex]);
   }
   if (matches.length!==1) return {ok:true,binding:null};
   if (![ids[scope],matches[0]].every(id=>Number.isSafeInteger(id)&&id>0)) return {ok:false};
@@ -5427,7 +5427,8 @@ def _normalize_browser_observation_filter(
             raise ValueError("context requires an exact origin, control role/name and semantic scope")
         anchor = value["context_text_exact"]
         if (not isinstance(anchor, str) or not anchor.strip()
-                or len(anchor.encode("utf-8")) > 640 or len(anchor) >= BROWSER_ELEMENT_NAME_MAX
+                or len(anchor.encode("utf-8")) > 640
+                or len(anchor.encode("utf-16-le")) // 2 >= BROWSER_ELEMENT_NAME_MAX
                 or any(ord(char) < 32 or ord(char) == 127 for char in anchor)):
             raise ValueError("context text is invalid")
         result["context_scope_role"] = value["context_scope_role"]

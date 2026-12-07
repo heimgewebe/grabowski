@@ -6367,6 +6367,7 @@ globalThis.fetch = async () => ({
         self.assertEqual(workers._normalize_browser_observation_filter(selection), selection)
         for changes in ({"context_scope_role": "region"}, {"context_scope_role": []},
                         {"context_text_exact": ""}, {"context_text_exact": "x"*160},
+                        {"context_text_exact": "😀"*80},
                         {"role": "textbox"}, {"expected_origin": "https://fixture.test/path"}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 workers._normalize_browser_observation_filter({**selection, **changes})
