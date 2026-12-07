@@ -50,8 +50,10 @@ itself reconcile repetition safely.
 - grabowski_task_start validates connector capability, request MAC, freshness,
   runtime binding and the exact raw argument digest. The exact signed request id
   is consumed once in an exact, private, atomically replaced replay state,
-  keyed by stable connector scope, authenticated runtime generation and request
-  ID. Body identity and MCP session are not quarantine keys. Entries expire
+  keyed by the authenticated credential replay namespace, runtime generation
+  and request ID. Reassigning an unchanged credential to a different enrolled
+  connector label cannot revive an already consumed packet. Body identity and
+  MCP session are not quarantine keys. Entries expire
   only after the signed assertion's inclusive freshness window; persisted
   time high-water prevents a wall-clock rollback from reviving a pruned packet.
   The existing lock inode records initialization before a consumption receipt;
@@ -87,8 +89,9 @@ itself reconcile repetition safely.
 - A single Captain PR merge selected by an immutable sealed review batch
   uses the exact request guard. A fresh signed logical retry can reach the
   existing live PR, exact head/base, queue and atomic merge checks. Pending
-  and completed merges are reconciled without a duplicate dispatch; if the
-  exact merge is no longer authorized the domain still fails closed.
+  queues are reconciled without duplicate dispatch. An already merged or
+  drifted PR is refused by the preparation guard or reconciled by the
+  existing execution-time readback; no new revision is authorized.
   Local-review selectors without a sealed batch, saga/derived evidence,
   mixed actions and unknown shapes remain opaque. This is not a generic
   grip exception or a new merge authority.

@@ -272,7 +272,7 @@ class ReplayFilterTests(unittest.TestCase):
         self.assertFalse(assertion._replay_filter_path().exists())
         state = assertion._read_exact_replay_state(assertion._exact_replay_root())
         key = assertion._sha256_json({
-            "scope": SCOPE,
+            "scope": assertion._replay_scope_sha256(SECRET),
             "runtime": RUNTIME,
             "request_id": item["request_id"],
         })
@@ -364,6 +364,15 @@ class ReplayFilterTests(unittest.TestCase):
             assertion.consume_assertion(**new, now_unix=102)
         with self.assertRaises(assertion.TransportAssertionReplay):
             assertion.consume_assertion(**old, now_unix=102)
+
+    def test_exact_packet_remains_consumed_after_connector_identity_reassignment(self):
+        item = _task_start_evidence(now=100, session_id="scope-reassignment")
+        assertion.consume_assertion(**item, now_unix=100)
+        # The signed material and credential are unchanged. Only the server
+        # enrollment label has changed; that must not revive the same packet.
+        reassigned = {**item, "client_scope_sha256": "f" * 64}
+        with self.assertRaises(assertion.TransportAssertionReplay):
+            assertion.consume_assertion(**reassigned, now_unix=101)
 
     def test_exact_concurrent_replay_admits_only_one_consumer(self) -> None:
         item = _task_start_evidence(now=100, session_id="parallel")

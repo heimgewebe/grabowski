@@ -1395,7 +1395,10 @@ def consume_assertion(
                 now_unix=now_unix,
             )
             _consume_exact_request(
-                scope_hash, runtime_hash, material["request_id"],
+                # The enrolled connector label can change without changing
+                # the credential or MAC. Bind exact packet consumption to
+                # the authenticated credential namespace, not that label.
+                legacy_replay_scope_hash, runtime_hash, material["request_id"],
                 issued_at_unix, now, lock_fd,
             )
         else:

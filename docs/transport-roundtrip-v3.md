@@ -29,8 +29,10 @@ Captain-PR-Merge mit unveränderlicher versiegelter Review-Batch-ID, nicht für
 beliebige Grips oder dynamisch neu gebundene lokale Review-Selektoren.
 Der neue exakte Zustand im privaten
 Geschwisterverzeichnis `transport-one-call-exact-v2` verwendet dieselbe
-prozessübergreifende Sperre wie der bisherige Pfad. Er bindet Connector-Scope,
-authentifizierte Runtime-Generation und Request-ID, persistiert vor dem Effekt,
+prozessübergreifende Sperre wie der bisherige Pfad. Er bindet den aus dem
+authentifizierten Credential abgeleiteten Replay-Scope, Runtime-Generation
+und Request-ID, unabhängig von einer Neuzuordnung der Connector-ID, und
+persistiert vor dem Effekt,
 und hält den Eintrag bis einschließlich der signierten Gültigkeitsgrenze
 (90 Sekunden ab Ausstellungszeit; bis zu 30 Sekunden zukünftige Ausstellungszeit).
 Ein persistiertes Zeitmaximum verhindert Wiederzulassung nach Ablauf und
