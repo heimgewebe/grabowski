@@ -2008,7 +2008,7 @@ class NativePostBootObservationTests(unittest.TestCase):
 
 
     def run_canonical_promotion(self, *, acceptance_failed=False, dispatch_failed=False,
-                                post_failed=False, reconcile=False):
+                                post_failed=False, reconcile=False, reconcile_failed=False):
         from datetime import datetime, timezone
         build, receipt_raw, staging, observation, binding, authority, digest, prepared = self.promotion_fixture()
         self.path.unlink()
@@ -2059,7 +2059,8 @@ class NativePostBootObservationTests(unittest.TestCase):
             execute = stack.enter_context(patch.object(native, "_dispatch_bound_promotion", side_effect=dispatch))
             recover = stack.enter_context(patch.object(native, "_reconcile_promotion",
                 return_value={"status": "promotion_unconfirmed", "success": False, "effect_started": None,
-                              "reconciliation_required": True}))
+                              "reconciliation_required": True},
+                side_effect=RuntimeError("invalid historical locator") if reconcile_failed else None))
             if reconcile:
                 native._promotion_locator_path(self.receipts, self.boot_id).write_bytes(b"retained")
             result = native.promote(self.op, self.priv, {"confirmation": native._PROMOTE_CONFIRMATION})
@@ -2111,11 +2112,20 @@ class NativePostBootObservationTests(unittest.TestCase):
         self.assertTrue(result["promotion_effect_confirmed"])
         self.assertFalse(result["success"])
         self.assertTrue(result["post_promotion_observation_required"])
+        self.assertTrue(result["reconciliation_required"])
         self.assertTrue(result["lease_release_verified"])
 
     def test_canonical_operation_prioritizes_restart_reconciliation_over_new_dispatch(self):
         result = self.run_canonical_promotion(reconcile=True)
         self.assertEqual("promotion_unconfirmed", result["status"])
+        self.assertTrue(result["reconciliation_required"])
+        self.assertTrue(result["lease_release_verified"])
+
+
+    def test_failed_restart_readback_does_not_claim_historical_effect_absent(self):
+        result = self.run_canonical_promotion(reconcile=True, reconcile_failed=True)
+        self.assertEqual("promotion_unconfirmed", result["status"])
+        self.assertIsNone(result["effect_started"])
         self.assertTrue(result["reconciliation_required"])
         self.assertTrue(result["lease_release_verified"])
 

@@ -2200,6 +2200,7 @@ def promote(operator: Any, privileged: Any, parameters: dict[str, str] | None) -
     effect_unconfirmed = False
     dispatch_state = None
     locator_path = None
+    reconciling = False
     try:
         require_lease()
         live = _live_boot_identity()
@@ -2207,6 +2208,7 @@ def promote(operator: Any, privileged: Any, parameters: dict[str, str] | None) -
         if os.path.lexists(locator_path):
             # A prior request on the same boot always takes the readback path,
             # even if this caller explicitly asked to promote. No new authority.
+            reconciling = True
             result = _reconcile_promotion(operator, privileged, receipts, live, require_lease)
         elif confirmation == _RECONCILE_CONFIRMATION or live["booted"] == live["approved"]:
             result = {"status": "already_approved" if live["booted"] == live["approved"] else "promotion_locator_required",
@@ -2268,6 +2270,7 @@ def promote(operator: Any, privileged: Any, parameters: dict[str, str] | None) -
             except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError,
                     subprocess.SubprocessError) as exc:
                 result.update(success=False, promotion_effect_confirmed=True,
+                              reconciliation_required=True,
                               post_promotion_observation_required=True,
                               post_promotion_error_type=type(exc).__name__)
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError,
@@ -2281,9 +2284,12 @@ def promote(operator: Any, privileged: Any, parameters: dict[str, str] | None) -
             if effect_unconfirmed and dispatch_state is not None and dispatch_state.attempted is False:
                 effect_unconfirmed = False
             locator_retained = locator_path is not None and os.path.lexists(locator_path)
-            result = {"status": "promotion_unconfirmed" if effect_unconfirmed else "promotion_blocked",
-                      "success": False, "effect_started": None if effect_unconfirmed else False,
-                      "reconciliation_required": effect_unconfirmed or locator_retained,
+            # A failed readback cannot establish that the historical request
+            # had no effect. This read-only attempt does not retain a new lease.
+            historical_effect_unknown = effect_unconfirmed or reconciling
+            result = {"status": "promotion_unconfirmed" if historical_effect_unknown else "promotion_blocked",
+                      "success": False, "effect_started": None if historical_effect_unknown else False,
+                      "reconciliation_required": historical_effect_unknown or locator_retained,
                       "error_type": type(exc).__name__}
     finally:
         if not effect_unconfirmed:
