@@ -24,6 +24,7 @@ INTENT = "4" * 64
 RESULT = "5" * 64
 EXECUTOR = "6" * 24
 KEYS = ["path:/a", "path:/b"]
+LEGACY_AUTHORITY = "BUREAU-RUNTIME-REFRESH-STANDBY-" + SOURCE[:12].upper()
 
 
 def stamp(seconds):
@@ -37,9 +38,7 @@ class Fake:
             "main_commit": MAIN, "target_sha256": TARGET,
         }
         self.intents = {}
-        self.ready = {rr.standby(SOURCE), rr.standby(MAIN)}
-        self.routine = False
-        self.standby_reads = []
+        self.routine = True
         self.busy = False
         self.started = False
         self.apply_result = None
@@ -63,17 +62,12 @@ class Fake:
     async def supports_routine(self):
         return self.routine
 
-    async def standby_ready(self, authority):
-        self.standby_reads.append(authority)
-        return authority in self.ready
-
-    async def prepare(self, observation, authority):
+    async def prepare(self, observation):
         sha = f"{len(self.prepares) + 1:064x}"
         self.prepares.append(sha)
         self.intents[sha] = {
             "intent_sha256": sha,
-            **({"authority_mode": "reserved_executor"} if authority is None
-               else {"approval_task_id": authority}),
+            "authority_mode": "reserved_executor",
             "target_sha256": observation["target_sha256"],
             "expected_deployed_source_commit": observation["deployed_source_commit"],
             "main_commit": observation["main_commit"],
@@ -149,7 +143,6 @@ class Fake:
                          "intent_sha256": intent["intent_sha256"],
                          "source_commit": intent["main_commit"]},
             "task_id": intent["approval_task_id"],
-            "successor_standby": {"task_id": rr.standby(intent["main_commit"])},
         }
 
     def complete(self, cp):
@@ -185,28 +178,23 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(self.native.launches, [])
         self.assertIsNone(self.cp.load())
 
-    def test_current_does_not_depend_on_standby_or_capability_probe(self):
+    def test_current_does_not_depend_on_capability_probe(self):
         self.native.obs["status"] = "already_current"
-        self.native.ready.clear()
         self.native.supports_routine = AsyncMock(side_effect=RuntimeError("help unavailable"))
         result = self.tick()
         self.assertEqual(result["status"], "already_current")
         self.assertFalse(result["degraded"])
         self.native.supports_routine.assert_not_awaited()
-        self.assertEqual(self.native.standby_reads, [])
         self.assertEqual(self.native.launches, [])
 
-    def test_routine_current_is_healthy_without_any_standby(self):
-        self.native.routine = True
-        self.native.ready.clear()
+    def test_unsupported_current_is_healthy(self):
+        self.native.routine = False
         self.native.obs["status"] = "already_current"
         self.assertEqual(self.tick()["status"], "already_current")
-        self.assertEqual(self.native.standby_reads, [])
         self.assertEqual(self.native.prepares, [])
 
     def test_two_successive_routine_releases_need_no_standby_or_closeout(self):
         self.native.routine = True
-        self.native.ready.clear()
         for source, target, target_sha in ((SOURCE, MAIN, TARGET), (MAIN, "8" * 40, "9" * 64)):
             self.native.obs.update(deployed_source_commit=source, main_commit=target,
                                    target_sha256=target_sha)
@@ -221,17 +209,44 @@ class ReconcileTests(unittest.TestCase):
             self.assertEqual(outcome["status"], "deployed")
             self.assertNotIn("successor", outcome)
             self.assertIsNone(self.cp.load())
-        self.assertEqual(self.native.standby_reads, [])
         self.assertEqual(self.native.closeouts, [])
         self.assertEqual(len(self.native.launches), 2)
         self.assertEqual(len(self.native.releases), 2)
 
-    def test_existing_legacy_executor_finishes_legacy_closeout_after_upgrade(self):
-        self.assertEqual(self.tick()["status"], "running")
-        self.native.routine = True
+    def seed_legacy_executor(self):
+        # Represent a genuine pre-upgrade checkpoint; no new legacy launch.
+        intent = asyncio.run(self.native.prepare(self.native.obs))
+        del intent["authority_mode"]
+        intent["approval_task_id"] = LEGACY_AUTHORITY
+        self.cp.save({"intent_sha256": intent["intent_sha256"],
+                      "task_id": EXECUTOR, "phase": "running"})
         self.native.complete(self.cp)
+
+    def test_existing_legacy_executor_finishes_legacy_closeout_after_upgrade(self):
+        self.seed_legacy_executor()
         self.assertEqual(self.tick()["status"], "deployed")
         self.assertEqual(self.native.closeouts, [RESULT])
+        self.assertEqual(self.native.launches, [])
+        self.assertIsNone(self.cp.load())
+
+    def test_unsupported_candidate_never_prepares_or_launches_legacy_authority(self):
+        self.native.routine = False
+        result = self.tick()
+        self.assertEqual(result["status"], "routine_authority_unavailable")
+        self.assertTrue(result["degraded"])
+        self.assertEqual(self.native.prepares, [])
+        self.assertEqual(self.native.launches, [])
+
+    def test_prepared_legacy_intent_is_replaced_without_launch(self):
+        intent = asyncio.run(self.native.prepare(self.native.obs))
+        del intent["authority_mode"]
+        intent["approval_task_id"] = LEGACY_AUTHORITY
+        self.cp.save({"intent_sha256": intent["intent_sha256"],
+                      "task_id": None, "phase": "prepared"})
+        self.assertEqual(self.tick()["status"], "running")
+        self.assertEqual(self.native.launches, [self.native.prepares[-1]])
+        self.assertNotEqual(self.native.prepares[0], self.native.prepares[-1])
+        self.assertNotIn("approval_task_id", self.native.intent(self.native.launches[0]))
 
     def test_routine_target_attempt_denial_is_visible_and_never_ignored(self):
         self.native.routine = True
@@ -274,12 +289,12 @@ class ReconcileTests(unittest.TestCase):
                 self.native.complete(self.cp)
                 result = self.tick()
                 self.assertEqual(result["status"], "deployed")
-                self.assertEqual(result["successor"], rr.standby(MAIN))
+                self.assertNotIn("successor", result)
                 self.assertEqual(self.native.releases, [RESULT])
-                self.assertEqual(self.native.closeouts, [RESULT])
+                self.assertEqual(self.native.closeouts, [])
                 self.assertIsNone(self.cp.load())
 
-    def test_native_no_effect_success_closes_authority_without_deployment(self):
+    def test_native_no_effect_success_releases_without_deployment(self):
         self.tick()
         self.native.complete(self.cp)
         self.native.apply_result.update(status="already_current", effect_started=False)
@@ -287,7 +302,7 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(outcome["status"], "already_current")
         self.assertEqual(outcome["result_sha256"], RESULT)
         self.assertEqual(self.native.releases, [RESULT])
-        self.assertEqual(self.native.closeouts, [RESULT])
+        self.assertEqual(self.native.closeouts, [])
         self.assertIsNone(self.cp.load())
         self.assertEqual(len(self.native.launches), 1)
 
@@ -444,19 +459,24 @@ class ReconcileTests(unittest.TestCase):
         self.assertIsNotNone(self.cp.load())
         self.assertFalse(self.native.closeouts)
 
-    def test_closeout_running_resumes(self):
-        self.tick()
-        self.native.complete(self.cp)
+    def test_legacy_closeout_running_resumes(self):
+        self.seed_legacy_executor()
         self.native.closeout_pending = True
         self.assertEqual(self.tick()["status"], "closeout_running")
         self.native.closeout_pending = False
         self.assertEqual(self.tick()["status"], "deployed")
-        self.assertEqual(len(self.native.launches), 1)
+        self.assertEqual(self.native.launches, [])
 
-    def test_successor_not_ready_does_not_close_checkpoint(self):
-        self.tick()
-        self.native.complete(self.cp)
-        self.native.ready.remove(rr.standby(MAIN))
+    def test_legacy_mismatched_closeout_preserves_checkpoint(self):
+        self.seed_legacy_executor()
+        original = self.native.closeout
+
+        async def wrong_closeout(intent, result):
+            value = await original(intent, result)
+            value["closeout"]["runtime_result_sha256"] = "9" * 64
+            return value
+
+        self.native.closeout = wrong_closeout
         self.assertEqual(self.tick()["status"], "authority_closeout_pending")
         self.assertIsNotNone(self.cp.load())
 
@@ -500,7 +520,6 @@ class ReconcileTests(unittest.TestCase):
                 self.assertEqual(self.tick()["status"], "running")
                 self.assertNotEqual(self.cp.load()["intent_sha256"], old)
                 self.native.complete(self.cp)
-                self.native.ready.add(rr.standby("8" * 40))
                 self.assertEqual(self.tick()["status"], "deployed")
 
     def test_unknown_launch_cannot_be_resolved_by_later_denial(self):
@@ -522,22 +541,6 @@ class ReconcileTests(unittest.TestCase):
         receipt["retained"][1]["reason"] = "already_absent"
         receipt["retained"][1]["resource_key"] = KEYS[0]
         self.assertFalse(rr.release_complete(receipt, intent))
-
-    def test_two_successive_merges_use_successor(self):
-        self.tick()
-        self.native.complete(self.cp)
-        self.assertEqual(self.tick()["status"], "deployed")
-        next_main = "8" * 40
-        self.native.obs.update(deployed_source_commit=MAIN, main_commit=next_main,
-                               target_sha256="7" * 64)
-        self.native.ready.add(rr.standby(next_main))
-        self.native.apply_result = None
-        self.native.executor_state = "running"
-        self.assertEqual(self.tick()["status"], "running")
-        self.assertEqual(self.native.intent(self.cp.load()["intent_sha256"])["approval_task_id"],
-                         rr.standby(MAIN))
-        self.native.complete(self.cp)
-        self.assertEqual(self.tick()["successor"], rr.standby(next_main))
 
     def test_checkpoint_shape_fails_closed(self):
         self.cp.path.write_text('{"phase":"prepared","intent_sha256":"bad","task_id":null}')
@@ -563,6 +566,14 @@ class NativeAdapterTests(unittest.TestCase):
         args = native.call.await_args.args[1]["argv"]
         self.assertNotIn("--lease-task-id", args)
         self.assertNotIn("--lease-owner", args)
+
+    def test_native_launch_rejects_legacy_before_transport(self):
+        native = rr.Native(None)
+        native.call = AsyncMock()
+        with self.assertRaisesRegex(rr.ReconcileError, "requires reserved executor"):
+            asyncio.run(native.launch({"intent_sha256": INTENT,
+                                       "approval_task_id": LEGACY_AUTHORITY}))
+        native.call.assert_not_awaited()
 
     def test_native_launch_accepts_real_routine_prelaunch_denial(self):
         import grabowski_tasks as tasks
@@ -628,7 +639,7 @@ class NativeAdapterTests(unittest.TestCase):
         })
         session = SimpleNamespace(call_tool=AsyncMock(side_effect=[begin, execute]))
         native = rr.Native(session)
-        intent = {"intent_sha256": INTENT, "approval_task_id": rr.standby(SOURCE)}
+        intent = {"intent_sha256": INTENT, "authority_mode": "reserved_executor"}
         self.assertEqual(asyncio.run(native.launch(intent)), EXECUTOR)
         calls = session.call_tool.await_args_list
         self.assertEqual(len(calls), 2)
@@ -685,7 +696,7 @@ class NativeAdapterTests(unittest.TestCase):
                     self.assertTrue(target["user_intent"])
                     self.assertEqual(target, calls[0].args[1]["parameters"]["target_arguments"])
 
-    def test_standby_lookup_stays_direct_read_only(self):
+    def test_task_lookup_stays_direct_read_only(self):
         response = {"tasks": []}
         session = SimpleNamespace(call_tool=AsyncMock(return_value=SimpleNamespace(
             isError=False, structuredContent=response)))
@@ -761,7 +772,7 @@ class NativeAdapterTests(unittest.TestCase):
 
     def test_native_prelaunch_denial_requires_exact_synchronous_binding(self):
         intent = {"intent_sha256": INTENT, "target_sha256": TARGET,
-                  "approval_task_id": rr.standby(SOURCE)}
+                  "authority_mode": "reserved_executor"}
         valid = {
             "schema_version": 1,
             "kind": "grabowski_bureau_runtime_refresh_prelaunch_denial",
@@ -769,7 +780,7 @@ class NativeAdapterTests(unittest.TestCase):
             "reason_code": "resource_conflict",
             "intent_sha256": INTENT,
             "target_sha256": TARGET,
-            "approval_task_id": intent["approval_task_id"],
+            "approval_task_id": "",
             "lease_owner": "runtime-refresh:" + INTENT[:16],
             "no_task_record_created": True,
             "no_process_started": True,
@@ -804,7 +815,7 @@ class NativeAdapterTests(unittest.TestCase):
         self.assertNotIsInstance(error.exception, rr.LaunchNotAdmitted)
 
     def test_closeout_uses_exact_result_operation_identity(self):
-        intent = {"intent_sha256": INTENT, "approval_task_id": rr.standby(SOURCE),
+        intent = {"intent_sha256": INTENT, "approval_task_id": LEGACY_AUTHORITY,
                   "main_commit": MAIN}
         result = {"target_sha256": TARGET, "result_sha256": RESULT}
         native = rr.Native(None)
