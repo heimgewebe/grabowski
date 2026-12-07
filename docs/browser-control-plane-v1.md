@@ -498,8 +498,11 @@ number/range, Checkboxen (true/false) und Radio-Auswahl. Deaktivierte,
 schreibgeschützte, sensible, mehrdeutige oder nicht unterstützte Felder
 werden abgewiesen. Native Constraints werden vor Text-/Zahlen-/Datumssetzung
 an einem isolierten Probe-Element und danach am Feld geprüft. Ein
-ausgetauschtes Element oder ein unerwarteter Wert nach Events ist kein
-Erfolg. Es gibt keine automatische Wiederholung.
+ausgetauschtes Element, ein unerwarteter Wert oder eine veränderte
+Formular-, Typ-, Label- oder Optionsbindung nach Events ist kein Erfolg.
+Ein in der isolierten CDP-Welt gebundener Readback prüft dieselben lokalen
+Objektidentitäten bis zum Ergebnis; es wird kein zweites Event auf eine
+veränderte Bindung ausgelöst. Es gibt keine automatische Wiederholung.
 
 Die neue Effektklasse `form_field_mutation` verlangt die vorhandene
 Operator-Mutationsberechtigung: input/change können etwa Autosave auslösen.

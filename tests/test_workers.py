@@ -7217,6 +7217,47 @@ globalThis.fetch = async () => ({
         self.assertNotIn('"text_value"', serialized)
         self.assertFalse(result_payload["retry_readback"]["retry_authorized"])
 
+    def test_native_form_gateway_resolves_target_and_separates_read_authority(self) -> None:
+        worker = self._running_browser(port=9766)
+        selection = {"role": "combobox", "name_contains": "Visibility",
+                     "expected_origin": "https://example.invalid"}
+        value = "Private-unique-no-echo"
+        before = self._semantic_state_payload(
+            origin=selection["expected_origin"], elements=[{
+                "backend_node_id": "201", "role": "combobox", "name": "Visibility",
+            }],
+        )
+        before["state"]["observation_filter"] = selection
+        for action, effect, mutation in [
+            ("set_native_value", "form_field_mutation", True),
+            ("verify_native_value", "read", False),
+        ]:
+            with self.subTest(action=action), patch.object(
+                workers.operator, "_require_operator_capability"
+            ), patch.object(
+                workers.operator, "_require_operator_mutation"
+            ) as require_mutation, patch.object(
+                workers, "_observe", return_value=self._running_observation()
+            ), patch.object(
+                workers, "_run_node_browser_semantic", side_effect=[before, before, before]
+            ) as run, patch.object(
+                workers.base, "_append_audit_with_digest", return_value="a" * 64
+            ) as audit:
+                outcome = workers.grabowski_browser_worker_semantic(
+                    worker["worker_id"], "act", action_kind=action,
+                    observation_filter=selection, text_value=value,
+                )
+            self.assertTrue(outcome["ok"], outcome)
+            self.assertEqual(outcome["effect_class"], effect)
+            self.assertEqual(outcome["effect_state"], "observed" if mutation else "not_applicable")
+            self.assertEqual(require_mutation.call_count, int(mutation))
+            self.assertEqual([call.args[1]["op"] for call in run.call_args_list],
+                             ["read_state", "read_state", action])
+            self.assertEqual(run.call_args_list[-1].args[1]["text_value"], value)
+            self.assertFalse(outcome["retry_readback"]["retry_authorized"])
+            self.assertNotIn(value, json.dumps(outcome))
+            self.assertNotIn(value, json.dumps([call.args[0] for call in audit.call_args_list]))
+
     def test_browser_semantic_button_and_enter_require_right_role_and_readback(self) -> None:
         cases = (("click_button", "button"), ("press_enter", "textbox"))
         for index, (action, role) in enumerate(cases):
@@ -7364,6 +7405,11 @@ class NativeFormChromiumTests(unittest.TestCase):
 <label>Password <input type=password></label>
 <label>Duplicate <input></label><label>Duplicate <input></label>
 <label>Changing <input onchange="this.replaceWith(this.cloneNode())"></label>
+<label>Moved field <input oninput="this.setAttribute('form','alternate')" onchange="document.getElementById('drift-events').value++"></label>
+<label>Changed type <input oninput="this.type='search'" onchange="document.getElementById('drift-events').value++"></label>
+<label>Changed label <input oninput="this.setAttribute('aria-label','Different label')" onchange="document.getElementById('drift-events').value++"></label>
+<label>Changed option <select oninput="this.selectedOptions[0].value='changed'" onchange="document.getElementById('drift-events').value++"><option>Initial</option><option>Target</option></select></label>
+<label>Drift count <input id=drift-events value=0></label>
 <label>Mandatory check <input type=checkbox required checked onchange="document.getElementById(\'invalid-events\').value++"></label>
 <label>Mandatory choice <select required onchange="document.getElementById(\'invalid-events\').value++"><option value="">Choose</option><option selected>Ready</option></select></label>
 <label>Protected <input aria-readonly=true></label>
@@ -7374,7 +7420,7 @@ class NativeFormChromiumTests(unittest.TestCase):
 document.querySelector('select').addEventListener('change',()=>{
  document.querySelectorAll('input')[document.querySelectorAll('input').length-1].value++;
 });
-</script></form>""", encoding="utf-8")
+</script></form><form id=alternate></form>""", encoding="utf-8")
             handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=directory)
             server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
             thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -7454,6 +7500,11 @@ document.querySelector('select').addEventListener('change',()=>{
                 operation("set_native_value", "textbox", "Readonly", "x", False)
                 operation("set_native_value", "textbox", "Password", "dummy", False)
                 operation("set_native_value", "textbox", "Changing", "x", False)
+                operation("set_native_value", "textbox", "Moved field", "x", False)
+                operation("set_native_value", "textbox", "Changed type", "x", False)
+                operation("set_native_value", "textbox", "Changed label", "x", False)
+                operation("set_native_value", "combobox", "Changed option", "Target", False)
+                operation("verify_native_value", "textbox", "Drift count", "0")
                 operation("set_native_value", "checkbox", "Mandatory check", "false", False)
                 operation("verify_native_value", "checkbox", "Mandatory check", "true")
                 operation("set_native_value", "combobox", "Mandatory choice", "Choose", False)

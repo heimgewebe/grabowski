@@ -4543,20 +4543,51 @@ try {
     const objectId = await verifyElementImmediately(expected, world.executionContextId);
     async function nativeFormOperation(desired, mutate, origin) {
       const el = this;
-      const reject = () => ({status:'rejected'});
-      if (!(el instanceof Element) || !el.isConnected ||
-          el.ownerDocument !== document || window.top !== window ||
-          el.getRootNode() !== document || document.designMode === 'on' ||
-          location.origin !== origin || el.matches(':disabled') || el.readOnly ||
-          el.closest('[inert],[hidden],[aria-hidden="true"],[aria-disabled="true"],[aria-readonly="true"]') ||
-          !el.getClientRects().length ||
-          getComputedStyle(el).visibility !== 'visible' ||
-          (typeof el.checkVisibility === 'function' &&
-           !el.checkVisibility({opacityProperty:true,visibilityProperty:true}))) return reject();
-      const autocomplete = (el.getAttribute('autocomplete') || '').toLowerCase();
-      if (/\b(?:username|current-password|new-password|one-time-code|webauthn|cc-[\w-]+)\b/.test(autocomplete)) return reject();
+      const reject = () => ({status:'rejected',verify:()=>false});
+      const unknown = () => ({status:'unknown',verify:()=>false});
+      const eligible = () => el instanceof Element && el.isConnected &&
+          el.ownerDocument === document && window.top === window &&
+          el.getRootNode() === document && document.designMode !== 'on' &&
+          location.origin === origin && !el.matches(':disabled') && !el.readOnly &&
+          !el.closest('[inert],[hidden],[aria-hidden="true"],[aria-disabled="true"],[aria-readonly="true"]') &&
+          el.getClientRects().length > 0 &&
+          getComputedStyle(el).visibility === 'visible' &&
+          (typeof el.checkVisibility !== 'function' ||
+           el.checkVisibility({opacityProperty:true,visibilityProperty:true})) &&
+          !/\b(?:username|current-password|new-password|one-time-code|webauthn|cc-[\w-]+)\b/.test(
+            (el.getAttribute('autocomplete') || '').toLowerCase());
+      if (!eligible()) return reject();
       const tag = el.localName;
       const type = el.type;
+      const href = location.href;
+      const form = el.form;
+      const fieldAttrs = ['id','name','form','type','role','aria-label','aria-labelledby',
+        'title','placeholder','autocomplete','formaction','formmethod','formtarget','formenctype'];
+      const formAttrs = ['id','action','method','target','enctype'];
+      const attrs = (node, names) => names.map(name => node.getAttribute(name));
+      const fieldBinding = attrs(el,fieldAttrs);
+      const formBinding = form ? attrs(form,formAttrs) : null;
+      // Labels and form owners are local object identities, not selectors or
+      // serialized page data. The closure survives until final readback only.
+      function labelBinding() {
+        const ids = (el.getAttribute('aria-labelledby') || '').trim().split(/\s+/).filter(Boolean);
+        if (ids.length > 32 || (el.labels && el.labels.length > 32)) return null;
+        const labels = [...Array.from(el.labels || []), ...ids.map(id => document.getElementById(id))];
+        if (labels.some(label => !label || !label.isConnected ||
+          label.ownerDocument !== document || label.textContent.length > 4096)) return null;
+        return labels.map(label => ({node:label,text:label.textContent}));
+      }
+      const labels = labelBinding();
+      if (!labels) return reject();
+      const stable = () => {
+        if (!eligible() || location.href !== href || el.localName !== tag || el.type !== type ||
+            el.form !== form || JSON.stringify(attrs(el,fieldAttrs)) !== JSON.stringify(fieldBinding) ||
+            (form && (!form.isConnected ||
+              JSON.stringify(attrs(form,formAttrs)) !== JSON.stringify(formBinding)))) return false;
+        const current = labelBinding();
+        return !!current && current.length === labels.length &&
+          current.every((label,i)=>label.node === labels[i].node && label.text === labels[i].text);
+      };
       let equal, set;
       if (tag === 'select' && el instanceof HTMLSelectElement && !el.multiple) {
         const normalize = value => String(value).trim().replace(/\s+/g,' ');
@@ -4565,9 +4596,11 @@ try {
         const option = matches[0];
         if (option.disabled || option.hidden || option.closest('optgroup[disabled],optgroup[hidden]') ||
             (mutate && el.required && option.value === '')) return reject();
+        const optionValue = option.value;
         equal = () => option.isConnected && el.options[el.selectedIndex] === option &&
-          normalize(option.label) === desired && !option.disabled && !option.hidden &&
-          !option.closest('optgroup[disabled],optgroup[hidden]');
+          option.value === optionValue && normalize(option.label) === desired &&
+          Array.from(el.options).filter(item=>normalize(item.label) === desired).length === 1 &&
+          !option.disabled && !option.hidden && !option.closest('optgroup[disabled],optgroup[hidden]');
         set = () => Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'selectedIndex').set.call(el, option.index);
       } else if (tag === 'input' && ['checkbox','radio'].includes(type)) {
         if (!['true','false'].includes(desired)) return reject();
@@ -4595,29 +4628,37 @@ try {
         equal = () => el.value === desired;
         set = () => setter.call(el,desired);
       } else return reject();
-      if (!mutate) return {status:equal() ? 'equal' : 'different'};
-      if (equal()) return el.validity.valid ? {status:'equal'} : reject();
-      if (el.validity.customError) return reject();
-      if (!equal()) {
-        set();
-        if (!equal() || !el.validity.valid) return {status:'unknown'};
-        el.dispatchEvent(new Event('input',{bubbles:true,composed:true}));
-        if (!el.isConnected || !equal() || el.matches(':disabled') || el.readOnly) return {status:'unknown'};
-        el.dispatchEvent(new Event('change',{bubbles:true}));
-      }
-      return {status:el.isConnected && equal() && el.validity.valid ? 'equal' : 'unknown'};
+      const verified = () => stable() && equal() && (!mutate || el.validity.valid);
+      const success = () => ({status:'equal',verify:verified});
+      if (!mutate) return verified() ? success() : {status:'different',verify:()=>false};
+      if (equal()) return verified() ? success() : reject();
+      if (el.validity.customError || !stable()) return reject();
+      set();
+      if (!verified()) return unknown();
+      el.dispatchEvent(new Event('input',{bubbles:true,composed:true}));
+      if (!verified()) return unknown();
+      el.dispatchEvent(new Event('change',{bubbles:true}));
+      return verified() ? success() : unknown();
     }
-    const invoke = async mutate => {
+    let outcomeObjectId = null;
+    const outcomeRead = async declaration => {
       const result = await call('Runtime.callFunctionOn', {
-        objectId, functionDeclaration: nativeFormOperation.toString(),
-        arguments:[{value:request.text_value},{value:mutate},{value:before.origin}],
-        returnByValue:true, awaitPromise:true,
+        objectId:outcomeObjectId,functionDeclaration:declaration,
+        returnByValue:true,awaitPromise:false,
       });
-      if (result.exceptionDetails || !result.result || !result.result.value) throw new Error('protocol');
-      return result.result.value.status;
+      if (result.exceptionDetails || !result.result) throw new Error('protocol');
+      return result.result.value;
     };
     try {
-      const status = await invoke(request.op === 'set_native_value');
+      const result = await call('Runtime.callFunctionOn', {
+        objectId,functionDeclaration:nativeFormOperation.toString(),
+        arguments:[{value:request.text_value},{value:request.op === 'set_native_value'},{value:before.origin}],
+        returnByValue:false,awaitPromise:true,
+      });
+      if (result.exceptionDetails || !result.result || typeof result.result.objectId !== 'string')
+        throw new Error('protocol');
+      outcomeObjectId = result.result.objectId;
+      const status = await outcomeRead('function(){return this.status;}');
       if (status === 'rejected' || status === 'different') throw new Error('element-contract');
       if (status !== 'equal') throw new Error('protocol');
       const state = await readState();
@@ -4625,9 +4666,12 @@ try {
           state.loader_id !== before.loader_id || state.navigation_entry_id !== before.navigation_entry_id ||
           state.elements.length !== 1 || state.elements[0].backend_node_id !== expected.backend_node_id ||
           state.elements[0].role !== expected.role || state.elements[0].name !== expected.name ||
-          await invoke(false) !== 'equal') throw new Error('protocol');
+          await outcomeRead('function(){return this.verify();}') !== true) throw new Error('protocol');
       emit({schema_version:1,ok:true,result_code:'ok',state},0);
     } finally {
+      if (outcomeObjectId !== null) {
+        try {await call('Runtime.releaseObject',{objectId:outcomeObjectId});} catch {}
+      }
       try {await call('Runtime.releaseObject',{objectId});} catch {}
     }
   } else if (request.op === 'submit_maulwurfx_proposal_e2e') {
