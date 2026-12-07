@@ -2765,6 +2765,55 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
         self.assertEqual("e" * 64, audit["diff_sha256"])
         self.assertEqual([], self._receipt_errors(audit, receipts))
 
+    def test_replayable_pr_plan_uses_committed_objects_without_live_checkout_claim(self) -> None:
+        canonical = self.repo
+        pool = self.root / ".bureau-worktrees"
+        pool.mkdir()
+        linked = pool / "BUR-RUN-20261206T204946Z-4cac947fa4"
+        self._git("worktree", "add", "--detach", str(linked), self.head)
+        self._git("reset", "--hard", self.base)
+        (canonical / self.source_path).write_text("UNCOMMITTED = True\n", encoding="utf-8")
+        (linked / self.source_path).write_text("UNCOMMITTED_LINKED = True\n", encoding="utf-8")
+        args = {
+            "repo": linked, "pr": 1649, "base_sha": self.base, "head_sha": self.head,
+            "diff_sha256": hashlib.sha256(
+                review._first_party_diff(canonical, {"base_sha": self.base, "head_sha": self.head})
+            ).hexdigest(),
+            "request_id": "a" * 32,
+        }
+        with (
+            mock.patch.object(producer, "_registered_lane_checkout",
+                              side_effect=AssertionError("committed review consulted lifecycle")),
+            mock.patch.object(producer, "_active_bureau_review_checkout",
+                              side_effect=AssertionError("committed review consulted lease")),
+        ):
+            plan = producer.plan_first_party_review(**args)
+            self.assertEqual(str(canonical), plan["worktree"])
+            self.assertEqual(plan, producer.plan_first_party_review(**args))
+            self.assertEqual(self.base, self._git("rev-parse", "HEAD").strip())
+            self.assertNotEqual(b"UNCOMMITTED = True\n", review._first_party_source_blob(
+                canonical, plan["binding"], self.source_path, "head"
+            ))
+            started = self._start_plan(plan)
+            for number, axis in enumerate(review.REQUIRED_AXES, start=1):
+                self._submit_axis(started, axis, number)
+            audit, receipts = self._seal_direct(plan)
+            self.assertEqual([], self._receipt_errors(audit, receipts))
+        # The same physical checkout remains unsuitable for technical tasks
+        # and a missing committed object never becomes reviewable.
+        with self.assertRaisesRegex(review.ReviewExecutionRejected, "head changed"):
+            producer.plan_review(
+                repo=canonical, pr=1649, base_sha=self.base, head_sha=self.head,
+                diff_sha256=args["diff_sha256"],
+                bwrap="/nix/store/" + "a" * 32 + "-bubblewrap-0.12.0/bin/bwrap",
+                python="/nix/store/" + "b" * 32 + "-grabowski-operator-test/bin/python3",
+            )
+        with self.assertRaises(review.ReviewExecutionRejected):
+            producer.plan_first_party_review(**{**args, "head_sha": "f" * 40})
+        self._git("remote", "set-url", "origin", "git@github.com:heimgewebe/heim-pc.git")
+        with self.assertRaisesRegex(review.ReviewExecutionRejected, "origin"):
+            producer.plan_first_party_review(**args)
+
     def test_https_origin_is_admitted_as_the_same_github_repository(self) -> None:
         self._git("remote", "set-url", "origin",
                   "https://github.com/heimgewebe/grabowski.git")
@@ -3092,7 +3141,7 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
                 root_owned_signers=False, now_unix=self.now,
             )
 
-    def test_duplicate_cross_session_and_revision_drift_are_rejected(self) -> None:
+    def test_duplicate_cross_session_and_origin_drift_are_rejected(self) -> None:
         _plan, started = self._start()
         axis = review.REQUIRED_AXES[0]
         self._submit_axis(started, axis, 1)
@@ -3118,7 +3167,15 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
                 review.REQUIRED_AXES[1], "diff", "", "head", 1, 1,
             )
         self._git("commit", "--allow-empty", "-qm", "drift")
-        with self.assertRaisesRegex(review.ReviewExecutionRejected, "drift|head changed"):
+        with self.assertRaisesRegex(review.ReviewExecutionRejected, "head changed"):
+            producer._current_source(self.repo, _plan["binding"])
+        observed = self._read(
+            started, review.REQUIRED_AXES[1], "source", "src/reviewed.py", "head", 1, 1,
+        )
+        expected = self._git("show", self.head + ":src/reviewed.py").splitlines()[0] + "\n"
+        self.assertEqual(expected, observed["content"])
+        self._git("remote", "set-url", "origin", "https://github.com/other/untrusted.git")
+        with self.assertRaises(review.ReviewExecutionRejected):
             self._read(
                 started, review.REQUIRED_AXES[1], "diff", "", "head", 1, 1,
             )
