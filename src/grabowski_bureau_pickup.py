@@ -1766,7 +1766,7 @@ def _derive_read_repository_scopes(
         relevant = [c for c in claims if c.get("resource") == matches[0]["id"]]
         if (
             len(relevant) != 1 or relevant[0].get("mode") != "read"
-            or relevant[0].get("isolation") != "none"
+            or relevant[0].get("isolation", "none") != "none"
         ):
             raise BureauPickupError(
                 "repository-scope-required",
