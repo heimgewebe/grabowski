@@ -4546,21 +4546,25 @@ try {
       const reject = () => ({status:'rejected'});
       if (!(el instanceof Element) || !el.isConnected ||
           el.ownerDocument !== document || window.top !== window ||
+          el.getRootNode() !== document || document.designMode === 'on' ||
           location.origin !== origin || el.matches(':disabled') || el.readOnly ||
-          el.closest('[inert],[hidden],[aria-hidden="true"],[aria-disabled="true"]') ||
+          el.closest('[inert],[hidden],[aria-hidden="true"],[aria-disabled="true"],[aria-readonly="true"]') ||
           !el.getClientRects().length ||
-          getComputedStyle(el).visibility !== 'visible') return reject();
+          getComputedStyle(el).visibility !== 'visible' ||
+          (typeof el.checkVisibility === 'function' &&
+           !el.checkVisibility({opacityProperty:true,visibilityProperty:true}))) return reject();
       const autocomplete = (el.getAttribute('autocomplete') || '').toLowerCase();
       if (/\b(?:username|current-password|new-password|one-time-code|webauthn|cc-[\w-]+)\b/.test(autocomplete)) return reject();
       const tag = el.localName;
       const type = el.type;
       let equal, set;
-      if (tag === 'select' && !el.multiple) {
+      if (tag === 'select' && el instanceof HTMLSelectElement && !el.multiple) {
         const normalize = value => String(value).trim().replace(/\s+/g,' ');
         const matches = Array.from(el.options).filter(option => normalize(option.label) === desired);
         if (matches.length !== 1) return reject();
         const option = matches[0];
-        if (option.disabled || option.hidden || option.closest('optgroup[disabled],optgroup[hidden]')) return reject();
+        if (option.disabled || option.hidden || option.closest('optgroup[disabled],optgroup[hidden]') ||
+            (mutate && el.required && option.value === '')) return reject();
         equal = () => option.isConnected && el.options[el.selectedIndex] === option &&
           normalize(option.label) === desired && !option.disabled && !option.hidden &&
           !option.closest('optgroup[disabled],optgroup[hidden]');
@@ -4568,7 +4572,8 @@ try {
       } else if (tag === 'input' && ['checkbox','radio'].includes(type)) {
         if (!['true','false'].includes(desired)) return reject();
         const value = desired === 'true';
-        if (mutate && type === 'radio' && !value && el.checked) return reject();
+        if (mutate && !value && ((type === 'radio' && el.checked) ||
+            (type === 'checkbox' && el.required))) return reject();
         equal = () => el.checked === value && (type !== 'checkbox' || !el.indeterminate);
         set = () => {
           Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'checked').set.call(el,value);
@@ -4591,9 +4596,11 @@ try {
         set = () => setter.call(el,desired);
       } else return reject();
       if (!mutate) return {status:equal() ? 'equal' : 'different'};
+      if (equal()) return el.validity.valid ? {status:'equal'} : reject();
+      if (el.validity.customError) return reject();
       if (!equal()) {
         set();
-        if (!equal()) return {status:'unknown'};
+        if (!equal() || !el.validity.valid) return {status:'unknown'};
         el.dispatchEvent(new Event('input',{bubbles:true,composed:true}));
         if (!el.isConnected || !equal() || el.matches(':disabled') || el.readOnly) return {status:'unknown'};
         el.dispatchEvent(new Event('change',{bubbles:true}));

@@ -7364,7 +7364,12 @@ class NativeFormChromiumTests(unittest.TestCase):
 <label>Password <input type=password></label>
 <label>Duplicate <input></label><label>Duplicate <input></label>
 <label>Changing <input onchange="this.replaceWith(this.cloneNode())"></label>
-<label>Events <input type=text value=0></label>
+<label>Mandatory check <input type=checkbox required checked onchange="document.getElementById(\'invalid-events\').value++"></label>
+<label>Mandatory choice <select required onchange="document.getElementById(\'invalid-events\').value++"><option value="">Choose</option><option selected>Ready</option></select></label>
+<label>Protected <input aria-readonly=true></label>
+<label>Invisible <input style="opacity:0"></label>
+<label>Invalid events <input id=invalid-events value=0></label>
+<label>Select changes <input type=text value=0></label>
 <script>
 document.querySelector('select').addEventListener('change',()=>{
  document.querySelectorAll('input')[document.querySelectorAll('input').length-1].value++;
@@ -7441,7 +7446,7 @@ document.querySelector('select').addEventListener('change',()=>{
                         operation("set_native_value", role, name, value)
                         operation("verify_native_value", role, name, value)
                 operation("set_native_value", "combobox", "Visibility", "Private")
-                operation("verify_native_value", "textbox", "Events", "1")
+                operation("verify_native_value", "textbox", "Select changes", "1")
                 operation("verify_native_value", "radio", "First", "false")
                 operation("verify_native_value", "combobox", "Visibility", "Public", False)
                 operation("set_native_value", "spinbutton", "Count", "99", False)
@@ -7449,6 +7454,13 @@ document.querySelector('select').addEventListener('change',()=>{
                 operation("set_native_value", "textbox", "Readonly", "x", False)
                 operation("set_native_value", "textbox", "Password", "dummy", False)
                 operation("set_native_value", "textbox", "Changing", "x", False)
+                operation("set_native_value", "checkbox", "Mandatory check", "false", False)
+                operation("verify_native_value", "checkbox", "Mandatory check", "true")
+                operation("set_native_value", "combobox", "Mandatory choice", "Choose", False)
+                operation("verify_native_value", "combobox", "Mandatory choice", "Ready")
+                operation("set_native_value", "textbox", "Protected", "x", False)
+                operation("set_native_value", "textbox", "Invisible", "x", False)
+                operation("verify_native_value", "textbox", "Invalid events", "0")
                 duplicate = call("read_state", "textbox", "Duplicate")
                 self.assertTrue(duplicate["ok"])
                 self.assertEqual(len(duplicate["state"]["elements"]), 2)
