@@ -68,7 +68,14 @@ class RegistrationBindingTests(unittest.TestCase):
         from grabowski_pr_diff import github_pr_diff_identity_sha256
         self.canonical = github_pr_diff_identity_sha256(self.raw)
         self.raw_sha = hashlib.sha256(self.raw).hexdigest()
-        self.launcher = list(reviews.REVIEW_ROLE_LAUNCHER_PREFIX)
+        self.launcher = [
+            *reviews.REVIEW_ROLE_LAUNCHER_PREFIX,
+            "--role", "review", "--repository", str(self.repo),
+            "--expected-head", self.head, "--expected-base-head", self.base,
+            "--expected-diff-sha256", "e" * 64, "--expected-dirty", "false",
+            "--output", str(self.repo / "unused.json"),
+            "--", "claude", "Review the exact revision",
+        ]
         self.binding = {
             **binding("independent-claude"),
             "base_sha": self.base, "head_sha": self.head,
@@ -105,9 +112,17 @@ class RegistrationBindingTests(unittest.TestCase):
         self.assertEqual(result["diff_sha256"], digest)
 
     def test_registration_preserves_exact_targeted_refutation_binding(self):
-        result = self.resolve(self.binding, launcher=[*self.launcher, "--refutes-job"],
+        options = list(self.launcher)
+        position = options.index("--output")
+        options[position:position] = ["--refutes-job", "grabowski-job-123456789abc"]
+        result = self.resolve(self.binding, launcher=options,
                               runner=mock.Mock(side_effect=AssertionError("unexpected provider call")))
         self.assertEqual(result, self.binding)
+        for malformed in (options[:4] + ["--unknown-flag"] + options[4:],
+                          options[:position] + ["--output", "--refutes-job"] + options[position:]):
+            with self.assertRaisesRegex(ValueError, "valid read-only reviewer"):
+                self.resolve(self.binding, launcher=malformed,
+                             runner=mock.Mock(side_effect=AssertionError("unexpected provider call")))
 
     def provider(self, patch, *, drift_after=False):
         revision = {"headRefOid": self.head, "baseRefOid": self.base}
@@ -160,18 +175,61 @@ class RegistrationBindingTests(unittest.TestCase):
                 self.resolve(self.binding, runner=mock.Mock(
                     side_effect=AssertionError("unexpected provider call")))
 
-    def test_registration_rejects_binary_summary_without_equivalent_input(self):
+    def test_registration_binary_summary_requires_pinned_full_input(self):
         (self.repo / "binary").write_bytes(b"\x00\x01\x02")
         self.git("add", "binary")
         self.git("commit", "-qm", "binary change")
         self.head = self.git("rev-parse", "HEAD")
+        self.launcher[self.launcher.index("--expected-head") + 1] = self.head
         raw = agent_role.committed_diff(self.repo, self.base, self.head)
         self.assertIn(b"GIT binary patch", raw)
         summary = agent_role.git(self.repo, "diff", self.base, self.head)
+        material = {**self.binding, "head_sha": self.head,
+                    "diff_sha256": hashlib.sha256(raw).hexdigest()}
+        from grabowski_pr_diff import github_pr_diff_identity_sha256
+        expected = github_pr_diff_identity_sha256(summary)
+        self.assertEqual(self.resolve(material, runner=self.provider(summary))["diff_sha256"],
+                         expected)
+        self.assertEqual(self.resolve(
+            {k: v for k, v in material.items() if k != "diff_sha256"},
+            runner=self.provider(summary))["diff_sha256"], expected)
+        changed = summary.replace(b"return 2", b"return 9")
         with self.assertRaisesRegex(ValueError, "diff identity mismatch"):
-            self.resolve({**self.binding, "head_sha": self.head,
-                          "diff_sha256": hashlib.sha256(raw).hexdigest()},
-                         runner=self.provider(summary))
+            self.resolve(material, runner=self.provider(changed))
+        with mock.patch.object(agent_role, "committed_diff", return_value=raw.replace(
+            b"return 2", b"return 9")):
+            with self.assertRaisesRegex(ValueError, "diff identity mismatch"):
+                self.resolve(material, runner=self.provider(summary))
+
+    def test_registration_recognized_406_uses_exact_pinned_paths(self):
+        view = {"headRefOid": self.head, "baseRefOid": self.base, "baseRefName": "main",
+                "changedFiles": 1, "files": [{"path": "source.py", "changeType": "MODIFIED"}]}
+        def runner(error, view_override=None, after=None):
+            def ok(v):
+                return {"returncode": 0, "stdout_bytes": json.dumps(v).encode(), "stderr_bytes": b""}
+            return mock.Mock(side_effect=[
+                ok(view_override or view),
+                {"returncode": 1, "stdout_bytes": b"", "stderr_bytes": error},
+                ok(after or view),
+            ])
+        limit = b"HTTP 406: the diff exceeded the maximum number of lines (20000)"
+        material = {k: v for k, v in self.binding.items() if k != "diff_sha256"}
+        self.assertEqual(self.resolve(material, runner=runner(limit))["diff_sha256"],
+                         self.canonical)
+        self.assertEqual(self.resolve(self.binding, runner=runner(limit))["diff_sha256"],
+                         self.canonical)
+        for error, observed, after in (
+            (b"HTTP 406: generic unavailable", view, view),
+            (b"HTTP 401", view, view),
+            (limit, {**view, "files": [{"path": "other.py", "changeType": "MODIFIED"}]}, view),
+            (limit, {**view, "changedFiles": 2}, view),
+            (limit, view, {**view, "headRefOid": "f" * 40}),
+        ):
+            with self.subTest(error=error, observed=observed, after=after):
+                with self.assertRaisesRegex(ValueError, "diff identity mismatch"):
+                    self.resolve(material, runner=runner(error, observed, after))
+        with self.assertRaisesRegex(ValueError, "diff identity mismatch"):
+            self.resolve({**material, "diff_sha256": "f" * 64}, runner=runner(limit))
 
     def test_registration_generic_marker_contract_not_rewritten(self):
         generic = binding("A")

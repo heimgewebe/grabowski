@@ -477,6 +477,94 @@ def normalize_binding(value: Any) -> dict[str, Any]:
     }
 
 
+def _review_role_options(argv: list[str]) -> dict[str, str] | None:
+    """Parse the single canonical decision-bound role grammar."""
+    if (
+        not isinstance(argv, list)
+        or any(not isinstance(item, str) for item in argv)
+        or len(argv) < 20
+        or tuple(argv[:4]) != REVIEW_ROLE_LAUNCHER_PREFIX
+        or argv.count("--") != 1
+    ):
+        return None
+    options = argv[4:argv.index("--")]
+    required = [
+        "--role", "--repository", "--expected-head", "--expected-base-head",
+        "--expected-diff-sha256", "--expected-dirty", "--output",
+    ]
+    if options[::2] == required[:-1] + ["--refutes-job", "--output"]:
+        required.insert(-1, "--refutes-job")
+    if len(options) != len(required) * 2 or options[::2] != required:
+        return None
+    values = dict(zip(options[::2], options[1::2], strict=True))
+    target = values.get("--refutes-job")
+    if values["--role"] != "review" or (
+        target is not None and _UNIT_RE.fullmatch(target) is None
+    ):
+        return None
+    return values
+
+
+def _registration_fallback_paths(
+    cwd: Path, normalized: dict[str, Any], view: dict[str, Any], github_runner: Any,
+) -> None:
+    """Use Captain's exact local path and provider-file primitives for a 406."""
+    from grabowski_merge_guard import (
+        _MERGE_GUARD_GITHUB_PR_FILES_API_LIMIT, _MERGE_GUARD_MAX_CHANGED_PATHS,
+        _merge_guard_exact_large_pr_paths, _merge_guard_github_file_records,
+        _merge_guard_local_changed_paths,
+    )
+
+    count, records = view.get("changedFiles"), view.get("files")
+    if type(count) is not int or not 1 <= count <= _MERGE_GUARD_MAX_CHANGED_PATHS:
+        raise ValueError("provider changed-file count unavailable")
+    base, head = normalized["base_sha"], normalized["head_sha"]
+    local, _, errors = _merge_guard_local_changed_paths(
+        cwd, base_sha=base, head_sha=head,
+    )
+    if errors or not local:
+        raise ValueError("local changed paths unavailable")
+    if count > _MERGE_GUARD_GITHUB_PR_FILES_API_LIMIT:
+        base_branch = view.get("baseRefName")
+        if not isinstance(base_branch, str) or not base_branch:
+            raise ValueError("provider base branch unavailable")
+        paths, _, errors = _merge_guard_exact_large_pr_paths(
+            cwd, changed_files=count, view_files=records, base_branch=base_branch,
+            pr_number=normalized["pr"], base_sha=base, head_sha=head,
+        )
+        if errors or paths != local:
+            raise ValueError("large PR changed-path proof unavailable")
+        return
+    if not isinstance(records, list):
+        raise ValueError("provider changed-file records unavailable")
+    if count > 100 or any(isinstance(item, dict) and item.get("changeType") in {
+        "RENAMED", "COPIED",
+    } for item in records):
+        records, _, errors = _merge_guard_github_file_records(
+            cwd, github_runner, repo_slug=normalized["repo"], pr_number=normalized["pr"],
+        )
+        if errors:
+            raise ValueError("provider changed-file pagination unavailable")
+    if len(records) != count:
+        raise ValueError("provider changed-file records incomplete")
+    paths: list[str] = []
+    for item in records:
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+            raise ValueError("provider changed-file record invalid")
+        path, change = item["path"], item.get("changeType")
+        if change in {"RENAMED", "COPIED"}:
+            previous = item.get("previousPath")
+            if not isinstance(previous, str) or previous == path or not previous:
+                raise ValueError("provider previous path unavailable")
+            if change == "RENAMED":
+                paths.append(previous)
+        elif change not in {"ADDED", "MODIFIED", "DELETED"}:
+            raise ValueError("provider change type invalid")
+        paths.append(path)
+    if sorted(paths) != local:
+        raise ValueError("provider and local changed paths differ")
+
+
 def resolve_registration_binding(
     argv: list[str], binding: dict[str, Any], *, cwd: Path,
     github_runner: Any = None, input_evidence: dict[str, str] | None = None,
@@ -490,8 +578,10 @@ def resolve_registration_binding(
     This resolves evidence only, never grants review or merge authority.
     """
     canonical_role = tuple(argv[:4]) == REVIEW_ROLE_LAUNCHER_PREFIX
-    options = argv[4:argv.index("--")] if "--" in argv else argv[4:]
-    refutation = "--refutes-job" in options[::2]
+    options = _review_role_options(argv) if canonical_role else None
+    if canonical_role and options is None:
+        raise ValueError("decision-bound role launcher is not a valid read-only reviewer")
+    refutation = options is not None and "--refutes-job" in options
     omitted = isinstance(binding, dict) and "diff_sha256" not in binding
     if omitted and canonical_role and not refutation:
         normalized = normalize_binding({**binding, "diff_sha256": "0" * 64})
@@ -502,24 +592,57 @@ def resolve_registration_binding(
 
     from grabowski_agent_role import committed_diff
     from grabowski_merge_guard import (
+        _merge_guard_diff_contains_binary_metadata, _merge_guard_github_diff_too_large,
         _merge_guard_local_diff_bytes, _merge_guard_local_git_bytes,
         _merge_guard_unique_merge_base,
     )
     from grabowski_pr_diff import (
-        LOCAL_PR_DIFF_MAX_BYTES,
-        github_pr_diff_identity_sha256,
-        github_pr_diff_identity_sha256_v1,
+        LOCAL_PR_DIFF_MAX_BYTES, bound_local_pr_git_diff,
+        github_pr_diff_identity_sha256, github_pr_diff_identity_sha256_v1,
     )
 
     base, head = normalized["base_sha"], normalized["head_sha"]
     requested = normalized["diff_sha256"]
+
+    def identities(diff: bytes) -> set[str]:
+        return {
+            github_pr_diff_identity_sha256(diff),
+            github_pr_diff_identity_sha256_v1(diff),
+            hashlib.sha256(diff).hexdigest(),
+        }
+
+    pinned: bytes | None = None
+
+    def pinned_summary() -> bytes:
+        nonlocal pinned
+        if pinned is not None:
+            return pinned
+        # The same isolated, HEAD-attribute-bound Git renderer used by Captain.
+        summary, _, errors = _merge_guard_local_diff_bytes(cwd, base_sha=base, head_sha=head)
+        if errors or not summary:
+            raise ValueError("revision-bound local patch unavailable")
+        # A summary alone cannot authenticate the actual binary patch passed
+        # to a reviewer. Reproduce the complete payload from the same Git
+        # objects and pinned attributes before admitting the summary identity.
+        if _merge_guard_diff_contains_binary_metadata(raw) or (
+            _merge_guard_diff_contains_binary_metadata(summary)
+        ):
+            complete = bound_local_pr_git_diff(
+                cwd, merge_base=merge_base, head=head, binary=True,
+            )
+        else:
+            complete = summary
+        if github_pr_diff_identity_sha256(complete) != canonical:
+            raise ValueError("review input differs from revision-bound tree patch")
+        pinned = summary
+        return pinned
+
     try:
         merge_base, errors = _merge_guard_unique_merge_base(
             cwd, base_sha=base, head_sha=head,
         )
         if errors or merge_base is None:
             raise ValueError("review requires a unique merge base")
-        # These are the committed bytes used by the role's clean input path.
         raw = committed_diff(cwd, base, head)
         if not raw or len(raw) > LOCAL_PR_DIFF_MAX_BYTES:
             raise ValueError("review input is empty or exceeds byte budget")
@@ -527,9 +650,7 @@ def resolve_registration_binding(
         raw_sha256 = hashlib.sha256(raw).hexdigest()
         if input_evidence is not None:
             input_evidence["raw_sha256"] = raw_sha256
-        local_identities = {
-            canonical, github_pr_diff_identity_sha256_v1(raw), raw_sha256,
-        }
+        local_identities = identities(raw)
         if not omitted and requested not in local_identities and merge_base == base:
             # Release admission uses the complete BASE..HEAD Git object delta,
             # never a PR patch hash. Only an ancestor base covers that delta.
@@ -545,31 +666,26 @@ def resolve_registration_binding(
                 and 0 < len(release_diff) <= 262_144
                 and hashlib.sha256(release_diff).hexdigest() == requested
             ):
-                pinned, _, pinned_errors = _merge_guard_local_diff_bytes(
-                    cwd, base_sha=base, head_sha=head,
-                )
-                if pinned_errors or github_pr_diff_identity_sha256(pinned) != canonical:
-                    raise ValueError("release review input differs from revision-bound tree patch")
+                pinned_summary()
+                return normalized
+        if refutation:
+            # No current-provider lookup is necessary for an authenticated
+            # historical target whose exact identity is locally reproducible.
+            # bind_job_review_role_argv independently authenticates its receipt.
+            if requested in local_identities:
+                return normalized
+            if _merge_guard_diff_contains_binary_metadata(raw) and requested in identities(pinned_summary()):
                 return normalized
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         raise ValueError("decision-bound review source diff unavailable") from exc
 
-    # A targeted refutation must retain the exact historical job's binding.
-    # bind_job_review_role_argv additionally authenticates its target receipt.
-    if refutation and requested in local_identities:
-        return normalized
-
-    # New PR reviews must resolve the actual current PR patch BEFORE spending
-    # provider capacity, even when the caller supplied a matching local hash.
-    # Git configuration or a different provider renderer may change the patch.
     if github_runner is None:
         from grabowski_grips import _default_github_runner as github_runner
 
     selector = ["--repo", normalized["repo"]]
     number = str(normalized["pr"])
 
-    def checked_bytes(args: list[str]) -> bytes:
-        result = github_runner(cwd, args)
+    def checked_bytes(result: dict[str, Any]) -> bytes:
         if (
             result.get("returncode") != 0
             or result.get("stderr_bytes") != b""
@@ -580,35 +696,51 @@ def resolve_registration_binding(
             raise ValueError("provider diff identity unavailable")
         return result["stdout_bytes"]
 
-    def check_revision() -> None:
-        pr = json.loads(checked_bytes([
+    def check_revision() -> dict[str, Any]:
+        pr = json.loads(checked_bytes(github_runner(cwd, [
             "pr", "view", number, *selector,
-            "--json", "headRefOid,baseRefOid",
-        ]))
+            "--json", "headRefOid,baseRefOid,baseRefName,changedFiles,files",
+        ])))
         if not isinstance(pr, dict) or (pr.get("headRefOid"), pr.get("baseRefOid")) != (head, base):
             raise ValueError("provider review revision drift")
+        return pr
 
     try:
-        check_revision()
-        provider = checked_bytes(["pr", "diff", number, *selector])
+        view = check_revision()
+        result = github_runner(cwd, ["pr", "diff", number, *selector])
+        if not isinstance(result, dict):
+            raise ValueError("provider diff response invalid")
+        stdout, stderr = result.get("stdout_bytes"), result.get("stderr_bytes")
+        if not isinstance(stdout, bytes) or not isinstance(stderr, bytes):
+            raise ValueError("provider diff response lacks exact bytes")
+        if _merge_guard_github_diff_too_large(
+            {
+                "returncode": result.get("returncode"),
+                "stdout": stdout.decode("utf-8", "replace"),
+                "stderr": stderr.decode("utf-8", "replace"),
+            },
+            changed_files=view.get("changedFiles"),
+        ):
+            _registration_fallback_paths(cwd, normalized, view, github_runner)
+            provider = pinned_summary()
+        else:
+            provider = checked_bytes(result)
         check_revision()
         provider_canonical = github_pr_diff_identity_sha256(provider)
-        provider_identities = {
-            hashlib.sha256(provider).hexdigest(),
-            github_pr_diff_identity_sha256_v1(provider),
-            provider_canonical,
-        }
-        if (
-            provider_canonical != canonical
-            or (not omitted and requested not in local_identities | provider_identities)
-        ):
+        provider_identities = identities(provider)
+        if provider_canonical != canonical:
+            # GitHub summarizes binary changes. Only accept that renderer if
+            # the exact revision-bound summary and full binary input both match.
+            if (
+                not _merge_guard_diff_contains_binary_metadata(raw)
+                or provider_canonical != github_pr_diff_identity_sha256(pinned_summary())
+            ):
+                raise ValueError("provider review diff not equivalent")
+        if not omitted and requested not in local_identities | provider_identities:
             raise ValueError("provider review diff not equivalent")
     except (OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as exc:
         raise ValueError("decision-bound review diff identity mismatch") from exc
-    return (
-        normalized if refutation
-        else {**normalized, "diff_sha256": provider_canonical}
-    )
+    return normalized if refutation else {**normalized, "diff_sha256": provider_canonical}
 
 
 def result_contract(binding: dict[str, Any]) -> dict[str, Any]:
@@ -1347,35 +1479,11 @@ def review_role_provenance(
 ) -> dict[str, Any] | None:
     """Derive server-owned reviewer provenance from the pre-redaction launch argv."""
     normalized = normalize_binding(binding)
-    if not isinstance(argv, list) or any(not isinstance(item, str) for item in argv):
-        return None
-    if (
-        len(argv) < 20
-        or tuple(argv[:4]) != REVIEW_ROLE_LAUNCHER_PREFIX
-        or argv.count("--") != 1
-    ):
+    values = _review_role_options(argv)
+    if values is None:
         return None
     separator = argv.index("--")
-    options = argv[4:separator]
-    required_order = [
-        "--role",
-        "--repository",
-        "--expected-head",
-        "--expected-base-head",
-        "--expected-diff-sha256",
-        "--expected-dirty",
-        "--output",
-    ]
-    if "--refutes-job" in options[::2]:
-        required_order.insert(-1, "--refutes-job")
-    if len(options) != len(required_order) * 2 or options[::2] != required_order:
-        return None
-    values = dict(zip(options[::2], options[1::2], strict=True))
-    if values["--role"] != "review":
-        return None
     target_unit = values.get("--refutes-job")
-    if target_unit is not None and _UNIT_RE.fullmatch(target_unit) is None:
-        return None
     if values["--expected-head"].lower() != normalized["head_sha"]:
         return None
     if values["--expected-base-head"].lower() != normalized["base_sha"]:
