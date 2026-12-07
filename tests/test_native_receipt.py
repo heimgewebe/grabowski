@@ -1376,7 +1376,7 @@ class NativePostBootObservationTests(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     native._observation_argv(dict(prepared, argv=bad_argv), self.live, self.staging)
 
-    def run_observe(self, live=None, fail=False, drift=False):
+    def run_observe(self, live=None, fail=False, drift=False, parameters=None):
         live = live or self.live
         proof = self.proof()
         self.priv._run_power_command.return_value = ({"success": False} if fail else self.response(proof))
@@ -1393,7 +1393,7 @@ class NativePostBootObservationTests(unittest.TestCase):
             stack.enter_context(patch.object(native, "_prepare_observation", return_value={}))
             stack.enter_context(patch.object(native, "_observation_argv", return_value=["exact-observer"]))
             release = stack.enter_context(patch.object(native, "_release_stage_leases"))
-            result = native.observe(self.op, self.priv, None)
+            result = native.observe(self.op, self.priv, parameters)
         release.assert_called_once()
         return result
 
@@ -1447,6 +1447,104 @@ class NativePostBootObservationTests(unittest.TestCase):
             self.assertEqual({"status": "resources_busy"},
                              operations.grabowski_operation_run(native.OBSERVE_OPERATION))
         run.assert_called_once_with(operations.operator, operations.privileged, None)
+
+
+    def test_promotion_evidence_is_exact_and_nonauthorizing(self):
+        proof = {"verified_predicate_sha256": "e" * 64}
+        with patch.object(native, "_verify_booted_promotion_provenance", return_value=proof) as verify, \
+                patch.object(native, "_promotion_source_archive_digest", return_value="f" * 64) as archive, \
+                patch.object(native, "_live_boot_identity", return_value=self.live):
+            binding = native._verified_promotion_build_binding(
+                self.home / "repos/heim-pc", self.receipts, self.live, self.staging)
+        self.assertEqual(binding["status"], "verified")
+        self.assertTrue(binding["provenance_verified"])
+        self.assertFalse(binding["promotion_authorized"])
+        self.assertEqual(binding["observed_boot_id"], self.boot_id)
+        self.assertEqual(binding["source_artifact_sha256"], "f" * 64)
+        verify.assert_called_once_with(self.home / "repos/heim-pc", self.live,
+                                       self.build_path, self.build_path.read_bytes(), self.build)
+        archive.assert_called_once_with(self.home / "repos/heim-pc", self.live, REV)
+
+    def test_promotion_evidence_drift_and_verification_failure_never_authorize(self):
+        for drift, failure in ((True, False), (False, True)):
+            with self.subTest(drift=drift, failure=failure), \
+                    patch.object(native, "_verify_booted_promotion_provenance",
+                                 side_effect=RuntimeError("unverified") if failure else None,
+                                 return_value={}), \
+                    patch.object(native, "_promotion_source_archive_digest",
+                                 return_value="f" * 64) as archive, \
+                    patch.object(native, "_live_boot_identity",
+                                 return_value=dict(self.live, boot_id=self.stage_id) if drift else self.live):
+                binding = native._verified_promotion_build_binding(
+                    self.home / "repos/heim-pc", self.receipts, self.live, self.staging)
+                self.assertEqual(binding["status"], "promotion_evidence_unconfirmed")
+                self.assertFalse(binding["provenance_verified"])
+                self.assertFalse(binding["promotion_authorized"])
+                if failure:
+                    archive.assert_not_called()
+
+    def test_explicit_promotion_evidence_reuses_existing_observer(self):
+        self.assertIn("promotion_evidence (optional: verify)",
+                      native.observe_plan(None)["parameter_names"])
+        with patch.object(native, "_verified_promotion_build_binding",
+                          return_value={"status": "verified", "promotion_authorized": False}) as verify:
+            result = self.run_observe(parameters={"promotion_evidence": "verify"})
+        self.assertEqual(result["status"], "boot_observed")
+        self.assertEqual(result["promotion_build"]["status"], "verified")
+        self.assertFalse(result["promotion_authorized"])
+        self.assertFalse(result["effect_started"])
+        self.priv._run_power_command.assert_called_once()
+        verify.assert_called_once_with(self.home / "repos/heim-pc", self.receipts,
+                                       self.live, self.staging)
+
+    def test_booted_provenance_uses_immutable_verifier_and_rejects_mismatches(self):
+        package = Path("/nix/store/" + "a" * 32 + "-heim-pc-nixos-day2-preparation")
+        script = package / "libexec/heim-pc-nixos-day2/scripts/nixos_day2_provenance.py"
+        booted = Path(self.current)
+        data = self.build_path.read_bytes()
+        valid = {"schema_version": 1, "kind": "heim_pc.day2_verified_build_provenance",
+                 "source_revision": REV, "system_closure": self.current,
+                 "build_receipt_sha256": hashlib.sha256(data).hexdigest(),
+                 "activation_authorized": False, "verified_predicate_sha256": "e" * 64}
+
+        def resolve(path, **_):
+            if path == booted / "sw/bin/heim-pc-nixos-day2-prepare":
+                return package / "bin/heim-pc-nixos-day2-prepare"
+            return path
+
+        with patch.object(native.Path, "resolve", autospec=True, side_effect=resolve), \
+                patch.object(native, "_live_boot_identity", return_value=self.live), \
+                patch.object(native.subprocess, "run") as run:
+            run.return_value = Mock(returncode=0, stdout=raw(valid))
+            self.assertEqual(native._verify_booted_promotion_provenance(
+                self.home / "repos/heim-pc", self.live, self.build_path, data, self.build), valid)
+            self.assertEqual(run.call_args.args[0],
+                             [str(booted / "sw/bin/python3"), "-I", "-B", str(script),
+                              str(self.build_path), "--booted-ancestor"])
+            for key, value in (("source_revision", OTHER), ("system_closure", self.approved),
+                               ("schema_version", True), ("activation_authorized", 0),
+                               ("build_receipt_sha256", "0" * 64), ("verified_predicate_sha256", "bad")):
+                with self.subTest(key=key):
+                    run.return_value.stdout = raw(dict(valid, **{key: value}))
+                    with self.assertRaises(RuntimeError):
+                        native._verify_booted_promotion_provenance(
+                            self.home / "repos/heim-pc", self.live, self.build_path, data, self.build)
+
+    def test_archive_uses_exact_revision_without_worktree_inputs(self):
+        def run(argv, **kwargs):
+            self.assertEqual(argv, [self.current + "/sw/bin/git", "-C",
+                                    str(self.home / "repos/heim-pc"),
+                                    "archive", "--format=tar", REV])
+            kwargs["stdout"].write(b"exact archive")
+            return Mock(returncode=0)
+
+        with patch.object(native.Path, "resolve", autospec=True, side_effect=lambda path, **_: path), \
+                patch.object(native.subprocess, "run", side_effect=run):
+            self.assertEqual(native._promotion_source_archive_digest(
+                self.home / "repos/heim-pc", self.live, REV),
+                hashlib.sha256(b"exact archive").hexdigest())
+            with self.assertRaises(ValueError):
+                native._promotion_source_archive_digest(self.home / "repos/heim-pc", self.live, "main")
 
 
 if __name__ == "__main__":
