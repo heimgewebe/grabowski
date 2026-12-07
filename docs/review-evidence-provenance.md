@@ -203,7 +203,17 @@ invented review PASS. The first-party path supports managed heimgewebe Git
 checkouts (including other repositories such as heim-pc), with a verified
 remote/common Git directory and exact base/head/source binding.
 
-For ordinary PRs, use the installed producer's native preparation command:
+For every PR, first use the installed canonical PR review gate to determine the
+risk tier and required evidence depth. See the [depth policy and managed-artifact
+workflow](external-review-loop.md#depth-policy). Ordinary documentation, very
+small and clean standard PRs use the existing ordinary self-review artifact
+accepted by Captain; a material first-pass finding calls for a targeted
+follow-up, not a five-axis session by default. Escalate only when the canonical
+classification or a concrete additional risk warrants it. Do not start an
+authenticated five-axis session merely because a PR exists.
+
+For high-critical PRs (or explicitly justified authenticated multi-axis review),
+use the installed producer's native preparation command:
 
 ```bash
 python3 -I -B -m grabowski_self_review_producer prepare-firstparty \
