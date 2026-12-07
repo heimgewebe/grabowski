@@ -6360,6 +6360,180 @@ globalThis.fetch = async () => ({
         self.assertFalse(audit_record["retry_authorized"])
         self.assertEqual(result_payload["audit"]["outcome"]["record_sha256"], "a" * 64)
 
+    def _audio_download_fixture(self):
+        # A synthetic Ogg BOS page with Opus identification header. Decoder
+        # validity is tested separately using real encoded local audio.
+        return b"OggS" + bytes([0, 2]) + bytes(20) + bytes([1, 19]) + b"OpusHead" + bytes(11)
+
+    def test_browser_audio_download_artifact_checks_owner_type_and_exact_slot(self) -> None:
+        directory = self.root / "audio-slot"
+        directory.mkdir(mode=0o700)
+        guid = "12345678-1234-1234-1234-123456789abc"
+        payload = self._audio_download_fixture()
+        target = directory / guid
+        target.write_bytes(payload)
+        target.chmod(0o600)
+        expected = workers._browser_audio_artifact(directory, guid, len(payload))
+        self.assertEqual(expected["sha256"], hashlib.sha256(payload).hexdigest())
+        self.assertEqual(expected["path"], str(target))
+        self.assertEqual(expected["lifetime"], "until_worker_stop")
+        for bad in ("../escape", "", "not-a-guid"):
+            with self.subTest(bad=bad), self.assertRaises(workers._BrowserSemanticError):
+                workers._browser_audio_artifact(directory, bad, len(payload))
+        for size in (0, len(payload) + 1, workers.BROWSER_AUDIO_DOWNLOAD_MAX_BYTES + 1):
+            with self.subTest(size=size), self.assertRaises(workers._BrowserSemanticError):
+                workers._browser_audio_artifact(directory, guid, size)
+        target.chmod(0o644)
+        with self.assertRaises(workers._BrowserSemanticError):
+            workers._browser_audio_artifact(directory, guid, len(payload))
+        target.chmod(0o600)
+        extra = directory / "extra"
+        extra.touch()
+        with self.assertRaises(workers._BrowserSemanticError):
+            workers._browser_audio_artifact(directory, guid, len(payload))
+        extra.unlink()
+        alias = self.root / "outside-hardlink"
+        os.link(target, alias)
+        with self.assertRaises(workers._BrowserSemanticError):
+            workers._browser_audio_artifact(directory, guid, len(payload))
+        alias.unlink()
+        target.write_bytes(b"x" * len(payload))
+        with self.assertRaises(workers._BrowserSemanticError):
+            workers._browser_audio_artifact(directory, guid, len(payload))
+        target.unlink()
+        target.symlink_to(self.root / "outside")
+        with self.assertRaises(OSError):
+            workers._browser_audio_artifact(directory, guid, len(payload))
+
+    def test_browser_audio_download_gateway_returns_only_private_verified_artifact(self) -> None:
+        worker = self._running_browser(port=9461)
+        identifier = worker["worker_id"]
+        selection = {"role": "menuitem", "name_contains": "Download audio", "expected_origin": "https://fixture.test"}
+        payload = self._semantic_state_payload(origin=selection["expected_origin"], elements=[
+            {"backend_node_id": "101", "role": "menuitem", "name": "Download audio"},
+        ])
+        payload["state"]["observation_filter"] = selection
+        guid = "12345678-1234-1234-1234-123456789abc"
+        audio = self._audio_download_fixture()
+        with patch.object(workers, "_observe", return_value=self._running_observation()), patch.object(
+            workers, "_run_node_browser_semantic", return_value=payload
+        ):
+            observed = workers.browser_semantic_observe(identifier, observation_filter=selection)
+        def run(record, request, **kwargs):
+            if request["op"] == "read_state":
+                return payload
+            self.assertEqual(request["op"], "download_audio")
+            self.assertEqual(request["expected_element"]["backend_node_id"], "101")
+            self.assertEqual(request["download_max_bytes"], workers.BROWSER_AUDIO_DOWNLOAD_MAX_BYTES)
+            lease = workers.resources.inspect_resource(f"component:browser-action:{identifier}")
+            self.assertIsNotNone(lease)
+            directory = Path(request["download_directory"])
+            self.assertEqual(directory, workers._browser_audio_directory(record))
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+            target = directory / guid
+            target.write_bytes(audio)
+            target.chmod(0o600)
+            return {**payload, "audio_download": {"guid": guid, "bytes": len(audio), "disarmed": True}}
+        with patch.object(workers.operator, "_require_operator_capability"), patch.object(
+            workers.operator, "_require_operator_mutation"
+        ), patch.object(workers, "_observe", return_value=self._running_observation()), patch.object(
+            workers, "_run_node_browser_semantic", side_effect=run
+        ), patch.object(workers.base, "_append_audit_with_digest", return_value="a" * 64) as audit:
+            outcome = workers.grabowski_browser_worker_semantic(
+                identifier, "act", observed["snapshot_id"], "download_audio",
+                observed["elements"][0]["element_id"], observation_filter=selection,
+            )
+        self.assertTrue(outcome["ok"], outcome)
+        artifact = outcome["artifact"]
+        self.assertEqual(artifact["sha256"], hashlib.sha256(audio).hexdigest())
+        self.assertEqual(artifact["bytes"], len(audio))
+        self.assertEqual(Path(artifact["path"]).read_bytes(), audio)
+        self.assertNotIn(artifact["path"], json.dumps([c.args[0] for c in audit.call_args_list]))
+        self.assertIsNone(workers.resources.inspect_resource(f"component:browser-action:{identifier}"))
+        with patch.object(workers.operator, "_run", return_value=result()):
+            stopped = workers.worker_stop(identifier, expected_kind="browser")
+        self.assertEqual(stopped["worker"]["state"], "stopped")
+        self.assertFalse(Path(artifact["path"]).exists())
+
+    def test_terminal_status_reconciles_late_audio_slot(self) -> None:
+        for index, state in enumerate(("stopped", "completed", "failed")):
+            with self.subTest(state=state):
+                worker = self._running_browser(port=9488 + index)
+                identifier = worker["worker_id"]
+                with patch.object(workers.operator, "_run", side_effect=[result(), inactive_unit_result()]):
+                    stopped = workers.worker_stop(identifier, expected_kind="browser")
+                self.assertEqual(stopped["worker"]["state"], "stopped")
+                record = workers._row(identifier)
+                observation = json.loads(record["last_observation_json"])
+                self.assertTrue(workers._terminalization_settled(observation), observation)
+                workers._update(identifier, state, observation=observation)
+                slot = workers._browser_audio_directory(record)
+                slot.mkdir(mode=0o700)
+                (slot / "late").write_bytes(self._audio_download_fixture())
+                reconciled = workers.worker_status(identifier, expected_kind="browser")
+                self.assertEqual(reconciled["state"], state)
+                self.assertFalse(slot.exists())
+                cleanup = reconciled["last_observation"]["terminalization"]
+                self.assertIn(str(slot), cleanup["private_session_cleanup"]["removed"])
+                self.assertEqual(cleanup["private_session_cleanup"]["status"], "completed")
+
+    def test_browser_audio_download_ambiguous_label_does_not_arm_transfer(self) -> None:
+        worker = self._running_browser(port=9462)
+        identifier = worker["worker_id"]
+        selection = {"role": "button", "name_contains": "Download", "expected_origin": "https://fixture.test"}
+        payload = self._semantic_state_payload(origin=selection["expected_origin"], elements=[
+            {"backend_node_id": "101", "role": "button", "name": "Download"},
+            {"backend_node_id": "102", "role": "button", "name": "Download"},
+        ])
+        payload["state"]["observation_filter"] = selection
+        with patch.object(workers, "_observe", return_value=self._running_observation()), patch.object(
+            workers, "_run_node_browser_semantic", return_value=payload
+        ) as transport:
+            observed = workers.browser_semantic_observe(identifier, observation_filter=selection)
+            outcome = workers.browser_semantic_act(
+                identifier, observed["snapshot_id"], "download_audio",
+                element_id=observed["elements"][0]["element_id"], observation_filter=selection,
+            )
+        self.assertFalse(outcome["ok"])
+        self.assertEqual(outcome["effect_state"], "not_started")
+        self.assertEqual(outcome["result_code"], "element_contract")
+        self.assertEqual([c.args[1]["op"] for c in transport.call_args_list], ["read_state", "read_state"])
+        self.assertFalse(workers._browser_audio_directory(workers._row(identifier)).exists())
+
+    def test_browser_audio_download_uses_existing_action_lease_and_retains_on_uncertain_stop(self) -> None:
+        worker = self._running_browser(port=9463)
+        identifier = worker["worker_id"]
+        selection = {"role": "button", "name_contains": "Download", "expected_origin": "https://fixture.test"}
+        snapshot = workers.BROWSER_SNAPSHOT_ID_PREFIX + "a" * 64
+        element = workers.BROWSER_ELEMENT_ID_PREFIX + "b" * 64
+        key = f"component:browser-action:{identifier}"
+        with patch.object(workers.operator, "_require_operator_capability"), patch.object(
+            workers.operator, "_require_operator_mutation"
+        ), patch.object(workers.base, "_append_audit_with_digest", return_value="a" * 64):
+            workers.resources.acquire_resources("browser-action:other", [key],
+                purpose="existing action", ttl_seconds=60)
+            with patch.object(workers, "browser_semantic_act") as act:
+                blocked = workers.grabowski_browser_worker_semantic(
+                    identifier, "act", snapshot, "download_audio", element,
+                    observation_filter=selection,
+                )
+            act.assert_not_called()
+            self.assertEqual(blocked["result_code"], "action_unavailable")
+            self.assertEqual(blocked["effect_state"], "not_started")
+            workers.resources.release_resources("browser-action:other", [key])
+            with patch.object(workers, "browser_semantic_act", side_effect=RuntimeError("lost runner")), patch.object(
+                workers, "worker_stop", return_value={"worker": {"state": "running"}}
+            ) as stop:
+                unknown = workers.grabowski_browser_worker_semantic(
+                    identifier, "act", snapshot, "download_audio", element,
+                    observation_filter=selection,
+                )
+            stop.assert_called_once_with(identifier, expected_kind="browser")
+            self.assertEqual(unknown["effect_state"], "unknown")
+            self.assertFalse(unknown["download_cleanup"]["worker_terminal_confirmed"])
+            self.assertNotIn("artifact", unknown)
+            self.assertIsNotNone(workers.resources.inspect_resource(key))
+
     def test_browser_semantic_gateway_act_preserves_post_action_readback(self) -> None:
         worker = self._running_browser(port=9371)
         payload = self._semantic_state_payload(title="Private title")

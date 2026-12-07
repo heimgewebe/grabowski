@@ -529,3 +529,47 @@ Custom Widgets, allgemeine Submit-Autorisierung und produktiver
 End-to-End-Nachweis sind getrennte offene Abnahmepunkte. Der Test
 `NativeFormChromiumTests` läuft mit echtem Chrome und Node bei
 `GRABOWSKI_REAL_BROWSER_TEST=1` auf einer isolierten Loopback-Testseite.
+
+## Native Audio-Downloads (Issue #1949)
+
+Die CDP-Slice stellt `download_audio` im bestehenden semantischen Gateway bereit.
+Ein Aufruf benötigt den expliziten, frischen Snapshot und Elementhandle sowie
+denselben Filter mit `expected_origin`, `role` (`button` oder `menuitem`)
+und `name_contains`. Nur genau ein Element mit exakt diesem Namen ist zulässig;
+mehrdeutige oder veraltete Ziele werden nicht automatisch gewählt. Es gibt
+keine freie URL-, Pfad-, CDP- oder Selektor-Eingabe für diese Aktion. Native
+Formular-Submit-/Reset-Elemente werden nicht als Download betätigt.
+
+Alle mutierenden semantischen Aktionen und der bestehende Stored-Form-Pfad
+verwenden dieselbe workergebundene `component:browser-action:<worker-id>`-
+Reservierung. Der Download nutzt die vorhandene Page-CDP-Verbindung, aktiviert
+`allowAndName` nur für den gewählten Transfer und akzeptiert genau einen
+Downloadbeginn aus dem gebundenen Top-Level-Frame und derselben Origin
+(einschließlich origin-gebundener Blob-URLs). Das Element und die
+Navigationsidentität werden nach dem Aktivieren unmittelbar erneut geprüft.
+Browser-Ereignisse werden nicht samt URLs oder Dateinamen ausgegeben.
+Mehrdeutige, abgebrochene und übergroße Transfers werden nicht als Artefakt
+freigegeben. Die Download-Erlaubnis wird nach dem Transfer deaktiviert;
+ein realer Chrome-Test hat zudem bestätigt, dass die ausdrückliche
+Download-Override beim Trennen der CDP-Verbindung entfällt.
+
+Pro Worker gibt es genau einen privaten Audio-Slot im bestehenden
+Worker-Instanzverzeichnis, keinen zweiten Medien-State. Nur eine reguläre,
+eigene, nicht verlinkte Datei mit GUID-Namen, privatem Modus, maximal 32 MiB,
+passender Ereignisgröße und Ogg-Opus-Identifikationsheader wird nach
+Größen- und Identitätsreadback samt SHA-256 als lokales Artefakt zurückgegeben.
+Die Headerprüfung ersetzt keinen Decoder. Das Limit ist eine
+Fortschritts-/Artefaktgrenze, **keine harte Dateisystemquota**.
+Der Caller verwendet das exakte Artefakt lokal (z. B. kanonisches
+`audio.transcribe`), prüft dessen Digest und beendet danach den Worker.
+Der Slot wird beim bestätigten Workerabschluss entfernt; persistente
+Browserprofile bleiben erhalten. Ein unbekannter Effekt löst keine
+Wiederholung aus, sondern die reguläre Beendigung des eigenen Workers.
+Bei unbestätigter Beendigung bleibt die Aktionsreservierung bis zu ihrer
+regulären Ablaufgrenze erhalten.
+
+Diese erste Slice unterstützt nur Ogg-Opus und eindeutig ausgewählte sichtbare
+Bedienelemente. Sie behauptet weder allgemeine Dateiformatunterstützung noch
+eine vollständige kontextuelle Auswahl gleichnamiger Nachrichten oder einen
+produktiven privaten WhatsApp-Medienabruf. Kein Cloud-ASR, keine
+Kontohistorien-/Credential-Extraktion und keine zusätzliche Browserinstanz.
