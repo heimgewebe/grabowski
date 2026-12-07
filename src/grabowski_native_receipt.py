@@ -2421,7 +2421,7 @@ def _app_task(operator: Any, *, argv: list[str], cwd: Path, keys: list[str],
     normalized = tasks._normalize_task_operation_identity(identity, cwd=str(cwd))
     prior = tasks._latest_task_for_operation_identity(normalized["operation_identity_sha256"])
     if prior is not None:
-        return tasks.grabowski_task_status(str(prior["task_id"]), view="compact")
+        return tasks.grabowski_task_status(str(prior["task_id"]))
     if not start_allowed:
         return None
     operator._require_operator_mutation("terminal_execute", path=str(cwd), host="heim-pc")

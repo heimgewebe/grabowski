@@ -2243,13 +2243,13 @@ class NativeAppReleaseTests(unittest.TestCase):
     def test_native_app_release_reuses_exact_task_without_second_start(self):
         with patch.object(native.tasks, "_latest_task_for_operation_identity",
                           return_value={"task_id": TASK_ID}), \
-                patch.object(native.tasks, "grabowski_task_status",
+                patch.object(native.tasks, "grabowski_task_status", autospec=True,
                              return_value={"task_id": TASK_ID, "state": "completed"}) as status, \
                 patch.object(native.tasks, "grabowski_task_start") as start:
             result = native._app_task(self.op, argv=["fixed"], cwd=self.home, keys=["host:heim-pc"],
                 revision=OTHER, fingerprint=IDENTITY, purpose="native release", runtime_seconds=600)
             self.assertEqual("completed", result["state"])
-            status.assert_called_once_with(TASK_ID, view="compact")
+            status.assert_called_once_with(TASK_ID)
             start.assert_not_called()
 
     def test_native_app_release_validates_exact_producer_receipt_and_gc_root(self):
