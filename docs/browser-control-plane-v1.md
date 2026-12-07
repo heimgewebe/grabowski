@@ -573,3 +573,31 @@ Bedienelemente. Sie behauptet weder allgemeine Dateiformatunterstützung noch
 eine vollständige kontextuelle Auswahl gleichnamiger Nachrichten oder einen
 produktiven privaten WhatsApp-Medienabruf. Kein Cloud-ASR, keine
 Kontohistorien-/Credential-Extraktion und keine zusätzliche Browserinstanz.
+
+## Sichtbarer Kontext für gleichnamige Bedienelemente (Issue #1949)
+
+Der vorhandene CDP-Filter kann zusätzlich `context_scope_role` und
+`context_text_exact` gemeinsam annehmen. Beide sind nur mit exakter Origin,
+Rolle `button` oder `menuitem` und benanntem Ziel zulässig. Unterstützte
+Scopes sind `group`, `row`, `listitem` und `article` (explizite Rolle oder
+entsprechende native Semantik). Es wird keine beliebige DOM-Struktur erraten.
+Ein Ziel und genau ein unabhängig sichtbarer Text-Leaf müssen im selben
+nächstgelegenen unterstützten Scope des Top-Level-Dokuments liegen. Ein
+verschachtelter Scope darf nicht als Kontext eines äußeren Controls dienen,
+auch wenn seine Rolle anders ist. Kein Kontext aus editierbaren, versteckten
+oder nicht belegbaren Texten; keine Caller-Selektoren oder Backend-IDs.
+Der Anker muss kürzer als das 160-Zeichen-Ausgabelimit sein, damit ein
+abgeschnittener längerer Text nicht als exakter Treffer gilt. Auch das
+Zielcontrol muss im Layout sichtbar und nicht durch Vorfahren abgeschnitten sein.
+
+Die Scope- und Textnode-Identität bleiben privat und sind Teil des bestehenden
+Snapshot-HMAC. Vor `click_button` oder `download_audio` wird der exakt gleiche
+Filter mit Snapshot und Elementhandle erneut gebunden; genau ein Ziel mit
+exaktem Namen ist erforderlich. Unmittelbar vor Dispatch wird der Kontext
+nochmals gelesen. Kontextgebundenes Klicken darf keine nativen Formular-
+Submit-/Reset-Controls betätigen. Es erweitert keine sonstige Aktionsautorität.
+Ein unklares Ergebnis ist keine Wiederholungsfreigabe. BiDi bleibt unverändert
+und unterstützt diesen Filter nicht. Weder der Kontexttext noch private
+Node-Identitäten werden in die Audit-Ausgabe oder öffentliche Beobachtung
+übernommen. Die Anwendung kann beliebige Custom-Controls implementieren;
+ein eindeutig identifiziertes Menü ist keine allgemeine externe Schreibfreigabe.
