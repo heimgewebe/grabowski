@@ -2379,6 +2379,26 @@ class GripFoundationTests(unittest.TestCase):
         )
         self.assertEqual("pass", retry_check["status"])
 
+    def test_native_form_grip_resolves_target_in_gateway(self) -> None:
+        module = types.ModuleType("grabowski_workers")
+        gateway = Mock(return_value={
+            "ok": True, "result_code": "ok",
+            "retry_readback": {"retry_authorized": False},
+            "audit": {"outcome": {"recorded": True}},
+        })
+        module.browser_semantic_gateway = gateway
+        selection = {"role": "combobox", "name_contains": "Visibility",
+                     "expected_origin": "https://example.invalid"}
+        with patch.dict(sys.modules, {"grabowski_workers": module}):
+            result = grips.grip_run("browser-semantic-act", {
+                "worker_id": "b" * 20, "action_kind": "set_native_value",
+                "observation_filter": selection, "text_value": "Private",
+            }, profile="operator", allow_mutation=True)
+        self.assertEqual("passed", result["receipt"]["status"])
+        gateway.assert_called_once_with("b" * 20, "act",
+            action_kind="set_native_value", observation_filter=selection,
+            text_value="Private")
+
     def test_browser_semantic_act_grip_fails_if_audit_is_not_preserved(self) -> None:
         module = types.ModuleType("grabowski_workers")
         module.browser_semantic_gateway = Mock(
