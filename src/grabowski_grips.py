@@ -6062,16 +6062,33 @@ def _run_worktree_hygiene_reconcile(
         str(item.get("path")),
     ))
 
-    # The periodic caller rotates the start point even if failed candidates
-    # consume the entire budget. No persistent cursor or new queue is needed.
+    # The periodic caller rotates each cohort independently, even if failed
+    # candidates consume the entire budget. Alternate the first cohort so
+    # newly completed checkouts cannot displace cleanup indefinitely (or vice
+    # versa). The existing effect loop and shared bounds remain authoritative.
     if scan_epoch is not None and len(candidates) > 1:
         import math
 
-        stride = min(max_candidates, len(candidates) - 1)
-        while math.gcd(stride, len(candidates)) != 1:
-            stride -= 1
-        offset = (scan_epoch * stride) % len(candidates)
-        candidates = candidates[offset:] + candidates[:offset]
+        def rotate(items: list[dict[str, Any]], epoch: int) -> list[dict[str, Any]]:
+            if len(items) < 2:
+                return items
+            stride = min(max_candidates, len(items) - 1)
+            while math.gcd(stride, len(items)) != 1:
+                stride -= 1
+            offset = (epoch * stride) % len(items)
+            return items[offset:] + items[:offset]
+
+        if include_terminal_owners and archive_new_candidates:
+            cleanup = [item for item in candidates if item.get("lifecycle_state") == "cleanup_candidate"]
+            other = [item for item in candidates if item.get("lifecycle_state") != "cleanup_candidate"]
+            if cleanup and other:
+                cleanup = rotate(cleanup, scan_epoch // 2)
+                other = rotate(other, scan_epoch // 2)
+                candidates = cleanup + other if scan_epoch % 2 == 0 else other + cleanup
+            else:
+                candidates = rotate(candidates, scan_epoch)
+        else:
+            candidates = rotate(candidates, scan_epoch)
     deferred = candidates[max_candidates:]
     candidates = candidates[:max_candidates]
 

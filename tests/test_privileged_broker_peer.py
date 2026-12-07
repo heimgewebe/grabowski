@@ -218,7 +218,7 @@ class PrivilegedBrokerPeerTests(unittest.TestCase):
         self.assertEqual(result["pid"], 1234)
         self.assertEqual(result["cgroup_process_count"], 2)
 
-    def test_equal_oldest_start_ticks_fail_closed(self) -> None:
+    def test_equal_child_start_ticks_do_not_override_authoritative_mainpid(self) -> None:
         with (
             tempfile.TemporaryDirectory() as raw_proc,
             tempfile.TemporaryDirectory() as raw_cgroup,
@@ -257,14 +257,15 @@ class PrivilegedBrokerPeerTests(unittest.TestCase):
                 "_socket_peer_credentials",
                 return_value=(1234, 1000, 1000),
             ):
-                with self.assertRaisesRegex(PermissionError, "ambiguous"):
-                    broker_tool._validate_blockade_lifecycle_peer(
-                        self.execution(),
-                        proc_root=proc_root,
-                        cgroup_root=cgroup_root,
-                        unit_identity=self.unit_identity(),
-                        expected_argv=self.OPERATOR_ARGV,
-                    )
+                result = broker_tool._validate_blockade_lifecycle_peer(
+                    self.execution(),
+                    proc_root=proc_root,
+                    cgroup_root=cgroup_root,
+                    unit_identity=self.unit_identity(),
+                    expected_argv=self.OPERATOR_ARGV,
+                )
+        self.assertEqual(result["pid"], 1234)
+        self.assertEqual(result["starttime_ticks"], 100)
 
     def test_same_service_child_peer_is_rejected(self) -> None:
         with (
@@ -333,7 +334,7 @@ class PrivilegedBrokerPeerTests(unittest.TestCase):
                         expected_argv=self.OPERATOR_ARGV,
                     )
 
-    def test_service_membership_drift_is_rejected(self) -> None:
+    def test_unrelated_children_may_enter_and_leave_during_peer_validation(self) -> None:
         with (
             tempfile.TemporaryDirectory() as raw_proc,
             tempfile.TemporaryDirectory() as raw_cgroup,
@@ -366,19 +367,66 @@ class PrivilegedBrokerPeerTests(unittest.TestCase):
                 mock.patch.object(
                     broker_tool,
                     "_cgroup_processes",
-                    side_effect=[(1234,), (1234, 2345)],
+                    # Neither unrelated process even has a procfs fixture.
+                    side_effect=[(1234, 2345), (1234, 3456)],
                 ),
             ):
-                with self.assertRaisesRegex(
-                    PermissionError, "changed during validation"
+                result = broker_tool._validate_blockade_lifecycle_peer(
+                    self.execution(),
+                    proc_root=proc_root,
+                    cgroup_root=cgroup_root,
+                    unit_identity=self.unit_identity(),
+                    expected_argv=self.OPERATOR_ARGV,
+                )
+        self.assertEqual(result["pid"], 1234)
+        self.assertEqual(result["cgroup_process_count"], 2)
+
+    def test_authoritative_peer_drift_still_fails_closed(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as raw_proc,
+            tempfile.TemporaryDirectory() as raw_cgroup,
+        ):
+            proc_root = Path(raw_proc)
+            cgroup_root = Path(raw_cgroup)
+            self._write_process(
+                proc_root, 1234, parent_pid=50, starttime_ticks=100, cgroup=self.SERVICE_CGROUP
+            )
+            self._write_process(
+                proc_root, 50, parent_pid=1, starttime_ticks=10, cgroup="/init.scope"
+            )
+            self._write_cgroup_members(cgroup_root, self.SERVICE_CGROUP, [1234])
+            with mock.patch.object(
+                broker_tool, "_socket_peer_credentials", return_value=(1234, 1000, 1000)
+            ):
+                cases = (
+                    ("_cgroup_processes", [(1234,), (2345,)], "left the operator service"),
+                    ("_process_identity", [(50, 100), (50, 101)], "peer identity changed"),
+                    ("_process_identity", [(50, 100), (60, 100)], "peer identity changed"),
+                    ("_unified_cgroup_path", [self.SERVICE_CGROUP, "/init.scope",
+                                              "/user.slice/session.scope"], "peer cgroup changed"),
+                    ("_process_cmdline", [self.OPERATOR_ARGV, ("/bin/other",)],
+                     "peer command changed"),
+                )
+                for helper, observations, message in cases:
+                    with self.subTest(helper=helper, message=message):
+                        with mock.patch.object(broker_tool, helper, side_effect=observations):
+                            with self.assertRaisesRegex(PermissionError, message):
+                                broker_tool._validate_blockade_lifecycle_peer(
+                                    self.execution(),
+                                    proc_root=proc_root,
+                                    cgroup_root=cgroup_root,
+                                    unit_identity=self.unit_identity(),
+                                    expected_argv=self.OPERATOR_ARGV,
+                                )
+                with mock.patch.object(
+                    broker_tool, "_operator_system_unit_identity",
+                    side_effect=[self.unit_identity(), self.unit_identity(main_pid=2222)],
                 ):
-                    broker_tool._validate_blockade_lifecycle_peer(
-                        self.execution(),
-                        proc_root=proc_root,
-                        cgroup_root=cgroup_root,
-                        unit_identity=self.unit_identity(),
-                        expected_argv=self.OPERATOR_ARGV,
-                    )
+                    with self.assertRaisesRegex(PermissionError, "operator unit changed"):
+                        broker_tool._validate_blockade_lifecycle_peer(
+                            self.execution(), proc_root=proc_root, cgroup_root=cgroup_root,
+                            expected_argv=self.OPERATOR_ARGV,
+                        )
 
     def test_same_uid_tmux_peer_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -415,6 +463,7 @@ class PrivilegedBrokerPeerTests(unittest.TestCase):
                 b"ActiveState=active\nSubState=running\n"
                 b"User=alex\n"
                 b"FragmentPath=/etc/systemd/system/grabowski-operator.service\n"
+                b"Type=simple\nNotifyAccess=none\nPIDFile=\nDelegate=no\n"
             ),
             stderr=b"",
         )
@@ -433,6 +482,21 @@ class PrivilegedBrokerPeerTests(unittest.TestCase):
             identity = broker_tool._operator_system_unit_identity(
                 1000, "grabowski-operator.service"
             )
+            for old, new in (
+                (b"Type=simple", b"Type=forking"),
+                (b"NotifyAccess=none", b"NotifyAccess=all"),
+                (b"PIDFile=\n", b"PIDFile=/tmp/user.pid\n"),
+                (b"Delegate=no", b"Delegate=yes"),
+            ):
+                with self.subTest(non_authoritative=new):
+                    run.return_value = subprocess.CompletedProcess(
+                        args=[], returncode=0, stdout=completed.stdout.replace(old, new),
+                        stderr=b"",
+                    )
+                    with self.assertRaisesRegex(PermissionError, "not authoritative"):
+                        broker_tool._operator_system_unit_identity(
+                            1000, "grabowski-operator.service"
+                        )
         self.assertEqual(identity["main_pid"], 1234)
         self.assertEqual(identity["control_group"], self.SERVICE_CGROUP)
         argv = run.call_args.args[0]
