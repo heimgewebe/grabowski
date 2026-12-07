@@ -575,7 +575,7 @@ GRIP_SPECS: dict[str, GripSpec] = {
             "gateway under the mutating grip envelope."
         ),
         effect=MUTATING,
-        required_parameters=("worker_id", "snapshot_id", "action_kind"),
+        required_parameters=("worker_id", "action_kind"),
         acceptance_ids=(
             "canonical-semantic-gateway",
             "mutation-envelope",
@@ -4501,7 +4501,7 @@ def _run_bureau_pickup_orphan_reconcile(
     return {**output, "receipt_status": "passed"}
 
 
-_BROWSER_SEMANTIC_OBSERVE_FIELDS = frozenset({"worker_id", "timeout_seconds"})
+_BROWSER_SEMANTIC_OBSERVE_FIELDS = frozenset({"worker_id", "timeout_seconds", "observation_filter"})
 _BROWSER_SEMANTIC_ACT_FIELDS = frozenset(
     {
         "worker_id",
@@ -4511,6 +4511,7 @@ _BROWSER_SEMANTIC_ACT_FIELDS = frozenset(
         "navigation_target",
         "text_value",
         "timeout_seconds",
+        "observation_filter",
     }
 )
 
@@ -4532,8 +4533,13 @@ def _browser_semantic_gateway_call(
     kwargs: dict[str, Any] = {}
     if "timeout_seconds" in parameters:
         kwargs["timeout_seconds"] = parameters["timeout_seconds"]
+    if "observation_filter" in parameters:
+        kwargs["observation_filter"] = parameters["observation_filter"]
     if operation == "act":
-        kwargs["snapshot_id"] = parameters["snapshot_id"]
+        if "snapshot_id" in parameters:
+            kwargs["snapshot_id"] = parameters["snapshot_id"]
+        elif parameters["action_kind"] not in {"set_native_value", "verify_native_value"}:
+            raise GripPreflightError("snapshot_id is required for this action")
         kwargs["action_kind"] = parameters["action_kind"]
         if "element_id" in parameters:
             kwargs["element_id"] = parameters["element_id"]

@@ -468,3 +468,49 @@ uncorrelated; the new observation does not grant retry authority or
 retroactively certify the earlier action. The Node and gateway regression
 tests cover this distinction, including the exactly-once dispatch and
 independent result snapshot.
+
+
+## Native Formularzustände (Issue #1966)
+
+Die kanonische CDP-Implementierung ergänzt `set_native_value` und
+`verify_native_value`. Beide nutzen den bestehenden semantischen Gateway;
+es gibt keinen zweiten Browser-Stack, keine frei übermittelten DOM-Selektoren
+und keine neue Session-Datenbank. Der Origin-gebundene Filter muss genau
+`role`, `name_contains` und `expected_origin` enthalten; bei diesen Aktionen
+muss genau ein Element mit exakt diesem normalisierten Namen existieren.
+Snapshot und Elementhandle dürfen gemeinsam entfallen: Der Gateway löst sie
+serverseitig auf und prüft sie vor der Ausführung erneut. Beispiel:
+
+    operation: act
+    action_kind: set_native_value
+    observation_filter:
+      expected_origin: https://example.com
+      role: combobox
+      name_contains: Visibility
+    text_value: Private
+
+Ein nachfolgendes `verify_native_value` mit denselben Parametern prüft die
+tatsächliche Gleichheit, nicht den CDP-Dispatch. Die Sollwerte werden nicht
+im öffentlichen Browser-Readback ausgegeben. Ein bereits korrekter Zustand
+erzeugt keine zusätzlichen Events. Unterstützt sind native Einzel-Selects
+mit eindeutigem Optionslabel, Text/textarea, native Datum-/Zeitvarianten,
+number/range, Checkboxen (true/false) und Radio-Auswahl. Deaktivierte,
+schreibgeschützte, sensible, mehrdeutige oder nicht unterstützte Felder
+werden abgewiesen. Native Constraints werden vor Text-/Zahlen-/Datumssetzung
+an einem isolierten Probe-Element und danach am Feld geprüft. Ein
+ausgetauschtes Element, ein unerwarteter Wert oder eine veränderte
+Formular-, Typ-, Label- oder Optionsbindung nach Events ist kein Erfolg.
+Ein in der isolierten CDP-Welt gebundener Readback prüft dieselben lokalen
+Objektidentitäten bis zum Ergebnis; es wird kein zweites Event auf eine
+veränderte Bindung ausgelöst. Es gibt keine automatische Wiederholung.
+
+Die neue Effektklasse `form_field_mutation` verlangt die vorhandene
+Operator-Mutationsberechtigung: input/change können etwa Autosave auslösen.
+`verify_native_value` ist lesend. Eine Feldaktion autorisiert kein Submit
+und bestätigt keinen fachlichen serverseitigen Geschäftszustand. BiDi bleibt
+auf seine bisher qualifizierte Abdeckung beschränkt; diese neue
+Formularfunktion ist dort nicht implementiert. Mehrfach-Select,
+Custom Widgets, allgemeine Submit-Autorisierung und produktiver
+End-to-End-Nachweis sind getrennte offene Abnahmepunkte. Der Test
+`NativeFormChromiumTests` läuft mit echtem Chrome und Node bei
+`GRABOWSKI_REAL_BROWSER_TEST=1` auf einer isolierten Loopback-Testseite.

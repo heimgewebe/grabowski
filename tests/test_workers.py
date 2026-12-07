@@ -7217,6 +7217,47 @@ globalThis.fetch = async () => ({
         self.assertNotIn('"text_value"', serialized)
         self.assertFalse(result_payload["retry_readback"]["retry_authorized"])
 
+    def test_native_form_gateway_resolves_target_and_separates_read_authority(self) -> None:
+        worker = self._running_browser(port=9766)
+        selection = {"role": "combobox", "name_contains": "Visibility",
+                     "expected_origin": "https://example.invalid"}
+        value = "Private-unique-no-echo"
+        before = self._semantic_state_payload(
+            origin=selection["expected_origin"], elements=[{
+                "backend_node_id": "201", "role": "combobox", "name": "Visibility",
+            }],
+        )
+        before["state"]["observation_filter"] = selection
+        for action, effect, mutation in [
+            ("set_native_value", "form_field_mutation", True),
+            ("verify_native_value", "read", False),
+        ]:
+            with self.subTest(action=action), patch.object(
+                workers.operator, "_require_operator_capability"
+            ), patch.object(
+                workers.operator, "_require_operator_mutation"
+            ) as require_mutation, patch.object(
+                workers, "_observe", return_value=self._running_observation()
+            ), patch.object(
+                workers, "_run_node_browser_semantic", side_effect=[before, before, before]
+            ) as run, patch.object(
+                workers.base, "_append_audit_with_digest", return_value="a" * 64
+            ) as audit:
+                outcome = workers.grabowski_browser_worker_semantic(
+                    worker["worker_id"], "act", action_kind=action,
+                    observation_filter=selection, text_value=value,
+                )
+            self.assertTrue(outcome["ok"], outcome)
+            self.assertEqual(outcome["effect_class"], effect)
+            self.assertEqual(outcome["effect_state"], "observed" if mutation else "not_applicable")
+            self.assertEqual(require_mutation.call_count, int(mutation))
+            self.assertEqual([call.args[1]["op"] for call in run.call_args_list],
+                             ["read_state", "read_state", action])
+            self.assertEqual(run.call_args_list[-1].args[1]["text_value"], value)
+            self.assertFalse(outcome["retry_readback"]["retry_authorized"])
+            self.assertNotIn(value, json.dumps(outcome))
+            self.assertNotIn(value, json.dumps([call.args[0] for call in audit.call_args_list]))
+
     def test_browser_semantic_button_and_enter_require_right_role_and_readback(self) -> None:
         cases = (("click_button", "button"), ("press_enter", "textbox"))
         for index, (action, role) in enumerate(cases):
@@ -7329,6 +7370,167 @@ globalThis.fetch = async () => ({
         self.assertIn("DOM.describeNode", node)
         self.assertIn("JSON.stringify(element.interaction_state || null)", node)
         self.assertIn("JSON.stringify(expected.interaction_state || null)", node)
+
+
+
+class NativeFormChromiumTests(unittest.TestCase):
+    """Exercise the actual semantic CDP program, not a mocked browser."""
+    @unittest.skipUnless(os.environ.get("GRABOWSKI_REAL_BROWSER_TEST") == "1",
+                         "explicit real Chromium test opt-in")
+    def test_native_form_states(self):
+        import functools
+        import http.server
+        import threading
+        import time
+        import urllib.request
+
+        chrome = shutil.which("google-chrome-stable") or shutil.which("chromium")
+        node = shutil.which("node")
+        self.assertTrue(chrome and node, "real Chrome and Node are required")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "index.html").write_text("""<!doctype html><meta charset=utf-8>
+<title>Native form fixture</title><form>
+<label>Visibility <select required><option>Public</option><option>Private</option></select></label>
+<label>Title <input required></label>
+<label>Notes <textarea></textarea></label>
+<label>Day <input type=date required></label>
+<label>Hour <input type=time required></label>
+<label>Count <input type=number min=1 max=10 step=1 required></label>
+<label>Confirmed <input type=checkbox></label>
+<label>First <input type=radio name=choice checked></label>
+<label>Second <input type=radio name=choice></label>
+<label>Locked <input disabled></label>
+<label>Readonly <input readonly></label>
+<label>Password <input type=password></label>
+<label>Duplicate <input></label><label>Duplicate <input></label>
+<label>Changing <input onchange="this.replaceWith(this.cloneNode())"></label>
+<label>Moved field <input oninput="this.setAttribute('form','alternate')" onchange="document.getElementById('drift-events').value++"></label>
+<label>Changed type <input oninput="this.type='search'" onchange="document.getElementById('drift-events').value++"></label>
+<label>Changed label <input oninput="this.setAttribute('aria-label','Different label')" onchange="document.getElementById('drift-events').value++"></label>
+<label>Changed option <select oninput="this.selectedOptions[0].value='changed'" onchange="document.getElementById('drift-events').value++"><option>Initial</option><option>Target</option></select></label>
+<label>Drift count <input id=drift-events value=0></label>
+<label>Mandatory check <input type=checkbox required checked onchange="document.getElementById(\'invalid-events\').value++"></label>
+<label>Mandatory choice <select required onchange="document.getElementById(\'invalid-events\').value++"><option value="">Choose</option><option selected>Ready</option></select></label>
+<label>Protected <input aria-readonly=true></label>
+<label>Invisible <input style="opacity:0"></label>
+<label>Invalid events <input id=invalid-events value=0></label>
+<label>Select changes <input type=text value=0></label>
+<script>
+document.querySelector('select').addEventListener('change',()=>{
+ document.querySelectorAll('input')[document.querySelectorAll('input').length-1].value++;
+});
+</script></form><form id=alternate></form>""", encoding="utf-8")
+            handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=directory)
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            origin = f"http://127.0.0.1:{server.server_port}"
+            profile = root / "profile"
+            script = root / "semantic.mjs"
+            script.write_text(workers.BROWSER_SEMANTIC_NODE_SOURCE, encoding="utf-8")
+            request = root / "request.json"
+            browser = None
+            try:
+                browser = subprocess.Popen(
+                    [chrome, "--headless", "--no-first-run", "--no-default-browser-check",
+                     "--disable-background-networking", "--remote-debugging-port=0",
+                     "--remote-debugging-address=127.0.0.1", f"--user-data-dir={profile}",
+                     origin + "/index.html"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                portfile = profile / "DevToolsActivePort"
+                deadline = time.monotonic() + 20
+                while not portfile.exists() and time.monotonic() < deadline:
+                    self.assertIsNone(browser.poll(), "Chrome exited during startup")
+                    time.sleep(.1)
+                self.assertTrue(portfile.exists(), "Chrome did not expose CDP")
+                port = int(portfile.read_text().splitlines()[0])
+
+                def call(op, role, name, **extra):
+                    payload = {"port":port, "timeout_ms":5000, "op":op,
+                               "observation_filter":{"role":role, "name_contains":name,
+                                                     "expected_origin":origin}, **extra}
+                    request.write_text(json.dumps(payload), encoding="utf-8")
+                    run = subprocess.run([node, str(script), str(request)],
+                                         capture_output=True, text=True, timeout=20)
+                    self.assertTrue(run.stdout, run.stderr[-1000:])
+                    return json.loads(run.stdout)
+
+                def operation(op, role, name, desired, expected=True):
+                    observed = call("read_state", role, name)
+                    self.assertTrue(observed["ok"], observed)
+                    state = observed["state"]
+                    self.assertEqual(len(state["elements"]), 1, (name, state["elements"]))
+                    outcome = call(op, role, name, expected_state=state,
+                                   expected_element=state["elements"][0], text_value=desired)
+                    self.assertEqual(outcome["ok"], expected, (name, op, outcome))
+
+                # Wait until the fixture has loaded rather than treating a startup
+                # page as an observation of the requested origin.
+                while time.monotonic() < deadline:
+                    try:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=1) as response:
+                            if any(t.get("url") == origin + "/index.html" for t in json.load(response)):
+                                break
+                    except OSError:
+                        pass
+                    time.sleep(.1)
+
+                fields = [
+                    ("combobox", "Visibility", "Private"),
+                    ("textbox", "Title", "Example"),
+                    ("textbox", "Notes", "Line one\nLine two"),
+                    ("date", "Day", "2026-12-07"),
+                    ("time", "Hour", "09:15"),
+                    ("spinbutton", "Count", "3"),
+                    ("checkbox", "Confirmed", "true"),
+                    ("radio", "Second", "true"),
+                ]
+                for role, name, value in fields:
+                    with self.subTest(field=name):
+                        operation("set_native_value", role, name, value)
+                        operation("verify_native_value", role, name, value)
+                operation("set_native_value", "combobox", "Visibility", "Private")
+                operation("verify_native_value", "textbox", "Select changes", "1")
+                operation("verify_native_value", "radio", "First", "false")
+                operation("verify_native_value", "combobox", "Visibility", "Public", False)
+                operation("set_native_value", "spinbutton", "Count", "99", False)
+                operation("set_native_value", "textbox", "Locked", "x", False)
+                operation("set_native_value", "textbox", "Readonly", "x", False)
+                operation("set_native_value", "textbox", "Password", "dummy", False)
+                operation("set_native_value", "textbox", "Changing", "x", False)
+                operation("set_native_value", "textbox", "Moved field", "x", False)
+                operation("set_native_value", "textbox", "Changed type", "x", False)
+                operation("set_native_value", "textbox", "Changed label", "x", False)
+                operation("set_native_value", "combobox", "Changed option", "Target", False)
+                operation("verify_native_value", "textbox", "Drift count", "0")
+                operation("set_native_value", "checkbox", "Mandatory check", "false", False)
+                operation("verify_native_value", "checkbox", "Mandatory check", "true")
+                operation("set_native_value", "combobox", "Mandatory choice", "Choose", False)
+                operation("verify_native_value", "combobox", "Mandatory choice", "Ready")
+                operation("set_native_value", "textbox", "Protected", "x", False)
+                operation("set_native_value", "textbox", "Invisible", "x", False)
+                operation("verify_native_value", "textbox", "Invalid events", "0")
+                duplicate = call("read_state", "textbox", "Duplicate")
+                self.assertTrue(duplicate["ok"])
+                self.assertEqual(len(duplicate["state"]["elements"]), 2)
+                state = duplicate["state"]
+                outcome = call("set_native_value", "textbox", "Duplicate",
+                               expected_state=state, expected_element=state["elements"][0],
+                               text_value="x")
+                self.assertFalse(outcome["ok"])
+            finally:
+                if browser is not None:
+                    browser.terminate()
+                    try:
+                        browser.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        browser.kill()
+                        browser.wait()
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
 
 
 if __name__ == "__main__":
