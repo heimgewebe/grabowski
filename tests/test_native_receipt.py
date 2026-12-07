@@ -1826,5 +1826,299 @@ class NativePostBootObservationTests(unittest.TestCase):
         self.priv._run_power_command.assert_called_once()
 
 
+    def test_promotion_operation_requires_explicit_trusted_owner_intent(self):
+        for invalid in (None, {}, {"confirmation": "yes"}, {"authority_sha256": "f" * 64}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                native.promote(self.op, self.priv, invalid)
+        self.op._require_operator_mutation.assert_not_called()
+        self.op._trusted_owner_mode.return_value = False
+        with patch.object(native.resources, "acquire_resources") as acquire:
+            with self.assertRaises(PermissionError):
+                native.promote(self.op, self.priv, {"confirmation": native._PROMOTE_CONFIRMATION})
+            acquire.assert_not_called()
+        self.priv._run_power_command.assert_not_called()
+        self.assertIn(native.PROMOTE_OPERATION, operations.RESERVED_TYPED_OPERATIONS)
+        with patch.object(native, "promote", return_value={"status": "resources_busy"}) as run:
+            params = {"confirmation": native._RECONCILE_CONFIRMATION}
+            self.assertEqual({"status": "resources_busy"},
+                             operations.grabowski_operation_run(native.PROMOTE_OPERATION, params))
+            run.assert_called_once_with(operations.operator, operations.privileged, params)
+
+    def test_functional_promotion_acceptance_requires_current_signed_observation(self):
+        from datetime import datetime, timezone
+        import grabowski_mcp as base
+        import grabowski_recovery as recovery
+        import grabowski_serving_process as serving
+        now = int(datetime.now(timezone.utc).timestamp())
+        identity = {"serves_deployed_release": True, "process_release_id": "release",
+                    "process_repo_head": REV, "process_started_at_unix": now - 60}
+        snapshot = {"fresh": True, "matched": True,
+                    "server_loopback_schema_contract_matches": True,
+                    "server_loopback_complete_schema_observable": True,
+                    "server_loopback_complete_schema_count": 209,
+                    "client_observed_release_id": "release",
+                    "created_at_unix": now - 30, "expires_at_unix": now + 60,
+                    "receipt_sha256": "f" * 64}
+        status = {"healthy": True, "runtime": {"completion_status": "complete",
+                  "integrity": {"runtime_binding_valid": True}, "release_id": "release", "repo_head": REV},
+                  "tool_contract": {"runtime_matches_deployment_contract": True,
+                                    "expected_tool_count": 209, "registered_tool_count": 209,
+                                    "client_snapshot": snapshot}}
+        checks = {"ready_for_privileged_actions": True, "checks": {"privileged_broker_ready": True}}
+        with patch.object(native, "_live_boot_identity", return_value=self.live), \
+                patch.object(base, "grabowski_status", return_value=status), \
+                patch.object(serving, "identity", return_value=identity), \
+                patch.object(recovery, "grabowski_recovery_status", return_value=checks):
+            accepted = native._functional_promotion_acceptance(self.live)
+            self.assertEqual(self.boot_id, accepted["boot_id"])
+            self.assertFalse(accepted["external_platform_publication_established"])
+            for key, bad in (("fresh", False), ("server_loopback_schema_contract_matches", False),
+                             ("created_at_unix", now - 90), ("client_observed_release_id", "other"),
+                             ("expires_at_unix", now - 1), ("server_loopback_complete_schema_count", 208)):
+                good = snapshot[key]
+                snapshot[key] = bad
+                with self.subTest(key=key), self.assertRaises(RuntimeError):
+                    native._functional_promotion_acceptance(self.live)
+                snapshot[key] = good
+            checks["checks"]["privileged_broker_ready"] = False
+            with self.assertRaises(RuntimeError):
+                native._functional_promotion_acceptance(self.live)
+
+    def test_native_authority_comes_from_explicit_decision_not_technical_evidence(self):
+        build, receipt_raw, staging, observation, binding, _, _, _ = self.promotion_fixture()
+        acceptance = {"boot_id": self.boot_id, "system_closure": self.current}
+        self.op._trusted_owner_mode.return_value = False
+        with self.assertRaises(PermissionError):
+            native._issue_promotion_authority(self.op, self.live, build, binding, observation,
+                                             acceptance, native._PROMOTE_CONFIRMATION)
+        self.op._trusted_owner_mode.return_value = True
+        with self.assertRaises(PermissionError):
+            native._issue_promotion_authority(self.op, self.live, build, binding, observation,
+                                             acceptance, native._RECONCILE_CONFIRMATION)
+        with self.assertRaises(RuntimeError):
+            native._issue_promotion_authority(self.op, self.live, build, binding, observation,
+                  dict(acceptance, boot_id=self.stage_id), native._PROMOTE_CONFIRMATION)
+        authority = native._issue_promotion_authority(self.op, self.live, build, binding, observation,
+                                                      acceptance, native._PROMOTE_CONFIRMATION)
+        self.assertEqual(self.current, authority["system_closure"])
+        self.assertEqual(self.approved, authority["prior_closure"])
+        self.assertEqual(native._canonical_digest(build), authority["build_receipt_sha256"])
+        self.assertEqual(binding["source_artifact_sha256"], authority["source_artifact_sha256"])
+        native._validate_promotion_inputs(self.live, receipt_raw, build, staging, observation,
+                                         binding, authority, native._canonical_digest(authority))
+
+    def test_restart_reconciliation_uses_retained_locator_and_never_issues_authority(self):
+        result, receipt, prepared, _ = self.run_promotion(failure="running")
+        self.assertFalse(result["success"])
+        locator_path = native._promotion_locator_path(self.receipts, self.boot_id)
+        self.assertTrue(locator_path.is_file())
+        locator = json.loads(locator_path.read_bytes())
+        self.assertNotIn("authority", locator)
+        self.assertNotIn("argv", locator)
+        live = dict(self.live, approved=self.current)
+        # Reconstruct the command from the retained locator, never from a
+        # stored executable or a new authority.
+        with patch.object(native.Path, "resolve", autospec=True, side_effect=lambda path, **_: path):
+            _, argv = native._promotion_readback(locator, live)
+            self.assertEqual(prepared["readback_argv"], argv)
+            with self.assertRaises(RuntimeError):
+                native._promotion_readback(locator, dict(live, boot_id=self.stage_id))
+            tampered = dict(locator, expected_result=dict(locator["expected_result"], target="host:other"))
+            with self.assertRaises(RuntimeError):
+                native._promotion_readback(tampered, live)
+            self.priv._run_power_command.reset_mock(side_effect=True)
+            self.priv._run_power_command.return_value = self.response(receipt)
+            with patch.object(native, "_live_boot_identity", return_value=live), \
+                    patch.object(native, "_observe_stage_manager", return_value={"state": "collected"}), \
+                    patch.object(native, "_issue_promotion_authority") as issue:
+                reconciled = native._reconcile_promotion(self.op, self.priv, self.receipts, live, Mock())
+                self.assertEqual(receipt, reconciled["promotion_receipt"])
+                self.assertTrue(reconciled["promotion_receipt_persisted"])
+                self.assertTrue(reconciled["recovered_promotion_readback"])
+                issue.assert_not_called()
+                self.priv._run_power_command.assert_called_once()
+                self.assertEqual(argv, self.priv._run_power_command.call_args.kwargs["argv"])
+
+    def test_native_post_promotion_observation_exactly_binds_live_approved_and_recovery(self):
+        from datetime import datetime, timedelta, timezone
+        build, receipt_raw, staging, observation, binding, authority, digest, prepared = self.promotion_fixture()
+        receipt = self.promotion_receipt(build, staging, authority, digest, prepared)
+        before = observation["boot_state"]
+        after = dict(before, approved=self.current, approved_entry="new-approved.conf",
+                     default="new-approved.conf", loader_default="new-approved.conf")
+        observed_at = datetime.now(timezone.utc).isoformat()
+        state_digest = native._canonical_digest({"schema_version": 2, "kind": native._PERSISTENT_STATE_KIND,
+                                                 "target": "host:heim-pc", "boot_state": after})
+        receipt.update(boot_state_before=before, boot_state_after=after,
+                       prior_approved_generation=44, promoted_approved_generation=45,
+                       post_persistent_state_sha256=state_digest,
+                       executed_at=(datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat())
+        receipt.pop("receipt_sha256")
+        receipt["receipt_sha256"] = native._canonical_digest(receipt)
+        receipt_digest = native._canonical_digest(receipt)
+        request_id = "observe-" + receipt_digest[:48]
+        live = dict(self.live, approved=self.current)
+        with patch.object(native.Path, "resolve", autospec=True, side_effect=lambda path, **_: path):
+            unit, prefix = native._promotion_manager_prefix(self.current, request_id)
+            argv = [*prefix, "observe-approved-promotion", "--request-id", request_id,
+                    "--expected-promotion-receipt-sha256", receipt_digest,
+                    "--expected-plan-sha256", receipt["plan_sha256"], "--expected-target", "host:heim-pc",
+                    "--promotion-receipt-json", json.dumps(receipt)]
+            compiled = {"unit": unit, "request_id": request_id, "argv": argv, "cwd": "/",
+                        "timeout_seconds": 3600, "promotion_receipt_sha256": receipt_digest,
+                        "preflight_boot_id": self.boot_id, "activation_authorized": False,
+                        "effect_started": False, "final_persistent_promotion_receipt_established": False}
+            material = {
+                "schema_version": 1, "kind": "heim_pc.nixos_approved_promotion_observation_v1",
+                "result": "observed", "request_id": request_id, "promotion_receipt_sha256": receipt_digest,
+                "plan_sha256": receipt["plan_sha256"], "target": "host:heim-pc",
+                "system_closure": self.current, "observed_boot_id": self.boot_id,
+                "selected_entry": "candidate.conf", "boot_state": after,
+                "prior_approved_generation": 44, "promoted_approved_generation": 45,
+                "persistent_state_kind": native._PERSISTENT_STATE_KIND,
+                "persistent_state_sha256": state_digest, "observed_at": observed_at,
+            }
+            evidence_digest = native._canonical_digest(material)
+            proof = dict(material, native_observation_sha256=evidence_digest,
+                         persistent_state_observation={"schema_version": 2,
+                             "kind": "heim_pc.nixos_persistent_state_observation_v2",
+                             "target": "host:heim-pc", "system_closure": self.current,
+                             "persistent_state_sha256": state_digest,
+                             "readback_evidence_sha256": evidence_digest,
+                             "observed_at": observed_at, "freshness_seconds": 300},
+                         independent_runtime_readback_established=False,
+                         persistent_state_observation_provenance_established=False,
+                         final_persistent_promotion_receipt_established=False,
+                         application_health_established=False)
+            proof["receipt_sha256"] = native._canonical_digest(proof)
+            self.priv._run_power_command.return_value = self.response(proof)
+            with patch.object(native, "_live_boot_identity", return_value=live), \
+                    patch.object(native.subprocess, "run", return_value=Mock(returncode=0, stdout=raw(compiled))):
+                result = native._observe_promoted_state(self.op, self.priv, self.home / "repos/heim-pc",
+                                                       receipt, live, Mock())
+                self.assertEqual(proof, result)
+                self.assertEqual(argv, self.priv._run_power_command.call_args.kwargs["argv"])
+                invalid = dict(proof, application_health_established=True)
+                invalid.pop("receipt_sha256")
+                invalid["receipt_sha256"] = native._canonical_digest(invalid)
+                self.priv._run_power_command.return_value = self.response(invalid)
+                with self.assertRaises(RuntimeError):
+                    native._observe_promoted_state(self.op, self.priv, self.home / "repos/heim-pc",
+                                                   receipt, live, Mock())
+
+
+    def run_canonical_promotion(self, *, acceptance_failed=False, dispatch_failed=False,
+                                post_failed=False, reconcile=False):
+        from datetime import datetime, timezone
+        build, receipt_raw, staging, observation, binding, authority, digest, prepared = self.promotion_fixture()
+        self.path.unlink()
+        stage_path = self.store(staging)
+        build_path = self.store_build(build)
+        binding["receipt_path"] = str(build_path)
+        self.op._trusted_owner_mode.return_value = True
+        self.priv._run_power_command.return_value = self.response(observation)
+        self.priv._PowerDispatchState.return_value = Mock(attempted=False)
+        acceptance = {"boot_id": self.boot_id, "system_closure": self.current}
+        promoted_live = dict(self.live, approved=self.current)
+        def acquire(owner, keys, **_):
+            return {"leases": [{"resource_key": key, "owner_id": owner,
+                                "expires_at_unix": int(datetime.now(timezone.utc).timestamp()) + 600}
+                               for key in keys]}
+        with ExitStack() as stack:
+            boot = stack.enter_context(patch.object(native, "_live_boot_identity", return_value=self.live))
+            acq = stack.enter_context(patch.object(native.resources, "acquire_resources", side_effect=acquire))
+            stack.enter_context(patch.object(native.resources, "inspect_resources",
+                side_effect=lambda keys: {row["resource_key"]: row for row in acquire(
+                    acq.call_args.args[0], keys)["leases"]}))
+            stack.enter_context(patch.object(native, "_prepare_observation", return_value={}))
+            stack.enter_context(patch.object(native, "_observation_argv", return_value=["exact-observer"]))
+            stack.enter_context(patch.object(native, "_verified_promotion_build_binding", return_value=binding))
+            accepted = stack.enter_context(patch.object(native, "_functional_promotion_acceptance",
+                return_value=acceptance, side_effect=RuntimeError("not healthy") if acceptance_failed else None))
+            current = stack.enter_context(patch.object(native, "_verify_promotion_acceptance_current"))
+            after = stack.enter_context(patch.object(native, "_observe_promoted_state", return_value={"result": "observed"},
+                side_effect=RuntimeError("readback unavailable") if post_failed else None))
+            release = stack.enter_context(patch.object(native, "_release_stage_leases"))
+            def dispatch(op, priv, repo, receipts, live, bp, sp, obs, auth, auth_digest,
+                         owner, snapshots, verify, **kw):
+                self.assertEqual(self.live, live)
+                self.assertEqual(build_path, bp)
+                self.assertEqual(stage_path, sp)
+                self.assertEqual(observation, obs)
+                self.assertEqual(native._canonical_digest(auth), auth_digest)
+                native._validate_promotion_inputs(live, receipt_raw, build, staging, obs,
+                                                 binding, auth, auth_digest)
+                self.assertIs(binding, kw["verified_binding"])
+                verify(live, binding, obs, auth, auth_digest)
+                if dispatch_failed:
+                    raise RuntimeError("before send")
+                kw["dispatch_state"].attempted = True
+                boot.return_value = promoted_live
+                return {"status": "promotion_executed", "success": True, "effect_started": True,
+                        "promotion_receipt_persisted": True, "promotion_receipt": {"result": "executed"}}
+            execute = stack.enter_context(patch.object(native, "_dispatch_bound_promotion", side_effect=dispatch))
+            recover = stack.enter_context(patch.object(native, "_reconcile_promotion",
+                return_value={"status": "promotion_unconfirmed", "success": False, "effect_started": None,
+                              "reconciliation_required": True}))
+            if reconcile:
+                native._promotion_locator_path(self.receipts, self.boot_id).write_bytes(b"retained")
+            result = native.promote(self.op, self.priv, {"confirmation": native._PROMOTE_CONFIRMATION})
+            release.assert_called_once()
+            if reconcile:
+                recover.assert_called_once()
+                execute.assert_not_called()
+                accepted.assert_not_called()
+                self.priv._run_power_command.assert_not_called()
+            elif acceptance_failed:
+                execute.assert_not_called()
+                after.assert_not_called()
+                self.priv._run_power_command.assert_called_once()
+            elif dispatch_failed:
+                execute.assert_called_once()
+                after.assert_not_called()
+                self.assertFalse(result["effect_started"])
+            else:
+                execute.assert_called_once()
+                current.assert_called_once()
+                after.assert_called_once()
+                self.assertEqual(1 if post_failed else 2, accepted.call_count)
+        return result
+
+    def test_canonical_operation_binds_runtime_acceptance_and_observes_effect(self):
+        result = self.run_canonical_promotion()
+        self.assertEqual("promotion_observed", result["status"])
+        self.assertTrue(result["success"])
+        self.assertTrue(result["promotion_effect_confirmed"])
+        self.assertTrue(result["lease_release_verified"])
+        self.assertFalse(result["final_activation_receipt_established"])
+
+    def test_canonical_operation_declines_without_functional_acceptance(self):
+        result = self.run_canonical_promotion(acceptance_failed=True)
+        self.assertEqual("promotion_blocked", result["status"])
+        self.assertFalse(result["effect_started"])
+        self.assertTrue(result["lease_release_verified"])
+
+    def test_canonical_operation_uses_actual_unsent_boundary(self):
+        result = self.run_canonical_promotion(dispatch_failed=True)
+        self.assertEqual("promotion_blocked", result["status"])
+        self.assertFalse(result["effect_started"])
+        self.assertFalse(result["reconciliation_required"])
+        self.assertTrue(result["lease_release_verified"])
+
+    def test_canonical_operation_does_not_repeat_known_effect_when_post_observation_fails(self):
+        result = self.run_canonical_promotion(post_failed=True)
+        self.assertTrue(result["effect_started"])
+        self.assertTrue(result["promotion_effect_confirmed"])
+        self.assertFalse(result["success"])
+        self.assertTrue(result["post_promotion_observation_required"])
+        self.assertTrue(result["lease_release_verified"])
+
+    def test_canonical_operation_prioritizes_restart_reconciliation_over_new_dispatch(self):
+        result = self.run_canonical_promotion(reconcile=True)
+        self.assertEqual("promotion_unconfirmed", result["status"])
+        self.assertTrue(result["reconciliation_required"])
+        self.assertTrue(result["lease_release_verified"])
+
+
 if __name__ == "__main__":
     unittest.main()
