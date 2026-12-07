@@ -2117,7 +2117,7 @@ class NativeAppReleaseTests(unittest.TestCase):
                      "active_fence": str(self.state / "active.json"), "blocked": False}
 
     def run_release(self, *, target=OTHER, live=None, manager=None, package=None, task_state="running",
-                    drift=False, checkout=True, sync_conflict=False):
+                    drift=False, checkout=True, sync_conflict=False, staged_supported=False, boot_drift=False):
         profile = Mock()
         profile.resolve.return_value = self.profile
         with ExitStack() as stack:
@@ -2125,7 +2125,10 @@ class NativeAppReleaseTests(unittest.TestCase):
             upstream = stack.enter_context(patch.object(native, "_protected_app_revision", return_value=target))
             if drift:
                 upstream.side_effect = [target, REV]
-            stack.enter_context(patch.object(native, "_live_boot_identity", return_value=live or self.live))
+            boot_observer = stack.enter_context(patch.object(native, "_live_boot_identity", return_value=live or self.live))
+            if boot_drift:
+                boot_observer.side_effect = [live or self.live, dict(live or self.live, profile="changed")]
+            stack.enter_context(patch.object(native, "_app_staged_release_supported", return_value=staged_supported))
             stack.enter_context(patch.object(native, "_app_release_manager", return_value=manager or self.manager))
             stack.enter_context(patch.object(native, "_app_package_release", return_value=self.release))
             stack.enter_context(patch.object(native, "_functional_promotion_acceptance", return_value=self.acceptance))
@@ -2168,6 +2171,44 @@ class NativeAppReleaseTests(unittest.TestCase):
             upstream.assert_not_called()
         with self.assertRaises(ValueError):
             native.app_release_plan({"revision": REV})
+
+    def test_native_app_release_distinguishes_staged_successor_from_testboot(self):
+        staged = dict(self.live, profile="/nix/store/" + "c" * 32 + "-nixos-system-heim-pc-26.11")
+        result, planner, task, _ = self.run_release(live=staged)
+        self.assertEqual("staged_system_executor_required", result["status"])
+        self.assertFalse(result["effect_started"])
+        planner.assert_not_called()
+        task.assert_not_called()
+        # No mutation or new compatibility grant is implied by observing an
+        # already current, healthy application on the approved running boot.
+        result, planner, task, _ = self.run_release(live=staged, target=REV)
+        self.assertEqual("already_current", result["status"])
+        self.assertFalse(result["effect_started"])
+        task.assert_not_called()
+        result, _, task, _ = self.run_release(live=staged, package=self.package, staged_supported=True)
+        self.assertEqual("release_pending", result["status"])
+        self.assertEqual(["host:heim-pc"], task.call_args.kwargs["keys"])
+        result, _, task, _ = self.run_release(live=staged, package=self.package,
+                                             staged_supported=True, boot_drift=True)
+        self.assertEqual("release_target_changed", result["status"])
+        task.assert_not_called()
+        for drift in (dict(staged, current=staged["profile"]), dict(staged, booted=staged["profile"])):
+            result, planner, task, _ = self.run_release(live=drift, staged_supported=True)
+            self.assertEqual("approved_system_required", result["status"])
+            planner.assert_not_called()
+            task.assert_not_called()
+
+    def test_staged_application_capability_is_discovered_from_running_closure(self):
+        with patch.object(native.subprocess, "run") as run:
+            run.return_value = Mock(returncode=0, stdout=b"usage: {observe-application-release,execute-activation}")
+            self.assertTrue(native._app_staged_release_supported(self.live))
+            self.assertEqual([self.live["booted"] + "/sw/bin/heim-pc-nixos-activation-executor", "--help"],
+                             run.call_args.args[0])
+            run.return_value.stdout = b"usage: {execute-activation}"
+            self.assertFalse(native._app_staged_release_supported(self.live))
+            run.return_value.returncode = 1
+            with self.assertRaisesRegex(RuntimeError, "capability unconfirmed"):
+                native._app_staged_release_supported(self.live)
 
     def test_native_app_release_converges_build_then_exact_existing_release_unit(self):
         result, _, task, _ = self.run_release()
