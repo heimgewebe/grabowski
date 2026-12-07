@@ -1401,6 +1401,7 @@ globalThis.fetch = async () => ({
         self.assertEqual(worker["state"], "running")
         self.assertIn("--remote-debugging-address=127.0.0.1", worker["argv"])
         self.assertIn("--remote-debugging-port=9222", worker["argv"])
+        self.assertNotIn("--remote-debugging-pipe", worker["argv"])
         record = workers._row(worker["worker_id"])
         config = json.loads(Path(record["config_path"]).read_text(encoding="utf-8"))
         self.assertEqual(config["environment"]["XDG_CONFIG_HOME"], worker["profile_path"])
@@ -1730,7 +1731,11 @@ globalThis.fetch = async () => ({
             self.assertEqual(first["worker"]["worker_id"], second["worker"]["worker_id"])
             self.assertEqual(Path(first["worker"]["executable"]), self.binary.resolve())
             self.assertGreaterEqual(first["worker"]["port"], 1024)
-            self.assertEqual(len([c for c in run.call_args_list if c.args[0][0] == "systemd-run"]), 1)
+            self.assertIn("--remote-debugging-pipe", first["worker"]["argv"])
+            launches = [c.args[0] for c in run.call_args_list if c.args[0][0] == "systemd-run"]
+            self.assertEqual(len(launches), 1)
+            self.assertIn("--property=KillMode=mixed", launches[0])
+            self.assertFalse(any(arg.startswith("--property=ExecStop=") for arg in launches[0]))
             with self.assertRaisesRegex(RuntimeError, "launch identity differs"):
                 workers.browser_start(operator_profile="test-app", args=["--app=https://other.test/"])
             with patch.object(
@@ -1762,7 +1767,10 @@ globalThis.fetch = async () => ({
                 first = workers.browser_start(operator_profile="test-app", args=args)["worker"]
             marker = Path(first["profile_path"]) / "synthetic-session-marker"
             marker.write_text("persistent", encoding="utf-8")
-            stopped = workers.worker_stop(first["worker_id"], expected_kind="browser")
+            with patch.object(workers.operator, "_run", return_value=inactive_unit_result()), patch.object(
+                workers, "_browser_native_listener_closed", return_value=True
+            ):
+                stopped = workers.worker_stop(first["worker_id"], expected_kind="browser")
             self.assertEqual(stopped["worker"]["state"], "stopped")
             with patch.dict(os.environ, {"GRABOWSKI_BROWSER_EXECUTABLES": str(second_binary)}):
                 second = workers.browser_start(operator_profile="test-app", args=args)
@@ -1958,7 +1966,10 @@ globalThis.fetch = async () => ({
             first = workers.browser_start(str(self.binary), port=9246, persistent_profile=str(profile), runtime_seconds=60)["worker"]
             marker = profile / "session-state-marker"
             marker.write_text("survives", encoding="utf-8")
-            stopped = workers.worker_stop(first["worker_id"], expected_kind="browser")
+            with patch.object(workers.operator, "_run", return_value=inactive_unit_result()), patch.object(
+                workers, "_browser_native_listener_closed", return_value=True
+            ):
+                stopped = workers.worker_stop(first["worker_id"], expected_kind="browser")
             self.assertEqual(stopped["worker"]["state"], "stopped")
             self.assertTrue(profile.is_dir())
             second = workers.browser_start(str(self.binary), port=9247, persistent_profile=str(profile), runtime_seconds=60)["worker"]
@@ -1966,6 +1977,153 @@ globalThis.fetch = async () => ({
         self.assertNotEqual(first["worker_id"], second["worker_id"])
         self.assertEqual(first["profile_path"], second["profile_path"])
         self.assertEqual(marker.read_text(encoding="utf-8"), "survives")
+
+    def test_native_close_pipe_is_bound_to_child_and_nul_framed(self) -> None:
+        import time
+
+        child = self.root / "native-close-fixture.py"
+        child.write_text(
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "ready, received = map(Path, sys.argv[1:3])\n"
+            "ready.touch()\n"
+            "data = b''\n"
+            "while not data.endswith(bytes([0])):\n"
+            "    block = os.read(3, 4096)\n"
+            "    if not block: raise SystemExit(2)\n"
+            "    data += block\n"
+            "received.write_bytes(data)\n"
+            "os.write(4, b'{}' + bytes([0]))\n"
+            "raise SystemExit(int(sys.argv[3]))\n",
+            encoding="utf-8",
+        )
+        for exit_code in (0, 7):
+            with self.subTest(exit_code=exit_code):
+                ready = self.root / f"ready-{exit_code}"
+                received = self.root / f"received-{exit_code}"
+                config = self.root / f"native-close-{exit_code}.json"
+                config.write_text(json.dumps({
+                    "schema_version": 1,
+                    "kind": "browser",
+                    "argv": [sys.executable, "-B", str(child), str(ready), str(received),
+                             str(exit_code), "--remote-debugging-pipe"],
+                    "environment": {},
+                    "xvfb_argv": None,
+                }), encoding="utf-8")
+                process = subprocess.Popen(
+                    [sys.executable, "-B", str(SRC / "grabowski_worker_process.py"),
+                     "--config", str(config)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                )
+                try:
+                    deadline = time.monotonic() + 5
+                    while not ready.exists() and time.monotonic() < deadline:
+                        self.assertIsNone(process.poll())
+                        time.sleep(0.02)
+                    self.assertTrue(ready.exists())
+                    process.terminate()
+                    _, stderr = process.communicate(timeout=9)
+                    self.assertEqual(process.returncode, 0 if exit_code == 0 else 1)
+                    self.assertEqual(
+                        received.read_bytes(),
+                        b'{"id":1,"method":"Browser.close"}' + bytes([0]),
+                    )
+                    self.assertEqual(b"native browser close not confirmed" in stderr,
+                                     exit_code != 0)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.communicate(timeout=5)
+
+    def test_deactivating_persistent_browser_keeps_profile_and_port_leases(self) -> None:
+        profile_root = self.root / "browser-profiles"
+        profile_root.mkdir()
+        profile = profile_root / "provider"
+        with patch.object(workers.base, "_load_policy", return_value={}), patch.object(
+            workers.base, "_profile_values", return_value=[str(profile_root)]
+        ), patch.object(workers, "_executable", return_value=self.binary.resolve()), patch.object(
+            workers.operator, "_run", return_value=result()
+        ):
+            worker = workers.browser_start(
+                str(self.binary), port=9249, persistent_profile=str(profile), runtime_seconds=60
+            )["worker"]
+        probe = result(stdout=(
+            "LoadState=loaded\nActiveState=deactivating\nSubState=stop-sigterm\n"
+            "Result=timeout\nExecMainStatus=0\n"
+        ))
+        with patch.object(workers.operator, "_run", return_value=probe), patch.object(
+            workers, "_browser_cdp_target_health", side_effect=AssertionError("stopping browser must not be used")
+        ):
+            status = workers.worker_status(worker["worker_id"], expected_kind="browser")
+            with self.assertRaisesRegex(RuntimeError, "is stopping"):
+                workers._browser_semantic_preflight(worker["worker_id"])
+        self.assertEqual(status["state"], "running")
+        self.assertEqual(status["control_plane"]["outcome"]["control_state"], "process_stopping")
+        self.assertFalse(status["control_plane"]["outcome"]["recovery"]["profile_reusable"])
+        for key in worker["lease_keys"]:
+            self.assertEqual(workers.resources.inspect_resource(key)["owner_id"],
+                             f"worker:{worker['worker_id']}")
+        self.assertTrue(profile.is_dir())
+        terminal = inactive_unit_result()
+        with patch.object(workers.operator, "_run", return_value=terminal), patch.object(
+            workers, "_browser_native_listener_closed", return_value=False
+        ):
+            status = workers.worker_status(worker["worker_id"], expected_kind="browser")
+            self.assertEqual(status["state"], "running")
+            self.assertEqual(status["control_plane"]["outcome"]["control_state"], "process_stopping")
+            stopped = workers.worker_stop(worker["worker_id"], expected_kind="browser")
+            self.assertEqual(stopped["worker"]["state"], "running")
+        self.assertIsNotNone(workers.resources.inspect_resource("port:9249"))
+        with patch.object(workers.operator, "_run", return_value=terminal), patch.object(
+            workers, "_browser_native_listener_closed", return_value=True
+        ):
+            status = workers.worker_status(worker["worker_id"], expected_kind="browser")
+        self.assertEqual(status["state"], "completed")
+        for key in worker["lease_keys"]:
+            self.assertIsNone(workers.resources.inspect_resource(key))
+        self.assertTrue(profile.is_dir())
+
+    def test_native_persistent_profile_waits_for_confirmed_terminal_state(self) -> None:
+        profile_root = self.root / "browser-profiles"
+        profile_root.mkdir()
+        profile = profile_root / "provider"
+        with patch.object(workers.base, "_load_policy", return_value={}), patch.object(
+            workers.base, "_profile_values", return_value=[str(profile_root)]
+        ), patch.object(workers, "_executable", return_value=self.binary.resolve()), patch.object(
+            workers.operator, "_run", return_value=result()
+        ):
+            worker = workers.browser_start(
+                str(self.binary), port=9249, persistent_profile=str(profile), runtime_seconds=60
+            )["worker"]
+        # A closed listener does not prove that the profile-owning process
+        # has exited. The observation can fail during the browser's final flush.
+        terminal = inactive_unit_result()
+        probes = (
+            result(returncode=1),
+            result(stdout="LoadState=loaded\n"),
+            {**terminal, "timed_out": True},
+            {**terminal, "stdout_truncated": True},
+        )
+        for probe in probes:
+            with self.subTest(probe=probe), patch.object(
+                workers.operator, "_run", return_value=probe
+            ), patch.object(workers, "_browser_native_listener_closed", return_value=True):
+                status = workers.worker_status(worker["worker_id"], expected_kind="browser")
+                self.assertEqual(status["state"], "running")
+                self.assertEqual(status["control_plane"]["outcome"]["control_state"], "process_stopping")
+                with self.assertRaisesRegex(RuntimeError, "is stopping"):
+                    workers._browser_semantic_preflight(worker["worker_id"])
+                for key in worker["lease_keys"]:
+                    self.assertEqual(workers.resources.inspect_resource(key)["owner_id"],
+                                     f"worker:{worker['worker_id']}")
+        with patch.object(workers.operator, "_run", return_value=terminal), patch.object(
+            workers, "_browser_native_listener_closed", return_value=True
+        ):
+            status = workers.worker_status(worker["worker_id"], expected_kind="browser")
+        self.assertEqual(status["state"], "completed")
+        for key in worker["lease_keys"]:
+            self.assertIsNone(workers.resources.inspect_resource(key))
+        self.assertTrue(profile.is_dir())
 
     def test_persistent_profile_survives_runtime_timeout_terminalization(self) -> None:
         profile_root = self.root / "browser-profiles"
@@ -2087,6 +2245,8 @@ globalThis.fetch = async () => ({
             for argument in (
                 "--remote-debugging-address=0.0.0.0",
                 "--remote-debugging-port=9999",
+                "--remote-debugging-pipe",
+                "--remote-debugging-pipe=true",
                 "--user-data-dir=/tmp/x",
             ):
                 with self.assertRaises(ValueError):

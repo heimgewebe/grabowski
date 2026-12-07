@@ -116,6 +116,21 @@ späterer Worker kann dasselbe Profil nach erneutem exklusivem
 `browser-profile:<pfad>`-Lease verwenden. Für benannte Operatorprofile gilt ohne
 explizite Runtime ein weiterhin begrenzter Default von sechs Stunden.
 
+Neue persistente Chrome/CDP-Worker verwenden zusätzlich zum unveränderten
+Loopback-CDP-Port eine ausschließlich intern an den gestarteten Browserprozess
+gebundene native DevTools-Pipe. Bei einem regulären Stop oder RuntimeMaxSec
+signalisiert systemd mit `KillMode=mixed` zunächst den vorhandenen Worker-Prozess,
+der seinen eigenen Chrome-Child über die Pipe mit `Browser.close` geordnet
+beendet und dessen Exit abwartet. Damit können Browserdaten vor dem Prozessende
+geschrieben werden. Die Pipe ist keine weitere öffentliche Browser-Schnittstelle;
+ein caller-seitiges `--remote-debugging-pipe` wird abgewiesen. Sandbox, Profil-
+und Port-Leases bleiben unverändert. Während `deactivating` werden die Leases
+nicht freigegeben. Bei fehlgeschlagener nativer Beendigung terminiert der Worker
+seinen Child begrenzt; daraus folgt kein Nachweis erfolgreicher Datenpersistenz.
+Ephemere Worker behalten ihren bisherigen Start-/Stop-Pfad. Gesunde exakt
+passende ältere Worker ohne Pipe können bis zu ihrem normalen Stop
+weiterverwendet werden; ein Neustart wird nicht erzwungen.
+
 Benannte `operator_profile`-Sessions verwenden ausschließlich den kanonischen
 CDP-Pfad. Der startup-only WebDriver-BiDi-Fallback ist absichtlich nur für eine
 ephemere Primary-/Standby-Kombination zulässig; die Kombination aus
