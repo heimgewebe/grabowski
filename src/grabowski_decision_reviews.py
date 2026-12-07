@@ -477,6 +477,140 @@ def normalize_binding(value: Any) -> dict[str, Any]:
     }
 
 
+def resolve_registration_binding(
+    argv: list[str], binding: dict[str, Any], *, cwd: Path,
+    github_runner: Any = None, input_evidence: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Resolve canonical reviewer identity before the attempt can be registered.
+
+    Exact role input, PR patch identity and release tree identity are distinct.
+    A caller may omit the patch digest for a new PR review; a whole-release
+    review still explicitly selects its exact tree delta. A targeted refutation
+    retains the original revision identity and must not silently rebind it.
+    This resolves evidence only, never grants review or merge authority.
+    """
+    canonical_role = tuple(argv[:4]) == REVIEW_ROLE_LAUNCHER_PREFIX
+    options = argv[4:argv.index("--")] if "--" in argv else argv[4:]
+    refutation = "--refutes-job" in options[::2]
+    omitted = isinstance(binding, dict) and "diff_sha256" not in binding
+    if omitted and canonical_role and not refutation:
+        normalized = normalize_binding({**binding, "diff_sha256": "0" * 64})
+    else:
+        normalized = normalize_binding(binding)
+    if not canonical_role:
+        return normalized
+
+    from grabowski_agent_role import committed_diff
+    from grabowski_merge_guard import (
+        _merge_guard_local_diff_bytes, _merge_guard_local_git_bytes,
+        _merge_guard_unique_merge_base,
+    )
+    from grabowski_pr_diff import (
+        LOCAL_PR_DIFF_MAX_BYTES,
+        github_pr_diff_identity_sha256,
+        github_pr_diff_identity_sha256_v1,
+    )
+
+    base, head = normalized["base_sha"], normalized["head_sha"]
+    requested = normalized["diff_sha256"]
+    try:
+        merge_base, errors = _merge_guard_unique_merge_base(
+            cwd, base_sha=base, head_sha=head,
+        )
+        if errors or merge_base is None:
+            raise ValueError("review requires a unique merge base")
+        # These are the committed bytes used by the role's clean input path.
+        raw = committed_diff(cwd, base, head)
+        if not raw or len(raw) > LOCAL_PR_DIFF_MAX_BYTES:
+            raise ValueError("review input is empty or exceeds byte budget")
+        canonical = github_pr_diff_identity_sha256(raw)
+        raw_sha256 = hashlib.sha256(raw).hexdigest()
+        if input_evidence is not None:
+            input_evidence["raw_sha256"] = raw_sha256
+        local_identities = {
+            canonical, github_pr_diff_identity_sha256_v1(raw), raw_sha256,
+        }
+        if not omitted and requested not in local_identities and merge_base == base:
+            # Release admission uses the complete BASE..HEAD Git object delta,
+            # never a PR patch hash. Only an ancestor base covers that delta.
+            release = _merge_guard_local_git_bytes(
+                cwd, ["-c", "advice.graftFileDeprecated=false",
+                      "diff", "--no-ext-diff", "--no-textconv",
+                      "--no-renames", "--ignore-submodules=none",
+                      "--raw", "--abbrev=40", "-z", base, head, "--"],
+            )
+            release_diff = release["stdout_bytes"]
+            if (
+                release["returncode"] == 0 and not release["stderr_bytes"]
+                and 0 < len(release_diff) <= 262_144
+                and hashlib.sha256(release_diff).hexdigest() == requested
+            ):
+                pinned, _, pinned_errors = _merge_guard_local_diff_bytes(
+                    cwd, base_sha=base, head_sha=head,
+                )
+                if pinned_errors or github_pr_diff_identity_sha256(pinned) != canonical:
+                    raise ValueError("release review input differs from revision-bound tree patch")
+                return normalized
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        raise ValueError("decision-bound review source diff unavailable") from exc
+
+    # A targeted refutation must retain the exact historical job's binding.
+    # bind_job_review_role_argv additionally authenticates its target receipt.
+    if refutation and requested in local_identities:
+        return normalized
+
+    # New PR reviews must resolve the actual current PR patch BEFORE spending
+    # provider capacity, even when the caller supplied a matching local hash.
+    # Git configuration or a different provider renderer may change the patch.
+    if github_runner is None:
+        from grabowski_grips import _default_github_runner as github_runner
+
+    selector = ["--repo", normalized["repo"]]
+    number = str(normalized["pr"])
+
+    def checked_bytes(args: list[str]) -> bytes:
+        result = github_runner(cwd, args)
+        if (
+            result.get("returncode") != 0
+            or result.get("stderr_bytes") != b""
+            or not isinstance(result.get("stdout_bytes"), bytes)
+            or not result["stdout_bytes"]
+            or len(result["stdout_bytes"]) > LOCAL_PR_DIFF_MAX_BYTES
+        ):
+            raise ValueError("provider diff identity unavailable")
+        return result["stdout_bytes"]
+
+    def check_revision() -> None:
+        pr = json.loads(checked_bytes([
+            "pr", "view", number, *selector,
+            "--json", "headRefOid,baseRefOid",
+        ]))
+        if not isinstance(pr, dict) or (pr.get("headRefOid"), pr.get("baseRefOid")) != (head, base):
+            raise ValueError("provider review revision drift")
+
+    try:
+        check_revision()
+        provider = checked_bytes(["pr", "diff", number, *selector])
+        check_revision()
+        provider_canonical = github_pr_diff_identity_sha256(provider)
+        provider_identities = {
+            hashlib.sha256(provider).hexdigest(),
+            github_pr_diff_identity_sha256_v1(provider),
+            provider_canonical,
+        }
+        if (
+            provider_canonical != canonical
+            or (not omitted and requested not in local_identities | provider_identities)
+        ):
+            raise ValueError("provider review diff not equivalent")
+    except (OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as exc:
+        raise ValueError("decision-bound review diff identity mismatch") from exc
+    return (
+        normalized if refutation
+        else {**normalized, "diff_sha256": provider_canonical}
+    )
+
+
 def result_contract(binding: dict[str, Any]) -> dict[str, Any]:
     normalized = normalize_binding(binding)
     return {
@@ -2349,6 +2483,18 @@ def _validated_review_role_evidence(
     for key, expected_value in expected_fields.items():
         if receipt.get(key) != expected_value:
             raise ValueError(f"decision review role receipt {key} mismatch")
+    # The origin already authenticates scope. For newly registered stdin
+    # reviewers, require the exact committed bytes proven at registration,
+    # not just the separately computed workspace fingerprint. Old receipts
+    # lack this optional field and retain their original semantics.
+    registered_input = metadata["scope"].get("decision_review_input_sha256")
+    if registered_input is not None and (
+        not isinstance(registered_input, str)
+        or _SHA256_RE.fullmatch(registered_input) is None
+        or receipt.get("review_input_source") != "committed_diff"
+        or receipt.get("review_input_sha256") != registered_input
+    ):
+        raise ValueError("decision review role receipt registered input mismatch")
     verdict = receipt.get("verdict")
     findings = receipt.get("findings")
     failure_classification = receipt.get("failure_classification")
