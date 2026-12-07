@@ -263,12 +263,25 @@ def _managed_repository_identity(
     remote = _read_command(
         real, ["config", "--local", "--get", "remote.origin.url"],
     ).decode().strip()
-    match = re.fullmatch(
-        r"(?:git@github\.com:|ssh://git@github\.com/|https://github\.com/)"
-        r"(?P<slug>(?:heimgewebe/[A-Za-z0-9_.-]+|alexdermohr/(?:kleinanzeiger|machtverflechtungen|magic)|Hall-of-Memory/memoraevents))\.git",
-        remote,
+    # Use the same bounded organization SSH login contract as the merge
+    # guard. A transport login does not change repository identity or confer
+    # review authority. Keep the existing exact HTTPS and .git URL boundary.
+    from grabowski_merge_guard import (
+        _merge_guard_github_repository_identity,
+        _pr_head_cas_github_ssh_login,
     )
-    slug = match["slug"] if match is not None else None
+    try:
+        slug = _merge_guard_github_repository_identity(remote)
+    except (RuntimeError, ValueError):
+        slug = None
+    if slug is not None and (
+        not remote.endswith(".git")
+        or (
+            remote != f"https://github.com/{slug}.git"
+            and _pr_head_cas_github_ssh_login(remote, slug) is None
+        )
+    ):
+        slug = None
     supported = SUPPORTED_REPO.fullmatch(slug or "")
     if (
         supported is None

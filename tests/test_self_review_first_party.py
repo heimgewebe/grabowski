@@ -2822,6 +2822,46 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
         )
         self.assertEqual("heimgewebe/grabowski", slug)
 
+    def test_org_ssh_origin_is_admitted_without_changing_repo_identity(self) -> None:
+        for remote in (
+            "org-123456789@github.com:heimgewebe/grabowski.git",
+            "ssh://org-123456789@github.com/heimgewebe/grabowski.git",
+            "git@github.com:heimgewebe/grabowski.git",
+            "ssh://git@github.com/heimgewebe/grabowski.git",
+        ):
+            with self.subTest(remote=remote):
+                self._git("remote", "set-url", "origin", remote)
+                _worktree, slug = producer._managed_repository_identity(
+                    self.repo, expected_repo="heimgewebe/grabowski",
+                )
+                self.assertEqual("heimgewebe/grabowski", slug)
+        self._git("remote", "set-url", "origin",
+                  "org-123456789@github.com:heimgewebe/grabowski.git")
+        plan = self._first_party_plan()
+        self.assertEqual("heimgewebe/grabowski", plan["binding"]["repo"])
+
+    def test_origin_does_not_admit_other_logins_hosts_or_repository_paths(self) -> None:
+        for remote in (
+            "org-0@github.com:heimgewebe/grabowski.git",
+            "org-01@github.com:heimgewebe/grabowski.git",
+            "org-12345678901234567@github.com:heimgewebe/grabowski.git",
+            "other@github.com:heimgewebe/grabowski.git",
+            "org-123456789@github.com:heimgewebe/heim-pc.git",
+            "org-123456789@github.com:other/grabowski.git",
+            "ssh://org-123456789@github.com.evil.invalid/heimgewebe/grabowski.git",
+            "ssh://org-123456789@github.com:22/heimgewebe/grabowski.git",
+            "https://org-123456789@github.com/heimgewebe/grabowski.git",
+            "https://github.com/heimgewebe/grabowski",
+            "https://github.com/heimgewebe/grabowski.git?ignored=true",
+            "ssh://org-123456789@github.com/heimgewebe/grabowski.git/extra",
+        ):
+            with self.subTest(remote=remote):
+                self._git("remote", "set-url", "origin", remote)
+                with self.assertRaisesRegex(review.ReviewExecutionRejected, "origin"):
+                    producer._managed_repository_identity(
+                        self.repo, expected_repo="heimgewebe/grabowski",
+                    )
+
     def test_completed_review_remains_valid_after_session_write_deadline(self) -> None:
         # The deadline limits NEW source reads and report submissions. A fully
         # signed, revision-bound completed review is durable Captain evidence.
