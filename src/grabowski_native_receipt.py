@@ -1904,21 +1904,20 @@ _RECONCILE_CONFIRMATION = "reconcile-current-testboot"
 def promotion_plan(parameters: dict[str, str] | None) -> dict[str, Any]:
     if parameters not in (None, {}, {"confirmation": _PROMOTE_CONFIRMATION},
                            {"confirmation": _RECONCILE_CONFIRMATION}):
-        raise ValueError("native promotion requires exact trusted-owner action intent")
+        raise ValueError("native promotion requires exact action intent")
     return {
         "name": PROMOTE_OPERATION,
-        "description": "Promote the exact current accepted Heim-PC testboot or reconcile its original receipt.",
+        "description": "Reconcile the original Heim-PC promotion receipt; refuse a new promotion without independent authority.",
         "parameter_names": ["confirmation (accept-and-promote-current-testboot or reconcile-current-testboot)"],
         "effect": "boot_critical",
-        "steps": ["require authenticated trusted-owner power capability and reserve exact host",
+        "steps": ["require existing power capability and reserve exact host and receipt resources",
                   "reconcile an existing same-boot request without replay",
-                  "resolve and independently verify original staged build and native boot",
-                  "check current runtime, signed observer and recovery; bind explicit trusted-owner decision",
-                  "compile immutable executor request, retain readback locator, dispatch at most once",
+                  "refuse new promotion until an independently issued, exact authority is available",
                   "retain original execution receipt and separately observe Approved state"],
         "reboot": False,
-        "does_not_establish": ["authority from plan output", "external platform publication",
-                               "feature-specific acceptance beyond trusted-owner decision"],
+        "does_not_establish": ["independent promotion authority from trusted-owner policy or action intent",
+                               "authority from plan output", "external platform publication",
+                               "feature-specific functional acceptance"],
     }
 
 
@@ -1979,59 +1978,6 @@ def _functional_promotion_acceptance(live: dict[str, str]) -> dict[str, Any]:
         "tool_count": count, "recovery_checks": sorted(checks),
         "external_platform_publication_established": False,
     }
-
-
-def _issue_promotion_authority(operator: Any, live: dict[str, str], build: dict[str, Any],
-                               binding: dict[str, Any], observation: dict[str, Any],
-                               acceptance: dict[str, Any], confirmation: str) -> dict[str, Any]:
-    # The explicit authenticated mutation intent and existing policy are the
-    # authority, independently of the compiler and technical build evidence.
-    # This function is reachable only from the typed operation's bound call.
-    if confirmation != _PROMOTE_CONFIRMATION or operator._trusted_owner_mode() is not True:
-        raise PermissionError("explicit trusted-owner promotion decision required")
-    operator._require_operator_mutation("power_execute", host="heim-pc")
-    if (acceptance.get("boot_id") != live["boot_id"]
-            or acceptance.get("system_closure") != live["booted"]
-            or binding.get("status") != "verified"
-            or binding.get("provenance_verified") is not True
-            or binding.get("observed_boot_id") != live["boot_id"]
-            or observation.get("observed_boot_id") != live["boot_id"]):
-        raise RuntimeError("promotion decision inputs are not bound to accepted testboot")
-    now = datetime.now(timezone.utc).replace(microsecond=0)
-    return {
-        "schema_version": 2, "kind": "heim_pc.nixos_persistent_promotion_authority_v2",
-        "effect_class": "persistent-promotion", "target": "host:heim-pc",
-        "source_revision": build["source_revision"],
-        "source_artifact_sha256": binding["source_artifact_sha256"],
-        "system_closure": live["booted"], "prior_closure": live["approved"],
-        "build_receipt_sha256": _canonical_digest(build),
-        "control_release_digest": build["control_release_set"]["digest"],
-        "prior_persistent_state_sha256": observation["persistent_state_sha256"],
-        "recovery_path": "retain-approved-and-recovery",
-        "issued_at": now.isoformat().replace("+00:00", "Z"),
-        "expires_at": (now + timedelta(minutes=5)).isoformat().replace("+00:00", "Z"),
-    }
-
-
-def _verify_promotion_acceptance_current(operator: Any, live: dict[str, str],
-                                         acceptance: dict[str, Any]) -> None:
-    import grabowski_mcp as base
-    import grabowski_serving_process as serving_process
-    now = int(datetime.now(timezone.utc).timestamp())
-    deployment = base._deployment_metadata()
-    identity = serving_process.identity(current_release_id=deployment.get("release_id"),
-                                        current_repo_head=deployment.get("repo_head"))
-    if (operator._trusted_owner_mode() is not True
-            or _live_boot_identity() != live
-            or not 0 <= now - acceptance["observed_at_unix"] <= 300
-            or now >= acceptance["snapshot_expires_at_unix"]
-            or identity.get("serves_deployed_release") is not True
-            or identity.get("process_started_at_unix") != acceptance["process_started_at_unix"]
-            or identity.get("process_release_id") != acceptance["release_id"]
-            or identity.get("process_repo_head") != acceptance["repo_head"]
-            or any(deployment.get(key) is not True for key in
-                   ("runtime_binding_valid", "provenance_valid", "artifact_integrity_valid"))):
-        raise PermissionError("bound trusted-owner functional acceptance changed before dispatch")
 
 
 def _reconcile_promotion(operator: Any, privileged: Any, receipts: Path,
@@ -2197,8 +2143,6 @@ def promote(operator: Any, privileged: Any, parameters: dict[str, str] | None) -
             raise PermissionError("native promotion lease changed")
 
     result = None
-    effect_unconfirmed = False
-    dispatch_state = None
     locator_path = None
     reconciling = False
     try:
@@ -2214,49 +2158,17 @@ def promote(operator: Any, privileged: Any, parameters: dict[str, str] | None) -
             result = {"status": "already_approved" if live["booted"] == live["approved"] else "promotion_locator_required",
                       "success": False, "effect_started": False}
         else:
-            staged = _staged_boot_receipt(receipts, live)
-            if staged is None:
-                raise RuntimeError("exact retained staging receipt required")
-            stage_path, stage_raw, staging = staged
-            build_selected = _staged_build_receipt(receipts, staging)
-            if build_selected is None:
-                raise RuntimeError("exact retained build receipt required")
-            build_path, build_raw, build = build_selected
-            binding = _verified_promotion_build_binding(repo, receipts, live, staging)
-            if binding.get("status") != "verified":
-                raise RuntimeError("independent build provenance required")
-            prepared = _prepare_observation(repo, live, stage_raw, staging)
-            argv = _observation_argv(prepared, live, staging)
-            require_lease()
-            operator._require_operator_mutation("power_execute", host="heim-pc")
-            if _live_boot_identity() != live or _read(stage_path) != stage_raw:
-                raise RuntimeError("staged boot changed before native observation")
-            response = privileged._run_power_command(
-                argv=argv, cwd="/", timeout_seconds=60, justification="Observe exact testboot; no promotion.")
-            observation = _validated_observation(response, staging, live)
-            acceptance = _functional_promotion_acceptance(live)
-            authority = _issue_promotion_authority(operator, live, build, binding, observation, acceptance,
-                                                   confirmation)
-            digest = _canonical_digest(authority)
-
-            def verify_admission(bound_live, bound_build, bound_observation, bound_authority, bound_digest):
-                if (bound_live != live or bound_build != binding or bound_observation != observation
-                        or bound_authority != authority or bound_digest != digest):
-                    raise PermissionError("promotion admission does not bind original accepted inputs")
-                _verify_promotion_acceptance_current(operator, live, acceptance)
-
-            # After this point an interrupted process must recover the retained
-            # locator, never construct another request for the same boot.
-            dispatch_state = privileged._PowerDispatchState()
-            effect_unconfirmed = True
-            result = _dispatch_bound_promotion(
-                operator, privileged, repo, receipts, live, build_path, stage_path,
-                observation, authority, digest, owner, snapshots, verify_admission,
-                verified_binding=binding, dispatch_state=dispatch_state)
-            effect_unconfirmed = result.get("effect_started") is None
-            result["pre_promotion_functional_acceptance"] = acceptance
+            # A global trusted-owner policy and a semantic confirmation are
+            # necessary invocation controls, not independently issued authority
+            # for this exact boot/build/state. Never mint that authority here.
+            # The existing observe operation can establish evidence separately;
+            # only an independently authorized internal caller may use the
+            # immutable dispatch seam.
+            result = {"status": "independent_promotion_authority_required",
+                      "success": False, "effect_started": False,
+                      "promotion_authorized": False,
+                      "reconciliation_required": False}
         if result.get("success") is True and result.get("promotion_receipt"):
-            effect_unconfirmed = False
             try:
                 current = _live_boot_identity()
                 result["promotion_observation"] = _observe_promoted_state(
@@ -2275,37 +2187,25 @@ def promote(operator: Any, privileged: Any, parameters: dict[str, str] | None) -
                               post_promotion_error_type=type(exc).__name__)
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError,
             subprocess.SubprocessError) as exc:
-        # A dispatch exception may have crossed the broker boundary. Never
-        # report no effect merely because the operation raised.
         if result is None:
-            # The actual broker client owns the send boundary. A local
-            # exception or the existence of a locator alone is not proof of
-            # a transmitted request. Retain any uncertain request for readback.
-            if effect_unconfirmed and dispatch_state is not None and dispatch_state.attempted is False:
-                effect_unconfirmed = False
-            locator_retained = locator_path is not None and os.path.lexists(locator_path)
             # A failed readback cannot establish that the historical request
-            # had no effect. This read-only attempt does not retain a new lease.
-            historical_effect_unknown = effect_unconfirmed or reconciling
-            result = {"status": "promotion_unconfirmed" if historical_effect_unknown else "promotion_blocked",
-                      "success": False, "effect_started": None if historical_effect_unknown else False,
-                      "reconciliation_required": historical_effect_unknown or locator_retained,
+            # had no effect. This invocation cannot start a new promotion.
+            locator_retained = locator_path is not None and os.path.lexists(locator_path)
+            result = {"status": "promotion_unconfirmed" if reconciling else "promotion_blocked",
+                      "success": False, "effect_started": None if reconciling else False,
+                      "reconciliation_required": reconciling or locator_retained,
                       "error_type": type(exc).__name__}
     finally:
-        if not effect_unconfirmed:
-            try:
-                _release_stage_leases(owner, snapshots)
-            except Exception as exc:
-                if result is None:
-                    raise
-                result.update(lease_release_verified=False, lease_owner_id=owner,
-                              lease_release_error_type=type(exc).__name__)
-            else:
-                if result is not None:
-                    result["lease_release_verified"] = True
-        elif result is not None:
-            result.update(lease_owner_id=owner, lease_release_verified=False,
-                          lease_expires_at_unix=min(item["expires_at_unix"] for item in snapshots))
+        try:
+            _release_stage_leases(owner, snapshots)
+        except Exception as exc:
+            if result is None:
+                raise
+            result.update(lease_release_verified=False, lease_owner_id=owner,
+                          lease_release_error_type=type(exc).__name__)
+        else:
+            if result is not None:
+                result["lease_release_verified"] = True
     return {"operation": PROMOTE_OPERATION, **result,
             "final_activation_receipt_established": False}
 
