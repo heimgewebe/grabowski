@@ -125,7 +125,7 @@ class ManagedCargoTaskEnvironmentTests(unittest.TestCase):
         self.assertEqual(
             result,
             [
-                "/usr/bin/flock",
+                tasks.FLOCK_EXECUTABLE,
                 "--shared",
                 str(self.lock_path),
                 "/usr/bin/env",
@@ -135,6 +135,50 @@ class ManagedCargoTaskEnvironmentTests(unittest.TestCase):
             ],
         )
         self.assertEqual(invocations[0][invocations[0].index("--profile") + 1], "test")
+
+    def test_resolver_uses_verified_serving_interpreter(self) -> None:
+        resolved = Path(sys.executable).resolve(strict=True)
+        with patch.object(tasks, "GRABOWSKI_RUNTIME_PYTHON", Path(sys.executable)):
+            _, invocations = self._bind(["cargo", "test"])
+        self.assertEqual(invocations[0][0], str(resolved))
+
+    def test_direct_non_build_cargo_is_unchanged(self) -> None:
+        for command in (
+            ["cargo", "metadata", "--format-version", "1", "--no-deps"],
+            ["cargo", "tree", "--locked"],
+            ["cargo", "fetch", "--locked"],
+            ["cargo", "update", "--offline"],
+            ["cargo", "generate-lockfile"],
+            ["cargo", "--version"],
+        ):
+            with self.subTest(command=command):
+                result, invocations = self._bind(command)
+                self.assertIs(result, command)
+                self.assertEqual(invocations, [])
+
+    def test_passive_literal_report_does_not_prepare_build(self) -> None:
+        command = ["python3", "-c", "print('cargo test and make results')"]
+        result, invocations = self._bind(command)
+        self.assertIs(result, command)
+        self.assertEqual(invocations, [])
+
+    def test_dynamic_python_and_unknown_cargo_remain_managed(self) -> None:
+        for command in (
+            ["python3", "-c", "import subprocess; subprocess.run(['cargo', 'test'])"],
+            ["cargo", "clean"],
+            ["cargo", "custom-subcommand"],
+        ):
+            with self.subTest(command=command):
+                result, invocations = self._bind(command)
+                self.assertEqual(result[5:], command)
+                self.assertEqual(len(invocations), 1)
+
+    def test_invalid_serving_interpreter_fails_closed(self) -> None:
+        with (
+            patch.object(tasks, "GRABOWSKI_RUNTIME_PYTHON", self.root),
+            self.assertRaisesRegex(RuntimeError, "resolver runtime is unsafe"),
+        ):
+            self._bind(["cargo", "test"])
 
     def test_direct_cargo_profiles_remain_identity_distinct(self) -> None:
         cases = [
@@ -161,7 +205,7 @@ class ManagedCargoTaskEnvironmentTests(unittest.TestCase):
                 self.assertEqual(
                     result[:5],
                     [
-                        "/usr/bin/flock",
+                        tasks.FLOCK_EXECUTABLE,
                         "--shared",
                         str(self.lock_path),
                         "/usr/bin/env",
@@ -190,7 +234,7 @@ class ManagedCargoTaskEnvironmentTests(unittest.TestCase):
         self.assertEqual(
             result[:5],
             [
-                "/usr/bin/flock",
+                tasks.FLOCK_EXECUTABLE,
                 "--shared",
                 str(self.lock_path),
                 "/usr/bin/env",
@@ -227,7 +271,7 @@ class ManagedCargoTaskEnvironmentTests(unittest.TestCase):
         self.assertEqual(
             result,
             [
-                "/usr/bin/flock",
+                tasks.FLOCK_EXECUTABLE,
                 "--shared",
                 str(self.lock_path),
                 *command,
@@ -391,6 +435,22 @@ class ManagedCargoTaskEnvironmentTests(unittest.TestCase):
         payload["prepared_paths"] = [str(self.cache_path)]
         with self.assertRaisesRegex(RuntimeError, "did not prepare"):
             self._bind(["cargo", "test"], payload=payload)
+
+
+    def test_previous_and_current_lock_aliases_keep_stored_identity(self) -> None:
+        command = ["cargo", "test"]
+        for executable in tasks.FLOCK_EXECUTABLES:
+            stored = [
+                executable, "--shared", str(self.lock_path),
+                tasks.SYSTEMD_ENV_EXECUTABLE,
+                f"CARGO_TARGET_DIR={self.target_dir}", *command,
+            ]
+            with patch.object(tasks, "MANAGED_CARGO_CACHE_ROOT", self.cache_root), patch.object(
+                tasks, "MANAGED_CARGO_LOCK_ROOT", self.lock_root
+            ):
+                self.assertTrue(tasks._record_matches_unprepared_managed_cargo_command(
+                    {"argv_json": json.dumps(stored)}, command
+                ))
 
 
 if __name__ == "__main__":

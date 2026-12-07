@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 from collections.abc import Iterator
@@ -44,6 +45,7 @@ import grabowski_resources as resources
 import grabowski_nonconflict as nonconflict
 import grabowski_consumer_surface as consumer_surface
 import grabowski_command_identity as command_identity
+import grabowski_git_ssh
 import grabowski_bureau_runtime_refresh_executor as bureau_runtime_refresh_executor
 import grabowski_lifecycle_projection as lifecycle_projection
 import grabowski_sqlite_store as sqlite_store
@@ -116,13 +118,17 @@ GRABOWSKI_REPOSITORY_SLUG = "heimgewebe/grabowski"
 MANAGED_BUILD_RESOLVER = (
     operator.HOME / ".local/lib/heim-pc/managed-build/scripts/managed_build.py"
 )
-MANAGED_BUILD_PYTHON = Path("/usr/bin/python3")
 MANAGED_CARGO_CACHE_ROOT = operator.HOME / ".cache/heim-pc/managed-builds/cargo"
 MANAGED_BUILD_STATE_ROOT = operator.HOME / ".local/state/heim-pc/managed-builds"
 MANAGED_CARGO_LOCK_ROOT = MANAGED_BUILD_STATE_ROOT / "cache-locks" / "cargo"
 MANAGED_CARGO_PROFILE = "operator-task"
 SYSTEMD_ENV_EXECUTABLE = "/usr/bin/env"
-FLOCK_EXECUTABLE = "/usr/bin/flock"
+FLOCK_EXECUTABLES = ("/usr/bin/flock", "/run/current-system/sw/bin/flock")
+# Keep the stable root-managed system alias in persisted argv across generations.
+FLOCK_EXECUTABLE = (
+    FLOCK_EXECUTABLES[1] if Path("/run/current-system").is_symlink()
+    else FLOCK_EXECUTABLES[0]
+)
 SCRIPT_EXECUTABLES = frozenset({"bash", "sh", "zsh", "fish", "python", "python3"})
 CARGO_TOKEN = re.compile(r"(?:^|[^A-Za-z0-9_])cargo(?:$|[^A-Za-z0-9_])")
 JUST_TOKEN = re.compile(r"(?:^|[^A-Za-z0-9_])just(?:$|[^A-Za-z0-9_])")
@@ -3496,7 +3502,18 @@ def _bounded_script_mentions_cargo(candidate: Path, root: Path) -> bool:
 def _command_may_invoke_cargo(command: list[str], *, cwd: str, root: Path) -> bool:
     executable = Path(command[0]).name
     if executable == "cargo":
-        return True
+        # Native commands without target-directory build effects need no cache.
+        # Unknown subcommands and wrapper/global-option forms stay conservative.
+        return not (
+            command[1:] in (["--version"], ["-V"])
+            or (
+                len(command) > 1
+                and command[1] in {
+                    "metadata", "tree", "fetch", "update", "generate-lockfile",
+                    "locate-project", "pkgid", "verify-project",
+                }
+            )
+        )
     if executable in {"just", "make"}:
         return _wrapper_definition_mentions_cargo(executable, root)
     if executable in {"env", "command"}:
@@ -3506,6 +3523,25 @@ def _command_may_invoke_cargo(command: list[str], *, cwd: str, root: Path) -> bo
             return _command_may_invoke_cargo(command[index:], cwd=cwd, root=root)
         return False
     if executable in SCRIPT_EXECUTABLES:
+        # Only a single literal print is provably passive here; do not strip
+        # arbitrary Python strings (they can contain executable argv).
+        if executable in {"python", "python3"} and len(command) == 3 and command[1] == "-c":
+            try:
+                body = ast.parse(command[2]).body
+            except (SyntaxError, ValueError, RecursionError):
+                body = []
+            if len(body) == 1 and isinstance(body[0], ast.Expr):
+                call = body[0].value
+                if (
+                    isinstance(call, ast.Call)
+                    and isinstance(call.func, ast.Name)
+                    and call.func.id == "print"
+                    and len(call.args) == 1
+                    and isinstance(call.args[0], ast.Constant)
+                    and isinstance(call.args[0].value, str)
+                    and not call.keywords
+                ):
+                    return False
         if _text_may_invoke_cargo(" ".join(command[1:]), root):
             return True
         for item in command[1:]:
@@ -3586,7 +3622,7 @@ def _resolve_managed_cargo_target_dir(
         return None
     try:
         resolver_info = MANAGED_BUILD_RESOLVER.lstat()
-        python_resolved = MANAGED_BUILD_PYTHON.resolve(strict=True)
+        python_resolved = GRABOWSKI_RUNTIME_PYTHON.resolve(strict=True)
         python_info = python_resolved.stat()
     except OSError as exc:
         raise RuntimeError("Managed-build resolver runtime is unavailable") from exc
@@ -3594,13 +3630,13 @@ def _resolve_managed_cargo_target_dir(
         stat.S_ISLNK(resolver_info.st_mode)
         or not stat.S_ISREG(resolver_info.st_mode)
         or not stat.S_ISREG(python_info.st_mode)
-        or python_resolved.parent != Path("/usr/bin")
+        or not os.access(python_resolved, os.X_OK)
     ):
         raise RuntimeError("Managed-build resolver runtime is unsafe")
     profile = _managed_cargo_profile(command)
     result = operator._run(
         [
-            str(MANAGED_BUILD_PYTHON),
+            str(python_resolved),
             str(MANAGED_BUILD_RESOLVER),
             "prepare-environment",
             "--repo",
@@ -3702,8 +3738,14 @@ def _managed_cargo_lifecycle_lock(cargo_target_dir: str) -> Path:
         or not MANAGED_CARGO_LOCK_ROOT.is_dir()
     ):
         raise RuntimeError("managed Cargo lifecycle lock root is unsafe")
-    if not Path(FLOCK_EXECUTABLE).is_file() or not os.access(FLOCK_EXECUTABLE, os.X_OK):
+    try:
+        flock_path = grabowski_git_ssh._root_managed_resolution(Path(FLOCK_EXECUTABLE))
+    except OSError as exc:
+        raise RuntimeError("managed Cargo lifecycle lock executable is unavailable") from exc
+    if not flock_path.is_file() or not os.access(flock_path, os.X_OK):
         raise RuntimeError("managed Cargo lifecycle lock executable is unavailable")
+    if FLOCK_EXECUTABLE == FLOCK_EXECUTABLES[1] and not flock_path.is_relative_to(Path("/nix/store")):
+        raise RuntimeError("managed Cargo lifecycle lock executable is unsafe")
     return lifecycle_lock
 
 
@@ -5414,7 +5456,7 @@ def _record_matches_unprepared_managed_cargo_command(
     if len(stored) == len(command) + 3 and stored[3:] == command:
         target_dir = _explicit_managed_cargo_target_dir(command)
         if (
-            stored[0] != FLOCK_EXECUTABLE
+            stored[0] not in FLOCK_EXECUTABLES
             or stored[1] != "--shared"
             or target_dir is None
         ):
@@ -5429,7 +5471,7 @@ def _record_matches_unprepared_managed_cargo_command(
     if len(stored) != len(command) + 5 or stored[5:] != command:
         return False
     if (
-        stored[0] != FLOCK_EXECUTABLE
+        stored[0] not in FLOCK_EXECUTABLES
         or stored[1] != "--shared"
         or Path(stored[3]).name != Path(SYSTEMD_ENV_EXECUTABLE).name
         or not stored[4].startswith("CARGO_TARGET_DIR=")
@@ -5452,17 +5494,18 @@ def _managed_cargo_command_sql_predicate(
     parameters: list[Any] = [_canonical_json(command)]
     explicit_target = _explicit_managed_cargo_target_dir(command)
     if explicit_target is not None:
-        clauses.append("argv_json=?")
-        parameters.append(
-            _canonical_json(
-                [
-                    FLOCK_EXECUTABLE,
-                    "--shared",
-                    str(_managed_cargo_lifecycle_lock_path(explicit_target)),
-                    *command,
-                ]
+        for executable in FLOCK_EXECUTABLES:
+            clauses.append("argv_json=?")
+            parameters.append(
+                _canonical_json(
+                    [
+                        executable,
+                        "--shared",
+                        str(_managed_cargo_lifecycle_lock_path(explicit_target)),
+                        *command,
+                    ]
+                )
             )
-        )
 
     target_prefix = "CARGO_TARGET_DIR="
     wrapper_terms = [
@@ -5470,7 +5513,7 @@ def _managed_cargo_command_sql_predicate(
         "json_type(argv_json)='array'",
         "json_array_length(argv_json)=?",
         "json_type(argv_json, '$[0]')='text'",
-        "json_extract(argv_json, '$[0]')=?",
+        "json_extract(argv_json, '$[0]') IN (?,?)",
         "json_type(argv_json, '$[1]')='text'",
         "json_extract(argv_json, '$[1]')=?",
         "json_type(argv_json, '$[2]')='text'",
@@ -5482,7 +5525,7 @@ def _managed_cargo_command_sql_predicate(
     ]
     wrapper_parameters: list[Any] = [
         len(command) + 5,
-        FLOCK_EXECUTABLE,
+        *FLOCK_EXECUTABLES,
         "--shared",
         Path(SYSTEMD_ENV_EXECUTABLE).name,
         len(target_prefix),
@@ -11935,7 +11978,7 @@ def _terminal_retry_command(record: dict[str, Any]) -> list[str]:
         str(record["host"]) != "local"
         or _execution_backend(record) != "systemd-user"
         or len(command) < 6
-        or command[0] != FLOCK_EXECUTABLE
+        or command[0] not in FLOCK_EXECUTABLES
         or command[1] != "--shared"
         or Path(command[3]).name != Path(SYSTEMD_ENV_EXECUTABLE).name
     ):
