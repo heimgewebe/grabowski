@@ -1091,17 +1091,18 @@ _PERSISTENT_STATE_KIND = "heim_pc.nixos_persistent_runtime_state_v2"
 
 def observe_plan(parameters: dict[str, str] | None) -> dict[str, Any]:
     """Observe the actual staged boot, without granting promotion authority."""
-    if parameters not in (None, {}):
-        raise ValueError("native Day2 post-boot observation takes no parameters")
+    if parameters not in (None, {}, {"promotion_evidence": "verify"}):
+        raise ValueError("native Day2 observation accepts only optional promotion_evidence=verify")
     return {
         "name": OBSERVE_OPERATION,
         "description": "Observe the exact staged Heim-PC boot and retained fallback through the native root executor.",
-        "parameter_names": [],
+        "parameter_names": ["promotion_evidence (optional: verify)"],
         "effect": "read_only",
         "steps": ["authorize existing power policy and reserve host and receipts",
                   "resolve booted closure and its unique retained staging receipt",
                   "prepare and verify exact immutable observation command",
-                  "observe native boot state and validate the bound result"],
+                  "observe native boot state and validate the bound result",
+                  "optionally verify the staged build provenance and exact source archive"],
         "promotion": False, "reboot": False,
     }
 
@@ -1200,27 +1201,119 @@ def _staged_build_receipt(receipts: Path, staging: dict[str, Any]) -> tuple[Path
     return matching[0] if matching else None
 
 
+def _promotion_build_projection(path: Path, raw: bytes, build: dict[str, Any]) -> dict[str, Any]:
+    if _read(path) != raw:
+        raise ReceiptInventoryError("staged build receipt changed during selection")
+    return {
+        "status": "bound", "receipt_path": str(path),
+        "receipt_file_sha256": hashlib.sha256(raw).hexdigest(),
+        "receipt_sha256": _canonical_digest(build),
+        "source_revision": build["source_revision"],
+        "system_closure": build["system_closure"],
+        "provenance_verified": False, "promotion_authorized": False,
+    }
+
+
 def _promotion_build_binding(receipts: Path, staging: dict[str, Any]) -> dict[str, Any]:
     """Expose the server-resolved input without claiming a new proof or effect."""
     try:
         selected = _staged_build_receipt(receipts, staging)
         if selected is None:
             return {"status": "build_receipt_required"}
-        path, raw, build = selected
-        if _read(path) != raw:
-            raise ReceiptInventoryError("staged build receipt changed during selection")
-        return {
-            "status": "bound", "receipt_path": str(path),
-            "receipt_file_sha256": hashlib.sha256(raw).hexdigest(),
-            "receipt_sha256": _canonical_digest(build),
-            "source_revision": build["source_revision"],
-            "system_closure": build["system_closure"],
-            "provenance_verified": False, "promotion_authorized": False,
-        }
+        return _promotion_build_projection(*selected)
     except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
         # Keep a valid boot observation even when its separate build evidence
         # needs reconciliation. Never silently substitute another revision.
         return {"status": "receipt_inventory_reconciliation_required",
+                "error_type": type(exc).__name__}
+
+
+def _verify_booted_promotion_provenance(repo: Path, live: dict[str, str],
+                                        path: Path, raw: bytes,
+                                        build: dict[str, Any]) -> dict[str, Any]:
+    """Reuse the booted system's immutable verifier for the exact staged build."""
+    package = (Path(live["booted"]) / "sw/bin/heim-pc-nixos-day2-prepare").resolve(strict=True).parent.parent
+    if not re.fullmatch(r"/nix/store/[0-9a-z]{32}-heim-pc-nixos-day2-preparation", str(package)):
+        raise RuntimeError("immutable Day2 verifier package unavailable")
+    verifier = package / "libexec/heim-pc-nixos-day2/scripts/nixos_day2_provenance.py"
+    if verifier.resolve(strict=True) != verifier or _read(path) != raw:
+        raise RuntimeError("promotion provenance input changed")
+    result = subprocess.run(
+        [str((Path(live["booted"]) / "sw/bin/python3").resolve(strict=True)),
+         "-I", "-B", str(verifier), str(path), "--booted-ancestor"],
+        cwd="/", env=_subprocess_environment(repo), capture_output=True,
+        timeout=120, check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError("independent booted-build provenance verification failed")
+    proof = _json_bytes(result.stdout)
+    expected = {
+        "schema_version": 1, "kind": "heim_pc.day2_verified_build_provenance",
+        "source_revision": build["source_revision"],
+        "system_closure": live["booted"],
+        "build_receipt_sha256": hashlib.sha256(raw).hexdigest(),
+        "activation_authorized": False,
+    }
+    if (type(proof.get("schema_version")) is not int
+            or proof.get("activation_authorized") is not False
+            or any(proof.get(k) != v for k, v in expected.items())
+            or not isinstance(proof.get("verified_predicate_sha256"), str)
+            or not _SHA.fullmatch(proof["verified_predicate_sha256"])
+            or _read(path) != raw or _live_boot_identity() != live):
+        raise RuntimeError("booted-build provenance binding mismatch")
+    return proof
+
+
+def _promotion_source_archive_digest(repo: Path, live: dict[str, str], revision: str) -> str:
+    """Hash the exact historical Git source archive, not today's main or worktree."""
+    if not _REV.fullmatch(revision):
+        raise ValueError("invalid staged source revision")
+    git = (Path(live["booted"]) / "sw/bin/git").resolve(strict=True)
+    env = {**_subprocess_environment(repo), "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_ATTR_NOSYSTEM": "1"}
+    with tempfile.TemporaryFile() as output:
+        result = subprocess.run(
+            [str(git), "-C", str(repo), "archive", "--format=tar", revision],
+            cwd="/", env=env, stdout=output, stderr=subprocess.PIPE,
+            timeout=30, check=False,
+        )
+        size = output.tell()
+        if result.returncode != 0 or not 0 < size <= 256 * 1024 * 1024:
+            raise RuntimeError("exact promotion source archive unavailable")
+        output.seek(0)
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: output.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _verified_promotion_build_binding(repo: Path, receipts: Path,
+                                      live: dict[str, str], staging: dict[str, Any]) -> dict[str, Any]:
+    """Resolve and verify technical promotion inputs; never grant authority.
+
+    Used only for an explicitly requested promotion evidence observation.
+    An ordinary boot observer remains inexpensive and non-authorizing.
+    """
+    try:
+        selected = _staged_build_receipt(receipts, staging)
+        if selected is None:
+            return {"status": "build_receipt_required"}
+        path, raw, build = selected
+        binding = _promotion_build_projection(path, raw, build)
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+        return {"status": "receipt_inventory_reconciliation_required",
+                "error_type": type(exc).__name__}
+    try:
+        proof = _verify_booted_promotion_provenance(repo, live, path, raw, build)
+        source_digest = _promotion_source_archive_digest(repo, live, build["source_revision"])
+        if (_read(path) != raw or _live_boot_identity() != live
+                or _staged_build_receipt(receipts, staging) != selected):
+            raise ReceiptInventoryError("promotion evidence changed during verification")
+        return {**binding, "status": "verified", "provenance_verified": True,
+                "provenance": proof, "source_artifact_sha256": source_digest,
+                "observed_boot_id": live["boot_id"], "promotion_authorized": False}
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
+        return {**binding, "status": "promotion_evidence_unconfirmed",
                 "error_type": type(exc).__name__}
 
 
@@ -1311,6 +1404,7 @@ def _validated_observation(response: dict[str, Any], staging: dict[str, Any],
 
 def observe(operator: Any, privileged: Any, parameters: dict[str, str] | None) -> dict[str, Any]:
     observe_plan(parameters)
+    verify_promotion = parameters == {"promotion_evidence": "verify"}
     # This operation launches only the existing root observer via the same
     # authorized broker. It has no authority to alter profiles or EFI defaults.
     operator._require_operator_mutation("power_execute", host="heim-pc")
@@ -1331,7 +1425,7 @@ def observe(operator: Any, privileged: Any, parameters: dict[str, str] | None) -
 
     try:
         lease = resources.acquire_resources(owner, keys, purpose="native Day2 post-boot observation",
-                                             ttl_seconds=180)
+                                             ttl_seconds=360 if verify_promotion else 180)
     except resources.ResourceConflict:
         return result("resources_busy")
     snapshots = lease.get("leases") if isinstance(lease, dict) else None
@@ -1369,10 +1463,15 @@ def observe(operator: Any, privileged: Any, parameters: dict[str, str] | None) -
                 observation = _validated_observation(response, staging, live)
                 if _live_boot_identity() != live or _read(path) != raw:
                     raise RuntimeError("native post-boot identity changed during observation")
+                binding = (_verified_promotion_build_binding(home / "repos/heim-pc", receipts, live, staging)
+                           if verify_promotion else _promotion_build_binding(receipts, staging))
+                if (_live_boot_identity() != live or _read(path) != raw
+                        or resources.inspect_resources(keys) != {
+                            item["resource_key"]: item for item in snapshots}):
+                    raise RuntimeError("native post-boot evidence changed during verification")
                 outcome = result("boot_observed", system_closure=live["booted"],
                                  source_revision=staging["source_revision"],
-                                 observation=observation,
-                                 promotion_build=_promotion_build_binding(receipts, staging))
+                                 observation=observation, promotion_build=binding)
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError,
             subprocess.SubprocessError) as exc:
         # The observer never mutates boot state. Unknown readback is not a
