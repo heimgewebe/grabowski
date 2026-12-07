@@ -1687,6 +1687,7 @@ _NIX_REVIEW_PACKAGE = re.compile(
 _NIX_REVIEW_PROFILES_ROOT = Path("/nix/var/nix/profiles")
 _NIX_REVIEW_NIX_STORE_BIN = Path("/run/current-system/sw/bin/nix-store")
 _NIX_SYSTEM_PROFILE_NAME = re.compile(r"system-[1-9][0-9]*-link\Z")
+_NIX_APP_PROFILE_NAME = re.compile(r"grabowski-operator-[1-9][0-9]*-link\Z")
 _NIX_SYSTEM_PACKAGE_NAME = re.compile(
     r"[0-9a-df-np-sv-z]{32}-nixos-system-[A-Za-z0-9._-]+\Z"
 )
@@ -1725,12 +1726,13 @@ def _nix_installed_generation_requisites(
 
 
 def _historical_nix_deployed_generation_contains(package: Path) -> bool:
-    """Require root-authorized system-generation closure, not merely a store name.
+    """Require root-authorized native app or system generation, not a store name.
 
-    On multi-user Nix, any allowed builder can produce a root-owned store
-    output. Only a generation installed under the root-controlled system
-    profiles is evidence that the output was authorized for this host.
-    The query is read-only; it never creates or changes GC roots.
+    A multi-user Nix builder can realize a root-owned store output without
+    installing it. A retained root-managed grabowski-operator generation
+    directly naming the exact immutable package is native installation
+    authority, independent of system generations. Otherwise prove membership
+    in a root-installed NixOS system closure. Neither path changes GC roots.
     """
     profiles = _NIX_REVIEW_PROFILES_ROOT
     store = _NIX_REVIEW_STORE_ROOT
@@ -1743,7 +1745,33 @@ def _historical_nix_deployed_generation_contains(package: Path) -> bool:
             or stat.S_IMODE(profile_stat.st_mode) & 0o022
         ):
             return False
-        entries = profiles.iterdir()
+        if profiles.resolve(strict=True) != profiles:
+            return False
+        entries = list(profiles.iterdir())
+        # Native application updates are intentionally independent of system
+        # rollouts. The root-owned Nix profile's retained generation links
+        # already authorize exact package identities, without a new receipt
+        # store or an expensive system closure query. Do not follow aliases
+        # to an arbitrary store output, user profile, or indirect link.
+        if package.parent == store and _NIX_REVIEW_PACKAGE.fullmatch(package.name):
+            for link in entries:
+                if not _NIX_APP_PROFILE_NAME.fullmatch(link.name):
+                    continue
+                link_stat = link.lstat()
+                if (
+                    not stat.S_ISLNK(link_stat.st_mode)
+                    or link_stat.st_uid != _NIX_REVIEW_OWNER_UID
+                    or os.readlink(link) != str(package)
+                ):
+                    continue
+                package_stat = package.lstat()
+                if (
+                    stat.S_ISDIR(package_stat.st_mode)
+                    and package_stat.st_uid == _NIX_REVIEW_OWNER_UID
+                    and not stat.S_IMODE(package_stat.st_mode) & 0o022
+                    and package.resolve(strict=True) == package
+                ):
+                    return True
         generations: list[tuple[str, str]] = []
         for link in entries:
             if not _NIX_SYSTEM_PROFILE_NAME.fullmatch(link.name):
