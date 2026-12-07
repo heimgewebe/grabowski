@@ -7866,6 +7866,160 @@ document.querySelector('select').addEventListener('change',()=>{
                 server.server_close()
                 thread.join(timeout=5)
 
+    @unittest.skipUnless(os.environ.get("GRABOWSKI_REAL_BROWSER_TEST") == "1",
+                         "explicit real Chromium test opt-in")
+    def test_native_audio_download(self):
+        import http.server
+        import threading
+        import time
+
+        chrome = shutil.which("google-chrome-stable") or shutil.which("chromium")
+        node = shutil.which("node")
+        self.assertTrue(chrome and node, "real Chrome and Node are required")
+        audio = b"OggS" + bytes([0, 2]) + bytes(20) + bytes([1, 19]) + b"OpusHead" + bytes(11)
+        hits = {"voice": 0, "wrong": 0, "submit": 0, "large": 0}
+        html = ("""<!doctype html><meta charset=utf-8><title>Audio fixture</title>
+<button type=button onclick="location.href='/voice'">Download voice</button>
+<button type=button onclick="location.href='/voice'">Duplicate voice</button>
+<button type=button onclick="location.href='/wrong'">Duplicate voice</button>
+<form action="/submit"><button>Submit voice</button></form>
+<button type=button onclick="location.href='/large'">Large voice</button>
+<button type=button id=blob>Blob voice</button>
+<script>
+document.getElementById('blob').onclick = () => {
+  const blob = new Blob([new Uint8Array(""" + json.dumps(list(audio)) +
+                """)], {type:'audio/ogg'});
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(blob);
+  link.download = 'synthetic.opus';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+};
+</script>""").encode("utf-8")
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                key = self.path.removeprefix("/")
+                if self.path == "/":
+                    data, mime, attachment = html, "text/html; charset=utf-8", False
+                elif key in hits:
+                    hits[key] += 1
+                    data = audio if key != "large" else audio + bytes(8192)
+                    mime, attachment = "audio/ogg", key != "submit"
+                else:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Length", str(len(data)))
+                if attachment:
+                    self.send_header("Content-Disposition", 'attachment; filename="synthetic.opus"')
+                self.end_headers()
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            origin = f"http://127.0.0.1:{server.server_port}"
+            profile = root / "profile"
+            script = root / "semantic.mjs"
+            script.write_text(workers.BROWSER_SEMANTIC_NODE_SOURCE, encoding="utf-8")
+            request = root / "request.json"
+            browser = None
+            try:
+                browser = subprocess.Popen(
+                    [chrome, "--headless=new", "--no-first-run",
+                     "--disable-background-networking", "--no-proxy-server",
+                     "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1",
+                     f"--user-data-dir={profile}", f"--app={origin}/"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, umask=0o077,
+                )
+                deadline = time.monotonic() + 20
+                portfile = profile / "DevToolsActivePort"
+                while not portfile.exists() and time.monotonic() < deadline:
+                    self.assertIsNone(browser.poll(), "Chrome exited during startup")
+                    time.sleep(.1)
+                self.assertTrue(portfile.exists(), "Chrome did not expose CDP")
+                port = int(portfile.read_text().splitlines()[0])
+
+                def call(op, name, **extra):
+                    payload = {"schema_version": 1, "port": port, "timeout_ms": 10000,
+                               "op": op, "observation_filter": {
+                                   "role": "button", "name_contains": name,
+                                   "expected_origin": origin}, **extra}
+                    request.write_text(json.dumps(payload), encoding="utf-8")
+                    run = subprocess.run([node, str(script), str(request)],
+                                         capture_output=True, text=True, timeout=20)
+                    self.assertTrue(run.stdout, run.stderr[-1000:])
+                    return json.loads(run.stdout.strip().splitlines()[-1])
+
+                def download(name, count, limit=1024):
+                    deadline = time.monotonic() + 20
+                    while True:
+                        observed = call("read_state", name)
+                        if (observed["ok"] and
+                                len(observed["state"]["elements"]) == count):
+                            break
+                        self.assertLess(time.monotonic(), deadline, observed)
+                        time.sleep(.1)
+                    state = observed["state"]
+                    slot = root / ("slot-" + name.replace(" ", "-"))
+                    slot.mkdir(mode=0o700)
+                    result = call("download_audio", name, expected_state=state,
+                                  expected_element=state["elements"][0],
+                                  download_directory=str(slot), download_max_bytes=limit)
+                    return result, slot
+
+                for name in ("Download voice", "Blob voice"):
+                    with self.subTest(name=name):
+                        result, slot = download(name, 1)
+                        self.assertTrue(result["ok"], result)
+                        evidence = result["audio_download"]
+                        self.assertTrue(evidence["disarmed"])
+                        artifact = workers._browser_audio_artifact(
+                            slot, evidence["guid"], evidence["bytes"])
+                        self.assertEqual(artifact["sha256"], hashlib.sha256(audio).hexdigest())
+                        self.assertEqual(Path(artifact["path"]).read_bytes(), audio)
+                self.assertEqual(hits["voice"], 1)
+                duplicate, slot = download("Duplicate voice", 2)
+                self.assertFalse(duplicate["ok"])
+                self.assertEqual(duplicate["result_code"], "element-contract")
+                self.assertEqual(list(slot.iterdir()), [])
+                self.assertEqual(hits["voice"], 1)
+                self.assertEqual(hits["wrong"], 0)
+
+                submit, slot = download("Submit voice", 1)
+                self.assertFalse(submit["ok"])
+                self.assertEqual(submit["result_code"], "element-contract")
+                self.assertEqual(hits["submit"], 0)
+                self.assertEqual(list(slot.iterdir()), [])
+
+                large, _ = download("Large voice", 1)
+                self.assertFalse(large["ok"])
+                self.assertNotIn("audio_download", large)
+                self.assertEqual(hits["large"], 1)
+            finally:
+                if browser is not None:
+                    browser.terminate()
+                    try:
+                        browser.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        browser.kill()
+                        browser.wait()
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+
+
 
 if __name__ == "__main__":
     unittest.main()
