@@ -68,7 +68,10 @@ def task_terminal_post_property(argv_digest: str, *, root: bool = False) -> str:
 def task_terminal_journal_argv(unit: str, *, root: bool) -> list[str]:
     return [
         "/usr/bin/journalctl" if root else "journalctl",
-        "--system" if root else "--user", "--unit", unit, "--no-pager",
+        # Volatile journals do not have a separate --user journal. Match the
+        # exact trusted user-unit field across accessible journals instead.
+        *(["--system", "--unit", unit] if root else [f"_SYSTEMD_USER_UNIT={unit}"]),
+        "--no-pager",
         "--grep=^" + TASK_TERMINAL_MESSAGE_PREFIX, "--output=json",
         "--lines", str(TASK_TERMINAL_JOURNAL_LINES),
     ]

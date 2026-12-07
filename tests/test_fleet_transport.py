@@ -246,7 +246,7 @@ class FleetTransportGateTests(unittest.TestCase):
                 )
                 self.assertEqual(result["observer"],"task-terminal-journal-v1")
                 self.assertEqual(result["remote_argv"],[
-                    "journalctl","--user","--unit",unit,"--no-pager",
+                    "journalctl",f"_SYSTEMD_USER_UNIT={unit}","--no-pager",
                     "--grep=^GRABOWSKI_TASK_TERMINAL ","--output=json","--lines","8",
                 ])
                 self.assertEqual(fake._run.call_args.args[0][-2],"alex@heim-pc")
