@@ -575,6 +575,7 @@ def _browser_adapter_launch_preflight(
     forbidden = (
         "--remote-debugging-address",
         "--remote-debugging-port",
+        "--remote-debugging-pipe",
         "--user-data-dir",
     )
     if any(
@@ -592,6 +593,7 @@ def _browser_adapter_launch_argv(
     port: int,
     profile: Path,
     args: list[str],
+    native_close: bool = False,
 ) -> list[str]:
     if adapter.get("adapter_id") not in _BROWSER_CDP_ADAPTER_IDS:
         raise ValueError("browser adapter launch is not implemented")
@@ -601,8 +603,30 @@ def _browser_adapter_launch_argv(
         f"--remote-debugging-port={port}",
         f"--user-data-dir={profile}",
         "--no-first-run",
+        *(["--remote-debugging-pipe"] if native_close else []),
         *args,
     ]
+
+
+def _browser_native_close(record: dict[str, Any]) -> bool:
+    return (
+        record.get("kind") == "browser"
+        and "--remote-debugging-pipe" in json.loads(record.get("argv_json") or "[]")
+    )
+
+
+def _browser_native_listener_closed(record: dict[str, Any]) -> bool:
+    port = record.get("port")
+    if type(port) is not int or not 1 <= port <= 65535:
+        return False
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1.0):
+            return False
+    except ConnectionRefusedError:
+        return True
+    except OSError:
+        # An unknown endpoint outcome is not evidence that the lease is free.
+        return False
 
 
 def _browser_profile_mode(record: dict[str, Any]) -> str:
@@ -638,6 +662,9 @@ def _browser_profile_scope_kind(record: dict[str, Any]) -> str:
 
 
 def _browser_control_recovery(record: dict[str, Any], control_state: str) -> dict[str, Any]:
+    if control_state == "process_stopping":
+        return {"required": False, "supported": True, "action": "none",
+                "profile_reusable": False}
     if control_state != "target_unavailable":
         return {
             "required": False,
@@ -875,7 +902,9 @@ def _write_browser_semantic_handle_key(directory: Path) -> None:
 
 
 def _launch_argv(record: dict[str, Any], writable_paths: list[Path]) -> list[str]:
-    argv_hash = operator._argv_hash(json.loads(record["argv_json"]))
+    worker_argv = json.loads(record["argv_json"])
+    argv_hash = operator._argv_hash(worker_argv)
+    native_close = _browser_native_close(record)
     argv = [
         "systemd-run",
         "--user",
@@ -884,7 +913,7 @@ def _launch_argv(record: dict[str, Any], writable_paths: list[Path]) -> list[str
         record["unit"],
         "--slice=grabowski-workers.slice",
         "--property=Type=exec",
-        "--property=KillMode=control-group",
+        "--property=KillMode=mixed" if native_close else "--property=KillMode=control-group",
         "--property=TimeoutStopSec=10s",
         WORKER_LIMIT_CORE_PROPERTY,
         "--property=NoNewPrivileges=yes",
@@ -1461,7 +1490,9 @@ def _observe(record: dict[str, Any]) -> dict[str, Any]:
             state = "failed"
         else:
             state = "interrupted"
-    elif active in {"active", "activating", "reloading"}:
+    elif active in {"active", "activating", "reloading", "deactivating"}:
+        # ExecStop and cgroup shutdown are still in progress. Never release
+        # the profile or its listener lease while a stop job is deactivating.
         state = "running"
     elif planned_runtime_limit:
         state = "completed"
@@ -1471,10 +1502,17 @@ def _observe(record: dict[str, Any]) -> dict[str, Any]:
         or exec_main_status not in {None, "", "0"}
     ):
         state = "failed"
-    elif active in {"inactive", "deactivating"}:
+    elif active == "inactive":
         state = "completed" if unit_result in {None, "", "success"} else "failed"
     else:
         state = "interrupted"
+    stopping = record.get("kind") == "browser" and (
+        active == "deactivating"
+        or (state not in WORKER_ACTIVE_STATES and _browser_native_close(record)
+            and not _browser_native_listener_closed(record))
+    )
+    if stopping:
+        state = "running"
     observation = {
         "state": state,
         "properties": properties,
@@ -1483,8 +1521,8 @@ def _observe(record: dict[str, Any]) -> dict[str, Any]:
     }
     if record.get("kind") == "browser":
         observation["browser_control"] = (
-            _browser_cdp_target_health(record)
-            if state == "running"
+            {"state": "process_stopping"} if stopping
+            else _browser_cdp_target_health(record) if state == "running"
             else {"state": "process_not_running"}
         )
     return observation
@@ -2443,8 +2481,9 @@ def browser_stored_form_action(
     if confirmation != expected_confirmation:
         raise PermissionError("browser stored-form action confirmation mismatch")
     public = worker_status(identifier, expected_kind="browser")
-    if public["state"] != "running":
-        raise RuntimeError("browser worker is not running")
+    if (public["state"] != "running"
+            or public.get("control_plane", {}).get("outcome", {}).get("control_state") == "process_stopping"):
+        raise RuntimeError("browser worker is not running or is stopping")
     record = _row(identifier)
     if not isinstance(record.get("port"), int):
         raise RuntimeError("browser worker has no CDP port")
@@ -5860,8 +5899,9 @@ def _browser_semantic_preflight(identifier: str) -> dict[str, Any]:
     if record["kind"] != "browser":
         raise ValueError("Worker is not a browser worker")
     observation = _observe(record)
-    if observation["state"] != "running":
-        raise RuntimeError("browser worker is not running")
+    if (observation["state"] != "running"
+            or observation.get("browser_control", {}).get("state") == "process_stopping"):
+        raise RuntimeError("browser worker is not running or is stopping")
     if not isinstance(record.get("port"), int):
         raise RuntimeError("browser worker has no CDP port")
     port_lease = resources.inspect_resource(f"port:{record['port']}", read_only=True)
@@ -6679,6 +6719,7 @@ def _browser_start_cdp_worker(
         port=port,
         profile=profile,
         args=extra,
+        native_close=not ephemeral,
     )
     lease_keys = [f"port:{port}", f"browser-profile:{profile}"]
     config = {
@@ -6826,13 +6867,16 @@ def _managed_browser_ensure(
         else:
             port = record["port"]
             _browser_adapter_launch_preflight(adapter, port=port, args=extra)
+            actual_argv = json.loads(record["argv_json"])
+            # Preserve exact healthy legacy workers until their normal stop.
             expected_argv = _browser_adapter_launch_argv(
-                adapter, executable=binary, port=port, profile=profile, args=extra
+                adapter, executable=binary, port=port, profile=profile, args=extra,
+                native_close="--remote-debugging-pipe" in actual_argv,
             )
             if (
                 public["state"] != "running"
                 or public.get("control_plane", {}).get("outcome", {}).get("control_state") != "ready"
-                or json.loads(record["argv_json"]) != expected_argv
+                or actual_argv != expected_argv
                 or record["runtime_seconds"] != runtime
                 or _browser_cdp_target_health(record, require_single=True)["state"] != "ready"
             ):
@@ -7248,12 +7292,14 @@ def worker_stop(worker_id: str, *, expected_kind: str | None = None) -> dict[str
         mutation_timeout_seconds=60,
         max_output_bytes=operator.DEFAULT_OUTPUT_BYTES,
     )
+    stop_succeeded = result.get("outcome_unknown") is not True and result["returncode"] == 0
+    readback = _observe(record) if stop_succeeded and _browser_native_close(record) else {}
     state = (
-        record["state"]
-        if result.get("outcome_unknown")
-        else ("stopped" if result["returncode"] == 0 else record["state"])
+        readback["state"] if readback.get("state") in WORKER_ACTIVE_STATES
+        else "stopped" if stop_succeeded else record["state"]
     )
     observation: dict[str, Any] = {
+        **readback,
         "state": state,
         "stop": result,
         "observed_at_unix": _now(),
@@ -7262,7 +7308,7 @@ def worker_stop(worker_id: str, *, expected_kind: str | None = None) -> dict[str
     if prior_observation is not None:
         observation["prior_observation"] = prior_observation
     stored = _update(worker_id, state, observation=observation)
-    if result.get("outcome_unknown") is not True and result["returncode"] == 0:
+    if stop_succeeded and state == "stopped":
         terminalization = {
             "release": _release(stored),
             "cleanup": _cleanup(stored),
