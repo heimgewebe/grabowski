@@ -1652,6 +1652,10 @@ class NativePostBootObservationTests(unittest.TestCase):
             (self.live, binding, authority, "0" * 64),
             (self.live, binding, expired, native._canonical_digest(expired)),
             (self.live, binding, wrong, native._canonical_digest(wrong)),
+            (self.live, binding, dict(authority, source_revision=OTHER),
+             native._canonical_digest(dict(authority, source_revision=OTHER))),
+            (self.live, binding, dict(authority, system_closure=self.recovery),
+             native._canonical_digest(dict(authority, system_closure=self.recovery))),
             (self.live, dict(binding, provenance_verified=False), authority, digest),
             (self.live, dict(binding, observed_boot_id=self.stage_id), authority, digest),
             (dict(self.live, approved=self.current), binding, authority, digest),
@@ -1717,7 +1721,7 @@ class NativePostBootObservationTests(unittest.TestCase):
                             prepared, self.live, authority, staging)
 
 
-    def run_promotion(self, *, failure=None, lease_drift=False, deny=False, persist_fail=False):
+    def run_promotion(self, *, failure=None, lease_drift=False, deny=False, persist_fail=False, boot_drift=False):
         from datetime import datetime, timezone
         build, receipt_raw, staging, observation, binding, authority, digest, prepared = self.promotion_fixture()
         self.path.unlink()
@@ -1749,22 +1753,28 @@ class NativePostBootObservationTests(unittest.TestCase):
         self.priv._run_power_command.side_effect = invoke
         with ExitStack() as stack:
             stack.enter_context(patch.object(native.Path, "resolve", autospec=True, side_effect=lambda path, **_: path))
-            stack.enter_context(patch.object(native, "_live_boot_identity", return_value=self.live))
+            boot = stack.enter_context(patch.object(native, "_live_boot_identity", return_value=self.live))
             inspect = stack.enter_context(patch.object(native.resources, "inspect_resources", return_value=lease_map))
             if lease_drift:
                 inspect.side_effect = [lease_map, {}]
             stack.enter_context(patch.object(native, "_verified_promotion_build_binding", return_value=binding))
-            stack.enter_context(patch.object(native, "_prepare_promotion", return_value=prepared))
+            def prepare(*args, **kwargs):
+                if boot_drift:
+                    boot.return_value = dict(self.live, boot_id=self.stage_id)
+                return prepared
+            stack.enter_context(patch.object(native, "_prepare_promotion", side_effect=prepare))
             stack.enter_context(patch.object(native, "_observe_stage_manager",
                           return_value={"state": "present" if failure == "running" else "collected"}))
             if persist_fail:
                 stack.enter_context(patch.object(native, "_publish", side_effect=OSError("disk")))
-            if deny or lease_drift:
-                with self.assertRaises(PermissionError):
+            if deny or lease_drift or boot_drift:
+                with self.assertRaises(RuntimeError if boot_drift else PermissionError):
                     native._dispatch_bound_promotion(self.op, self.priv, self.home / "repos/heim-pc",
                         self.receipts, self.live, build_path, staging_path, observation, authority,
                         digest, owner, snapshots, admission)
                 self.priv._run_power_command.assert_not_called()
+                if boot_drift:
+                    self.assertFalse(native._promotion_locator_path(self.receipts, self.boot_id).exists())
                 return None, receipt, prepared, admission
             result = native._dispatch_bound_promotion(self.op, self.priv, self.home / "repos/heim-pc",
                         self.receipts, self.live, build_path, staging_path, observation, authority,
@@ -1808,6 +1818,10 @@ class NativePostBootObservationTests(unittest.TestCase):
 
     def test_promotion_dispatch_lease_drift_has_no_effect(self):
         self.run_promotion(lease_drift=True)
+        self.priv._run_power_command.assert_not_called()
+
+    def test_promotion_dispatch_boot_change_after_preparation_is_unsent_and_cleans_locator(self):
+        self.run_promotion(boot_drift=True)
         self.priv._run_power_command.assert_not_called()
 
     def test_promotion_dispatch_distinguishes_unsent_request(self):
@@ -1884,29 +1898,6 @@ class NativePostBootObservationTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 native._functional_promotion_acceptance(self.live)
 
-    def test_native_authority_comes_from_explicit_decision_not_technical_evidence(self):
-        build, receipt_raw, staging, observation, binding, _, _, _ = self.promotion_fixture()
-        acceptance = {"boot_id": self.boot_id, "system_closure": self.current}
-        self.op._trusted_owner_mode.return_value = False
-        with self.assertRaises(PermissionError):
-            native._issue_promotion_authority(self.op, self.live, build, binding, observation,
-                                             acceptance, native._PROMOTE_CONFIRMATION)
-        self.op._trusted_owner_mode.return_value = True
-        with self.assertRaises(PermissionError):
-            native._issue_promotion_authority(self.op, self.live, build, binding, observation,
-                                             acceptance, native._RECONCILE_CONFIRMATION)
-        with self.assertRaises(RuntimeError):
-            native._issue_promotion_authority(self.op, self.live, build, binding, observation,
-                  dict(acceptance, boot_id=self.stage_id), native._PROMOTE_CONFIRMATION)
-        authority = native._issue_promotion_authority(self.op, self.live, build, binding, observation,
-                                                      acceptance, native._PROMOTE_CONFIRMATION)
-        self.assertEqual(self.current, authority["system_closure"])
-        self.assertEqual(self.approved, authority["prior_closure"])
-        self.assertEqual(native._canonical_digest(build), authority["build_receipt_sha256"])
-        self.assertEqual(binding["source_artifact_sha256"], authority["source_artifact_sha256"])
-        native._validate_promotion_inputs(self.live, receipt_raw, build, staging, observation,
-                                         binding, authority, native._canonical_digest(authority))
-
     def test_restart_reconciliation_uses_retained_locator_and_never_issues_authority(self):
         result, receipt, prepared, _ = self.run_promotion(failure="running")
         self.assertFalse(result["success"])
@@ -1930,7 +1921,7 @@ class NativePostBootObservationTests(unittest.TestCase):
             self.priv._run_power_command.return_value = self.response(receipt)
             with patch.object(native, "_live_boot_identity", return_value=live), \
                     patch.object(native, "_observe_stage_manager", return_value={"state": "collected"}), \
-                    patch.object(native, "_issue_promotion_authority") as issue:
+                    patch.object(native, "_dispatch_bound_promotion") as issue:
                 reconciled = native._reconcile_promotion(self.op, self.priv, self.receipts, live, Mock())
                 self.assertEqual(receipt, reconciled["promotion_receipt"])
                 self.assertTrue(reconciled["promotion_receipt_persisted"])
@@ -2007,107 +1998,81 @@ class NativePostBootObservationTests(unittest.TestCase):
                                                    receipt, live, Mock())
 
 
-    def run_canonical_promotion(self, *, acceptance_failed=False, dispatch_failed=False,
-                                post_failed=False, reconcile=False, reconcile_failed=False):
+    def run_canonical_promotion(self, *, reconcile=False, reconcile_failed=False,
+                                recovered=False, post_failed=False, confirmation=None, approved=False):
         from datetime import datetime, timezone
-        build, receipt_raw, staging, observation, binding, authority, digest, prepared = self.promotion_fixture()
-        self.path.unlink()
-        stage_path = self.store(staging)
-        build_path = self.store_build(build)
-        binding["receipt_path"] = str(build_path)
         self.op._trusted_owner_mode.return_value = True
-        self.priv._run_power_command.return_value = self.response(observation)
-        self.priv._PowerDispatchState.return_value = Mock(attempted=False)
-        acceptance = {"boot_id": self.boot_id, "system_closure": self.current}
-        promoted_live = dict(self.live, approved=self.current)
+        live = dict(self.live, approved=self.current) if approved else self.live
         def acquire(owner, keys, **_):
             return {"leases": [{"resource_key": key, "owner_id": owner,
                                 "expires_at_unix": int(datetime.now(timezone.utc).timestamp()) + 600}
                                for key in keys]}
         with ExitStack() as stack:
-            boot = stack.enter_context(patch.object(native, "_live_boot_identity", return_value=self.live))
+            stack.enter_context(patch.object(native, "_live_boot_identity", return_value=live))
             acq = stack.enter_context(patch.object(native.resources, "acquire_resources", side_effect=acquire))
             stack.enter_context(patch.object(native.resources, "inspect_resources",
                 side_effect=lambda keys: {row["resource_key"]: row for row in acquire(
                     acq.call_args.args[0], keys)["leases"]}))
-            stack.enter_context(patch.object(native, "_prepare_observation", return_value={}))
-            stack.enter_context(patch.object(native, "_observation_argv", return_value=["exact-observer"]))
-            stack.enter_context(patch.object(native, "_verified_promotion_build_binding", return_value=binding))
             accepted = stack.enter_context(patch.object(native, "_functional_promotion_acceptance",
-                return_value=acceptance, side_effect=RuntimeError("not healthy") if acceptance_failed else None))
-            current = stack.enter_context(patch.object(native, "_verify_promotion_acceptance_current"))
+                return_value={"boot_id": self.boot_id, "system_closure": self.current}))
             after = stack.enter_context(patch.object(native, "_observe_promoted_state", return_value={"result": "observed"},
                 side_effect=RuntimeError("readback unavailable") if post_failed else None))
             release = stack.enter_context(patch.object(native, "_release_stage_leases"))
-            def dispatch(op, priv, repo, receipts, live, bp, sp, obs, auth, auth_digest,
-                         owner, snapshots, verify, **kw):
-                self.assertEqual(self.live, live)
-                self.assertEqual(build_path, bp)
-                self.assertEqual(stage_path, sp)
-                self.assertEqual(observation, obs)
-                self.assertEqual(native._canonical_digest(auth), auth_digest)
-                native._validate_promotion_inputs(live, receipt_raw, build, staging, obs,
-                                                 binding, auth, auth_digest)
-                self.assertIs(binding, kw["verified_binding"])
-                verify(live, binding, obs, auth, auth_digest)
-                if dispatch_failed:
-                    raise RuntimeError("before send")
-                kw["dispatch_state"].attempted = True
-                boot.return_value = promoted_live
-                return {"status": "promotion_executed", "success": True, "effect_started": True,
-                        "promotion_receipt_persisted": True, "promotion_receipt": {"result": "executed"}}
-            execute = stack.enter_context(patch.object(native, "_dispatch_bound_promotion", side_effect=dispatch))
+            execute = stack.enter_context(patch.object(native, "_dispatch_bound_promotion"))
+            observed = ({"status": "promotion_executed", "success": True, "effect_started": True,
+                         "promotion_receipt_persisted": True, "promotion_receipt": {"result": "executed"}}
+                        if recovered else {"status": "promotion_unconfirmed", "success": False,
+                                           "effect_started": None, "reconciliation_required": True})
             recover = stack.enter_context(patch.object(native, "_reconcile_promotion",
-                return_value={"status": "promotion_unconfirmed", "success": False, "effect_started": None,
-                              "reconciliation_required": True},
+                return_value=observed,
                 side_effect=RuntimeError("invalid historical locator") if reconcile_failed else None))
             if reconcile:
                 native._promotion_locator_path(self.receipts, self.boot_id).write_bytes(b"retained")
-            result = native.promote(self.op, self.priv, {"confirmation": native._PROMOTE_CONFIRMATION})
+            result = native.promote(self.op, self.priv, {"confirmation": confirmation or native._PROMOTE_CONFIRMATION})
             release.assert_called_once()
+            execute.assert_not_called()
+            self.priv._run_power_command.assert_not_called()
             if reconcile:
                 recover.assert_called_once()
-                execute.assert_not_called()
-                accepted.assert_not_called()
-                self.priv._run_power_command.assert_not_called()
-            elif acceptance_failed:
-                execute.assert_not_called()
-                after.assert_not_called()
-                self.priv._run_power_command.assert_called_once()
-            elif dispatch_failed:
-                execute.assert_called_once()
-                after.assert_not_called()
-                self.assertFalse(result["effect_started"])
             else:
-                execute.assert_called_once()
-                current.assert_called_once()
+                recover.assert_not_called()
+            if recovered and reconcile and not reconcile_failed:
                 after.assert_called_once()
-                self.assertEqual(1 if post_failed else 2, accepted.call_count)
+                if not post_failed:
+                    accepted.assert_called_once()
+            else:
+                after.assert_not_called()
+                accepted.assert_not_called()
         return result
 
-    def test_canonical_operation_binds_runtime_acceptance_and_observes_effect(self):
+    def test_canonical_operation_cannot_mint_independent_authority_from_policy_or_confirmation(self):
         result = self.run_canonical_promotion()
+        self.assertEqual("independent_promotion_authority_required", result["status"])
+        self.assertFalse(result["success"])
+        self.assertFalse(result["promotion_authorized"])
+        self.assertFalse(result["effect_started"])
+        self.assertTrue(result["lease_release_verified"])
+        self.assertFalse(result["final_activation_receipt_established"])
+        self.assertFalse(hasattr(native, "_issue_promotion_authority"))
+
+    def test_canonical_operation_readback_without_locator_never_dispatches(self):
+        result = self.run_canonical_promotion(confirmation=native._RECONCILE_CONFIRMATION)
+        self.assertEqual("promotion_locator_required", result["status"])
+        self.assertFalse(result["effect_started"])
+        result = self.run_canonical_promotion(approved=True)
+        self.assertEqual("already_approved", result["status"])
+        self.assertFalse(result["effect_started"])
+
+    def test_canonical_operation_observes_recovered_effect_separately(self):
+        result = self.run_canonical_promotion(reconcile=True, recovered=True)
         self.assertEqual("promotion_observed", result["status"])
         self.assertTrue(result["success"])
         self.assertTrue(result["promotion_effect_confirmed"])
         self.assertTrue(result["lease_release_verified"])
         self.assertFalse(result["final_activation_receipt_established"])
 
-    def test_canonical_operation_declines_without_functional_acceptance(self):
-        result = self.run_canonical_promotion(acceptance_failed=True)
-        self.assertEqual("promotion_blocked", result["status"])
-        self.assertFalse(result["effect_started"])
-        self.assertTrue(result["lease_release_verified"])
-
-    def test_canonical_operation_uses_actual_unsent_boundary(self):
-        result = self.run_canonical_promotion(dispatch_failed=True)
-        self.assertEqual("promotion_blocked", result["status"])
-        self.assertFalse(result["effect_started"])
-        self.assertFalse(result["reconciliation_required"])
-        self.assertTrue(result["lease_release_verified"])
-
     def test_canonical_operation_does_not_repeat_known_effect_when_post_observation_fails(self):
-        result = self.run_canonical_promotion(post_failed=True)
+        result = self.run_canonical_promotion(reconcile=True, recovered=True, post_failed=True)
         self.assertTrue(result["effect_started"])
         self.assertTrue(result["promotion_effect_confirmed"])
         self.assertFalse(result["success"])
@@ -2121,14 +2086,12 @@ class NativePostBootObservationTests(unittest.TestCase):
         self.assertTrue(result["reconciliation_required"])
         self.assertTrue(result["lease_release_verified"])
 
-
     def test_failed_restart_readback_does_not_claim_historical_effect_absent(self):
         result = self.run_canonical_promotion(reconcile=True, reconcile_failed=True)
         self.assertEqual("promotion_unconfirmed", result["status"])
         self.assertIsNone(result["effect_started"])
         self.assertTrue(result["reconciliation_required"])
         self.assertTrue(result["lease_release_verified"])
-
 
 
 class NativeAppReleaseTests(unittest.TestCase):
