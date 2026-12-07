@@ -1136,6 +1136,10 @@ def _operator_system_unit_identity(uid: int, unit: str) -> dict[str, object]:
             "--property=SubState",
             "--property=User",
             "--property=FragmentPath",
+            "--property=Type",
+            "--property=NotifyAccess",
+            "--property=PIDFile",
+            "--property=Delegate",
             "--no-pager",
         ],
         cwd="/",
@@ -1165,6 +1169,10 @@ def _operator_system_unit_identity(uid: int, unit: str) -> dict[str, object]:
         "SubState",
         "User",
         "FragmentPath",
+        "Type",
+        "NotifyAccess",
+        "PIDFile",
+        "Delegate",
     }
     if set(values) != required:
         raise PermissionError("blockade lifecycle operator system unit identity is incomplete")
@@ -1180,6 +1188,12 @@ def _operator_system_unit_identity(uid: int, unit: str) -> dict[str, object]:
         or values["ActiveState"] != "active"
         or values["SubState"] != "running"
         or values["User"] != username
+        # Trust a directly spawned systemd main PID, not a PID file,
+        # notification-selected process, or user-delegated cgroup.
+        or values["Type"] not in {"simple", "exec"}
+        or values["NotifyAccess"] != "none"
+        or values["PIDFile"] != ""
+        or values["Delegate"] != "no"
         or fragment != OPERATOR_UNIT_PATH
     ):
         raise PermissionError("blockade lifecycle operator system unit is not authoritative")
@@ -1304,6 +1318,7 @@ def _validate_blockade_lifecycle_peer(
     _validate_system_cgroup_authority(
         unified_path, cgroup_root=cgroup_root
     )
+    parent_pid, starttime_ticks = _process_identity(pid, proc_root=proc_root)
     effective_expected_argv = (
         _operator_expected_argv(str(observed_unit.get("home", "")))
         if expected_argv is None
@@ -1315,34 +1330,28 @@ def _validate_blockade_lifecycle_peer(
     members_before = _cgroup_processes(unified_path, cgroup_root=cgroup_root)
     if pid not in members_before:
         raise PermissionError("blockade lifecycle peer is absent from the operator service cgroup")
-    identities = {
-        member: _process_identity(member, proc_root=proc_root)
-        for member in members_before
-    }
-    oldest_starttime = min(identity[1] for identity in identities.values())
-    oldest_members = tuple(
-        member
-        for member in members_before
-        if identities[member][1] == oldest_starttime
-    )
-    if len(oldest_members) != 1:
-        raise PermissionError(
-            "blockade lifecycle operator service main process is ambiguous"
-        )
-    parent_pid, starttime_ticks = identities[pid]
-    if oldest_members[0] != pid:
-        raise PermissionError(
-            "blockade lifecycle peer is not the operator service main process"
-        )
+    # The root-controlled systemd MainPID is authoritative. The age and
+    # lifetime of unrelated service children are not peer identity evidence.
     try:
         parent_cgroup = _unified_cgroup_path(parent_pid, proc_root=proc_root)
     except PermissionError as exc:
         raise PermissionError("blockade lifecycle peer parent is not observable") from exc
     if parent_cgroup == unified_path:
         raise PermissionError("blockade lifecycle peer is a child of the operator service")
+    if unit_identity is None and _operator_system_unit_identity(
+        expected_uid, expected_unit
+    ) != observed_unit:
+        raise PermissionError("blockade lifecycle operator unit changed during validation")
+    if _unified_cgroup_path(pid, proc_root=proc_root) != unified_path:
+        raise PermissionError("blockade lifecycle peer cgroup changed during validation")
+    _validate_system_cgroup_authority(unified_path, cgroup_root=cgroup_root)
+    if _process_cmdline(pid, proc_root=proc_root) != effective_expected_argv:
+        raise PermissionError("blockade lifecycle peer command changed during validation")
     members_after = _cgroup_processes(unified_path, cgroup_root=cgroup_root)
-    if members_after != members_before:
-        raise PermissionError("blockade lifecycle service process set changed during validation")
+    if pid not in members_after:
+        raise PermissionError("blockade lifecycle peer left the operator service cgroup")
+    if _process_identity(pid, proc_root=proc_root) != (parent_pid, starttime_ticks):
+        raise PermissionError("blockade lifecycle peer identity changed during validation")
     return {
         "pid": pid,
         "uid": uid,
@@ -1350,7 +1359,7 @@ def _validate_blockade_lifecycle_peer(
         "cgroup": unified_path,
         "unit": expected_unit,
         "starttime_ticks": starttime_ticks,
-        "cgroup_process_count": len(members_before),
+        "cgroup_process_count": len(members_after),
         "systemd_main_pid": systemd_main_pid,
         "systemd_control_group": systemd_control_group,
     }
