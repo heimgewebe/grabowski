@@ -2130,5 +2130,209 @@ class NativePostBootObservationTests(unittest.TestCase):
         self.assertTrue(result["lease_release_verified"])
 
 
+
+class NativeAppReleaseTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.repo = self.home / "repos/heim-pc"
+        self.state = self.home / ".local/state/heim-pc/managed-builds/native-nix"
+        self.op = Mock(HOME=self.home)
+        self.op._trusted_owner_mode.return_value = True
+        self.booted = "/nix/store/" + "a" * 32 + "-nixos-system-heim-pc-26.11"
+        self.live = dict(current=self.booted, booted=self.booted, profile=self.booted,
+                         approved=self.booted, recovery="/nix/store/" + "b" * 32 + "-nixos-system-heim-pc-26.05",
+                         boot_id="12345678-1234-1234-1234-123456789abc")
+        self.profile = Path("/nix/store/" + "a" * 32 + "-grabowski-operator-" + REV[:8])
+        self.package = Path("/nix/store/" + "b" * 32 + "-grabowski-operator-" + OTHER[:8])
+        self.release = {"source_revision": REV, "release_id": "old"}
+        self.acceptance = {"repo_head": REV, "release_id": "old"}
+        self.manager = {"LoadState": "loaded", "ActiveState": "inactive",
+                        "SubState": "dead", "Result": "success"}
+        self.plan = {"identity_sha256": IDENTITY, "state_root": str(self.state),
+                     "active_fence": str(self.state / "active.json"), "blocked": False}
+
+    def run_release(self, *, target=OTHER, live=None, manager=None, package=None, task_state="running",
+                    drift=False, checkout=True, sync_conflict=False):
+        profile = Mock()
+        profile.resolve.return_value = self.profile
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(native, "_APP_PROFILE", profile))
+            upstream = stack.enter_context(patch.object(native, "_protected_app_revision", return_value=target))
+            if drift:
+                upstream.side_effect = [target, REV]
+            stack.enter_context(patch.object(native, "_live_boot_identity", return_value=live or self.live))
+            stack.enter_context(patch.object(native, "_app_release_manager", return_value=manager or self.manager))
+            stack.enter_context(patch.object(native, "_app_package_release", return_value=self.release))
+            stack.enter_context(patch.object(native, "_functional_promotion_acceptance", return_value=self.acceptance))
+            stack.enter_context(patch.object(native, "_protected_revision", return_value=REV))
+            stack.enter_context(patch.object(native, "_checkout_matches", return_value=checkout))
+            sync = stack.enter_context(patch.object(native, "_sync_checkout", return_value={"status": "blocked"},
+                side_effect=native.resources.ResourceConflict("path:" + str(self.repo), "task:other", 123)
+                if sync_conflict else None))
+            planner = stack.enter_context(patch.object(native, "_app_build_plan", return_value=(["build"], self.plan)))
+            stack.enter_context(patch.object(native, "_app_build_package", return_value=package))
+            task = stack.enter_context(patch.object(native, "_app_task",
+                         return_value={"state": task_state, "task_id": TASK_ID} if task_state else None))
+            result = native.app_release(self.op, None)
+        return result, planner, task, sync
+
+    def test_native_app_release_noop_requires_live_profile_and_completed_manager(self):
+        result, planner, task, _ = self.run_release(target=REV)
+        self.assertEqual("already_current", result["status"])
+        self.assertTrue(result["success"])
+        self.assertFalse(result["effect_started"])
+        self.assertFalse(result["reboot_requested"])
+        planner.assert_not_called()
+        task.assert_not_called()
+        for state in ("activating", "active", "deactivating"):
+            result, planner, task, _ = self.run_release(target=REV,
+                manager=dict(self.manager, ActiveState=state))
+            self.assertEqual("release_pending", result["status"])
+            self.assertFalse(result["success"])
+            task.assert_not_called()
+
+    def test_native_app_release_requires_approved_boot_and_existing_authority(self):
+        result, planner, task, _ = self.run_release(live=dict(self.live, approved="different"))
+        self.assertEqual("approved_system_required", result["status"])
+        planner.assert_not_called()
+        task.assert_not_called()
+        self.op._trusted_owner_mode.return_value = False
+        with patch.object(native, "_protected_app_revision") as upstream:
+            with self.assertRaises(PermissionError):
+                native.app_release(self.op, None)
+            upstream.assert_not_called()
+        with self.assertRaises(ValueError):
+            native.app_release_plan({"revision": REV})
+
+    def test_native_app_release_converges_build_then_exact_existing_release_unit(self):
+        result, _, task, _ = self.run_release()
+        self.assertEqual("build_pending", result["status"])
+        self.assertEqual(["build"], task.call_args.kwargs["argv"])
+        self.assertEqual(IDENTITY, task.call_args.kwargs["fingerprint"])
+        self.assertIn("path:" + str(self.state), task.call_args.kwargs["keys"])
+        result, _, task, _ = self.run_release(package=self.package)
+        self.assertEqual("release_pending", result["status"])
+        self.assertFalse(result["system_activation_requested"])
+        self.assertEqual(["sudo", "-n", "/run/current-system/sw/bin/systemctl",
+                          "start", "grabowski-operator-release@update.service"], task.call_args.kwargs["argv"])
+        self.assertEqual(["host:heim-pc"], task.call_args.kwargs["keys"])
+        self.assertEqual(OTHER, task.call_args.kwargs["revision"])
+
+    def test_native_app_release_never_confuses_failed_or_completed_task_with_live_acceptance(self):
+        for state, expected in (("completed", "release_observation_required"),
+                                ("failed", "release_reconciliation_required"),
+                                ("outcome_unknown", "release_reconciliation_required")):
+            result, _, task, _ = self.run_release(package=self.package, task_state=state)
+            self.assertEqual(expected, result["status"])
+            self.assertFalse(result["success"])
+            task.assert_called_once()
+        result, _, task, _ = self.run_release(task_state="failed")
+        self.assertEqual("build_reconciliation_required", result["status"])
+        task.assert_called_once()
+
+    def test_native_app_release_target_drift_and_checkout_conflict_prevent_dispatch(self):
+        result, _, task, _ = self.run_release(package=self.package, drift=True)
+        self.assertEqual("release_target_changed", result["status"])
+        task.assert_not_called()
+        result, planner, task, sync = self.run_release(checkout=False)
+        self.assertEqual("checkout_sync_required", result["status"])
+        sync.assert_called_once()
+        planner.assert_not_called()
+        task.assert_not_called()
+        result, planner, task, sync = self.run_release(checkout=False, sync_conflict=True)
+        self.assertEqual("resources_busy", result["status"])
+        sync.assert_called_once()
+        planner.assert_not_called()
+        task.assert_not_called()
+
+    def test_native_app_release_reuses_exact_task_without_second_start(self):
+        with patch.object(native.tasks, "_latest_task_for_operation_identity",
+                          return_value={"task_id": TASK_ID}), \
+                patch.object(native.tasks, "grabowski_task_status", autospec=True,
+                             return_value={"task_id": TASK_ID, "state": "completed"}) as status, \
+                patch.object(native.tasks, "grabowski_task_start") as start:
+            result = native._app_task(self.op, argv=["fixed"], cwd=self.home, keys=["host:heim-pc"],
+                revision=OTHER, fingerprint=IDENTITY, purpose="native release", runtime_seconds=600)
+            self.assertEqual("completed", result["state"])
+            status.assert_called_once_with(TASK_ID)
+            start.assert_not_called()
+
+    def test_native_app_release_retry_uses_existing_predecessor_binding(self):
+        prior = {"task_id": TASK_ID, "resume_policy": "manual", "launcher_json": "{}"}
+        observed = {"task_id": TASK_ID, "state": "failed"}
+        kwargs = dict(argv=["fixed"], cwd=self.home, keys=["host:heim-pc"],
+                      revision=OTHER, fingerprint=IDENTITY, purpose="native release",
+                      runtime_seconds=600)
+        reason = "corrected native package realization"
+        with patch.object(native.tasks, "_latest_task_for_operation_identity", return_value=prior), \
+                patch.object(native.tasks, "grabowski_task_status", autospec=True, return_value=observed), \
+                patch.object(native.tasks, "grabowski_task_start", autospec=True,
+                             return_value={"task": {"state": "running", "task_id": "e"*24}}) as start:
+            self.assertEqual(observed, native._app_task(self.op, **kwargs))
+            self.assertEqual(observed, native._app_task(self.op, **kwargs,
+                                                       retry_reason=reason, start_allowed=False))
+            start.assert_not_called()
+            self.assertEqual("running", native._app_task(self.op, **kwargs, retry_reason=reason)["state"])
+            self.assertEqual(TASK_ID, start.call_args.kwargs["supersedes_task_id"])
+            self.assertEqual(reason, start.call_args.kwargs["force_new_reason"])
+            self.assertEqual("manual", start.call_args.kwargs["resume_policy"])
+            self.assertNotIn("supersedes_receipt_sha256", start.call_args.kwargs)
+            start.reset_mock()
+            prior["launcher_json"] = json.dumps({"operation_retry_binding": {"force_new_reason": reason}})
+            self.assertEqual(observed, native._app_task(self.op, **kwargs, retry_reason=reason))
+            observed["state"] = "outcome_unknown"
+            self.assertEqual(observed, native._app_task(self.op, **kwargs,
+                                                       retry_reason="different conditions"))
+            start.assert_not_called()
+
+    def test_native_app_release_retry_intent_is_semantic_and_optional(self):
+        self.assertEqual("", native._app_retry_reason({}))
+        self.assertEqual("corrected package build", native._app_retry_reason(
+            {"retry_reason": " corrected  package build "}))
+        for invalid in ({"retry_reason": ""}, {"retry_reason": 4}, {"revision": REV}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                native.app_release_plan(invalid)
+
+    def test_native_app_release_validates_exact_producer_receipt_and_gc_root(self):
+        self.state.mkdir(parents=True)
+        package = self.home / "realized-package"
+        package.mkdir()
+        root = self.state / "root"
+        root.symlink_to(package)
+        receipt_path = self.state / "receipt.json"
+        plan = dict(self.plan, receipt=str(receipt_path), out_link=str(root),
+                    source_revision=REV, source_ref="refs/heads/main", source_authority="observed-main",
+                    lock_sha256="1"*64, nix_executable="/nix/store/nix", policy_sha256="2"*64,
+                    target="grabowski-operator-pinned", operator_revision=OTHER,
+                    operator_release_id="new", operator_lock_sha256="3"*64)
+        release = {"source_revision": OTHER, "release_id": "new", "runtime_lock_sha256": "3"*64}
+        bound = ("identity_sha256", "source_revision", "source_ref", "source_authority",
+                 "lock_sha256", "nix_executable", "policy_sha256", "target",
+                 "operator_revision", "operator_release_id", "operator_lock_sha256")
+        receipt = dict({key: plan[key] for key in bound}, schema_version=2,
+                       kind="heim_pc.native_nix_operator_build_receipt", status="success",
+                       activation_authorized=False,
+                       closure={"gc_root": str(root), "package_path": str(package), "release": release})
+        self.assertIsNone(native._app_build_package(plan))
+        receipt_path.write_bytes(raw(receipt))
+        with patch.object(native, "_app_package_release", return_value=release):
+            self.assertEqual(package, native._app_build_package(plan))
+            for key, value in (("activation_authorized", True), ("operator_revision", REV),
+                               ("identity_sha256", "0"*64)):
+                receipt_path.write_bytes(raw(dict(receipt, **{key: value})))
+                with self.subTest(key=key), self.assertRaises(RuntimeError):
+                    native._app_build_package(plan)
+
+    def test_native_app_release_routes_existing_typed_operation(self):
+        self.assertIn(native.APP_RELEASE_OPERATION, operations.RESERVED_TYPED_OPERATIONS)
+        with patch.object(native, "app_release", return_value={"status": "already_current"}) as run:
+            self.assertEqual({"status": "already_current"},
+                             operations.grabowski_operation_run(native.APP_RELEASE_OPERATION, {}))
+            run.assert_called_once_with(operations.operator, {})
+
+
+
 if __name__ == "__main__":
     unittest.main()
