@@ -5940,6 +5940,7 @@ def _transport_signed_one_call_evidence(
     tool_name: str,
     arguments_sha256: str,
     runtime_binding: dict[str, str],
+    arguments: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     # Atomic transport execution already owns one server-created, exact-target
     # capability.  Do not consume the outer signed carrier a second time inside
@@ -5995,6 +5996,7 @@ def _transport_signed_one_call_evidence(
             body_sha256=str(body_sha256),
             mac_sha256=str(mac_sha256),
             session_id=session_id,
+            arguments=arguments,
         )
     except grabowski_transport_assertion.TransportAssertionReplay:
         # A durable replay is materially different from a malformed or invalid

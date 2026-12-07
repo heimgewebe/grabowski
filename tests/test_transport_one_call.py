@@ -89,7 +89,8 @@ def _runtime_sha256() -> str:
 
 
 def _tool_body(
-    arguments: dict[str, object] | None = None, request_id: int = 7
+    arguments: dict[str, object] | None = None, request_id: int = 7,
+    *, tool_name: str = "grabowski_terminal_run",
 ) -> bytes:
     return json.dumps(
         {
@@ -97,7 +98,7 @@ def _tool_body(
             "id": request_id,
             "method": "tools/call",
             "params": {
-                "name": "grabowski_terminal_run",
+                "name": tool_name,
                 "arguments": arguments or {"argv": ["true"]},
             },
         },
@@ -767,8 +768,9 @@ class OperatorSignedTransportTests(unittest.TestCase):
         *,
         session_id: str,
         request_id: int,
+        tool_name: str = "grabowski_terminal_run",
     ) -> dict[str, str]:
-        body = _tool_body(arguments, request_id=request_id)
+        body = _tool_body(arguments, request_id=request_id, tool_name=tool_name)
         signed = ingress.signed_tool_headers(
             token=SECRET,
             body=body,
@@ -828,6 +830,145 @@ class OperatorSignedTransportTests(unittest.TestCase):
             assertion.canonical_arguments_sha256(public_arguments),
             roundtrip.canonical_arguments_sha256(domain_arguments),
         )
+
+    def test_signed_checkout_dry_run_fresh_carrier_reaches_domain(self) -> None:
+        tool_name = "grabowski_checkout_cleanup"
+        arguments = {
+            "repo": "/tmp/repo", "checkout_path": "/tmp/checkout",
+            "owner_id": "operator:cleanup", "dry_run": True,
+        }
+        public_arguments = {
+            **arguments, "reason": "Revalidate archived checkout",
+            "user_intent": "Plan safe checkout cleanup",
+        }
+        tool = SimpleNamespace(annotations=SimpleNamespace(readOnlyHint=False))
+        def signed_headers(session_id):
+            return self._signed_headers_for_arguments(
+                public_arguments, session_id=session_id, request_id=71,
+                tool_name=tool_name,
+            )
+        def dispatch(headers):
+            return operator._require_transport_roundtrip_for_tool(
+                tool_name=tool_name, arguments=arguments,
+                transport_arguments=public_arguments, context=_ctx(headers), tool=tool,
+            )
+        headers = signed_headers("checkout-plan-first")
+        first = dispatch(headers)
+        self.assertEqual("domain_delegated", first["replay_policy"])
+        with self.assertRaisesRegex(RuntimeError, "already consumed"):
+            dispatch(headers)
+        fresh = dispatch(signed_headers("checkout-plan-fresh"))
+        self.assertEqual("domain_delegated", fresh["replay_policy"])
+        self.assertNotEqual(first["request_id"], fresh["request_id"])
+        self.assertFalse((assertion.STATE_ROOT / assertion.REPLAY_FILTER_FILENAME).exists())
+
+    def test_terminal_bureau_release_fresh_signed_carrier_reaches_domain(self) -> None:
+        tool_name = "grabowski_bureau_pickup_release"
+        arguments = {"run_id": "BUR-RUN-20261207T055751Z-03dd6cda40"}
+        public_arguments = {
+            **arguments, "reason": "Reconcile exact terminal run",
+            "user_intent": "Release only unchanged terminal run leases",
+        }
+        tool = SimpleNamespace(annotations=SimpleNamespace(readOnlyHint=False))
+
+        def signed_headers(session_id):
+            return self._signed_headers_for_arguments(
+                public_arguments, session_id=session_id, request_id=71,
+                tool_name=tool_name,
+            )
+
+        def dispatch(headers):
+            return operator._require_transport_roundtrip_for_tool(
+                tool_name=tool_name, arguments=arguments,
+                transport_arguments=public_arguments, context=_ctx(headers), tool=tool,
+            )
+
+        headers = signed_headers("terminal-release-first")
+        first = dispatch(headers)
+        self.assertEqual("domain_delegated", first["replay_policy"])
+        with self.assertRaisesRegex(RuntimeError, "already consumed"):
+            dispatch(headers)
+        fresh = dispatch(signed_headers("terminal-release-fresh"))
+        self.assertEqual("domain_delegated", fresh["replay_policy"])
+        self.assertNotEqual(first["request_id"], fresh["request_id"])
+        self.assertFalse((assertion.STATE_ROOT / assertion.REPLAY_FILTER_FILENAME).exists())
+
+    def _sealed_captain_merge_arguments(self):
+        return {
+            "name": "captain-run", "profile": "captain", "allow_mutation": True,
+            "parameters": {
+                "actions": [{
+                    "action": "pr-merge", "high_impact": True, "role": "captain",
+                    "target": {"repo": "heimgewebe/example", "pr": 42,
+                               "base": "main", "merge_method": "squash"},
+                    "scope": {"allowed_effects": ["merge pull request 42"]},
+                    "risk": {"risk_level": "high", "irreversibility": "reversible",
+                             "recovery_path": "revert the squash commit"},
+                    "target_change": None, "receipt_path": "receipts/merge.json",
+                }],
+                "local_repo": "/tmp/example", "allow_execution": True,
+                "prepare_pr_settlement": {"review_batch_id": "a" * 32,
+                                          "actor_id": "operator", "purpose": "merge"},
+                "trusted_owner_mode": True,
+                "autonomy_policy": "act_unless_irreversible_or_ambiguous",
+            },
+        }
+
+    def test_sealed_captain_merge_fresh_signed_carrier_reaches_domain(self):
+        arguments = self._sealed_captain_merge_arguments()
+        public_arguments = {
+            **arguments, "reason": "Reconcile exact reviewed merge",
+            "user_intent": "Merge only the reviewed PR revision",
+        }
+        tool = SimpleNamespace(annotations=SimpleNamespace(readOnlyHint=False))
+
+        def signed_headers(session_id, request_id):
+            return self._signed_headers_for_arguments(
+                public_arguments, session_id=session_id, request_id=request_id,
+                tool_name="grip_run",
+            )
+
+        def dispatch(headers):
+            return operator._require_transport_roundtrip_for_tool(
+                tool_name="grip_run", arguments=arguments,
+                transport_arguments=public_arguments, context=_ctx(headers), tool=tool,
+            )
+
+        original = signed_headers("captain-sealed", 71)
+        first = dispatch(original)
+        self.assertEqual("domain_delegated", first["replay_policy"])
+        with self.assertRaisesRegex(RuntimeError, "already consumed"):
+            dispatch(original)
+        for headers in (signed_headers("captain-sealed", 72),
+                        signed_headers("captain-new-session", 71)):
+            fresh = dispatch(headers)
+            self.assertEqual("domain_delegated", fresh["replay_policy"])
+            self.assertNotEqual(first["request_id"], fresh["request_id"])
+        self.assertFalse((assertion.STATE_ROOT / assertion.REPLAY_FILTER_FILENAME).exists())
+
+    def test_captain_replay_delegation_rejects_ambiguous_or_rebindable_shapes(self):
+        for label, mutate in (
+            ("other grip", lambda x: x.update(name="agent-execution-happy-path")),
+            ("other profile", lambda x: x.update(profile="operator")),
+            ("coercible mutation flag", lambda x: x.update(allow_mutation=1)),
+            ("no execution", lambda x: x["parameters"].update(allow_execution=False)),
+            ("local review", lambda x: x["parameters"]["prepare_pr_settlement"].pop("review_batch_id")),
+            ("invalid batch", lambda x: x["parameters"]["prepare_pr_settlement"].update(review_batch_id="latest")),
+            ("saga", lambda x: x["parameters"].update(saga_run_ref="other")),
+            ("raw evidence", lambda x: x["parameters"].update(expected_head="b" * 40)),
+            ("unknown selector", lambda x: x["parameters"]["prepare_pr_settlement"].update(unknown=True)),
+            ("multi action", lambda x: x["parameters"]["actions"].append(x["parameters"]["actions"][0])),
+            ("other action", lambda x: x["parameters"]["actions"][0].update(action="deploy")),
+            ("target change", lambda x: x["parameters"]["actions"][0].update(target_change={"other": True})),
+            ("unknown target", lambda x: x["parameters"]["actions"][0]["target"].update(other=True)),
+            ("nonliteral PR", lambda x: x["parameters"]["actions"][0]["target"].update(pr=True)),
+            ("unknown argument", lambda x: x.update(session_escalation=True)),
+        ):
+            with self.subTest(label=label):
+                arguments = self._sealed_captain_merge_arguments()
+                mutate(arguments)
+                self.assertEqual("durable_transport_replay",
+                                 assertion._replay_policy_for_call("grip_run", arguments))
 
     def test_operator_signed_one_call_rejects_domain_tamper_after_signature(
         self,
