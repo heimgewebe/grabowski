@@ -1420,7 +1420,10 @@ def _assert_plan_source(plan: dict[str, Any]) -> tuple[dict[str, Any], Path, str
         raise ReviewExecutionRejected("first-party review plan source invalid")
     from grabowski_self_review_producer import _current_source
     worktree = Path(worktree_raw).resolve(strict=True)
-    if _current_source(worktree, binding) != source_raw:
+    if _current_source(
+        worktree, binding,
+        committed_pr_objects=kind == "grabowski_first_party_review_plan",
+    ) != source_raw:
         raise ReviewExecutionRejected("first-party review plan source drift")
     return binding, worktree, source_raw
 
@@ -1708,7 +1711,9 @@ def _assert_first_party_source_current(
     binding = session["binding"]
     worktree = Path(session["worktree"])
     from grabowski_self_review_producer import _current_source
-    if _current_source(worktree, binding) != session["source_raw_diff_sha256"]:
+    if _current_source(
+        worktree, binding, committed_pr_objects=True,
+    ) != session["source_raw_diff_sha256"]:
         raise ReviewExecutionRejected("first-party review source revision drift")
     _first_party_signed_diff(
         worktree, session, session_root=session_root, signers=signers,
@@ -3317,7 +3322,9 @@ def verified_first_party_semantic_review_passes(
             if supplied_repository != session_repository:
                 raise ReviewExecutionRejected("first-party repository crossed review session")
         repository = session_repository
-        if _current_source(repository, expected) != session["source_raw_diff_sha256"]:
+        if _current_source(
+            repository, expected, committed_pr_objects=True,
+        ) != session["source_raw_diff_sha256"]:
             raise ReviewExecutionRejected("first-party verified source identity changed")
     material = _canonical(session)
     parent_fd = _private_dir(session_path.parent)

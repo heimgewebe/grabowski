@@ -296,12 +296,19 @@ class ServerReviewProducerTests(unittest.TestCase):
         self.assertEqual(str(self.repo), str(planner.call_args.kwargs["repo"]))
 
 
-    def test_prepare_firstparty_reuses_exact_request_and_preserves_real_clean_checkout(self):
+    def test_prepare_firstparty_reuses_exact_request_and_preserves_committed_objects(self):
         from tools import pr_review_gate as gate
 
-        # Only the remote observation and managed-repository admission are
-        # fixture seams. Actual Git cleanliness and raw diff, private plan
-        # publication, exact replay and CLI gate template use real code.
+        # Remote observations are fixture seams. Managed Git identity,
+        # committed objects, private plan publication and replay use real code.
+        managed_root = self.root / "managed"
+        managed_root.mkdir()
+        canonical = managed_root / "grabowski"
+        self.repo.rename(canonical)
+        self.repo = canonical
+        subprocess.run(["git", "-C", str(self.repo), "remote", "add",
+                        "origin", "git@github.com:heimgewebe/grabowski.git"],
+                       check=True)
         diff = subprocess.check_output(
             ["git", "-C", str(self.repo), "diff", self.base, self.head, "--"],
         )
@@ -328,8 +335,7 @@ class ServerReviewProducerTests(unittest.TestCase):
             mock.patch.dict(sys.modules, {"pr_review_gate": gate}),
             mock.patch.object(gate, "load_pr_state", return_value=state),
             mock.patch.object(gate, "expected_check_names_for_repo", return_value=()),
-            mock.patch.object(producer, "_managed_repository_identity",
-                              return_value=(self.repo, "heimgewebe/grabowski")),
+            mock.patch.object(producer, "MANAGED_REPOS_ROOT", managed_root),
             mock.patch.object(producer, "_require_live_pr") as live,
             mock.patch.object(producer, "RECEIPTS", self.receipts),
             mock.patch.object(gate.review_provenance, "RECEIPT_ROOT", self.receipts),
@@ -364,10 +370,24 @@ class ServerReviewProducerTests(unittest.TestCase):
             self.assertEqual(b"", subprocess.check_output([
                 "git", "-C", str(self.repo), "status", "--porcelain",
             ]))
-            (self.repo / "genuine-source-change.txt").write_text("dirty", encoding="utf-8")
-            with self.assertRaisesRegex(execute.ReviewExecutionRejected, "not clean"):
-                producer.prepare_first_party_pr(repo=self.repo, pr=1649, request_id=request)
-            (self.repo / "genuine-source-change.txt").unlink()
+            tracked = self.repo / "src/example.py"
+            original = tracked.read_bytes()
+            tracked.write_bytes(b"dirty working-tree content\n")
+            untracked = self.repo / "genuine-source-change.txt"
+            untracked.write_text("dirty", encoding="utf-8")
+            try:
+                self.assertEqual(first, run())
+                self.assertEqual(before.st_ino, path.stat().st_ino)
+                self.assertEqual(plan, producer._load_plan(batch))
+                self.assertNotEqual(b"", subprocess.check_output([
+                    "git", "-C", str(self.repo), "status", "--porcelain",
+                ]))
+                self.assertEqual(diff, subprocess.check_output([
+                    "git", "-C", str(self.repo), "diff", self.base, self.head, "--",
+                ]))
+            finally:
+                tracked.write_bytes(original)
+                untracked.unlink()
             # Same request ID cannot silently mint another batch on diff drift.
             state["pr_diff_text"] = "diff --git a/x b/x\n"
             state["pr_diff_sha256"] = hashlib.sha256(state["pr_diff_text"].encode()).hexdigest()
@@ -381,10 +401,16 @@ class ServerReviewProducerTests(unittest.TestCase):
             other = "d" * 32
             state["pr_diff_text"] = canonical.decode("utf-8")
             state["pr_diff_sha256"] = gate.github_pr_diff_identity_sha256(diff)
-            (self.repo / "dirty.txt").write_text("dirty", encoding="utf-8")
-            with self.assertRaisesRegex(execute.ReviewExecutionRejected, "not clean"):
-                producer.prepare_first_party_pr(repo=self.repo, pr=1649, request_id=other)
-            (self.repo / "dirty.txt").unlink()
+            # A genuinely absent committed object is still a pre-plan error.
+            loose_head = self.repo / ".git/objects" / self.head[:2] / self.head[2:]
+            saved = self.root / "saved-head-object"
+            loose_head.rename(saved)
+            try:
+                with self.assertRaisesRegex(execute.ReviewExecutionRejected,
+                                            "trusted source Git probe failed"):
+                    producer.prepare_first_party_pr(repo=self.repo, pr=1649, request_id=other)
+            finally:
+                saved.rename(loose_head)
             state["pr_diff_text"] = "diff --git a/x b/x\n"
             state["pr_diff_sha256"] = hashlib.sha256(state["pr_diff_text"].encode()).hexdigest()
             with self.assertRaisesRegex(execute.ReviewExecutionRejected, "identity drift"):

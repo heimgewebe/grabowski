@@ -207,8 +207,9 @@ def _active_bureau_review_checkout(real: Path, canonical: Path, root: Path) -> b
 
 def _managed_repository_identity(
     repo: Path, *, expected_repo: str | None = None,
+    canonical_pr_source: bool = False,
 ) -> tuple[Path, str]:
-    """Resolve one supported checkout from Git common-dir and origin identity."""
+    """Resolve a supported checkout, or its canonical committed-PR source."""
     try:
         real = repo.resolve(strict=True)
         root = MANAGED_REPOS_ROOT.resolve(strict=True)
@@ -246,6 +247,13 @@ def _managed_repository_identity(
     ) is not None
     if common != (canonical / ".git").resolve(strict=True):
         raise provenance.ReviewExecutionRejected("review source Git common-dir mismatch")
+    if canonical_pr_source and real != canonical:
+        # A linked checkout is only a repository selector for committed PR
+        # objects. Do not query its mutable lifecycle or lease. Revalidate
+        # the canonical repository itself, including its managed origin.
+        if not real.is_relative_to(root):
+            raise provenance.ReviewExecutionRejected("review source not a managed checkout")
+        return _managed_repository_identity(canonical, expected_repo=expected_repo)
     if (
         real != canonical and real.parent not in worktrees and not aef_checkout
         and not _registered_lane_checkout(real, canonical, common, root)
@@ -271,7 +279,9 @@ def _managed_repository_identity(
     return real, slug
 
 
-def _current_source(repo: Path, binding: dict[str, Any]) -> str:
+def _current_source(
+    repo: Path, binding: dict[str, Any], *, committed_pr_objects: bool = False,
+) -> str:
     real, _slug = _managed_repository_identity(
         repo, expected_repo=binding.get("repo") if isinstance(binding, dict) else None,
     )
@@ -286,11 +296,20 @@ def _current_source(repo: Path, binding: dict[str, Any]) -> str:
         if observed_repo != real or context != requested:
             raise provenance.ReviewExecutionRejected("frozen Candidate source drift")
         return provenance._digest(context)
-    head = _read_command(real, ["rev-parse", "HEAD"]).decode().strip()
-    if head != binding["head_sha"]:
-        raise provenance.ReviewExecutionRejected("review checkout head changed")
-    if _read_command(real, ["status", "--porcelain", "--untracked-files=normal"]):
-        raise provenance.ReviewExecutionRejected("review checkout not clean")
+    canonical_objects = (
+        committed_pr_objects
+        and binding.get("review_purpose") == "pull_request"
+        and real == MANAGED_REPOS_ROOT.resolve(strict=True) / _slug.split("/")[-1]
+    )
+    if canonical_objects:
+        if _read_command(real, ["cat-file", "-t", binding["head_sha"]]).strip() != b"commit":
+            raise provenance.ReviewExecutionRejected("review head commit absent")
+    else:
+        head = _read_command(real, ["rev-parse", "HEAD"]).decode().strip()
+        if head != binding["head_sha"]:
+            raise provenance.ReviewExecutionRejected("review checkout head changed")
+        if _read_command(real, ["status", "--porcelain", "--untracked-files=normal"]):
+            raise provenance.ReviewExecutionRejected("review checkout not clean")
     if _read_command(real, ["cat-file", "-t", binding["base_sha"]]).strip() != b"commit":
         raise provenance.ReviewExecutionRejected("review base commit absent")
     raw = _read_command(
@@ -738,9 +757,11 @@ def plan_first_party_review(
         raise provenance.ReviewExecutionRejected(
             "first-party direct review purpose and release binding do not match"
         )
-    real, repo_slug = _managed_repository_identity(repo)
     if request_id is not None and purpose != "pull_request":
         raise provenance.ReviewExecutionRejected("replayable preparation is PR-only")
+    real, repo_slug = _managed_repository_identity(
+        repo, canonical_pr_source=request_id is not None,
+    )
     batch = secrets.token_hex(16) if request_id is None else _preparation_batch_id(request_id)
     candidate = {
         "repo": repo_slug, "pr": pr, "base_sha": base_sha,
@@ -749,7 +770,9 @@ def plan_first_party_review(
         **({"release_binding": release_binding} if purpose == "post_merge_release" else {}),
     }
     binding = _binding(candidate)
-    raw_identity = _current_source(real, binding)
+    raw_identity = _current_source(
+        real, binding, committed_pr_objects=request_id is not None,
+    )
     if purpose == "post_merge_release" and binding["diff_sha256"] != raw_identity:
         raise provenance.ReviewExecutionRejected(
             "first-party release must bind the full serving-to-target raw diff"
@@ -1200,7 +1223,7 @@ def _seal_first_party_review(
     if (
         not isinstance(source_raw, str)
         or HEX64.fullmatch(source_raw) is None
-        or _current_source(worktree, binding) != source_raw
+        or _current_source(worktree, binding, committed_pr_objects=True) != source_raw
     ):
         raise provenance.ReviewExecutionRejected("first-party direct source drift")
     observed_at = int(__import__("time").time()) if now_unix is None else now_unix
@@ -1479,7 +1502,7 @@ def prepare_first_party_pr(*, repo: Path, pr: int, request_id: str) -> dict[str,
         if exc.name != "pr_review_gate":
             raise
         from tools import pr_review_gate as gate
-    real, slug = _managed_repository_identity(repo)
+    real, slug = _managed_repository_identity(repo, canonical_pr_source=True)
     state = gate.load_pr_state(real, pr)
     item = state.get("pr") or {}
     if (
