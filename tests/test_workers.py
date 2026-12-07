@@ -463,7 +463,9 @@ function makeSemanticSnapshot(spec, child = null) {
       nodes.nodeType.push(node.nodeType || (node.nodeName === '#text' ? 3 : 1));
       nodes.nodeName.push(stringIndex(node.nodeName));
       nodes.backendNodeId.push(node.backendNodeId);
-      nodes.attributes.push((node.attributes || []).map(stringIndex));
+      // Native CDP uses -1 as the empty attribute-value sentinel, not a string.
+      nodes.attributes.push((node.attributes || []).map((value, index) =>
+        typeof value === 'number' ? value : index % 2 === 1 && value === '' ? -1 : stringIndex(value)));
       if (node.layout === false) return;
       layout.nodeIndex.push(nodeIndex);
       layout.styles.push(node.emptyStyle ? [] : [
@@ -536,7 +538,15 @@ function fallbackSnapshot() {
     })),
   ]);
   if (readVisibleTextScenario) return makeSemanticSnapshot([
-    {parent: -1, backendNodeId: 101, nodeName: 'DIV'},
+    {parent: -1, backendNodeId: 101, nodeName: 'DIV', attributes: ({
+      'read-visible-text-empty-class': ['class', '', 'data-large', 'x'.repeat(5000), 'role', '', 'aria-hidden', ''],
+      'read-visible-text-empty-hidden': ['hidden', ''],
+      'read-visible-text-empty-inert': ['inert', ''],
+      'read-visible-text-empty-editable': ['contenteditable', ''],
+      'read-visible-text-malformed-proof': ['role', -2],
+      'read-visible-text-malformed-name': [-1, ''],
+      'read-visible-text-duplicate-proof': ['aria-hidden', 'false', 'aria-hidden', 'true'],
+    })[scenario] || []},
     {parent: 0, backendNodeId: 102, nodeName: '#text', layoutText: 'Bitte bis Montag anrufen'},
     {parent: 0, backendNodeId: 103, nodeName: 'DIV', attributes: ['hidden', '']},
     {parent: 2, backendNodeId: 104, nodeName: '#text', layoutText: 'hidden-' + marker},
@@ -5261,6 +5271,35 @@ globalThis.fetch = async () => ({
                 self.assertNotEqual(execution.returncode, 0)
                 self.assertFalse(payload["ok"])
                 self.assertIsNone(payload["state"])
+
+    def test_visible_text_snapshot_attributes_only_require_proof_values(self) -> None:
+        selection = {"role": "text", "expected_origin": "https://before.invalid"}
+        execution, payload = self._run_browser_semantic_node(
+            "read-visible-text-empty-class", observation_filter=selection
+        )
+        self.assertEqual(execution.returncode, 0, execution.stderr)
+        state = payload["state"]
+        self.assertEqual(len(state["elements"]), 2)
+        self.assertEqual(state["elements"][0]["name"], "Bitte bis Montag anrufen")
+        self.assertTrue(state["elements"][1]["name"].startswith("Termin Dienstag "))
+        self.assertEqual(state["text_coverage"]["unverified"], 0)
+        self.assertNotIn("secret", json.dumps(state["elements"]))
+        for attribute in ("hidden", "inert", "editable"):
+            with self.subTest(attribute=attribute):
+                execution, payload = self._run_browser_semantic_node(
+                    "read-visible-text-empty-" + attribute, observation_filter=selection
+                )
+                self.assertEqual(execution.returncode, 0, execution.stderr)
+                self.assertEqual(payload["state"]["elements"], [])
+                self.assertEqual(payload["state"]["text_coverage"]["unverified"], 0)
+        for malformed in ("malformed-proof", "malformed-name", "duplicate-proof"):
+            with self.subTest(malformed=malformed):
+                execution, payload = self._run_browser_semantic_node(
+                    "read-visible-text-" + malformed, observation_filter=selection
+                )
+                self.assertEqual(execution.returncode, 0, execution.stderr)
+                self.assertEqual(payload["state"]["elements"], [])
+                self.assertGreater(payload["state"]["text_coverage"]["unverified"], 0)
 
     def test_visible_text_duplicate_layout_rows_are_local_failures(self) -> None:
         selection = {"role": "text", "expected_origin": "https://before.invalid"}
