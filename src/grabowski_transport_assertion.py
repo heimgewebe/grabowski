@@ -24,9 +24,12 @@ REPLAY_RETENTION_SECONDS = 900
 # Only surfaces with a durable domain-owned duplicate/reconciliation contract.
 # Task starts reuse normalized execution identities; Bureau candidate record
 # and close use source-bound idempotency keys and transactional predecessor CAS.
+# Terminal Bureau release binds an immutable run, terminal readback and exact
+# lease lineage; a completed release is reconciled from its own result record.
 DOMAIN_REPLAY_DELEGATED_TO_SEMANTICS = frozenset({
     "grabowski_task_start",
     "grabowski_bureau_candidate_record",
+    "grabowski_bureau_pickup_release",
 })
 CONSUMPTION_KIND = "grabowski_transport_one_call_consumption"
 STATE_ROOT = Path.home() / ".local/state/grabowski/transport-one-call"

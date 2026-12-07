@@ -80,6 +80,10 @@ itself reconcile repetition safely.
   candidate mutation/CAS. A fresh signed logical retry can therefore reach
   the Bureau domain despite historical body quarantine. The old opaque
   transport path is not a substitute for this domain decision.
+- Terminal Bureau pickup release uses the same exact request protection. A new
+  signed request can reconcile the exact terminal run and existing release result;
+  the domain retains terminal readback, acquisition lineage, per-run locking and
+  lease-generation CAS. A successor lease is never released by the old run.
 - Ordinary checkout-cleanup dry runs use the same exact, expiry-bound request
   state. The server derives this mode from the actual raw arguments and
   verifies their digest against the signed assertion. The domain creates a

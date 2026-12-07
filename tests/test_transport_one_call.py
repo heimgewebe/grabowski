@@ -862,6 +862,37 @@ class OperatorSignedTransportTests(unittest.TestCase):
         self.assertNotEqual(first["request_id"], fresh["request_id"])
         self.assertFalse((assertion.STATE_ROOT / assertion.REPLAY_FILTER_FILENAME).exists())
 
+    def test_terminal_bureau_release_fresh_signed_carrier_reaches_domain(self) -> None:
+        tool_name = "grabowski_bureau_pickup_release"
+        arguments = {"run_id": "BUR-RUN-20261207T055751Z-03dd6cda40"}
+        public_arguments = {
+            **arguments, "reason": "Reconcile exact terminal run",
+            "user_intent": "Release only unchanged terminal run leases",
+        }
+        tool = SimpleNamespace(annotations=SimpleNamespace(readOnlyHint=False))
+
+        def signed_headers(session_id):
+            return self._signed_headers_for_arguments(
+                public_arguments, session_id=session_id, request_id=71,
+                tool_name=tool_name,
+            )
+
+        def dispatch(headers):
+            return operator._require_transport_roundtrip_for_tool(
+                tool_name=tool_name, arguments=arguments,
+                transport_arguments=public_arguments, context=_ctx(headers), tool=tool,
+            )
+
+        headers = signed_headers("terminal-release-first")
+        first = dispatch(headers)
+        self.assertEqual("domain_delegated", first["replay_policy"])
+        with self.assertRaisesRegex(RuntimeError, "already consumed"):
+            dispatch(headers)
+        fresh = dispatch(signed_headers("terminal-release-fresh"))
+        self.assertEqual("domain_delegated", fresh["replay_policy"])
+        self.assertNotEqual(first["request_id"], fresh["request_id"])
+        self.assertFalse((assertion.STATE_ROOT / assertion.REPLAY_FILTER_FILENAME).exists())
+
     def test_operator_signed_one_call_rejects_domain_tamper_after_signature(
         self,
     ) -> None:
