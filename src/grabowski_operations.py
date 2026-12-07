@@ -38,6 +38,7 @@ NATIVE_BUILD_RECEIPT_OPERATION = "native-nix-build-receipt"
 NATIVE_DAY2_PREFLIGHT_OPERATION = "native-nix-day2-preflight"
 NATIVE_DAY2_STAGE_OPERATION = "native-nix-day2-stage"
 NATIVE_DAY2_OBSERVE_OPERATION = "native-nix-day2-observe"
+NATIVE_DAY2_PROMOTE_OPERATION = "native-nix-day2-promote"
 BACKUP_NTFS_CHECK_OPERATION = "backup-ntfs-check"
 BACKUP_NTFS_CLEAR_DIRTY_OPERATION = "backup-ntfs-clear-dirty"
 BACKUP_SMART_READ_OPERATION = "backup-smart-read"
@@ -103,6 +104,7 @@ RESERVED_TYPED_OPERATIONS = frozenset(
         NATIVE_DAY2_PREFLIGHT_OPERATION,
         NATIVE_DAY2_STAGE_OPERATION,
         NATIVE_DAY2_OBSERVE_OPERATION,
+        NATIVE_DAY2_PROMOTE_OPERATION,
         BLOCKADE_AUTHORITY_HARDEN_OPERATION,
         ROOTBROKER_AUTHORITY_REFRESH_OPERATION,
         PLATFORM_CONNECTOR_CAPTURE_OPERATION,
@@ -1722,6 +1724,13 @@ def grabowski_operation_list() -> dict[str, Any]:
         "step_count": len(observe_plan["steps"]), "typed_builtin": True,
         "effect": observe_plan["effect"],
     }
+    promotion_plan = native_receipt.promotion_plan(None)
+    operations[NATIVE_DAY2_PROMOTE_OPERATION] = {
+        "description": promotion_plan["description"],
+        "parameters": promotion_plan["parameter_names"],
+        "step_count": len(promotion_plan["steps"]), "typed_builtin": True,
+        "effect": promotion_plan["effect"],
+    }
     operations[FLEET_MUTATION_OPERATION] = {
         "description": "Atomically mutate one validated Fleet host with CAS, receipt and readback.",
         "parameters": [
@@ -1808,6 +1817,9 @@ def grabowski_operation_plan(operation: str,
     if operation == NATIVE_DAY2_OBSERVE_OPERATION:
         import grabowski_native_receipt as native_receipt
         return native_receipt.observe_plan(parameters)
+    if operation == NATIVE_DAY2_PROMOTE_OPERATION:
+        import grabowski_native_receipt as native_receipt
+        return native_receipt.promotion_plan(parameters)
     if operation == FLEET_MUTATION_OPERATION:
         return fleet_mutation.plan_registry_mutation(parameters)["public"]
     if operation == BLOCKADE_AUTHORITY_HARDEN_OPERATION:
@@ -1837,6 +1849,9 @@ def grabowski_operation_run(operation: str,
     if operation == NATIVE_DAY2_OBSERVE_OPERATION:
         import grabowski_native_receipt as native_receipt
         return native_receipt.observe(operator, privileged, parameters)
+    if operation == NATIVE_DAY2_PROMOTE_OPERATION:
+        import grabowski_native_receipt as native_receipt
+        return native_receipt.promote(operator, privileged, parameters)
     if operation == FLEET_MUTATION_OPERATION:
         return _run_fleet_registry_mutation(parameters)
     if operation == BLOCKADE_AUTHORITY_HARDEN_OPERATION:
