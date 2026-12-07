@@ -298,6 +298,7 @@ class BackupNtfsOperationTests(unittest.TestCase):
                         operations.NATIVE_DAY2_PREFLIGHT_OPERATION,
                         operations.NATIVE_DAY2_STAGE_OPERATION,
                         operations.NATIVE_DAY2_OBSERVE_OPERATION,
+                        operations.NATIVE_DAY2_PROMOTE_OPERATION,
                     },
                     set(missing["operations"]),
                 )
