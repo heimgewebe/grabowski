@@ -2379,6 +2379,26 @@ class GripFoundationTests(unittest.TestCase):
         )
         self.assertEqual("pass", retry_check["status"])
 
+    def test_native_form_grip_resolves_target_in_gateway(self) -> None:
+        module = types.ModuleType("grabowski_workers")
+        gateway = Mock(return_value={
+            "ok": True, "result_code": "ok",
+            "retry_readback": {"retry_authorized": False},
+            "audit": {"outcome": {"recorded": True}},
+        })
+        module.browser_semantic_gateway = gateway
+        selection = {"role": "combobox", "name_contains": "Visibility",
+                     "expected_origin": "https://example.invalid"}
+        with patch.dict(sys.modules, {"grabowski_workers": module}):
+            result = grips.grip_run("browser-semantic-act", {
+                "worker_id": "b" * 20, "action_kind": "set_native_value",
+                "observation_filter": selection, "text_value": "Private",
+            }, profile="operator", allow_mutation=True)
+        self.assertEqual("passed", result["receipt"]["status"])
+        gateway.assert_called_once_with("b" * 20, "act",
+            action_kind="set_native_value", observation_filter=selection,
+            text_value="Private")
+
     def test_browser_semantic_act_grip_fails_if_audit_is_not_preserved(self) -> None:
         module = types.ModuleType("grabowski_workers")
         module.browser_semantic_gateway = Mock(
@@ -24219,7 +24239,9 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
                  "device_remap_archive", "device_remap_cleanup", "device_remap_no_witness",
                  "exact_witness_archive",
                  "device_remap_replaced_witness", "device_remap_incoherent", "physical_root_drift",
-                 "original_owner_drift",
+                 "original_owner_drift", "protected_reuse", "protected_reuse_missing",
+                 "protected_reuse_wrong_generation", "protected_reuse_opt_in",
+                 "protected_reuse_physical_drift",
                  "binding_drift", "unsafe_plan", "opened", "updated", "successor",
                  "followup", "unknown", "no_change", "deployed", "merged_opened",
                  "source_false", "source_absent", "merged_source_false", "owned_opened",
@@ -24285,6 +24307,46 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
                     original["owner_id"] = "lane:" + "e" * 32
                 lane = {"lane_id": "b" * 32, "receipt_sha256": "c" * 64,
                         "worktree_receipt": {"lifecycle": original}}
+                successor_lane = None
+                if case.startswith("protected_reuse"):
+                    source_id = "e" * 32
+                    binding["source"] = {"kind": "work_lane", "id": source_id}
+                    original["owner_id"] = "lane:" + source_id
+                    original["identity"] = {
+                        "checkout_key": item["checkout_key"], "generation_id": "prior"
+                    }
+                    lane["lane_id"] = source_id
+                    successor_lifecycle = {
+                        **binding,
+                        "automatic_cleanup_authorized": case == "protected_reuse_opt_in",
+                        "identity": {
+                            "checkout_key": item["checkout_key"], "generation_id": "successor",
+                            "action": "terminal_reuse", "state": "active",
+                            "prior_generation_id": "wrong" if case == "protected_reuse_wrong_generation" else "prior",
+                        },
+                        "physical_checkout": deepcopy(physical),
+                    }
+                    if case == "protected_reuse_physical_drift":
+                        drifted = successor_lifecycle["physical_checkout"]
+                        drifted["git_dir"]["inode"] += 1
+                        drifted["physical_identity_sha256"] = physical_checkout._identity_sha256({
+                            k: v for k, v in drifted.items() if k != "physical_identity_sha256"
+                        })
+                    if case != "protected_reuse_missing":
+                        successor_lane = {
+                            "lane_id": "b" * 32,
+                            "inputs": {
+                                "lease_owner_id": owner, "target_path": path,
+                                "branch": self.BRANCH, "source": binding["source"],
+                            },
+                            "worktree_receipt": {"lifecycle": successor_lifecycle},
+                        }
+
+                def lane_read(receipt_path):
+                    if case.startswith("protected_reuse") and receipt_path.stem == "b" * 32:
+                        return successor_lane
+                    return lane
+
                 evidence = {"evidence_sha256": "d" * 64, "lane_receipt_sha256": "c" * 64,
                             "terminal_state": "pr_merged"}
                 terminal_states = {"opened": "pr_opened", "updated": "pr_updated",
@@ -24346,7 +24408,7 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
                     patch("grabowski_checkout_terminal_sources.source_terminal_evidence",
                           side_effect=RuntimeError("source unavailable") if case == "source_error" else None,
                           return_value=evidence) as terminal_evidence,
-                    patch("grabowski_work_acquire._read_state", return_value=lane),
+                    patch("grabowski_work_acquire._read_state", side_effect=lane_read),
                     patch("grabowski_physical_checkout.capture_physical_checkout_identity",
                           return_value=observed) as capture,
                     patch("grabowski_checkouts.grabowski_checkout_archive",
@@ -24363,8 +24425,22 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
                                             allow_mutation=True, command_runner=FakeGit(),
                                             github_runner=github_runner)
                 status = result["receipt"]["status"]
-                if case in {"physical_root_drift", "original_owner_drift"}:
+                if case in {"physical_root_drift", "original_owner_drift",
+                            "protected_reuse_missing", "protected_reuse_wrong_generation",
+                            "protected_reuse_opt_in"}:
                     capture.assert_not_called()
+                if case.startswith("protected_reuse"):
+                    terminal_evidence.assert_not_called()
+                    archive.assert_not_called()
+                    cleanup.assert_not_called()
+                    if case == "protected_reuse":
+                        self.assertEqual("passed", status)
+                        self.assertFalse(result["output"]["errors"])
+                        self.assertIn("successor_automatic_cleanup_not_authorized",
+                                      [entry["reason"] for entry in result["output"]["skipped"]])
+                    else:
+                        self.assertEqual("blocked", status)
+                        self.assertTrue(result["output"]["errors"])
                 if case in {"physical_root_drift", "original_owner_drift", "physical_drift",
                             "device_remap_no_witness", "device_remap_replaced_witness",
                             "device_remap_incoherent", "source_false", "source_absent",
@@ -24434,6 +24510,48 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
                 self.assertEqual(0, output["actions"])
                 visited.update(row["path"] for row in output["skipped"] if row["reason"] == "dirty_or_unobservable")
             self.assertEqual({row["path"] for row in items}, visited)
+
+    def test_periodic_rotation_preserves_both_cohorts_under_shared_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for cleanup_count, other_count in ((4, 11), (1, 5), (5, 1)):
+                with self.subTest(cleanup=cleanup_count, other=other_count):
+                    cleanup_items = [
+                        self._owned_item(str(Path(tmp) / f"cleanup-{i}"),
+                                         state="cleanup_candidate", dirty=True)
+                        for i in range(cleanup_count)
+                    ]
+                    other_items = [
+                        self._owned_item(str(Path(tmp) / f"new-{i}"),
+                                         state="completed_retained", dirty=True)
+                        for i in range(other_count)
+                    ]
+                    items = cleanup_items + other_items
+                    visited = set()
+                    for epoch in range(2 * max(cleanup_count, other_count)):
+                        with patch("grabowski_checkouts.checkout_inventory",
+                                   return_value={"worktrees": items}):
+                            result = grips.run_grip(
+                                "worktree-hygiene-reconcile",
+                                {**self._parameters(tmp), "include_terminal_owners": True,
+                                 "max_candidates": 2, "scan_epoch": epoch},
+                                allow_mutation=True, command_runner=FakeGit(),
+                                github_runner=Mock(side_effect=AssertionError(
+                                    "dirty candidates must not query GitHub")),
+                            )
+                        self.assertEqual("passed", result["receipt"]["status"])
+                        output = result["output"]
+                        selected = [
+                            row["path"] for row in output["skipped"]
+                            if row["reason"] == "dirty_or_unobservable"
+                        ]
+                        preferred = cleanup_items if epoch % 2 == 0 else other_items
+                        self.assertEqual(2, output["candidate_attempts"])
+                        self.assertEqual(len(items) - 2, output["candidate_budget_deferred"])
+                        self.assertEqual(0, output["actions"])
+                        self.assertTrue(set(selected[:min(2, len(preferred))])
+                                        <= {item["path"] for item in preferred})
+                        visited.update(selected)
+                    self.assertEqual({item["path"] for item in items}, visited)
 
     def test_batch_preflight_revalidates_exact_source_before_archive(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

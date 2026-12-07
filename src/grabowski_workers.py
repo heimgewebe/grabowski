@@ -2656,6 +2656,15 @@ BROWSER_EFFECT_CONTRACTS: dict[str, dict[str, Any]] = {
             "readback_grants_retry_authority": False,
         },
     },
+    "form_field_mutation": {
+        "admission": "implemented",
+        "requires_operator_mutation": True,
+        "ambiguous_outcome": {
+            "retry_authorized": False,
+            "authoritative_readback_required": True,
+            "readback_grants_retry_authority": False,
+        },
+    },
     "network_navigation": {
         "admission": "implemented",
         "requires_operator_mutation": True,
@@ -2744,6 +2753,18 @@ BROWSER_ACTION_CATALOG: dict[str, dict[str, Any]] = {
         "required_adapter_family": "cdp",
         "requires_text_value": True,
     },
+    "set_native_value": {
+        "effect_class": "form_field_mutation",
+        "requires_element": True,
+        "required_adapter_family": "cdp",
+        "requires_text_value": True,
+    },
+    "verify_native_value": {
+        "effect_class": "read",
+        "requires_element": True,
+        "required_adapter_family": "cdp",
+        "requires_text_value": True,
+    },
     "press_enter": {
         "effect_class": "network_navigation",
         "requires_element": True,
@@ -2783,8 +2804,9 @@ BROWSER_ELEMENT_NAME_MAX = 160
 BROWSER_OBSERVATION_ROLES = frozenset({
     "button", "link", "textbox", "checkbox", "radio", "combobox", "listbox",
     "option", "slider", "spinbutton", "switch", "tab", "menuitem", "treeitem",
-    "heading",
+    "heading", "date", "datetime", "time", "month", "week",
 })
+BROWSER_NATIVE_FORM_ACTIONS = frozenset({"set_native_value", "verify_native_value"})
 BROWSER_SEMANTIC_RESULT_CODES = {
     "ok",
     "transport",
@@ -2841,7 +2863,7 @@ const sameDocumentNavigations = [];
 const semanticRoles = new Set([
   'button', 'link', 'textbox', 'checkbox', 'radio', 'combobox', 'listbox',
   'option', 'slider', 'spinbutton', 'switch', 'tab', 'menuitem', 'treeitem',
-  'heading',
+  'heading', 'date', 'datetime', 'time', 'month', 'week',
 ]);
 
 function emit(payload, status = 0) {
@@ -3003,10 +3025,24 @@ function semanticSnapshotNode(document, strings, nodeIndex) {
     return null;
   }
   const decodedAttributes = [];
-  for (const stringIndex of encodedAttributes) {
-    const value = semanticSnapshotString(strings, stringIndex, 4096);
+  // The snapshot-node consumers prove visibility and editability; they do not
+  // consume class, data attributes, inline style or other attribute values.
+  // Chromium uses -1 for an empty attribute value (e.g. class="").
+  // Preserve presence for hidden/inert/contenteditable and never interpret
+  // that value sentinel as a valid attribute name or an arbitrary bad index.
+  const proofAttributes = new Set(['hidden', 'inert', 'aria-hidden', 'role', 'contenteditable']);
+  const seenProofAttributes = new Set();
+  for (let index = 0; index < encodedAttributes.length; index += 2) {
+    const rawName = semanticSnapshotString(strings, encodedAttributes[index], 4096);
+    if (rawName === null) return null;
+    const name = rawName.toLowerCase();
+    if (!proofAttributes.has(name)) continue;
+    if (seenProofAttributes.has(name)) return null;
+    seenProofAttributes.add(name);
+    const valueIndex = encodedAttributes[index + 1];
+    const value = valueIndex === -1 ? '' : semanticSnapshotString(strings, valueIndex, 4096);
     if (value === null) return null;
-    decodedAttributes.push(value);
+    decodedAttributes.push(name, value);
   }
   return {
     backendNodeId: backendNodeIds[nodeIndex],
@@ -4004,7 +4040,9 @@ function semanticRole(node) {
   const role = boundedText(node.role && node.role.value, 64);
   // Native input[type=search] has the AX role searchbox. Treat it as the
   // already supported text-input contract, including immediate revalidation.
-  return role === 'searchbox' ? 'textbox' : role;
+  const nativeRoles = {searchbox:'textbox', date:'date', datetime:'datetime',
+    inputtime:'time', time:'time', month:'month', week:'week'};
+  return nativeRoles[role.toLowerCase()] || role;
 }
 
 async function readTextElements(identity, selection) {
@@ -4174,7 +4212,8 @@ async function readState() {
   const state = stateResponse.result ? stateResponse.result.value : undefined;
   if (!state || typeof state.origin !== 'string') throw new Error('protocol');
   const textOnly = request.observation_filter && request.observation_filter.role === 'text';
-  if (textOnly && state.origin !== request.observation_filter.expected_origin) throw new Error('protocol');
+  if (request.observation_filter && request.observation_filter.expected_origin &&
+      state.origin !== request.observation_filter.expected_origin) throw new Error('protocol');
   const observation = textOnly
     ? await readTextElements(identity, request.observation_filter)
     : {elements: await readElements()};
@@ -4220,7 +4259,7 @@ function sameState(left, right) {
     sameElements(left.elements, right.elements);
 }
 
-async function verifyElementImmediately(expected) {
+async function verifyElementImmediately(expected, executionContextId = undefined) {
   if (!expected || !/^[1-9][0-9]{0,19}$/.test(String(expected.backend_node_id || ''))) {
     throw new Error('element-contract');
   }
@@ -4247,7 +4286,7 @@ async function verifyElementImmediately(expected) {
   if (role !== expected.role || naming.name !== expected.name) throw new Error('stale-snapshot');
   let resolved;
   try {
-    resolved = await call('DOM.resolveNode', {backendNodeId});
+    resolved = await call('DOM.resolveNode', {backendNodeId, ...(executionContextId === undefined ? {} : {executionContextId})});
   } catch {
     throw new Error('stale-snapshot');
   }
@@ -4484,6 +4523,157 @@ try {
       if (sameState(before, state)) throw new Error('navigation-uncorrelated');
     }
     emit({schema_version:1,ok:true,result_code:'ok',state},0);
+  } else if (['set_native_value','verify_native_value'].includes(request.op)) {
+    const before = await readState();
+    if (!sameState(before, request.expected_state)) throw new Error('stale-snapshot');
+    const filter = request.observation_filter || {};
+    const expected = request.expected_element;
+    if (!filter.expected_origin || before.origin !== filter.expected_origin ||
+        !filter.role || !filter.name_contains || !expected ||
+        expected.role !== filter.role || expected.name !== filter.name_contains ||
+        before.elements.length !== 1 ||
+        before.elements[0].backend_node_id !== expected.backend_node_id ||
+        typeof request.text_value !== 'string' ||
+        Buffer.byteLength(request.text_value,'utf8') > 2048 ||
+        request.text_value.includes('\u0000')) throw new Error('element-contract');
+    const world = await call('Page.createIsolatedWorld', {
+      frameId: before.main_frame_id, worldName: 'grabowski-native-form'
+    });
+    if (!Number.isInteger(world.executionContextId)) throw new Error('protocol');
+    const objectId = await verifyElementImmediately(expected, world.executionContextId);
+    async function nativeFormOperation(desired, mutate, origin) {
+      const el = this;
+      const reject = () => ({status:'rejected',verify:()=>false});
+      const unknown = () => ({status:'unknown',verify:()=>false});
+      const eligible = () => el instanceof Element && el.isConnected &&
+          el.ownerDocument === document && window.top === window &&
+          el.getRootNode() === document && document.designMode !== 'on' &&
+          location.origin === origin && !el.matches(':disabled') && !el.readOnly &&
+          !el.closest('[inert],[hidden],[aria-hidden="true"],[aria-disabled="true"],[aria-readonly="true"]') &&
+          el.getClientRects().length > 0 &&
+          getComputedStyle(el).visibility === 'visible' &&
+          (typeof el.checkVisibility !== 'function' ||
+           el.checkVisibility({opacityProperty:true,visibilityProperty:true})) &&
+          !/\b(?:username|current-password|new-password|one-time-code|webauthn|cc-[\w-]+)\b/.test(
+            (el.getAttribute('autocomplete') || '').toLowerCase());
+      if (!eligible()) return reject();
+      const tag = el.localName;
+      const type = el.type;
+      const href = location.href;
+      const form = el.form;
+      const fieldAttrs = ['id','name','form','type','role','aria-label','aria-labelledby',
+        'title','placeholder','autocomplete','formaction','formmethod','formtarget','formenctype'];
+      const formAttrs = ['id','action','method','target','enctype'];
+      const attrs = (node, names) => names.map(name => node.getAttribute(name));
+      const fieldBinding = attrs(el,fieldAttrs);
+      const formBinding = form ? attrs(form,formAttrs) : null;
+      // Labels and form owners are local object identities, not selectors or
+      // serialized page data. The closure survives until final readback only.
+      function labelBinding() {
+        const ids = (el.getAttribute('aria-labelledby') || '').trim().split(/\s+/).filter(Boolean);
+        if (ids.length > 32 || (el.labels && el.labels.length > 32)) return null;
+        const labels = [...Array.from(el.labels || []), ...ids.map(id => document.getElementById(id))];
+        if (labels.some(label => !label || !label.isConnected ||
+          label.ownerDocument !== document || label.textContent.length > 4096)) return null;
+        return labels.map(label => ({node:label,text:label.textContent}));
+      }
+      const labels = labelBinding();
+      if (!labels) return reject();
+      const stable = () => {
+        if (!eligible() || location.href !== href || el.localName !== tag || el.type !== type ||
+            el.form !== form || JSON.stringify(attrs(el,fieldAttrs)) !== JSON.stringify(fieldBinding) ||
+            (form && (!form.isConnected ||
+              JSON.stringify(attrs(form,formAttrs)) !== JSON.stringify(formBinding)))) return false;
+        const current = labelBinding();
+        return !!current && current.length === labels.length &&
+          current.every((label,i)=>label.node === labels[i].node && label.text === labels[i].text);
+      };
+      let equal, set;
+      if (tag === 'select' && el instanceof HTMLSelectElement && !el.multiple) {
+        const normalize = value => String(value).trim().replace(/\s+/g,' ');
+        const matches = Array.from(el.options).filter(option => normalize(option.label) === desired);
+        if (matches.length !== 1) return reject();
+        const option = matches[0];
+        if (option.disabled || option.hidden || option.closest('optgroup[disabled],optgroup[hidden]') ||
+            (mutate && el.required && option.value === '')) return reject();
+        const optionValue = option.value;
+        equal = () => option.isConnected && el.options[el.selectedIndex] === option &&
+          option.value === optionValue && normalize(option.label) === desired &&
+          Array.from(el.options).filter(item=>normalize(item.label) === desired).length === 1 &&
+          !option.disabled && !option.hidden && !option.closest('optgroup[disabled],optgroup[hidden]');
+        set = () => Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'selectedIndex').set.call(el, option.index);
+      } else if (tag === 'input' && ['checkbox','radio'].includes(type)) {
+        if (!['true','false'].includes(desired)) return reject();
+        const value = desired === 'true';
+        if (mutate && !value && ((type === 'radio' && el.checked) ||
+            (type === 'checkbox' && el.required))) return reject();
+        equal = () => el.checked === value && (type !== 'checkbox' || !el.indeterminate);
+        set = () => {
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'checked').set.call(el,value);
+          if (type === 'checkbox') el.indeterminate = false;
+        };
+      } else if (tag === 'textarea' || (tag === 'input' &&
+                 ['text','search','email','url','tel','date','time','datetime-local','month','week','number','range'].includes(type))) {
+        const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto,'value').set;
+        const probe = document.createElement(tag);
+        if (tag === 'input') probe.type = type;
+        for (const attr of ['min','max','step','required','pattern','minlength','maxlength','multiple','value']) {
+          if (el.hasAttribute(attr)) probe.setAttribute(attr,el.getAttribute(attr));
+        }
+        setter.call(probe,desired);
+        if (probe.value !== desired || !probe.validity.valid ||
+            (el.maxLength >= 0 && desired.length > el.maxLength) ||
+            (el.minLength >= 0 && desired.length && desired.length < el.minLength)) return reject();
+        equal = () => el.value === desired;
+        set = () => setter.call(el,desired);
+      } else return reject();
+      const verified = () => stable() && equal() && (!mutate || el.validity.valid);
+      const success = () => ({status:'equal',verify:verified});
+      if (!mutate) return verified() ? success() : {status:'different',verify:()=>false};
+      if (equal()) return verified() ? success() : reject();
+      if (el.validity.customError || !stable()) return reject();
+      set();
+      if (!verified()) return unknown();
+      el.dispatchEvent(new Event('input',{bubbles:true,composed:true}));
+      if (!verified()) return unknown();
+      el.dispatchEvent(new Event('change',{bubbles:true}));
+      return verified() ? success() : unknown();
+    }
+    let outcomeObjectId = null;
+    const outcomeRead = async declaration => {
+      const result = await call('Runtime.callFunctionOn', {
+        objectId:outcomeObjectId,functionDeclaration:declaration,
+        returnByValue:true,awaitPromise:false,
+      });
+      if (result.exceptionDetails || !result.result) throw new Error('protocol');
+      return result.result.value;
+    };
+    try {
+      const result = await call('Runtime.callFunctionOn', {
+        objectId,functionDeclaration:nativeFormOperation.toString(),
+        arguments:[{value:request.text_value},{value:request.op === 'set_native_value'},{value:before.origin}],
+        returnByValue:false,awaitPromise:true,
+      });
+      if (result.exceptionDetails || !result.result || typeof result.result.objectId !== 'string')
+        throw new Error('protocol');
+      outcomeObjectId = result.result.objectId;
+      const status = await outcomeRead('function(){return this.status;}');
+      if (status === 'rejected' || status === 'different') throw new Error('element-contract');
+      if (status !== 'equal') throw new Error('protocol');
+      const state = await readState();
+      if (state.origin !== before.origin || state.main_frame_id !== before.main_frame_id ||
+          state.loader_id !== before.loader_id || state.navigation_entry_id !== before.navigation_entry_id ||
+          state.elements.length !== 1 || state.elements[0].backend_node_id !== expected.backend_node_id ||
+          state.elements[0].role !== expected.role || state.elements[0].name !== expected.name ||
+          await outcomeRead('function(){return this.verify();}') !== true) throw new Error('protocol');
+      emit({schema_version:1,ok:true,result_code:'ok',state},0);
+    } finally {
+      if (outcomeObjectId !== null) {
+        try {await call('Runtime.releaseObject',{objectId:outcomeObjectId});} catch {}
+      }
+      try {await call('Runtime.releaseObject',{objectId});} catch {}
+    }
   } else if (request.op === 'submit_maulwurfx_proposal_e2e') {
     const before = await readState();
     if (!sameState(before, request.expected_state)) throw new Error('stale-snapshot');
@@ -4827,14 +5017,16 @@ def _normalize_browser_observation_filter(
         if not isinstance(role, str) or (role not in BROWSER_OBSERVATION_ROLES and role != "text"):
             raise ValueError("observation_filter role is unsupported")
         result["role"] = role
-    if result.get("role") == "text":
+    if "expected_origin" in value and result.get("role") != "text":
+        if result.get("role") not in {"textbox", "checkbox", "radio", "combobox", "listbox",
+                                      "slider", "spinbutton", "date", "datetime", "time", "month", "week"} or "name_contains" not in value:
+            raise ValueError("origin-bound native form observation requires field role and name")
+    if result.get("role") == "text" or "expected_origin" in value:
         origin = _validate_browser_navigation_target(value.get("expected_origin"))
         parsed = urlsplit(origin)
         if origin != f"{parsed.scheme}://{parsed.netloc}":
             raise ValueError("text observation requires an exact HTTP(S) origin")
         result["expected_origin"] = origin
-    elif "expected_origin" in value:
-        raise ValueError("expected_origin is only supported for text observation")
     if "name_contains" in value:
         name = value["name_contains"]
         if (
@@ -5083,7 +5275,7 @@ class ChromeCDPAdapter(CDPAdapter):
         if self._observation_filter is not None:
             role = self._observation_filter.get("role")
             name = self._observation_filter.get("name_contains")
-            if role == "text" and state["origin"] != self._observation_filter["expected_origin"]:
+            if "expected_origin" in self._observation_filter and state["origin"] != self._observation_filter["expected_origin"]:
                 raise _BrowserSemanticError("protocol")
             if any(
                 (role is not None and row["role"] != role)
@@ -5560,7 +5752,7 @@ def _browser_intent(
         )
     if spec.get("requires_text_value") is True:
         if (
-            not isinstance(text_value, str) or not text_value
+            not isinstance(text_value, str) or (not text_value and action_kind not in BROWSER_NATIVE_FORM_ACTIONS)
             or len(text_value.encode("utf-8")) > 2048
             or "\x00" in text_value
         ):
@@ -5769,6 +5961,17 @@ def browser_semantic_act(
             post_observation=None,
         )
 
+    if action_kind in BROWSER_NATIVE_FORM_ACTIONS:
+        if not selection or set(selection) != {"role", "name_contains", "expected_origin"}:
+            raise ValueError("native form action requires exact origin, role and field name")
+        if (len(pre_observation["elements"]) != 1
+                or pre_observation["elements"][0]["name"] != selection["name_contains"]
+                or pre_observation["origin"] != selection["expected_origin"]):
+            return _browser_outcome(
+                action, ok=False, result_code="element_contract",
+                effect_state="not_started", pre_observation=pre_observation,
+                post_observation=None,
+            )
     expected_element: dict[str, Any] | None = None
     if intent["element_id"] is not None:
         expected_element = _browser_element_for_id(
@@ -5927,11 +6130,11 @@ def browser_semantic_act(
                 action,
                 ok=False,
                 result_code=_browser_outcome_code_from_node(exc.result_code),
-                effect_state="unknown",
+                effect_state="not_applicable" if action_kind == "verify_native_value" else "unknown",
                 pre_observation=pre_observation,
                 post_observation=None,
             )
-        effect_state = "observed"
+        effect_state = "not_applicable" if action_kind == "verify_native_value" else "observed"
     return _browser_outcome(
         action,
         ok=True,
@@ -5992,6 +6195,8 @@ def _browser_semantic_catalog() -> dict[str, Any]:
                     "requires_bound_navigation_target", False
                 ),
                 "requires_text_value": spec.get("requires_text_value", False),
+                **({"semantic_target_resolvable": True, "requires_exact_origin_role_name": True}
+                   if action_kind in BROWSER_NATIVE_FORM_ACTIONS else {}),
                 "fixed_server_payload_sha256": spec.get(
                     "fixed_server_payload_sha256"
                 ),
@@ -6276,6 +6481,18 @@ def browser_semantic_gateway(
 
     if selection and selection.get("role") == "text":
         raise ValueError("text observation is read-only and cannot authorize actions")
+    if action_kind in BROWSER_NATIVE_FORM_ACTIONS and snapshot_id is None and element_id is None:
+        if not selection or set(selection) != {"role", "name_contains", "expected_origin"}:
+            raise ValueError("native form action requires exact origin, role and field name")
+        fresh = browser_semantic_observe(
+            identifier, timeout_seconds=timeout_seconds, observation_filter=selection,
+        )
+        if (len(fresh["elements"]) != 1
+                or fresh["elements"][0]["name"] != selection["name_contains"]
+                or fresh["origin"] != selection["expected_origin"]):
+            raise ValueError("native form field is absent, ambiguous or not an exact match")
+        snapshot_id = fresh["snapshot_id"]
+        element_id = fresh["elements"][0]["element_id"]
     if snapshot_id is None or action_kind is None:
         raise ValueError("act requires snapshot_id and action_kind")
     if not _is_browser_snapshot_id(snapshot_id):

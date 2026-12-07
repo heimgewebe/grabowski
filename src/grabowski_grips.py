@@ -575,7 +575,7 @@ GRIP_SPECS: dict[str, GripSpec] = {
             "gateway under the mutating grip envelope."
         ),
         effect=MUTATING,
-        required_parameters=("worker_id", "snapshot_id", "action_kind"),
+        required_parameters=("worker_id", "action_kind"),
         acceptance_ids=(
             "canonical-semantic-gateway",
             "mutation-envelope",
@@ -4501,7 +4501,7 @@ def _run_bureau_pickup_orphan_reconcile(
     return {**output, "receipt_status": "passed"}
 
 
-_BROWSER_SEMANTIC_OBSERVE_FIELDS = frozenset({"worker_id", "timeout_seconds"})
+_BROWSER_SEMANTIC_OBSERVE_FIELDS = frozenset({"worker_id", "timeout_seconds", "observation_filter"})
 _BROWSER_SEMANTIC_ACT_FIELDS = frozenset(
     {
         "worker_id",
@@ -4511,6 +4511,7 @@ _BROWSER_SEMANTIC_ACT_FIELDS = frozenset(
         "navigation_target",
         "text_value",
         "timeout_seconds",
+        "observation_filter",
     }
 )
 
@@ -4532,8 +4533,13 @@ def _browser_semantic_gateway_call(
     kwargs: dict[str, Any] = {}
     if "timeout_seconds" in parameters:
         kwargs["timeout_seconds"] = parameters["timeout_seconds"]
+    if "observation_filter" in parameters:
+        kwargs["observation_filter"] = parameters["observation_filter"]
     if operation == "act":
-        kwargs["snapshot_id"] = parameters["snapshot_id"]
+        if "snapshot_id" in parameters:
+            kwargs["snapshot_id"] = parameters["snapshot_id"]
+        elif parameters["action_kind"] not in {"set_native_value", "verify_native_value"}:
+            raise GripPreflightError("snapshot_id is required for this action")
         kwargs["action_kind"] = parameters["action_kind"]
         if "element_id" in parameters:
             kwargs["element_id"] = parameters["element_id"]
@@ -6062,16 +6068,33 @@ def _run_worktree_hygiene_reconcile(
         str(item.get("path")),
     ))
 
-    # The periodic caller rotates the start point even if failed candidates
-    # consume the entire budget. No persistent cursor or new queue is needed.
+    # The periodic caller rotates each cohort independently, even if failed
+    # candidates consume the entire budget. Alternate the first cohort so
+    # newly completed checkouts cannot displace cleanup indefinitely (or vice
+    # versa). The existing effect loop and shared bounds remain authoritative.
     if scan_epoch is not None and len(candidates) > 1:
         import math
 
-        stride = min(max_candidates, len(candidates) - 1)
-        while math.gcd(stride, len(candidates)) != 1:
-            stride -= 1
-        offset = (scan_epoch * stride) % len(candidates)
-        candidates = candidates[offset:] + candidates[:offset]
+        def rotate(items: list[dict[str, Any]], epoch: int) -> list[dict[str, Any]]:
+            if len(items) < 2:
+                return items
+            stride = min(max_candidates, len(items) - 1)
+            while math.gcd(stride, len(items)) != 1:
+                stride -= 1
+            offset = (epoch * stride) % len(items)
+            return items[offset:] + items[:offset]
+
+        if include_terminal_owners and archive_new_candidates:
+            cleanup = [item for item in candidates if item.get("lifecycle_state") == "cleanup_candidate"]
+            other = [item for item in candidates if item.get("lifecycle_state") != "cleanup_candidate"]
+            if cleanup and other:
+                cleanup = rotate(cleanup, scan_epoch // 2)
+                other = rotate(other, scan_epoch // 2)
+                candidates = cleanup + other if scan_epoch % 2 == 0 else other + cleanup
+            else:
+                candidates = rotate(candidates, scan_epoch)
+        else:
+            candidates = rotate(candidates, scan_epoch)
     deferred = candidates[max_candidates:]
     candidates = candidates[:max_candidates]
 
@@ -6229,6 +6252,61 @@ def _run_worktree_hygiene_reconcile(
                     if not isinstance(original, dict) or original.get("automatic_cleanup_authorized") is not True:
                         skipped.append({"path": path, "reason": "source_automatic_cleanup_not_authorized", "state": state})
                         continue
+                    # A terminal reuse can retain the historical lifecycle source
+                    # while the current owner has explicitly opted out. Recognize
+                    # only that exact protected successor; never inherit cleanup
+                    # permission from the prior generation. Archived candidates
+                    # and unverified owner mismatches retain the existing checks.
+                    if (
+                        state == "completed_retained"
+                        and original.get("owner_id") == f"lane:{source_id}"
+                        and original.get("owner_id") != candidate_owner
+                        and isinstance(candidate_owner, str)
+                        and re.fullmatch(r"lane:[0-9a-f]{32}", candidate_owner)
+                        and all(original.get(key) == binding.get(key) for key in
+                                ("checkout_key", "checkout_path", "expected_branch"))
+                    ):
+                        successor_id = candidate_owner.removeprefix("lane:")
+                        successor = work_acquire._read_state(
+                            work_acquire._state_root() / f"{successor_id}.json"
+                        )
+                        if isinstance(successor, dict) and successor.get("lane_id") == successor_id:
+                            successor_inputs = successor.get("inputs", {})
+                            current = successor.get("worktree_receipt", {}).get("lifecycle", {})
+                            prior_identity = original.get("identity", {})
+                            current_identity = current.get("identity", {})
+                            if (
+                                successor_inputs.get("lease_owner_id") == candidate_owner
+                                and successor_inputs.get("target_path") == path
+                                and successor_inputs.get("branch") == branch
+                                and successor_inputs.get("source") == source
+                                and current.get("source") == source
+                                and current.get("owner_id") == candidate_owner
+                                and all(current.get(key) == binding.get(key) for key in
+                                        ("checkout_key", "checkout_path", "expected_branch"))
+                                and current.get("automatic_cleanup_authorized") is False
+                                and current_identity.get("action") == "terminal_reuse"
+                                and current_identity.get("state") == "active"
+                                and current_identity.get("checkout_key") == item.get("checkout_key")
+                                and prior_identity.get("checkout_key") == item.get("checkout_key")
+                                and isinstance(prior_identity.get("generation_id"), str)
+                                and isinstance(current_identity.get("generation_id"), str)
+                                and current_identity.get("generation_id") != prior_identity.get("generation_id")
+                                and current_identity.get("prior_generation_id") == prior_identity.get("generation_id")
+                            ):
+                                import grabowski_physical_checkout as physical_checkout
+
+                                successor_physical = current.get("physical_checkout")
+                                if (
+                                    not isinstance(successor_physical, dict)
+                                    or successor_physical.get("root", {}).get("path") != path
+                                ):
+                                    raise RuntimeError("protected successor physical receipt differs")
+                                physical_checkout.verify_physical_checkout_identity(
+                                    successor_physical, allow_historical_device_remap=True
+                                )
+                                skipped.append({"path": path, "reason": "successor_automatic_cleanup_not_authorized", "state": state})
+                                continue
                     physical = original.get("physical_checkout")
                     if (
                         original.get("owner_id") != candidate_owner
