@@ -172,6 +172,30 @@ class ManagedCargoTaskEnvironmentTests(unittest.TestCase):
                 self.assertEqual(result[5:], command)
                 self.assertEqual(len(invocations), 1)
 
+    def test_new_native_exemption_keeps_historical_retry_guard(self) -> None:
+        command = ["/usr/bin/cargo", "update", "--offline"]
+        identity = {"host": "local"}
+        old_record = {"task_id": "previous-managed-update"}
+        with (
+            patch.object(tasks, "_native_nonbuild_cargo", return_value=True),
+            patch.object(tasks, "_local_git_root", return_value=self.root),
+            patch.object(tasks, "_latest_matching_unprepared_managed_cargo_record",
+                         return_value=old_record) as latest,
+            patch.object(tasks, "_matching_attention_unprepared_managed_cargo_records",
+                         return_value=[]),
+            patch.object(tasks, "_guard_direct_terminal_retry_record") as guard,
+        ):
+            self.assertIsNone(tasks._managed_cargo_request_root(
+                command, target={"transport": "local"}, cwd=str(self.root),
+                execution_backend="systemd-user",
+            ))
+            self.assertTrue(tasks._guard_unprepared_managed_cargo_retry(
+                command, target={"transport": "local"}, cwd=str(self.root),
+                execution_backend="systemd-user", identity=identity, retry_context=None,
+            ))
+        latest.assert_called_once_with(identity, command, unbound_only=False)
+        guard.assert_called_once_with(old_record)
+
     def test_passive_literal_report_does_not_prepare_build(self) -> None:
         command = [str(tasks.GRABOWSKI_RUNTIME_PYTHON), "-I", "-S", "-c",
                    "print('cargo test and make results')"]

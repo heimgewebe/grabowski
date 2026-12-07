@@ -3616,6 +3616,7 @@ def _managed_cargo_request_root(
     target: dict[str, Any],
     cwd: str,
     execution_backend: str,
+    direct_exemptions: bool = True,
 ) -> Path | None:
     if target["transport"] != "local" or execution_backend != "systemd-user":
         return None
@@ -3624,7 +3625,7 @@ def _managed_cargo_request_root(
     root = _local_git_root(cwd)
     if root is None or not _regular_cargo_lock(root):
         return None
-    if not _command_may_invoke_cargo(command, cwd=cwd, root=root):
+    if not _command_may_invoke_cargo(command, cwd=cwd, root=root, direct=direct_exemptions):
         return None
     return root
 
@@ -5813,6 +5814,9 @@ def _guard_unprepared_managed_cargo_retry(
         target=target,
         cwd=cwd,
         execution_backend=execution_backend,
+        # A newly exempt command may still have an older wrapped identity.
+        # Check that history without forcing new resolver preparation.
+        direct_exemptions=False,
     )
     explicit_managed_target = (
         _explicit_managed_cargo_target_dir(command) if local_systemd else None
