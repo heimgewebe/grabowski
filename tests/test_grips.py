@@ -24491,6 +24491,48 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
                 visited.update(row["path"] for row in output["skipped"] if row["reason"] == "dirty_or_unobservable")
             self.assertEqual({row["path"] for row in items}, visited)
 
+    def test_periodic_rotation_preserves_both_cohorts_under_shared_budget(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for cleanup_count, other_count in ((4, 11), (1, 5), (5, 1)):
+                with self.subTest(cleanup=cleanup_count, other=other_count):
+                    cleanup_items = [
+                        self._owned_item(str(Path(tmp) / f"cleanup-{i}"),
+                                         state="cleanup_candidate", dirty=True)
+                        for i in range(cleanup_count)
+                    ]
+                    other_items = [
+                        self._owned_item(str(Path(tmp) / f"new-{i}"),
+                                         state="completed_retained", dirty=True)
+                        for i in range(other_count)
+                    ]
+                    items = cleanup_items + other_items
+                    visited = set()
+                    for epoch in range(2 * max(cleanup_count, other_count)):
+                        with patch("grabowski_checkouts.checkout_inventory",
+                                   return_value={"worktrees": items}):
+                            result = grips.run_grip(
+                                "worktree-hygiene-reconcile",
+                                {**self._parameters(tmp), "include_terminal_owners": True,
+                                 "max_candidates": 2, "scan_epoch": epoch},
+                                allow_mutation=True, command_runner=FakeGit(),
+                                github_runner=Mock(side_effect=AssertionError(
+                                    "dirty candidates must not query GitHub")),
+                            )
+                        self.assertEqual("passed", result["receipt"]["status"])
+                        output = result["output"]
+                        selected = [
+                            row["path"] for row in output["skipped"]
+                            if row["reason"] == "dirty_or_unobservable"
+                        ]
+                        preferred = cleanup_items if epoch % 2 == 0 else other_items
+                        self.assertEqual(2, output["candidate_attempts"])
+                        self.assertEqual(len(items) - 2, output["candidate_budget_deferred"])
+                        self.assertEqual(0, output["actions"])
+                        self.assertTrue(set(selected[:min(2, len(preferred))])
+                                        <= {item["path"] for item in preferred})
+                        visited.update(selected)
+                    self.assertEqual({item["path"] for item in items}, visited)
+
     def test_batch_preflight_revalidates_exact_source_before_archive(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             items, lanes, events = [], {}, {}
