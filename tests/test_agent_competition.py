@@ -1390,6 +1390,61 @@ class AgentCompetitionTests(unittest.TestCase):
         self.assertNotIn("patch", status["candidate"])
         self.assertEqual(status["candidate"]["patch_size_bytes"], 0)
 
+    def test_provider_failure_receipt_is_diagnostic_not_a_candidate(self) -> None:
+        started = self._start()
+        identifier = started["competition_id"]
+        directory = self.state / identifier
+        receipt = self._write_receipt(identifier, changed_paths=[], risks=[], tests=[])
+        for field in ("provider_version", "command_shape", "provider_cwd_kind",
+                      "command_sha256", "prompt_in_argv", "candidate", "does_not_establish"):
+            del receipt[field]
+        stdout, stderr = b"provider diagnostic", b""
+        competition._atomic_bytes(directory / "raw-output.json", stdout)
+        competition._atomic_bytes(directory / "stderr.txt", stderr)
+        receipt.update({
+            "kind": "external_programming_candidate_failure_receipt",
+            "phase": "provider_execution",
+            "reason": "provider_exit_nonzero",
+            "returncode": 1,
+            "timed_out": False,
+            "stdout_bytes": len(stdout),
+            "stderr_bytes": len(stderr),
+            "stdout_sha256": competition._sha256_bytes(stdout),
+            "stderr_sha256": competition._sha256_bytes(stderr),
+        })
+        def publish():
+            receipt["receipt_sha256"] = competition._sha256_json({
+                key: value for key, value in receipt.items() if key != "receipt_sha256"
+            })
+            # Test-only alteration of immutable material to exercise validation.
+            (directory / "receipt.json").unlink(missing_ok=True)
+            competition._atomic_json(directory / "receipt.json", receipt)
+        publish()
+        with mock.patch.object(competition.tasks, "grabowski_task_peek", return_value={
+            "task_id": started["task_id"], "unit": "u", "attempt": 1, "state": "failed",
+        }):
+            status = competition.grabowski_agent_competition_status(identifier)
+        self.assertEqual("provider_failed", status["lifecycle_state"])
+        self.assertEqual("provider_execution", status["phase"])
+        self.assertFalse(status["candidate_ready"])
+        self.assertIsNone(status["candidate"])
+        self.assertEqual(1, status["provider_failure"]["returncode"])
+        self.assertEqual(0, status["provider_failure"]["stderr_bytes"])
+        self.assertEqual("inspect_provider_diagnostics", status["provider_failure"]["next_action"])
+        self.assertEqual(receipt["receipt_sha256"], status["provider_failure"]["receipt_sha256"])
+        self.assertNotIn("provider diagnostic", json.dumps(status))
+        with self.assertRaisesRegex(competition.AgentCompetitionError, "candidate receipt is not ready"):
+            competition.grabowski_agent_competition_compare([identifier, "not-read"])
+        receipt["timed_out"] = True
+        publish()
+        with self.assertRaisesRegex(competition.AgentCompetitionError, "failure outcome is invalid"):
+            competition._receipt(identifier)
+        receipt["timed_out"] = False
+        publish()
+        (directory / "raw-output.json").write_bytes(b"tampered")
+        with self.assertRaisesRegex(competition.AgentCompetitionError, "failure output binding mismatch"):
+            competition._receipt(identifier)
+
     def test_receipt_absence_remains_optional(self) -> None:
         started = self._start()
         self.assertIsNone(competition._receipt(started["competition_id"]))

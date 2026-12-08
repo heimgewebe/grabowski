@@ -1707,6 +1707,63 @@ def _validate_receipt_execution(receipt: dict[str, Any], packet: dict[str, Any])
         raise AgentCompetitionError("candidate receipt total_cost_usd is invalid")
 
 
+PROVIDER_FAILURE_ACTIONS = {
+    "provider_executable_unavailable": "check_provider_executable",
+    "provider_process_error": "inspect_provider_diagnostics",
+    "provider_version_preflight_failed": "check_provider_version",
+    "provider_exit_nonzero": "inspect_provider_diagnostics",
+    "provider_timeout": "inspect_provider_diagnostics",
+    "provider_output_limit": "inspect_provider_diagnostics",
+}
+
+
+def _validate_provider_failure(
+    receipt: dict[str, Any], packet: dict[str, Any], directory: Path
+) -> None:
+    phase, reason = receipt["phase"], receipt["reason"]
+    returncode, runtime = receipt["returncode"], receipt["runtime_seconds"]
+    outcome_unobserved = reason in ("provider_executable_unavailable", "provider_process_error")
+    if (
+        phase not in ("provider_version_preflight", "provider_execution")
+        or not isinstance(reason, str) or reason not in PROVIDER_FAILURE_ACTIONS
+        or (reason in ("provider_executable_unavailable", "provider_version_preflight_failed")
+            and phase != "provider_version_preflight")
+        or (reason == "provider_exit_nonzero" and phase != "provider_execution")
+        or (returncode is not None if outcome_unobserved
+            else type(returncode) is not int or not -255 <= returncode <= 255)
+        or (reason == "provider_exit_nonzero" and returncode == 0)
+        or receipt["timed_out"] is not (reason == "provider_timeout")
+        or type(runtime) not in (int, float)
+        or not 0 <= runtime <= 4000
+    ):
+        raise AgentCompetitionError("candidate provider failure outcome is invalid")
+    limit = 64 * 1024 if phase == "provider_version_preflight" else 2_000_000
+    observed_output = {}
+    for label, name in (("stdout", "raw-output.json"), ("stderr", "stderr.txt")):
+        size, digest = receipt[f"{label}_bytes"], receipt[f"{label}_sha256"]
+        if type(size) is not int or not 0 <= size <= limit:
+            raise AgentCompetitionError("candidate provider failure output size is invalid")
+        data = _load_regular_bytes(
+            directory / name, label=f"candidate provider {label}",
+            max_bytes=limit, required_mode=0o600,
+        )
+        if len(data) != size or _sha256_bytes(data) != digest:
+            raise AgentCompetitionError("candidate provider failure output binding mismatch")
+        if outcome_unobserved and size != 0:
+            raise AgentCompetitionError("candidate provider failure has unexpected output")
+        observed_output[label] = data
+    if (
+        reason == "provider_version_preflight_failed" and returncode == 0
+        and (observed_output["stdout"] or observed_output["stderr"]).decode("utf-8", errors="replace").strip()
+    ):
+        raise AgentCompetitionError("candidate provider failure outcome is invalid")
+    for label in ("before", "after"):
+        _validate_receipt_snapshot(
+            receipt[label], label=label, expected_head=packet["expected_head"],
+            expected_context_count=len(packet["context"]),
+        )
+
+
 def _receipt(identifier: str, manifest: dict[str, Any] | None = None) -> dict[str, Any] | None:
     path = _competition_dir(identifier) / "receipt.json"
     if not path.exists() and not path.is_symlink():
@@ -1726,6 +1783,12 @@ def _receipt(identifier: str, manifest: dict[str, Any] | None = None) -> dict[st
         "automatic_apply", "automatic_commit", "automatic_merge", "automatic_deploy",
         "does_not_establish", "receipt_sha256",
     }
+    failure = receipt.get("kind") == "external_programming_candidate_failure_receipt"
+    if failure:
+        common = (common - {
+            "provider_version", "command_shape", "provider_cwd_kind", "command_sha256",
+            "prompt_in_argv", "candidate", "does_not_establish",
+        }) | {"phase", "reason", "timed_out", "stdout_bytes", "stderr_bytes"}
     version = receipt.get("schema_version")
     required = (
         common
@@ -1734,11 +1797,11 @@ def _receipt(identifier: str, manifest: dict[str, Any] | None = None) -> dict[st
         if version == 2
         else common | {"budget_contract", "route_contract"}
     )
-    allowed = required | {"total_cost_usd", "output_wrapper"}
+    allowed = required if failure else required | {"total_cost_usd", "output_wrapper"}
     receipt_fields = set(receipt)
     if version not in {1, 2, 3} or not required <= receipt_fields <= allowed:
         raise AgentCompetitionError("candidate receipt shape is invalid")
-    if receipt["kind"] != "external_programming_candidate_receipt":
+    if not failure and receipt["kind"] != "external_programming_candidate_receipt":
         raise AgentCompetitionError("candidate receipt contract is invalid")
     if version != bound_manifest["schema_version"]:
         raise AgentCompetitionError("candidate receipt schema does not match manifest")
@@ -1800,8 +1863,11 @@ def _receipt(identifier: str, manifest: dict[str, Any] | None = None) -> dict[st
     )
     if _sha256_bytes(prompt) != receipt["prompt_sha256"]:
         raise AgentCompetitionError("candidate provider prompt hash is invalid")
-    _validate_receipt_execution(receipt, packet)
-    _validate_receipt_candidate(receipt["candidate"], packet)
+    if failure:
+        _validate_provider_failure(receipt, packet, directory)
+    else:
+        _validate_receipt_execution(receipt, packet)
+        _validate_receipt_candidate(receipt["candidate"], packet)
     return receipt
 
 
@@ -2735,7 +2801,11 @@ def grabowski_agent_competition_status(competition_id: str) -> dict[str, Any]:
     task_status = tasks.grabowski_task_peek(manifest["task_id"])
     receipt = _receipt(competition_id, manifest)
     task_state = task_status.get("state")
-    if receipt is not None:
+    provider_failure = (
+        receipt if receipt is not None
+        and receipt["kind"] == "external_programming_candidate_failure_receipt" else None
+    )
+    if receipt is not None and provider_failure is None:
         lifecycle_state = "candidate_receipt_ready"
         phase = "receipt_ready"
     elif task_state in {"launching", "running"}:
@@ -2750,7 +2820,7 @@ def grabowski_agent_competition_status(competition_id: str) -> dict[str, Any]:
         phase = "task_observation"
     elif task_state in {"failed", "cancelled", "timed_out", "signalled"}:
         lifecycle_state = f"provider_{task_state}"
-        phase = "provider_terminal"
+        phase = provider_failure["phase"] if provider_failure is not None else "provider_terminal"
     else:
         lifecycle_state = "task_observed"
         phase = "task_observation"
@@ -2774,8 +2844,16 @@ def grabowski_agent_competition_status(competition_id: str) -> dict[str, Any]:
         "manifest_present": True,
         "task": bounded_task,
         "receipt_present": receipt is not None,
-        "candidate": _candidate_summary(receipt) if receipt is not None else None,
-        "candidate_ready": receipt is not None and task_state == "completed",
+        "candidate": _candidate_summary(receipt)
+        if receipt is not None and provider_failure is None else None,
+        "candidate_ready": receipt is not None and provider_failure is None and task_state == "completed",
+        **({"provider_failure": {
+            **{key: provider_failure[key] for key in (
+                "phase", "reason", "returncode", "timed_out", "runtime_seconds",
+                "stdout_bytes", "stderr_bytes", "stdout_sha256", "stderr_sha256", "receipt_sha256",
+            )},
+            "next_action": PROVIDER_FAILURE_ACTIONS[provider_failure["reason"]],
+        }} if provider_failure is not None else {}),
         "retry_blocked": True,
         "authority": "advisory_only",
         "automatic_apply": False,
@@ -2821,7 +2899,7 @@ def grabowski_agent_competition_compare(competition_ids: list[str]) -> dict[str,
     for identifier in competition_ids:
         manifest = _validated_manifest(identifier)
         receipt = _receipt(identifier, manifest)
-        if receipt is None:
+        if receipt is None or receipt["kind"] != "external_programming_candidate_receipt":
             raise AgentCompetitionError(f"candidate receipt is not ready: {identifier}")
         receipts.append(receipt)
     bindings = {(item["repository"], item["expected_head"], item["task_sha256"]) for item in receipts}
