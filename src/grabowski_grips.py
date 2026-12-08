@@ -1857,6 +1857,106 @@ def prepare_grip_result_readback_store() -> Path:
     return _grip_result_readback_root(create=True)
 
 
+def _captain_result_readback_projection(result: dict[str, Any]) -> dict[str, Any]:
+    """Project only observed result fields; never persist raw guard messages.
+
+    Captain's audit remains authoritative. Missing execution evidence is unknown,
+    not proof that no effect occurred. The compact projection adds no authority.
+    """
+    receipt = result["receipt"]
+    output = result.get("output")
+    if not isinstance(output, dict) or sha256_json(output) != receipt.get("output_sha256"):
+        raise RuntimeError("Captain readback output is not bound to the receipt")
+    records = output.get("executions")
+    execution = (
+        records[0]
+        if isinstance(records, list) and len(records) == 1 and isinstance(records[0], dict)
+        else {}
+    )
+    flags = {
+        key: execution.get(key) if type(execution.get(key)) is bool else None
+        for key in (
+            "execution_invoked", "execution_attempted", "command_returned",
+            "verification_passed", "merge_queued", "merge_completion_verified",
+            "external_merge_observed", "remote_mutation_observed",
+        )
+    }
+    guard = execution.get("merge_lease_guard")
+    guard = guard if isinstance(guard, dict) else {}
+    guard_status = guard.get("status")
+    known_guard_states = {
+        "not_reached", "blocked_before_guard", "blocked_by_live_lease",
+        "guard_acquired", "blocked_after_guard_revalidation",
+        "queue_reconciled_before_dispatch", "completed",
+        "guard_release_failed", "guard_release_incomplete",
+    }
+    if not isinstance(guard_status, str) or guard_status.removesuffix("_released") not in known_guard_states:
+        guard_status = None
+    dispatch_called = guard.get("dispatch_called")
+    if type(dispatch_called) is not bool:
+        dispatch_called = None
+    errors = guard.get("errors")
+    errors = errors if isinstance(errors, list) else []
+    # Only internal stable codes and known exception classes are retained.
+    # Details after a colon can contain paths, arguments or provider text.
+    exception_classes = {
+        "ResourceConflict", "ResourceUncertaintyConflict",
+        "SameOwnerBranchAttemptConflict", "RuntimeError", "PermissionError",
+        "ValueError", "TypeError", "OSError", "TimeoutError",
+        "FileNotFoundError", "KeyError",
+    }
+    codes: list[str] = []
+    redacted_count = 0
+    for error in errors:
+        prefix = error.split(":", 1)[0] if isinstance(error, str) else ""
+        if (
+            prefix in exception_classes
+            or re.fullmatch(r"(?:merge_guard|merge_queue|decision_review|captain|review)_[a-z][a-z0-9_]{0,100}", prefix)
+        ) and len(codes) < 32:
+            codes.append(prefix)
+        else:
+            redacted_count += 1
+    if flags["merge_completion_verified"] is True:
+        outcome = "merge_verified"
+    elif flags["merge_queued"] is True and flags["verification_passed"] is True:
+        outcome = "queue_verified"
+    elif flags["external_merge_observed"] is True:
+        outcome = "external_merge_observed"
+    elif receipt.get("status") == "blocked" and (
+        (flags["execution_invoked"] is False and dispatch_called is False)
+        or (not execution and receipt.get("phase") == "preflight")
+    ):
+        outcome = "blocked_before_dispatch"
+    elif flags["verification_passed"] is True:
+        outcome = "execution_verified"
+    else:
+        outcome = "outcome_unknown"
+    audit = result.get("captain_audit")
+    audit = audit if isinstance(audit, dict) else {}
+    audit_refs = {}
+    for phase in ("intent", "completion"):
+        record = audit.get(phase)
+        digest = record.get("audit_record_sha256") if isinstance(record, dict) else None
+        audit_refs[phase] = digest if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) else None
+    return {
+        "outcome": outcome,
+        "execution_record_present": bool(execution),
+        "effect_boundary": flags,
+        "guard": {
+            "status": guard_status,
+            "dispatch_called": dispatch_called,
+            "error_codes": codes,
+            "observed_error_count": len(errors),
+            "redacted_or_truncated_error_count": redacted_count,
+        },
+        "audit_refs": audit_refs,
+        "does_not_establish": [
+            "retry_authority", "merge_authority", "deployment_authority",
+            "missing_historical_guard_details",
+        ],
+    }
+
+
 def persist_grip_result_readback(
     name: str,
     result: dict[str, Any],
@@ -1867,7 +1967,9 @@ def persist_grip_result_readback(
     allow_mutation: bool,
     server_milestones: set[str] | tuple[str, ...] | list[str] = (),
 ) -> dict[str, Any]:
-    if not grip_requires_durable_result_readback(name):
+    # Captain is captured after its existing execution path. It must not
+    # inherit the secret-PTY pre-dispatch gate or exception classification.
+    if not grip_requires_durable_result_readback(name) and name != "captain-run":
         raise ValueError(f"grip does not use durable result readback: {name}")
     receipt = result.get("receipt")
     receipt_sha256 = result.get("receipt_sha256")
@@ -1957,6 +2059,8 @@ def persist_grip_result_readback(
             "raw_grip_output",
         ],
     }
+    if name == "captain-run":
+        payload["captain_result"] = _captain_result_readback_projection(result)
     payload["readback_sha256"] = sha256_json(payload)
     root = _grip_result_readback_root(create=True)
     path = root / f"{receipt_sha256}.json"

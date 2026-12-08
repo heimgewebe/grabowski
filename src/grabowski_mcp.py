@@ -16123,6 +16123,42 @@ async def _grip_run_mcp(
                         server_milestones=server_milestones,
                     )
                 )
+            elif (
+                name == "captain-run"
+                and effective_allow_mutation
+                and isinstance(result.get("captain_audit"), dict)
+                and isinstance(result["captain_audit"].get("intent"), dict)
+                and result["captain_audit"]["intent"].get("audit_chain_valid") is True
+            ):
+                # Capture a compact diagnostic only after the existing Captain
+                # result has returned. No additional execution precondition;
+                # no conversion of unknown exceptions to pre-dispatch blocks.
+                result = dict(result)
+                try:
+                    result["result_readback"] = (
+                        grabowski_grips.persist_grip_result_readback(
+                            name,
+                            result,
+                            tool_name="grip_run",
+                            runtime_binding=_grip_result_readback_runtime_binding(),
+                            profile=profile,
+                            allow_mutation=effective_allow_mutation,
+                        )
+                    )
+                except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                    # The completed action/audit is still the primary result.
+                    # A storage or identity failure cannot justify retrying it.
+                    result["result_readback"] = {
+                        "status": "unavailable",
+                        "error_code": "captain_result_readback_unavailable",
+                        "error_class": type(exc).__name__,
+                        "receipt_sha256": result.get("receipt_sha256"),
+                        "does_not_establish": [
+                            "retry_authority",
+                            "execution_failure",
+                            "merge_failure",
+                        ],
+                    }
             return result
         finally:
             if retained_claim_challenge is not None:
