@@ -9307,6 +9307,46 @@ class WorkAcquireTests(unittest.TestCase):
             mocks["acquire"].assert_not_called()
             self.assertFalse(terminal["assessment"]["workspace_cleanup_ready"])
 
+    def test_native_git_ancestry_ignores_legacy_grafts(self) -> None:
+        import subprocess
+
+        def git(*args, input_text=None):
+            return subprocess.run(
+                ["git", "-C", str(self.repo), *args],
+                input=input_text, text=True, capture_output=True, check=True,
+                env=work_acquire.operator._git_environment(),
+            ).stdout.strip()
+
+        git("init", "--quiet")
+        tree = git("mktree", input_text="")
+        def commit(message, *parents):
+            return git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                       "commit-tree", tree, *parents, "-m", message)
+
+        local = commit("local")
+        unrelated = commit("unrelated")
+        descendant = commit("descendant", "-p", local)
+        grafts = self.repo / ".git" / "info" / "grafts"
+        grafts.parent.mkdir(exist_ok=True)
+        grafts.write_text(f"{unrelated} {local}\n", encoding="utf-8")
+
+        def run(argv, *, cwd, timeout_seconds, max_output_bytes, environment):
+            result = subprocess.run(
+                argv, cwd=cwd, env=environment, timeout=timeout_seconds,
+                text=True, capture_output=True,
+            )
+            return {"returncode": result.returncode, "stdout": result.stdout,
+                    "stderr": result.stderr, "timed_out": False}
+
+        with patch.object(work_acquire.operator, "_validate_argv", side_effect=lambda argv, cwd: argv), \
+             patch.object(work_acquire.operator, "_run", side_effect=run):
+            self.assertEqual(0, work_acquire._git_runner(
+                self.repo, ["--no-replace-objects", "merge-base", "--is-ancestor", local, descendant],
+            )["returncode"])
+            self.assertEqual(1, work_acquire._git_runner(
+                self.repo, ["--no-replace-objects", "merge-base", "--is-ancestor", local, unrelated],
+            )["returncode"])
+
     def test_native_descendant_rejects_divergence_and_missing_object(self) -> None:
         for code in (1, 128):
             with self.subTest(code=code), self.native_pr_closeout_fixture(

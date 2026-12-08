@@ -2758,12 +2758,17 @@ def _git_runner(
 ) -> dict[str, Any]:
     command = ["git", "-C", str(cwd), *arguments]
     command = operator._validate_argv(command, cwd=cwd)
+    environment = operator._git_environment()
+    # --no-replace-objects alone does not disable legacy info/grafts.
+    # Ancestry proofs must use the actual commit graph, not local grafts.
+    if arguments[:1] == ["--no-replace-objects"]:
+        environment["GIT_GRAFT_FILE"] = os.devnull
     return operator._run(
         command,
         cwd=cwd,
         timeout_seconds=timeout_seconds,
         max_output_bytes=250_000,
-        environment=operator._git_environment(),
+        environment=environment,
     )
 
 
