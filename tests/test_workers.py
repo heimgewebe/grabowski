@@ -6360,6 +6360,65 @@ globalThis.fetch = async () => ({
         self.assertFalse(audit_record["retry_authorized"])
         self.assertEqual(result_payload["audit"]["outcome"]["record_sha256"], "a" * 64)
 
+    def test_browser_context_filter_and_private_binding(self):
+        selection = {"role": "button", "name_contains": "Download",
+                     "expected_origin": "https://fixture.test",
+                     "context_scope_role": "group", "context_text_exact": "Private anchor"}
+        self.assertEqual(workers._normalize_browser_observation_filter(selection), selection)
+        for changes in ({"context_scope_role": "region"}, {"context_scope_role": []},
+                        {"context_text_exact": ""}, {"context_text_exact": "x"*160},
+                        {"context_text_exact": "😀"*80},
+                        {"role": "textbox"}, {"expected_origin": "https://fixture.test/path"}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                workers._normalize_browser_observation_filter({**selection, **changes})
+        for key in ("context_scope_role", "context_text_exact", "expected_origin", "name_contains"):
+            with self.subTest(missing=key), self.assertRaises(ValueError):
+                workers._normalize_browser_observation_filter({k:v for k,v in selection.items() if k != key})
+        element = {"backend_node_id": "101", "role": "button", "name": "Download",
+                   "context_binding": {"scope": "201", "text": "301"}}
+        raw = self._semantic_state_payload(origin=selection["expected_origin"], elements=[element])["state"]
+        raw["observation_filter"] = selection
+        first = workers._bounded_browser_state(raw)
+        second = workers._bounded_browser_state({**raw, "elements": [{**element,
+            "context_binding": {"scope": "201", "text": "302"}}]})
+        key = b"k"*32
+        self.assertNotEqual(workers._browser_snapshot_id("worker-a", first, key),
+                            workers._browser_snapshot_id("worker-a", second, key))
+        public = workers._browser_public_observation(workers._browser_observation("worker-a",first,key))
+        self.assertNotIn("context_binding", json.dumps(public))
+        self.assertNotIn("Private anchor", json.dumps(public))
+        for binding in (None, {}, {"scope": "101", "text": "301"},
+                        {"scope": "201", "text": "301", "extra": "x"}):
+            with self.subTest(binding=binding), self.assertRaises(workers._BrowserSemanticError):
+                workers._bounded_browser_state({**raw, "elements": [{**element,"context_binding":binding}]})
+        with self.assertRaises(workers._BrowserSemanticError):
+            workers._bounded_browser_state({**raw, "elements": [{k:v for k,v in element.items() if k!="context_binding"}]})
+        with self.assertRaises(workers._BrowserSemanticError):
+            workers._bounded_browser_state({k:v for k,v in raw.items() if k!="observation_filter"})
+
+    def test_browser_context_binding_change_refuses_effect(self):
+        worker = self._running_browser(port=9484)
+        identifier = worker["worker_id"]
+        selection = {"role":"button","name_contains":"Download","expected_origin":"https://fixture.test",
+                     "context_scope_role":"group","context_text_exact":"Fixture A"}
+        element = {"backend_node_id":"101","role":"button","name":"Download",
+                   "context_binding":{"scope":"201","text":"301"}}
+        first = self._semantic_state_payload(origin=selection["expected_origin"],elements=[element])
+        first["state"]["observation_filter"] = selection
+        changed = self._semantic_state_payload(origin=selection["expected_origin"],elements=[
+            {**element,"context_binding":{"scope":"201","text":"302"}}])
+        changed["state"]["observation_filter"] = selection
+        with patch.object(workers,"_observe",return_value=self._running_observation()), patch.object(
+            workers,"_run_node_browser_semantic",side_effect=[first,changed]
+        ) as transport:
+            observed = workers.browser_semantic_observe(identifier,observation_filter=selection)
+            outcome = workers.browser_semantic_act(identifier,observed["snapshot_id"],"download_audio",
+                element_id=observed["elements"][0]["element_id"],observation_filter=selection)
+        self.assertFalse(outcome["ok"])
+        self.assertEqual(outcome["result_code"],"stale_snapshot")
+        self.assertEqual(outcome["effect_state"],"not_started")
+        self.assertEqual([c.args[1]["op"] for c in transport.call_args_list],["read_state","read_state"])
+
     def _audio_download_fixture(self):
         # A synthetic Ogg BOS page with Opus identification header. Decoder
         # validity is tested separately using real encoded local audio.
@@ -7885,6 +7944,20 @@ document.querySelector('select').addEventListener('change',()=>{
 <form action="/submit"><button>Submit voice</button></form>
 <button type=button onclick="location.href='/large'">Large voice</button>
 <button type=button id=blob>Blob voice</button>
+<div role="group"><p>Fixture A</p><button type=button onclick="location.href='/voice'">Context voice</button></div>
+<div role="group"><p>Fixture B</p><button type=button onclick="location.href='/wrong'">Context voice</button></div>
+<div role="group"><p hidden>Fixture A</p><button type=button onclick="location.href='/wrong'">Hidden voice</button></div>
+<div role="group"><p>Fixture A</p><div role="article"><p>Fixture B</p><button type=button onclick="location.href='/wrong'">Nested wrong</button></div></div>
+<div role="group"><button type=button onclick="location.href='/wrong'">Nested voice</button><div role="group"><p>Fixture A</p><button type=button onclick="location.href='/voice'">Nested voice</button></div></div>
+<div role="group"><p>Fixture A</p><p>Fixture A</p><button type=button onclick="location.href='/wrong'">Duplicate anchor</button></div>
+<div role="group"><p>Fixture A</p><button type=button onclick="location.href='/voice'">Ambiguous context voice</button></div>
+<div role="group"><p>Fixture A</p><button type=button onclick="location.href='/wrong'">Ambiguous context voice</button></div>
+<div role="group"><p>Fixture A</p><div style="overflow:hidden;width:20px;height:20px"><button type=button style="margin-left:200px" onclick="location.href='/wrong'">Clipped voice</button></div></div>
+<div role="group"><p id=stale-anchor>Fixture A</p><button type=button onclick="location.href='/wrong'">Stale voice</button></div>
+<button type=button onclick="document.getElementById('stale-anchor').textContent='Fixture B';this.textContent='Changed fixture'">Change fixture</button>
+<div role="group"><p>Fixture A</p><button type=button aria-expanded=false onclick="this.setAttribute('aria-expanded','true');document.getElementById('menu-download').hidden=false">Menu fixture</button><button type=button id=menu-download role=menuitem hidden onclick="location.href='/voice'">Menu download fixture</button></div>
+<div role="group"><p>Fixture B</p><button type=button aria-expanded=false onclick="location.href='/wrong'">Menu fixture</button></div>
+<div role="group"><p>Fixture A</p><form action="/submit"><button>Context submit</button></form></div>
 <script>
 document.getElementById('blob').onclick = () => {
   const blob = new Blob([new Uint8Array(""" + json.dumps(list(audio)) +
@@ -8007,6 +8080,73 @@ document.getElementById('blob').onclick = () => {
                 self.assertFalse(large["ok"])
                 self.assertNotIn("audio_download", large)
                 self.assertEqual(hits["large"], 1)
+                def context_filter(name, role="button"):
+                    return {"role":role,"name_contains":name,"expected_origin":origin,
+                            "context_scope_role":"group","context_text_exact":"Fixture A"}
+
+                def contextual_state(name, count):
+                    selection = context_filter(name)
+                    observed = call("read_state",name,observation_filter=selection)
+                    self.assertTrue(observed["ok"],observed)
+                    state = observed["state"]
+                    self.assertEqual(len(state["elements"]),count,state)
+                    return selection,state
+
+                for name in ("Context voice","Nested voice"):
+                    selection,state = contextual_state(name,1)
+                    self.assertEqual(set(state["elements"][0]["context_binding"]),{"scope","text"})
+                    slot = root / ("context-"+name.replace(" ","-"))
+                    slot.mkdir(mode=0o700)
+                    result = call("download_audio",name,observation_filter=selection,
+                                  expected_state=state,expected_element=state["elements"][0],
+                                  download_directory=str(slot),download_max_bytes=1024)
+                    self.assertTrue(result["ok"],result)
+                    evidence = result["audio_download"]
+                    artifact = workers._browser_audio_artifact(slot,evidence["guid"],evidence["bytes"])
+                    self.assertEqual(artifact["sha256"],hashlib.sha256(audio).hexdigest())
+                for name in ("Hidden voice","Nested wrong","Duplicate anchor","Clipped voice"):
+                    contextual_state(name,0)
+                selection,state=contextual_state("Ambiguous context voice",2)
+                slot=root/"context-ambiguous"
+                slot.mkdir(mode=0o700)
+                ambiguous=call("download_audio","Ambiguous context voice",observation_filter=selection,
+                    expected_state=state,expected_element=state["elements"][0],
+                    download_directory=str(slot),download_max_bytes=1024)
+                self.assertFalse(ambiguous["ok"],ambiguous)
+                self.assertEqual(ambiguous["result_code"],"element-contract")
+                self.assertEqual(list(slot.iterdir()),[])
+                selection,state = contextual_state("Stale voice",1)
+                change = call("read_state","Change fixture")["state"]
+                self.assertTrue(call("click_button","Change fixture",expected_state=change,
+                    expected_element=change["elements"][0])["ok"])
+                slot = root / "context-stale"
+                slot.mkdir(mode=0o700)
+                stale = call("download_audio","Stale voice",observation_filter=selection,
+                             expected_state=state,expected_element=state["elements"][0],
+                             download_directory=str(slot),download_max_bytes=1024)
+                self.assertFalse(stale["ok"],stale)
+                self.assertEqual(stale["result_code"],"stale-snapshot")
+                self.assertEqual(list(slot.iterdir()),[])
+                selection,state = contextual_state("Menu fixture",1)
+                opened = call("click_button","Menu fixture",observation_filter=selection,
+                              expected_state=state,expected_element=state["elements"][0])
+                self.assertTrue(opened["ok"],opened)
+                menu_filter={"role":"menuitem","name_contains":"Menu download fixture","expected_origin":origin}
+                menu = call("read_state","Menu download fixture",observation_filter=menu_filter)["state"]
+                self.assertEqual(len(menu["elements"]),1)
+                slot=root/"menu-download"
+                slot.mkdir(mode=0o700)
+                result=call("download_audio","Menu download fixture",observation_filter=menu_filter,
+                            expected_state=menu,expected_element=menu["elements"][0],
+                            download_directory=str(slot),download_max_bytes=1024)
+                self.assertTrue(result["ok"],result)
+                selection,state=contextual_state("Context submit",1)
+                blocked=call("click_button","Context submit",observation_filter=selection,
+                             expected_state=state,expected_element=state["elements"][0])
+                self.assertFalse(blocked["ok"],blocked)
+                self.assertEqual(hits["voice"],4)
+                self.assertEqual(hits["wrong"],0)
+                self.assertEqual(hits["submit"],0)
             finally:
                 if browser is not None:
                     browser.terminate()

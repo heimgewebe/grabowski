@@ -4298,7 +4298,98 @@ async function readTextElements(identity, selection) {
   return {elements, text_coverage: {inspected, unverified, truncated}};
 }
 
-async function readElements() {
+// Context is a bounded semantic group plus one exact, independently proven
+// rendered text leaf, never a selector or a caller-provided node identity.
+function contextBindingFromSnapshot(snapshot, target, selection, identity) {
+  const strings = snapshot && snapshot.strings;
+  const docs = snapshot && snapshot.documents;
+  const roles = new Set(['group', 'row', 'listitem', 'article']);
+  if (!roles.has(selection.context_scope_role) || !Array.isArray(strings) ||
+      !Array.isArray(docs) || docs.length < 1 || docs.length > 32) return {ok:false};
+  const roots = docs.filter(d => d &&
+    semanticSnapshotString(strings,d.frameId,256) === identity.main_frame_id);
+  if (roots.length !== 1) return {ok:false};
+  const document = roots[0], nodes = document.nodes;
+  try {
+    if (new URL(semanticSnapshotString(strings,document.documentURL,4096)).origin !==
+        selection.expected_origin) return {ok:false};
+  } catch { return {ok:false}; }
+  const ids = nodes && nodes.backendNodeId, parents = nodes && nodes.parentIndex;
+  if (!Array.isArray(ids) || ids.length > 50000 || !Array.isArray(parents) ||
+      parents.length !== ids.length || !Array.isArray(nodes.nodeType) ||
+      nodes.nodeType.length !== ids.length || new Set(ids).size !== ids.length) return {ok:false};
+  const targetIndex = ids.indexOf(target);
+  if (targetIndex < 0) return {ok:true,binding:null};
+  function nearestScope(targetIndex) {
+    let index = parents[targetIndex];
+    const visited = new Set();
+    for (let depth=0; index!==-1; depth++) {
+      if (depth>=256 || visited.has(index) || !Number.isInteger(index) ||
+          index<0 || index>=ids.length) return {ok:false};
+      visited.add(index);
+      const node = semanticSnapshotNode(document,strings,index);
+      if (!node) return {ok:false};
+      const rawRole = semanticDomRawAttribute(node,'role',512);
+      if (!rawRole.valid) return {ok:false};
+      const explicit = rawRole.found ? rawRole.value.toLowerCase().trim() : '';
+      const nativeRole = ({li:'listitem',article:'article',tr:'row',fieldset:'group'})[node.localName] || '';
+      const role = explicit || nativeRole;
+      // Do not jump across a nearer semantic scope, including a different role.
+      if (roles.has(role)) return {ok:true,scope:index,role};
+      if (explicit.split(/\s+/).some(token=>roles.has(token))) return {ok:false};
+      index = parents[index];
+    }
+    return {ok:true,scope:-1,role:null};
+  }
+  const nearest = nearestScope(targetIndex);
+  if (!nearest.ok) return {ok:false};
+  const scope = nearest.scope;
+  if (scope<0 || nearest.role!==selection.context_scope_role) return {ok:true,binding:null};
+  const info = semanticSnapshotLayoutIndexMap(document,true);
+  if (!info.ok) return {ok:false};
+  const hidden = semanticSnapshotHasHiddenAncestor(document,strings,targetIndex);
+  const targetNode = semanticSnapshotNode(document,strings,targetIndex);
+  if (!hidden.ok || !targetNode || targetNode.nodeType!==1) return {ok:false};
+  if (hidden.blocked || semanticDomVisibilitySubtreeBlocked(targetNode)) return {ok:true,binding:null};
+  const targetLayout = info.layoutByNode.get(targetIndex);
+  if (!Number.isInteger(targetLayout) || targetLayout<0) return {ok:false};
+  const targetVisibility = semanticSnapshotTargetAncestorsLayoutVisible(
+    document,strings,targetIndex,info.layoutByNode);
+  if (!targetVisibility.ok) return {ok:false};
+  if (!targetVisibility.visible) return {ok:true,binding:null};
+  const bounds = document.layout.bounds[targetLayout];
+  for (const proof of [semanticLayoutBoundsVisibility(bounds),
+    semanticLayoutBoundsWithinDocument(bounds,document),
+    semanticSnapshotBoundsWithinClippingAncestors(document,strings,targetIndex,info.layoutByNode,bounds)]) {
+    if (!proof.ok) return {ok:false};
+    if (!proof.visible) return {ok:true,binding:null};
+  }
+  const matches = [];
+  let inspected = 0;
+  for (const [textIndex] of info.layoutByNode) {
+    if (nodes.nodeType[textIndex]!==3) continue;
+    const ancestry = semanticSnapshotPathToTarget(parents,textIndex,scope,ids.length);
+    if (!ancestry.ok) return {ok:false};
+    if (!ancestry.path) continue;
+    const textScope = nearestScope(textIndex);
+    if (!textScope.ok) return {ok:false};
+    if (textScope.scope!==scope) continue;
+    if (++inspected>512) return {ok:false};
+    const own = semanticSnapshotPathToTarget(parents,textIndex,targetIndex,ids.length);
+    if (!own.ok) return {ok:false};
+    if (own.path) continue;
+    const name = semanticVisibleTextFromSnapshot(snapshot,ids[textIndex],{
+      selected:{document,targetIndex:textIndex},layoutByNode:info.layoutByNode,
+    });
+    if (!name.ok) return {ok:false};
+    if (name.name.length < 160 && name.name===selection.context_text_exact) matches.push(ids[textIndex]);
+  }
+  if (matches.length!==1) return {ok:true,binding:null};
+  if (![ids[scope],matches[0]].every(id=>Number.isSafeInteger(id)&&id>0)) return {ok:false};
+  return {ok:true,binding:{scope:String(ids[scope]),text:String(matches[0])}};
+}
+
+async function readElements(identity) {
   const tree = await call('Accessibility.getFullAXTree');
   const selection = request.observation_filter || null;
   let inspected = 0;
@@ -4306,8 +4397,10 @@ async function readElements() {
   const seen = new Set();
   let baseUrl = null;
   let cachedVisibleSnapshot = null;
+  let contextCandidates = 0;
   const observedSnapshotProvider = async () => {
-    if (cachedVisibleSnapshot === null) cachedVisibleSnapshot = await captureSemanticVisibleSnapshot();
+    if (cachedVisibleSnapshot === null) cachedVisibleSnapshot = await captureSemanticVisibleSnapshot(
+      selection && selection.context_scope_role ? identity.main_frame_id : null);
     return cachedVisibleSnapshot;
   };
   for (const node of Array.isArray(tree.nodes) ? tree.nodes : []) {
@@ -4331,8 +4424,19 @@ async function readElements() {
       if (selection.name_contains) {
         // Failed inspection cannot certify that this candidate does not match.
         if (!naming.ok) throw new Error('protocol');
-        if (!naming.name.toLowerCase().includes(selection.name_contains.toLowerCase())) continue;
+        if (selection.context_scope_role ? naming.name !== selection.name_contains :
+            !naming.name.toLowerCase().includes(selection.name_contains.toLowerCase())) continue;
       }
+    }
+    let contextBinding = null;
+    if (selection && selection.context_scope_role) {
+      if (++contextCandidates > 64) throw new Error('protocol');
+      const cap = await observedSnapshotProvider();
+      if (!cap.ok) throw new Error('protocol');
+      const proof = contextBindingFromSnapshot(cap.snapshot,node.backendDOMNodeId,selection,identity);
+      if (!proof.ok) throw new Error('protocol');
+      if (!proof.binding) continue;
+      contextBinding = proof.binding;
     }
     let navigationTargetSha256 = null;
     if (role === 'link') {
@@ -4352,6 +4456,7 @@ async function readElements() {
       ? await readButtonInteractionState(node.backendDOMNodeId, node.properties) : {};
     elements.push({
       backend_node_id: String(node.backendDOMNodeId),
+      ...(contextBinding ? {context_binding:contextBinding} : {}),
       role,
       name: naming.ok ? naming.name : '',
       navigation_target_sha256: navigationTargetSha256,
@@ -4404,8 +4509,8 @@ async function readState() {
       state.origin !== request.observation_filter.expected_origin) throw new Error('protocol');
   const observation = textOnly
     ? await readTextElements(identity, request.observation_filter)
-    : {elements: await readElements()};
-  if (textOnly && JSON.stringify(identity) !== JSON.stringify(await readNavigationIdentity())) {
+    : {elements: await readElements(identity)};
+  if ((textOnly || (request.observation_filter && request.observation_filter.context_scope_role)) && JSON.stringify(identity) !== JSON.stringify(await readNavigationIdentity())) {
     throw new Error('protocol');
   }
   return {
@@ -4428,6 +4533,7 @@ function sameElements(left, right) {
       element.backend_node_id === expected.backend_node_id &&
       element.role === expected.role &&
       element.name === expected.name &&
+      JSON.stringify(element.context_binding || null) === JSON.stringify(expected.context_binding || null) &&
       element.navigation_target_sha256 === expected.navigation_target_sha256 &&
       JSON.stringify(element.interaction_state || null) ===
         JSON.stringify(expected.interaction_state || null);
@@ -4672,6 +4778,7 @@ try {
           identity.loader_id !== before.loader_id ||
           identity.navigation_entry_id !== before.navigation_entry_id) throw new Error('stale-snapshot');
       objectId = await verifyElementImmediately(expected);
+      if (selection.context_scope_role && !sameState(before,await readState())) throw new Error('stale-snapshot');
       if (audioDownload.invalid || audioDownload.begins !== 0) throw new Error('protocol');
       audioDownload.dispatched = true;
       const clicked = await call('Runtime.callFunctionOn', {
@@ -4720,6 +4827,10 @@ try {
       element.role === expectedElement.role && element.name === expectedElement.name
     );
     if (!selected || expectedElement.role !== expectedRole) throw new Error('element-contract');
+    const contextual = request.observation_filter && request.observation_filter.context_scope_role;
+    if (contextual && (request.op !== 'click_button' || before.elements.length !== 1 ||
+        expectedElement.name !== request.observation_filter.name_contains ||
+        !sameElements(before.elements,[expectedElement]))) throw new Error('element-contract');
     const objectId = await verifyElementImmediately(expectedElement);
     try {
       const ready = await call('Runtime.callFunctionOn', {
@@ -4733,9 +4844,11 @@ try {
         throw new Error('element-contract');
       }
       if (request.op === 'click_button') {
+        if (contextual && !sameState(before,await readState())) throw new Error('stale-snapshot');
         const effect = await call('Runtime.callFunctionOn', {
           objectId,
-          functionDeclaration: "function () {if(!this || !this.isConnected || this.disabled)return false; this.click(); return true;}",
+          functionDeclaration: "function (origin) {if(!this || !this.isConnected || this.disabled)return false; if(origin!==null){if(this.ownerDocument!==document||window!==window.top||location.origin!==origin||this.closest('[inert],[hidden],[aria-hidden=true],[aria-disabled=true]')||!this.getClientRects().length||getComputedStyle(this).visibility!=='visible')return false;const tag=String(this.localName||'').toLowerCase();if((tag==='button'||tag==='input')&&this.form&&String(this.type||'').toLowerCase()!=='button')return false;} this.click(); return true;}",
+          arguments: [{value:contextual ? before.origin : null}],
           returnByValue: true,
           awaitPromise: false,
         });
@@ -5241,6 +5354,15 @@ def _bounded_browser_elements(raw: Any) -> list[dict[str, Any]]:
                 value = raw_interaction.get(key)
                 if type(value) is bool or (key == "pressed" and value == "mixed"):
                     interaction_state[key] = value
+        context_binding = entry.get("context_binding")
+        if "context_binding" in entry and (
+            not isinstance(context_binding, dict)
+            or set(context_binding) != {"scope", "text"}
+            or any(not isinstance(value, str) or re.fullmatch(r"[1-9][0-9]{0,19}", value) is None
+                   for value in context_binding.values())
+            or len({backend_node_id, *context_binding.values()}) != 3
+        ):
+            raise _BrowserSemanticError("protocol")
         seen_backend_ids.add(backend_node_id)
         bounded.append(
             {
@@ -5251,9 +5373,15 @@ def _bounded_browser_elements(raw: Any) -> list[dict[str, Any]]:
                 ),
                 "navigation_target_sha256": navigation_target_sha256,
                 **({"interaction_state": interaction_state} if interaction_state else {}),
+                **({"context_binding": context_binding} if context_binding is not None else {}),
             }
         )
     return bounded
+
+
+BROWSER_EXACT_FILTER_KEYS = frozenset({"role", "name_contains", "expected_origin"})
+BROWSER_CONTEXT_FILTER_KEYS = frozenset({"context_scope_role", "context_text_exact"})
+BROWSER_CONTEXT_SCOPE_ROLES = frozenset({"group", "row", "listitem", "article"})
 
 
 def _normalize_browser_observation_filter(
@@ -5262,7 +5390,7 @@ def _normalize_browser_observation_filter(
     """Select bounded public labels or explicit origin-bound rendered text."""
     if value is None:
         return None
-    if not isinstance(value, dict) or not value or set(value) - {"role", "name_contains", "expected_origin"}:
+    if not isinstance(value, dict) or not value or set(value) - (BROWSER_EXACT_FILTER_KEYS | BROWSER_CONTEXT_FILTER_KEYS):
         raise ValueError("observation_filter requires role and/or name_contains")
     result: dict[str, str] = {}
     if "role" in value:
@@ -5291,6 +5419,20 @@ def _normalize_browser_observation_filter(
         ):
             raise ValueError("observation_filter name_contains is invalid")
         result["name_contains"] = " ".join(name.split())
+    if BROWSER_CONTEXT_FILTER_KEYS & set(value):
+        if (set(value) != BROWSER_EXACT_FILTER_KEYS | BROWSER_CONTEXT_FILTER_KEYS
+                or result.get("role") not in {"button", "menuitem"}
+                or not isinstance(value.get("context_scope_role"), str)
+                or value.get("context_scope_role") not in BROWSER_CONTEXT_SCOPE_ROLES):
+            raise ValueError("context requires an exact origin, control role/name and semantic scope")
+        anchor = value["context_text_exact"]
+        if (not isinstance(anchor, str) or not anchor.strip()
+                or len(anchor.encode("utf-8")) > 640
+                or len(anchor.encode("utf-16-le")) // 2 >= BROWSER_ELEMENT_NAME_MAX
+                or any(ord(char) < 32 or ord(char) == 127 for char in anchor)):
+            raise ValueError("context text is invalid")
+        result["context_scope_role"] = value["context_scope_role"]
+        result["context_text_exact"] = " ".join(anchor.split())
     return result
 
 
@@ -5310,6 +5452,11 @@ def _bounded_browser_state(raw: dict[str, Any]) -> dict[str, Any]:
             raise _BrowserSemanticError("protocol")
     elif coverage is not None:
         raise _BrowserSemanticError("protocol")
+    elements = _bounded_browser_elements(raw.get("elements"))
+    contextual = bool(selection and "context_scope_role" in selection)
+    if (contextual and (not isinstance(raw.get("elements"), list) or len(elements) != len(raw["elements"]))
+            or any(("context_binding" in entry) != contextual for entry in elements)):
+        raise _BrowserSemanticError("protocol")
     return {
         "origin": str(raw.get("origin") or "")[:512],
         "ready_state": str(raw.get("ready_state") or "")[:32],
@@ -5317,7 +5464,7 @@ def _bounded_browser_state(raw: dict[str, Any]) -> dict[str, Any]:
         "main_frame_id": str(raw.get("main_frame_id") or "")[:128],
         "loader_id": str(raw.get("loader_id") or "")[:128],
         "navigation_entry_id": str(raw.get("navigation_entry_id") or "")[:128],
-        "elements": _bounded_browser_elements(raw.get("elements")),
+        "elements": elements,
         **({"observation_filter": selection} if selection is not None else {}),
         **({"text_coverage": coverage} if coverage is not None else {}),
     }
@@ -5533,7 +5680,8 @@ class ChromeCDPAdapter(CDPAdapter):
                 raise _BrowserSemanticError("protocol")
             if any(
                 (role is not None and row["role"] != role)
-                or (name is not None and name.lower() not in row["name"].lower())
+                or (name is not None and (row["name"] != name
+                    if "context_scope_role" in self._observation_filter else name.lower() not in row["name"].lower()))
                 for row in state["elements"]
             ):
                 raise _BrowserSemanticError("protocol")
@@ -6213,6 +6361,9 @@ def browser_semantic_act(
     selection = _normalize_browser_observation_filter(observation_filter)
     if selection and selection.get("role") == "text":
         raise ValueError("text observation is read-only and cannot authorize actions")
+    contextual = bool(selection and "context_scope_role" in selection)
+    if contextual and action_kind not in {"click_button", "download_audio"}:
+        raise ValueError("context-bound actions are limited to button activation and audio download")
     action = _browser_action(identifier, snapshot_id, intent, handle_key)
 
     try:
@@ -6241,10 +6392,11 @@ def browser_semantic_act(
             post_observation=None,
         )
 
-    if action_kind in BROWSER_NATIVE_FORM_ACTIONS or action_kind == "download_audio":
-        if not selection or set(selection) != {"role", "name_contains", "expected_origin"}:
+    if action_kind in BROWSER_NATIVE_FORM_ACTIONS or action_kind == "download_audio" or contextual:
+        required_keys = BROWSER_EXACT_FILTER_KEYS | (BROWSER_CONTEXT_FILTER_KEYS if contextual else frozenset())
+        if not selection or set(selection) != required_keys:
             raise ValueError("action requires exact origin, role and name")
-        if ((action_kind == "download_audio") != (selection["role"] in {"button", "menuitem"})):
+        if ((action_kind in {"download_audio", "click_button"}) != (selection["role"] in {"button", "menuitem"})):
             raise ValueError("action role does not match the origin-bound operation")
         if (len(pre_observation["elements"]) != 1
                 or pre_observation["elements"][0]["name"] != selection["name_contains"]
@@ -6487,6 +6639,9 @@ def _browser_semantic_catalog() -> dict[str, Any]:
     return {
         "schema_version": 1,
         "operations": list(BROWSER_SEMANTIC_GATEWAY_OPERATIONS),
+        "context_selection": {"scope_roles": sorted(BROWSER_CONTEXT_SCOPE_ROLES),
+                              "actions": ["click_button", "download_audio"],
+                              "requires_exact_visible_text": True},
         "intents": {
             action_kind: {
                 "effect_class": spec["effect_class"],
@@ -6789,8 +6944,11 @@ def browser_semantic_gateway(
 
     if selection and selection.get("role") == "text":
         raise ValueError("text observation is read-only and cannot authorize actions")
+    contextual = bool(selection and "context_scope_role" in selection)
+    if contextual and action_kind not in {"click_button", "download_audio"}:
+        raise ValueError("context-bound actions are limited to button activation and audio download")
     if action_kind == "download_audio" and (
-            not selection or set(selection) != {"role", "name_contains", "expected_origin"}
+            not selection or set(selection) != BROWSER_EXACT_FILTER_KEYS | (BROWSER_CONTEXT_FILTER_KEYS if contextual else frozenset())
             or selection["role"] not in {"button", "menuitem"}):
         raise ValueError("audio download requires an exact origin-bound button or menuitem")
     if action_kind in BROWSER_NATIVE_FORM_ACTIONS and selection and selection.get("role") in {"button", "menuitem"}:
