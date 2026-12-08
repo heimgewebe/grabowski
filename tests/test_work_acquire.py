@@ -9176,17 +9176,23 @@ class WorkAcquireTests(unittest.TestCase):
             )
 
     @contextmanager
-    def native_pr_closeout_fixture(self):
+    def native_pr_closeout_fixture(
+        self, *, source_kind="direct", published_head=SHA, ancestry_returncode=0,
+    ):
         params = self.parameters()
         params["scoped_writer_actor"] = None
+        if source_kind != "direct":
+            params.update(source_kind=source_kind, source_id="heimgewebe/grabowski#1907")
         inputs, receipt = self.store_lane(params)
         lane_id = str(inputs["lane_id"])
         path = self.state / f"{lane_id}.json"
         checkout_key = "f" * 64
         receipt = work_acquire._write_state(path, {
-            **receipt, "worktree_receipt": {"lifecycle": {
+            **receipt, "lifecycle_source": inputs["source"],
+            "worktree_receipt": {"lifecycle": {
                 "checkout_key": checkout_key, "checkout_path": str(self.target),
                 "expected_branch": params["branch"], "owner_id": f"lane:{lane_id}",
+                "source": inputs["source"],
             }},
         })
         checkout = {"checkout_key": checkout_key, "head": SHA, "branch": params["branch"]}
@@ -9194,9 +9200,9 @@ class WorkAcquireTests(unittest.TestCase):
         leases = [{"resource_key": "test-owned-lease"}]
         def git(repo, argv):
             if argv[0] == "ls-remote":
-                return {"returncode": 0, "stdout": f"{SHA}\trefs/heads/{params['branch']}\n"}
+                return {"returncode": 0, "stdout": f"{published_head}\trefs/heads/{params['branch']}\n"}
             if argv[:2] == ["--no-replace-objects", "merge-base"]:
-                return {"returncode": 0, "stdout": ""}
+                return {"returncode": ancestry_returncode if published_head != SHA and argv[-2:] == [SHA, published_head] else 0, "stdout": ""}
             raise AssertionError(argv)
         def release(record, *, assessment):
             leases.clear()
@@ -9223,7 +9229,7 @@ class WorkAcquireTests(unittest.TestCase):
                 "coordination": stack.enter_context(patch.object(work_acquire.checkouts, "_linked_checkout_coordination", return_value={"blocking": False})),
                 "physical": stack.enter_context(patch.object(work_acquire, "_terminal_checkout_physical_identity", return_value=PHYSICAL)),
                 "git": stack.enter_context(patch.object(work_acquire, "_git_runner", side_effect=git)),
-                "pr": stack.enter_context(patch.object(work_acquire, "_github_pr_exact_head", return_value={"state": "OPEN", "head_sha": SHA})),
+                "pr": stack.enter_context(patch.object(work_acquire, "_github_pr_exact_head", return_value={"state": "OPEN", "head_sha": published_head})),
                 "leases": stack.enter_context(patch.object(work_acquire, "_terminal_lane_resource_observation", side_effect=lambda record: (f"lane:{lane_id}", [], list(leases)))),
                 "lifecycle": stack.enter_context(patch.object(work_acquire, "_converge_terminal_checkout_lifecycle", return_value={"state": "completed_retained"})),
                 "release": stack.enter_context(patch.object(work_acquire, "_converge_terminal_resource_leases", side_effect=release)),
@@ -9278,6 +9284,108 @@ class WorkAcquireTests(unittest.TestCase):
                 invoke(number=1846)
             mocks["acquire"].assert_not_called()
             self.assertGreaterEqual(mocks["coordination"].call_count, 2)
+
+    def test_native_issue_lane_published_descendant_preserves_local_head_and_replays(self) -> None:
+        published = "b" * 40
+        with self.native_pr_closeout_fixture(
+            source_kind="github_issue", published_head=published,
+        ) as (invoke, path, receipt, mocks, _release):
+            result = invoke(origin="updated", selector_only=True)
+            terminal = result["terminal_closeout"]
+            self.assertEqual("pr_updated", terminal["closeout_state"])
+            self.assertEqual(SHA, terminal["assessment"]["terminal_head_sha"])
+            self.assertEqual(published, terminal["assessment"]["published_head_sha"])
+            self.assertEqual(SHA, terminal["published_pr"]["head_sha"])
+            self.assertEqual(published, terminal["published_pr"]["published_head_sha"])
+            self.assertEqual(published, mocks["pr"].call_args.kwargs["head"])
+            self.assertIn(
+                ["--no-replace-objects", "merge-base", "--is-ancestor", SHA, published],
+                [call.args[1] for call in mocks["git"].call_args_list],
+            )
+            self.assertTrue(invoke(origin="updated", selector_only=True)["replayed"])
+            self.assertEqual(result["receipt_sha256"], work_acquire._read_state(path)["receipt_sha256"])
+            mocks["acquire"].assert_not_called()
+            self.assertFalse(terminal["assessment"]["workspace_cleanup_ready"])
+
+    def test_native_git_ancestry_ignores_legacy_grafts(self) -> None:
+        import subprocess
+
+        def git(*args, input_text=None):
+            return subprocess.run(
+                ["git", "-C", str(self.repo), *args],
+                input=input_text, text=True, capture_output=True, check=True,
+                env=work_acquire.operator._git_environment(),
+            ).stdout.strip()
+
+        git("init", "--quiet")
+        tree = git("mktree", input_text="")
+        def commit(message, *parents):
+            return git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                       "commit-tree", tree, *parents, "-m", message)
+
+        local = commit("local")
+        unrelated = commit("unrelated")
+        descendant = commit("descendant", "-p", local)
+        grafts = self.repo / ".git" / "info" / "grafts"
+        grafts.parent.mkdir(exist_ok=True)
+        grafts.write_text(f"{unrelated} {local}\n", encoding="utf-8")
+
+        def run(argv, *, cwd, timeout_seconds, max_output_bytes, environment):
+            result = subprocess.run(
+                argv, cwd=cwd, env=environment, timeout=timeout_seconds,
+                text=True, capture_output=True,
+            )
+            return {"returncode": result.returncode, "stdout": result.stdout,
+                    "stderr": result.stderr, "timed_out": False}
+
+        with patch.object(work_acquire.operator, "_validate_argv", side_effect=lambda argv, cwd: argv), \
+             patch.object(work_acquire.operator, "_run", side_effect=run):
+            self.assertEqual(0, work_acquire._git_runner(
+                self.repo, ["--no-replace-objects", "merge-base", "--is-ancestor", local, descendant],
+            )["returncode"])
+            self.assertEqual(1, work_acquire._git_runner(
+                self.repo, ["--no-replace-objects", "merge-base", "--is-ancestor", local, unrelated],
+            )["returncode"])
+
+    def test_native_descendant_rejects_divergence_and_missing_object(self) -> None:
+        for code in (1, 128):
+            with self.subTest(code=code), self.native_pr_closeout_fixture(
+                source_kind="github_issue", published_head="b" * 40,
+                ancestry_returncode=code,
+            ) as (invoke, path, receipt, mocks, _release):
+                with self.assertRaisesRegex(RuntimeError, "does not prove local ancestry"):
+                    invoke(selector_only=True)
+                self.assertEqual(receipt, work_acquire._read_state(path))
+                mocks["lifecycle"].assert_not_called()
+                mocks["release"].assert_not_called()
+
+    def test_native_issue_lane_descendant_rejects_changed_publication_and_generic_assessment(self) -> None:
+        with self.native_pr_closeout_fixture(
+            source_kind="github_issue", published_head="b" * 40,
+        ) as (invoke, path, receipt, mocks, release):
+            mocks["release"].side_effect = RuntimeError("interrupted lease release")
+            with self.assertRaisesRegex(RuntimeError, "interrupted lease release"):
+                invoke(selector_only=True)
+            pending = work_acquire._read_state(path)
+            assessment = pending["terminal_closeout_pending"]["assessment"]
+            with self.assertRaisesRegex(RuntimeError, "requires native published PR observation"):
+                work_acquire.persist_terminal_closeout(
+                    receipt["lane_id"], assessment,
+                    expected_receipt_sha256=pending["receipt_sha256"],
+                )
+            original = mocks["git"].side_effect
+            mocks["git"].side_effect = lambda repo, argv: (
+                {"returncode": 0, "stdout": f"{'c' * 40}\trefs/heads/{receipt['inputs']['branch']}\n"}
+                if argv[0] == "ls-remote" else original(repo, argv)
+            )
+            with self.assertRaisesRegex(RuntimeError, "publication intent"):
+                invoke(selector_only=True)
+            self.assertEqual(pending, work_acquire._read_state(path))
+            mocks["git"].side_effect = original
+            mocks["release"].side_effect = release
+            result = invoke(selector_only=True)
+            self.assertTrue(result["replayed"])
+            self.assertNotIn("terminal_closeout_pending", result)
 
     def test_native_published_pr_selector_derives_lane_and_preserves_legacy_replay(self) -> None:
         with self.native_pr_closeout_fixture() as (invoke, path, receipt, mocks, _release):
