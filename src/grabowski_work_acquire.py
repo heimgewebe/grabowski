@@ -427,6 +427,24 @@ def _terminal_pending_retry_equivalent(
     return not live_owner_leases
 
 
+def _published_pr_controller_record(record: dict[str, Any]) -> bool:
+    """Issue-bound controller lanes have the same native publication proof.
+
+    Do not broaden the distinct same-checkout successor-handoff contract.
+    """
+    if _direct_controller_record(record):
+        return True
+    inputs = record.get("inputs") or {}
+    source = inputs.get("source") or {}
+    lifecycle = (record.get("worktree_receipt") or {}).get("lifecycle") or {}
+    return (
+        inputs.get("scoped_writer") is None
+        and source.get("kind") == "github_issue"
+        and record.get("lifecycle_source") == source
+        and lifecycle.get("source") == source
+    )
+
+
 def _published_pr_receipt_binding(
     record: dict[str, Any],
     assessment: dict[str, Any],
@@ -447,7 +465,7 @@ def _published_pr_receipt_binding(
         or inputs.get("lane_id") != record.get("lane_id")
         or inputs.get("lease_owner_id") != f"lane:{record.get('lane_id')}"
         or inputs.get("scoped_writer") is not None
-        or not _direct_controller_record(record)
+        or not _published_pr_controller_record(record)
         or type(pr_number) is not int
         or pr_number <= 0
         or pr_origin not in lane_closeout.PR_ORIGINS
@@ -464,18 +482,21 @@ def _published_pr_receipt_binding(
         or validated.get("lease_release_ready") is not True
     ):
         raise RuntimeError("published PR receipt terminal binding is invalid")
+    published_head = validated.get("published_head_sha", head)
+    descendant = published_head != head
     for lease_active in (True, False):
         observation = lane_closeout.LaneCloseoutObservation(
             lane_id=record["lane_id"], repository=inputs["repo"],
             workspace=inputs["target_path"], branch=inputs["branch"],
             base_revision=inputs["base_head"], writer_state="completed",
             task_active=False, process_active=False, lease_active=lease_active,
-            git_dirty=False, head_sha=head, remote_head_sha=head,
-            ahead_commits=0, behind_commits=0, pr_number=pr_number,
-            pr_state="open", pr_head_sha=head, pr_origin=pr_origin,
+            git_dirty=False, head_sha=head, remote_head_sha=published_head,
+            ahead_commits=0, behind_commits=None if descendant else 0, pr_number=pr_number,
+            pr_state="open", pr_head_sha=published_head, pr_origin=pr_origin,
         )
         observed = lane_closeout.assess(
-            observation, observed_at_unix=validated["observed_at_unix"]
+            observation, observed_at_unix=validated["observed_at_unix"],
+            verified_descendant_publication=descendant,
         )
         if _terminal_assessment_replay_equivalent(validated, observed):
             return {
@@ -486,6 +507,7 @@ def _published_pr_receipt_binding(
                 "checkout_path": inputs["target_path"],
                 "branch": inputs["branch"],
                 "head_sha": head,
+                **({"published_head_sha": published_head} if descendant else {}),
                 "pr_number": pr_number,
                 "pr_origin": pr_origin,
                 "observation_sha256": validated["observation_sha256"],
@@ -498,6 +520,8 @@ def _validate_published_pr_receipt_binding(
 ) -> None:
     publication = wrapper.get("published_pr")
     if publication is None:
+        if "published_head_sha" in assessment:
+            raise RuntimeError("descendant closeout requires a native publication binding")
         return
     if not isinstance(publication, dict) or publication != _published_pr_receipt_binding(
         record, assessment, pr_number=publication.get("pr_number"),
@@ -1442,6 +1466,8 @@ def _persist_terminal_closeout_impl(
             pattern=re.compile(r"[0-9a-f]{64}\Z"),
         )
         validated = lane_closeout.validate_terminal_assessment(assessment)
+        if "published_head_sha" in validated:
+            raise RuntimeError("descendant closeout requires native published PR observation")
         if validated.get("lane_id") != lane_id:
             raise RuntimeError("terminal closeout assessment is bound to another lane")
     elif (
@@ -1518,7 +1544,7 @@ def _persist_terminal_closeout_impl(
             if previous_publication is not None and (
                 publication_binding is None
                 or any(previous_publication.get(key) != publication_binding.get(key)
-                       for key in ("pr_number", "pr_origin", "branch", "head_sha"))
+                       for key in ("pr_number", "pr_origin", "branch", "head_sha", "published_head_sha"))
             ):
                 raise RuntimeError("native published PR pending intent requires the same publication")
             pending_physical = pending_wrapper.get("checkout_physical_identity")
@@ -1844,7 +1870,7 @@ def _observe_published_pr_closeout(
     pr_number: int,
     pr_origin: str,
 ) -> dict[str, Any]:
-    """Bind the ordinary direct controller's published PR under its lane lock.
+    """Bind the direct or issue-bound controller's published PR under its lane lock.
 
     No caller-supplied observations or hashes enter this path. The current lane
     receipt, exact checkout, publication and liveness are the evidence sources.
@@ -1864,9 +1890,9 @@ def _observe_published_pr_closeout(
         or record.get("inputs_sha256") != _sha(inputs)
         or record.get("state") != "ready"
         or inputs.get("scoped_writer") is not None
-        or not _direct_controller_record(record)
+        or not _published_pr_controller_record(record)
     ):
-        raise RuntimeError("published PR closeout requires the exact ready direct controller lane")
+        raise RuntimeError("published PR closeout requires the exact ready controller lane")
     lane_id = str(record["lane_id"])
     repo = Path(inputs["repo"])
     target = Path(inputs["target_path"])
@@ -1901,15 +1927,32 @@ def _observe_published_pr_closeout(
         raise RuntimeError("published PR closeout HEAD is not a verified descendant of the lane base")
     ref = f"refs/heads/{branch}"
     remote = _git_runner(repo, ["ls-remote", "--exit-code", "--refs", "origin", ref])
+    fields = str(remote.get("stdout") or "").split()
     if (
         remote.get("returncode") != 0
         or remote.get("timed_out") is True
         or remote.get("stdout_truncated") is True
-        or str(remote.get("stdout") or "").split() != [head, ref]
+        or len(fields) != 2 or fields[1] != ref
+        or SHA40_RE.fullmatch(fields[0]) is None
     ):
         raise RuntimeError("published PR closeout remote head is absent, unavailable or drifted")
+    published_head = fields[0]
+    descendant = published_head != head
+    if descendant:
+        # The local checkout may remain at the already published predecessor
+        # after server-side PR base convergence. Prove its entire history is
+        # reachable from the exact published head, without modifying either ref.
+        proof = _git_runner(
+            repo, ["--no-replace-objects", "merge-base", "--is-ancestor", head, published_head],
+        )
+        if (
+            proof.get("returncode") != 0
+            or proof.get("timed_out") is True
+            or proof.get("stdout_truncated") is True
+        ):
+            raise RuntimeError("published PR closeout remote head does not prove local ancestry")
     _github_pr_exact_head(
-        repo, pr_number=pr_number, branch=branch, head=head,
+        repo, pr_number=pr_number, branch=branch, head=published_head,
         required_state="OPEN", require_ready_same_repo=True,
     )
     # Network observations may take time. Revalidate exact local identity,
@@ -1922,11 +1965,11 @@ def _observe_published_pr_closeout(
         lane_id=lane_id, repository=str(repo), workspace=str(target),
         branch=branch, base_revision=inputs["base_head"], writer_state="completed",
         task_active=False, process_active=False, lease_active=bool(leases),
-        git_dirty=False, head_sha=head, remote_head_sha=head,
-        ahead_commits=0, behind_commits=0, pr_number=pr_number,
-        pr_state="open", pr_head_sha=head, pr_origin=pr_origin,
+        git_dirty=False, head_sha=head, remote_head_sha=published_head,
+        ahead_commits=0, behind_commits=None if descendant else 0, pr_number=pr_number,
+        pr_state="open", pr_head_sha=published_head, pr_origin=pr_origin,
     )
-    current = lane_closeout.assess(observation)
+    current = lane_closeout.assess(observation, verified_descendant_publication=descendant)
     terminal = _terminal_closeout_assessment(record)
     prior = terminal or _terminal_closeout_pending_assessment(record)
     if prior is not None:
@@ -1935,7 +1978,10 @@ def _observe_published_pr_closeout(
         compatible = {current["observation_sha256"]}
         if not leases:
             compatible.add(
-                lane_closeout.assess(replace(observation, lease_active=True))["observation_sha256"]
+                lane_closeout.assess(
+                    replace(observation, lease_active=True),
+                    verified_descendant_publication=descendant,
+                )["observation_sha256"]
             )
         if (
             prior.get("observation_sha256") not in compatible

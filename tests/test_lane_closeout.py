@@ -59,6 +59,31 @@ class LaneCloseoutTests(unittest.TestCase):
         self.assertEqual(result["closeout_state"], "pr_opened")
         self.assertTrue(result["lease_release_ready"])
 
+    def test_verified_descendant_is_terminal_only_on_native_path(self) -> None:
+        observation = self.observation(
+            pr_number=631, pr_state="open", pr_head_sha=MERGED,
+            remote_head_sha=MERGED, ahead_commits=0, behind_commits=None,
+            pr_origin="updated",
+        )
+        self.assertNotEqual("terminal", closeout.assess(observation)["phase"])
+        result = closeout.assess(observation, verified_descendant_publication=True)
+        self.assertEqual("pr_updated", result["closeout_state"])
+        self.assertEqual(HEAD, result["terminal_head_sha"])
+        self.assertEqual(MERGED, result["published_head_sha"])
+        self.assertEqual(result, closeout.validate_terminal_assessment(result))
+        self.assertFalse(result["workspace_cleanup_ready"])
+        for overrides in ({"git_dirty": True}, {"task_active": True},
+                          {"process_active": None}, {"ahead_commits": 1},
+                          {"pr_head_sha": BASE}):
+            with self.subTest(overrides=overrides):
+                candidate = closeout.assess(
+                    self.observation(**{
+                        **observation.__dict__, **overrides,
+                    }),
+                    verified_descendant_publication=True,
+                )
+                self.assertNotEqual("terminal", candidate["phase"])
+
     def test_existing_pr_update_is_distinguished(self) -> None:
         result = closeout.classify(
             self.observation(
