@@ -7851,7 +7851,6 @@ class NativeFormChromiumTests(unittest.TestCase):
         import http.server
         import threading
         import time
-        import urllib.request
 
         chrome = shutil.which("google-chrome-stable") or shutil.which("chromium")
         node = shutil.which("node")
@@ -7935,15 +7934,15 @@ document.querySelector('select').addEventListener('change',()=>{
                                    expected_element=state["elements"][0], text_value=desired)
                     self.assertEqual(outcome["ok"], expected, (name, op, outcome))
 
-                # Wait until the fixture has loaded rather than treating a startup
-                # page as an observation of the requested origin.
-                while time.monotonic() < deadline:
-                    try:
-                        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=1) as response:
-                            if any(t.get("url") == origin + "/index.html" for t in json.load(response)):
-                                break
-                    except OSError:
-                        pass
+                # A target URL may appear before the document and AX tree are ready.
+                ready_deadline = time.monotonic() + 20
+                while True:
+                    ready = call("read_state", "combobox", "Visibility")
+                    if (ready["ok"] and ready["state"]["ready_state"] == "complete"
+                            and len(ready["state"]["elements"]) == 1
+                            and ready["state"]["elements"][0]["name"] == "Visibility"):
+                        break
+                    self.assertLess(time.monotonic(), ready_deadline, ready)
                     time.sleep(.1)
 
                 fields = [
@@ -8024,7 +8023,7 @@ document.querySelector('select').addEventListener('change',()=>{
 <form action="/wrong"><button role=gridcell aria-label="Submit Day">9</button></form>
 </div></div>
 <button type=button onclick="const n=document.getElementById('old');n.replaceWith(n.cloneNode(true));this.textContent='Changed'">Change cell</button>
-<div role=group><p>Fixture A</p><button type=button onmouseenter="document.getElementById('a').hidden=false" onclick="fetch('/wrong')">Voice control</button>
+<div role=group><p>Fixture A</p><button type=button aria-expanded=false onmouseenter="this.setAttribute('aria-expanded','true');document.getElementById('a').hidden=false" onclick="fetch('/wrong')">Voice control</button>
 <button role=menuitem id=a hidden>Menu A</button></div>
 <div role=group><p>Fixture B</p><button type=button onmouseenter="document.getElementById('b').hidden=false" onclick="fetch('/wrong')">Voice control</button>
 <button role=menuitem id=b hidden>Menu B</button></div>
@@ -8129,6 +8128,7 @@ document.querySelector('select').addEventListener('change',()=>{
                 selection.update(context_scope_role="group", context_text_exact="Fixture A")
                 hover = act("hover_button", selection, observe(selection, 1))
                 self.assertTrue(hover["ok"], hover)
+                self.assertEqual(hover["state"]["elements"][0]["interaction_state"], {"expanded": True})
                 observe(filter_for("menuitem", "Menu A"), 1)
                 observe(filter_for("menuitem", "Menu B"), 0)
                 selection = filter_for("button", "Disabled hover")

@@ -4913,7 +4913,17 @@ try {
         await call('Input.dispatchMouseEvent',{type:'mouseMoved',x:point.x,y:point.y,button:'none',buttons:0});
         const state = await readState();
         const hovered = await invoke('verify_hover');
-        if (!sameState(before,state) || hovered?.hovered !== true) throw new Error('navigation-uncorrelated');
+        // Hover may legitimately expand a menu without changing the button,
+        // its context binding, document or pressed state. Ignore only the
+        // expansion delta in this comparison; return the real post-state.
+        const hoverIdentity = value => ({...value,elements:value.elements.map(element => {
+          const interaction = {...element.interaction_state};
+          delete interaction.expanded;
+          return {...element,interaction_state:Object.keys(interaction).length ? interaction : null};
+        })});
+        if (!sameState(hoverIdentity(before),hoverIdentity(state)) || hovered?.hovered !== true) {
+          throw new Error('navigation-uncorrelated');
+        }
         emit({schema_version:1,ok:true,result_code:'ok',state},0);
       }
     } finally {
