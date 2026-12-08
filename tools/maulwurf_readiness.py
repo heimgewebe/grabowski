@@ -130,7 +130,7 @@ def report_failures(checks: dict[str, bool]) -> None:
                 subject="fallback",
                 correlation_key=name,
                 deduplication_key=day,
-                fields={"state": "degraded", "operation": name},
+                fields={"state": "degraded", "operation": name, "error_type": name},
             )
     # Also retry queued delivery after a transient failure, even when the
     # current checks pass. The native dispatcher owns ACKs and historical hold.

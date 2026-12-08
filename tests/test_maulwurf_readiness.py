@@ -4,6 +4,8 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
+import tempfile
 from pathlib import Path
 import subprocess
 import sys
@@ -12,6 +14,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
+from grabowski_ntfy_dispatch import _alert_render_row, render_notification
 SPEC = importlib.util.spec_from_file_location(
     "maulwurf_readiness", ROOT / "tools" / "maulwurf_readiness.py"
 )
@@ -114,13 +117,28 @@ class ReadinessTests(unittest.TestCase):
             self.assertEqual(enqueue.call_count, 2)
             self.assertEqual(enqueue.call_args_list[0], enqueue.call_args_list[1])
             self.assertEqual(enqueue.call_args.kwargs["fields"], {
-                "state": "degraded", "operation": "operator",
+                "state": "degraded", "operation": "operator", "error_type": "operator",
             })
             schedule.assert_called_with("a" * 32)
             enqueue.reset_mock()
             probe.report_failures(dict.fromkeys(checks, True))
             enqueue.assert_not_called()
             self.assertEqual(schedule.call_count, 3)
+
+    def test_native_alert_renderer_identifies_each_failed_check(self):
+        names = ("operator", "ingress", "tunnel", "power_path", "notification_config")
+        for failed in names:
+            with self.subTest(failed=failed), tempfile.TemporaryDirectory() as root, \
+                 mock.patch.dict(os.environ, {"GRABOWSKI_ALERT_OUTBOX_ROOT": root}), \
+                 mock.patch.object(probe, "schedule_dispatch", return_value=True):
+                checks = {name: name != failed for name in names}
+                probe.report_failures(checks)
+                probe.report_failures(checks)
+                result = probe.list_alerts(state="queued", limit=5)
+                self.assertFalse(result.get("invalid_receipts"))
+                self.assertEqual(len(result["alerts"]), 1)
+                rendered = render_notification(_alert_render_row(result["alerts"][0]))
+                self.assertEqual(rendered["body"], f"Service fallback failed: {failed}")
 
     def test_missing_topic_does_not_dispatch(self):
         with mock.patch.object(probe, "enqueue_alert"), \
