@@ -21,6 +21,15 @@ SPEC.loader.exec_module(probe)
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_user_service_preserves_existing_sudo_status_authority(self):
+        unit = (ROOT / "systemd" / "maulwurf-readiness.service.example").read_text()
+        # Real Commonserver user-systemd PrivateTmp=yes maps host root to
+        # nobody and breaks the existing noninteractive sudo status route.
+        for option in ("PrivateTmp=yes", "PrivateUsers=yes", "NoNewPrivileges=yes"):
+            self.assertNotIn(option, unit)
+        self.assertIn("UMask=0077", unit)
+        self.assertIn("Type=oneshot", unit)
+
     def test_operator_requires_semantic_liveness(self):
         for data, expected in [
             ({"healthy": True, "session_creation_lock_available": True}, True),
