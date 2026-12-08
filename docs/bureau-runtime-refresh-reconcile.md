@@ -27,9 +27,11 @@ lease and attempt ledgers continue to serialize all effects, including
 manual invocations.
 
 * Observe fresh protected main before preparing or reusing an unstarted intent.
-* A positive lease conflict defers; a later tick checks fresh main and reuses
-  only an unexpired matching intent. The actual reserved executor independently
-  checks the complete live resource set.
+* The reserved executor is the sole resource-conflict authority. A typed,
+  synchronous prelaunch resource-conflict denial defers without starting a
+  process; a later tick checks fresh main and reuses only an unexpired matching
+  intent. No separate bounded lease inventory or duplicate overlap calculation
+  precedes the atomic resource check.
 * Record the launch boundary before starting. A synchronous, exact native
   `runtime_refresh_prelaunch_denial` receipt proves that this invocation did
   not dispatch and its own prelaunch cleanup completed. An atomic lease
