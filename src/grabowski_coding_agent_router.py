@@ -1594,7 +1594,7 @@ def _route_available(
             if inventory.get("reason") in {
                 "chatgpt_auth_unavailable", "provider_auth_mismatch",
                 "workspace_identity_unavailable", "credential_workspace_mismatch",
-                "remote_usage_unavailable",
+                "remote_usage_unavailable", "remote_usage_denied", "remote_quota_exhausted",
             } or inventory.get("rpc_error_kind") in {
                 "credential_rejected", "provider_auth_rejected", "provider_rate_limited",
             }:
