@@ -50,6 +50,34 @@ Dieser Pfad bleibt im versionierten Runtime-Entrypoint-Contract als allgemeiner 
 
 Ein zusätzlicher Praxistest am 12. August 2026 hat den kompletten Pfad erneut bestätigt: ein frischer Chrome-Stable-Worker öffnete `https://example.com/` direkt über CDP; `Page.loadEventFired` trat ein und `Runtime.evaluate` las `title=Example Domain`, `h1=Example Domain`, `readyState=complete` zurück. Danach wurden ephemeres Profil sowie Port-/Profil-Leases vollständig entfernt.
 
+## Exakte Kalenderzellen und Hover (CDP)
+
+Der bestehende semantische Gateway kann explizit nach `gridcell`-Rollen
+beobachten. Diese Rollen werden nur bei einer gezielten Rollenabfrage
+einbezogen, damit umfangreiche Kalender nicht die gewöhnliche begrenzte
+Elementliste verdrängen.
+
+`click_gridcell` aktiviert genau eine sichtbare, nicht deaktivierte,
+origin- und namensgebundene ARIA-Kalender-/Gridzelle. Ein Erfolg verlangt
+anschließend das Verschwinden des exakt beobachteten Ziels (z. B. Schließen
+eines Kalenders) oder einen beobachteten Wechsel derselben Zelle zu
+`selected=true`. Der Gateway behauptet damit keinen fachlichen Erfolg einer
+nachfolgenden externen Aktion. `hover_button` bewegt den nativen Mauszeiger
+zu einer eindeutig aufgelösten sichtbaren Schaltfläche und prüft dort den
+tatsächlichen Hover-Zustand; es klickt nicht. Bei gleichnamigen Buttons kann
+der vorhandene exakte sichtbare Kontextanker (z. B. eine Nachrichtenzeile)
+zur eindeutigen Auflösung dienen.
+
+Beide Aktionen verlangen den vorhandenen Filter `expected_origin`,
+`role`, `name_contains` mit einem vollständigen exakten Namen unterhalb
+der Trunkierungsgrenze. Wie bei nativen Formularwerten kann der Server
+Snapshot und Elementhandle unmittelbar selbst auflösen; bereits explizit
+gelieferte Handles werden unverändert frisch revalidiert. Mehrdeutige,
+veraltete, nicht sichtbare und deaktivierte Ziele werden abgewiesen.
+Ein unklarer Nachzustand autorisiert keine Wiederholung. CDP-only, keine
+neue Selektor-/JavaScript-Schnittstelle, keine Freigabe für Formularsubmit
+oder weitere externe Effektklassen.
+
 ## Endpoint- und Transportvertrag
 
 Der kanonische Browserworker bindet seinen Transport ausschließlich an Loopback. Für CDP gilt weiterhin:
