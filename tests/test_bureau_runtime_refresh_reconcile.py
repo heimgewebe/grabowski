@@ -39,7 +39,6 @@ class Fake:
         }
         self.intents = {}
         self.routine = True
-        self.busy = False
         self.started = False
         self.apply_result = None
         self.launches = []
@@ -88,9 +87,6 @@ class Fake:
 
     def target_attempt_exists(self, target_sha256):
         return self.started
-
-    async def conflict(self, intent):
-        return self.busy
 
     async def launch(self, intent):
         self.launches.append(intent["intent_sha256"])
@@ -315,34 +311,39 @@ class ReconcileTests(unittest.TestCase):
         self.assertIsNotNone(self.cp.load())
 
     def test_conflict_defers_and_reuses_preparation(self):
-        self.native.busy = True
+        # The fake has no advisory inventory API: conflict detection belongs
+        # exclusively to the atomic reserved executor prelaunch contract.
+        self.native.launch_error = rr.NativePrelaunchDenied("resource_conflict")
         self.assertEqual(self.tick()["status"], "deferred_conflict")
         self.assertEqual(self.tick()["status"], "deferred_conflict")
         self.assertEqual(len(self.native.prepares), 1)
-        self.assertEqual(self.native.launches, [])
+        first = self.native.prepares[0]
+        self.assertEqual(self.native.launches, [first, first])
+        self.assertEqual(self.native.releases, [])
         self.assertEqual(self.cp.load()["phase"], "prepared")
-        self.native.busy = False
+        self.assertIsNone(self.cp.load()["task_id"])
+        self.native.launch_error = None
         self.assertEqual(self.tick()["status"], "running")
-        self.assertEqual(self.native.launches, self.native.prepares)
+        self.assertEqual(self.native.launches, [first, first, first])
 
     def test_new_main_supersedes_unstarted_intent(self):
-        self.native.busy = True
-        self.tick()
+        self.native.launch_error = rr.NativePrelaunchDenied("resource_conflict")
+        self.assertEqual(self.tick()["status"], "deferred_conflict")
         old = self.cp.load()["intent_sha256"]
         self.native.obs.update(target_sha256="7" * 64, main_commit="8" * 40)
-        self.native.busy = False
+        self.native.launch_error = None
         self.assertEqual(self.tick()["status"], "running")
         self.assertNotEqual(self.cp.load()["intent_sha256"], old)
-        self.assertEqual(self.native.launches, [self.native.prepares[-1]])
+        self.assertEqual(self.native.launches, [old, self.native.prepares[-1]])
 
     def test_expired_preparation_replaced(self):
-        self.native.busy = True
-        self.tick()
+        self.native.launch_error = rr.NativePrelaunchDenied("resource_conflict")
+        self.assertEqual(self.tick()["status"], "deferred_conflict")
         self.native.intents[self.native.prepares[0]]["expires_at"] = stamp(20)
-        self.native.busy = False
-        self.tick()
+        self.native.launch_error = None
+        self.assertEqual(self.tick()["status"], "running")
         self.assertEqual(len(self.native.prepares), 2)
-        self.assertEqual(self.native.launches, [self.native.prepares[1]])
+        self.assertEqual(self.native.launches, self.native.prepares)
 
     def test_existing_attempt_never_launches(self):
         self.native.started = True
@@ -480,13 +481,6 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(self.tick()["status"], "authority_closeout_pending")
         self.assertIsNotNone(self.cp.load())
 
-    def test_resource_path_overlap(self):
-        self.assertTrue(rr.resource_overlap("path:/home/alex/.local/state/bureau",
-                                           "path:/home/alex/.local/state/bureau/runtime-refresh"))
-        self.assertFalse(rr.resource_overlap("path:/foo", "path:/foobar"))
-        self.assertTrue(rr.resource_overlap("service:x.service", "service:x.service"))
-        self.assertFalse(rr.resource_overlap("service:x.service", "service:y.service"))
-
     def test_challenge_begin_refusal_returns_to_prepared(self):
         self.native.launch_error = rr.LaunchNotAdmitted("not invoked")
         self.assertEqual(self.tick()["status"], "launch_not_admitted")
@@ -495,7 +489,7 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(self.tick()["status"], "running")
         self.assertEqual(len(self.native.prepares), 1)
 
-    def test_atomic_conflict_after_advisory_recovers(self):
+    def test_atomic_conflict_deferral_recovers_to_deployed(self):
         self.native.launch_error = rr.NativePrelaunchDenied("resource_conflict")
         self.assertEqual(self.tick()["status"], "deferred_conflict")
         self.assertEqual(self.cp.load()["phase"], "prepared")
@@ -659,9 +653,9 @@ class NativeAdapterTests(unittest.TestCase):
             self.assertEqual(envelope["reason"], args["reason"])
             self.assertEqual(envelope["user_intent"], args["user_intent"])
 
-    def test_inventory_and_logs_use_transport_guard(self):
+    def test_status_and_logs_use_transport_guard(self):
         for name, args in (
-            ("grabowski_resource_list", {"limit": 200}),
+            ("grabowski_task_status", {"task_id": EXECUTOR, "view": "compact"}),
             ("grabowski_task_logs", {"task_id": EXECUTOR, "max_lines": 20}),
         ):
             with self.subTest(name=name):
@@ -745,11 +739,12 @@ class NativeAdapterTests(unittest.TestCase):
             "grabowski_bureau_task_find", {"repo": "heimgewebe/bureau"})),
             {"observed": True})
         self.assertEqual(asyncio.run(native.call(
-            "grabowski_resource_list", {"limit": 200})), {"observed": True})
+            "grabowski_task_status", {"task_id": EXECUTOR, "view": "compact"})),
+            {"observed": True})
         self.assertEqual([name for name, _ in observed],
                          ["grabowski_bureau_task_find", "grip_run", "grip_run",
-                          "grabowski_resource_list"])
-        self.assertEqual(observed[-1][1], {"limit": 200})
+                          "grabowski_task_status"])
+        self.assertEqual(observed[-1][1], {"task_id": EXECUTOR, "view": "compact"})
 
     def test_begin_failure_does_not_execute(self):
         session = SimpleNamespace(call_tool=AsyncMock(return_value=SimpleNamespace(
