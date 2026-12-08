@@ -6360,6 +6360,33 @@ globalThis.fetch = async () => ({
         self.assertFalse(audit_record["retry_authorized"])
         self.assertEqual(result_payload["audit"]["outcome"]["record_sha256"], "a" * 64)
 
+    def test_browser_exact_control_name_limit(self):
+        for name in ("x" * 159, "😀" * 79, "Download"):
+            workers._require_exact_browser_control_name({"name_contains": name})
+        for name in ("x" * 160, "😀" * 80):
+            base = {"name_contains": name, "expected_origin": "https://fixture.test"}
+            # Ordinary bounded substring observations must remain available.
+            self.assertEqual(workers._normalize_browser_observation_filter(
+                {**base, "role": "button"})["name_contains"], name)
+            for action, role, context in (
+                ("set_native_value", "textbox", {}),
+                ("verify_native_value", "textbox", {}),
+                ("download_audio", "button", {}),
+                ("click_button", "button", {
+                    "context_scope_role": "group", "context_text_exact": "Fixture A"}),
+            ):
+                selection = {**base, "role": role, **context}
+                with self.subTest(action=action, name=name), patch.object(
+                    workers.operator, "_require_operator_capability"
+                ), patch.object(workers, "browser_semantic_observe") as observe, patch.object(
+                    workers, "browser_semantic_act"
+                ) as act:
+                    with self.assertRaisesRegex(ValueError, "exact browser control name"):
+                        workers.browser_semantic_gateway(
+                            "a" * 20, "act", action_kind=action, observation_filter=selection)
+                    observe.assert_not_called()
+                    act.assert_not_called()
+
     def test_browser_context_filter_and_private_binding(self):
         selection = {"role": "button", "name_contains": "Download",
                      "expected_origin": "https://fixture.test",
@@ -7958,7 +7985,11 @@ document.querySelector('select').addEventListener('change',()=>{
 <div role="group"><p>Fixture A</p><button type=button aria-expanded=false onclick="this.setAttribute('aria-expanded','true');document.getElementById('menu-download').hidden=false">Menu fixture</button><button type=button id=menu-download role=menuitem hidden onclick="location.href='/voice'">Menu download fixture</button></div>
 <div role="group"><p>Fixture B</p><button type=button aria-expanded=false onclick="location.href='/wrong'">Menu fixture</button></div>
 <div role="group"><p>Fixture A</p><form action="/submit"><button>Context submit</button></form></div>
+<div role="group"><p>Fixture A</p><button type=button id=long-ascii onclick="location.href='/wrong'">Long ASCII</button></div>
+<div role="group"><p>Fixture A</p><button type=button id=long-unicode onclick="location.href='/wrong'">Long Unicode</button></div>
 <script>
+document.getElementById('long-ascii').setAttribute('aria-label', 'X'.repeat(160) + ' suffix');
+document.getElementById('long-unicode').setAttribute('aria-label', '😀'.repeat(80) + ' suffix');
 document.getElementById('blob').onclick = () => {
   const blob = new Blob([new Uint8Array(""" + json.dumps(list(audio)) +
                 """)], {type:'audio/ogg'});
@@ -8045,7 +8076,7 @@ document.getElementById('blob').onclick = () => {
                         self.assertLess(time.monotonic(), deadline, observed)
                         time.sleep(.1)
                     state = observed["state"]
-                    slot = root / ("slot-" + name.replace(" ", "-"))
+                    slot = root / ("slot-" + hashlib.sha256(name.encode("utf-8")).hexdigest()[:16])
                     slot.mkdir(mode=0o700)
                     result = call("download_audio", name, expected_state=state,
                                   expected_element=state["elements"][0],
@@ -8106,6 +8137,15 @@ document.getElementById('blob').onclick = () => {
                     self.assertEqual(artifact["sha256"],hashlib.sha256(audio).hexdigest())
                 for name in ("Hidden voice","Nested wrong","Duplicate anchor","Clipped voice"):
                     contextual_state(name,0)
+                for name in ("X" * 160, "😀" * 80):
+                    # An accessible name truncated at the public limit is
+                    # observable as a substring, never an exact action target.
+                    contextual_state(name, 0)
+                    clipped, slot = download(name, 1)
+                    self.assertFalse(clipped["ok"], clipped)
+                    self.assertEqual(clipped["result_code"], "element-contract")
+                    self.assertEqual(list(slot.iterdir()), [])
+                self.assertEqual(hits["wrong"], 0)
                 selection,state=contextual_state("Ambiguous context voice",2)
                 slot=root/"context-ambiguous"
                 slot.mkdir(mode=0o700)

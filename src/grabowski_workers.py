@@ -4424,7 +4424,7 @@ async function readElements(identity) {
       if (selection.name_contains) {
         // Failed inspection cannot certify that this candidate does not match.
         if (!naming.ok) throw new Error('protocol');
-        if (selection.context_scope_role ? naming.name !== selection.name_contains :
+        if (selection.context_scope_role ? (naming.name.length >= 160 || naming.name !== selection.name_contains) :
             !naming.name.toLowerCase().includes(selection.name_contains.toLowerCase())) continue;
       }
     }
@@ -4759,7 +4759,7 @@ try {
     if (!selection || !['button', 'menuitem'].includes(selection.role) ||
         selection.expected_origin !== before.origin ||
         before.elements.length !== 1 || !expected ||
-        expected.name !== selection.name_contains || expected.role !== selection.role ||
+        expected.name.length >= 160 || expected.name !== selection.name_contains || expected.role !== selection.role ||
         !sameElements(before.elements, [expected]) ||
         typeof request.download_directory !== 'string' ||
         !Number.isSafeInteger(request.download_max_bytes) || request.download_max_bytes <= 0) {
@@ -5384,6 +5384,14 @@ BROWSER_CONTEXT_FILTER_KEYS = frozenset({"context_scope_role", "context_text_exa
 BROWSER_CONTEXT_SCOPE_ROLES = frozenset({"group", "row", "listitem", "article"})
 
 
+def _require_exact_browser_control_name(selection: dict[str, str]) -> None:
+    # CDP names are bounded to 160 UTF-16 code units for public observation.
+    # A name at the boundary may be a prefix, not an exact identity.
+    name = selection.get("name_contains")
+    if not name or len(name.encode("utf-16-le")) // 2 >= BROWSER_ELEMENT_NAME_MAX:
+        raise ValueError("exact browser control name must be shorter than the observation limit")
+
+
 def _normalize_browser_observation_filter(
     value: dict[str, str] | None,
 ) -> dict[str, str] | None:
@@ -5425,6 +5433,7 @@ def _normalize_browser_observation_filter(
                 or not isinstance(value.get("context_scope_role"), str)
                 or value.get("context_scope_role") not in BROWSER_CONTEXT_SCOPE_ROLES):
             raise ValueError("context requires an exact origin, control role/name and semantic scope")
+        _require_exact_browser_control_name(result)
         anchor = value["context_text_exact"]
         if (not isinstance(anchor, str) or not anchor.strip()
                 or len(anchor.encode("utf-8")) > 640
@@ -6364,6 +6373,8 @@ def browser_semantic_act(
     contextual = bool(selection and "context_scope_role" in selection)
     if contextual and action_kind not in {"click_button", "download_audio"}:
         raise ValueError("context-bound actions are limited to button activation and audio download")
+    if selection and (action_kind in BROWSER_NATIVE_FORM_ACTIONS or action_kind == "download_audio" or contextual):
+        _require_exact_browser_control_name(selection)
     action = _browser_action(identifier, snapshot_id, intent, handle_key)
 
     try:
@@ -6947,6 +6958,8 @@ def browser_semantic_gateway(
     contextual = bool(selection and "context_scope_role" in selection)
     if contextual and action_kind not in {"click_button", "download_audio"}:
         raise ValueError("context-bound actions are limited to button activation and audio download")
+    if selection and (action_kind in BROWSER_NATIVE_FORM_ACTIONS or action_kind == "download_audio" or contextual):
+        _require_exact_browser_control_name(selection)
     if action_kind == "download_audio" and (
             not selection or set(selection) != BROWSER_EXACT_FILTER_KEYS | (BROWSER_CONTEXT_FILTER_KEYS if contextual else frozenset())
             or selection["role"] not in {"button", "menuitem"}):
