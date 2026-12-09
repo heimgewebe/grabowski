@@ -92,8 +92,18 @@ itself reconcile repetition safely.
   or write a bounded native journal reference. Neither path launches, resumes
   or cancels an execution. A freshly signed observation must reach that domain
   even if an old body was quarantined; an identical signed packet remains
-  single-use. Cancel, resume and unknown opaque effects retain their existing
-  admission. No new replay store is introduced.
+  single-use. Distinct live observations may renew the same owner's lease to
+  the bounded current-time TTL; they cannot cumulatively extend that TTL,
+  transfer ownership, or revive a terminal task's lease. Each root observation
+  may create a fresh single-use broker reference, removed in the existing
+  client finally block. Terminal projection and lifecycle receipt remain bound
+  to the existing terminalization, including recovery after lease revocation.
+  Across release changes, the authenticated runtime binding rejects packets
+  signed for a different release before policy selection; old opaque replay
+  evidence stays intact for rollback. The exact store survives reload, and
+  corrupt or lost initialized state fails closed while the lock anchor survives.
+  Cancel, resume and unknown opaque effects retain their existing admission.
+  No new replay store is introduced.
 - grabowski_bureau_candidate_record uses the same exact, expiring transport
   contract. Both record and close require domain-validated idempotency keys;
   the Live Register rejects changed input for an existing key and serializes

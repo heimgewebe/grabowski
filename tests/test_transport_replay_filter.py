@@ -63,7 +63,10 @@ def _task_start_evidence(
     runtime: str = RUNTIME,
     rpc_request_id: str = "task-start-rpc",
     body: str | None = None,
+    tool_name: str = "grabowski_task_start",
+    arguments: dict[str, object] | None = None,
 ) -> dict[str, object]:
+    args_hash = ARGS if arguments is None else assertion.canonical_arguments_sha256(arguments)
     body_sha256 = (
         hashlib.sha256(b"task-start-body").hexdigest()
         if body is None
@@ -80,8 +83,8 @@ def _task_start_evidence(
         request_id=request_id,
         issued_at_unix=now,
         audience=assertion.ASSERTION_AUDIENCE,
-        tool_name="grabowski_task_start",
-        arguments_sha256=ARGS,
+        tool_name=tool_name,
+        arguments_sha256=args_hash,
         body_sha256=body_sha256,
         runtime_binding_sha256=runtime,
     )
@@ -93,10 +96,11 @@ def _task_start_evidence(
         "request_id": request_id,
         "issued_at_unix": now,
         "audience": assertion.ASSERTION_AUDIENCE,
-        "tool_name": "grabowski_task_start",
-        "arguments_sha256": ARGS,
+        "tool_name": tool_name,
+        "arguments_sha256": args_hash,
         "body_sha256": body_sha256,
         "mac_sha256": mac,
+        **({"arguments": arguments} if arguments is not None else {}),
     }
 
 
@@ -454,37 +458,92 @@ class ReplayFilterTests(unittest.TestCase):
                 )
 
     def test_task_observation_historical_body_quarantine_is_not_domain_authority(self):
-        for index, tool_name in enumerate(("grabowski_task_status", "grabowski_task_logs")):
-            arguments = {"task_id": "a" * 24}
-            args_hash = assertion.canonical_arguments_sha256(arguments)
-            body = hashlib.sha256(tool_name.encode()).hexdigest()
-            now = 100 + 10 * index
-            def packet(rpc, timestamp):
-                item = _task_start_evidence(
-                    now=timestamp, session_id=tool_name, rpc_request_id=rpc, body=body,
-                )
-                item.update(tool_name=tool_name, arguments_sha256=args_hash,
-                            arguments=arguments)
-                item["mac_sha256"] = assertion.assertion_mac(
-                    secret=SECRET, request_id=str(item["request_id"]),
-                    issued_at_unix=timestamp, audience=assertion.ASSERTION_AUDIENCE,
-                    tool_name=tool_name, arguments_sha256=args_hash,
-                    body_sha256=body, runtime_binding_sha256=RUNTIME,
-                )
-                return item
-            assertion.STATE_ROOT.mkdir(mode=0o700, exist_ok=True)
-            assertion._consume_replay_filter(
-                ((SCOPE, assertion._stable_scope_replay_id(body, session_id=tool_name)),)
-            )
-            first, fresh = packet("first", now), packet("fresh", now + 1)
-            with mock.patch.object(assertion, "_open_replay_filter",
-                                   side_effect=AssertionError("legacy filter opened")):
-                self.assertEqual("domain_delegated", assertion.consume_assertion(
-                    **first, session_id=tool_name, now_unix=now)["replay_policy"])
+        old_policy = assertion.DOMAIN_REPLAY_DELEGATED_TO_SEMANTICS - {
+            "grabowski_task_status", "grabowski_task_logs",
+        }
+        old_runtime = assertion.runtime_binding_sha256({
+            "release_id": "previous", "repo_head": "1" * 40,
+        })
+        new_runtime = assertion.runtime_binding_sha256({
+            "release_id": "current", "repo_head": "2" * 40,
+        })
+        for tool_name in ("grabowski_task_status", "grabowski_task_logs"):
+            with self.subTest(tool_name=tool_name):
+                assertion.STATE_ROOT = Path(self.temporary.name) / tool_name
+                assertion.LOCK_PATH = assertion.STATE_ROOT / ".lock"
+                arguments = {"task_id": "a" * 24}
+                body = hashlib.sha256(tool_name.encode()).hexdigest()
+
+                def packet(runtime, rpc, now):
+                    return _task_start_evidence(
+                        now=now, session_id=tool_name, runtime=runtime,
+                        rpc_request_id=rpc, body=body, tool_name=tool_name,
+                        arguments=arguments,
+                    )
+
+                old = packet(old_runtime, "original", 100)
+                with mock.patch.object(assertion, "DOMAIN_REPLAY_DELEGATED_TO_SEMANTICS", old_policy):
+                    self.assertEqual("durable_transport_replay", assertion.consume_assertion(
+                        **old, session_id=tool_name, now_unix=100)["replay_policy"])
+                legacy = assertion._replay_filter_path().read_bytes()
+
+                # The exact old packet cannot cross an immutable release
+                # boundary, even though its request/body IDs remain equal.
+                with self.assertRaisesRegex(assertion.TransportAssertionError, "runtime binding mismatch"):
+                    assertion.consume_assertion(
+                        **{**old, "runtime_binding_sha256": new_runtime},
+                        session_id=tool_name, now_unix=101,
+                    )
+                first = packet(new_runtime, "original", 101)
+                fresh = packet(new_runtime, "fresh", 102)
+                self.assertEqual(old["request_id"], first["request_id"])
+                with mock.patch.object(assertion, "_open_replay_filter",
+                                       side_effect=AssertionError("legacy filter opened")):
+                    self.assertEqual("domain_delegated", assertion.consume_assertion(
+                        **first, session_id=tool_name, now_unix=101)["replay_policy"])
+
+                    # A newly loaded module uses the same durable state, not
+                    # any in-process record of the first observation.
+                    reloaded = importlib.util.module_from_spec(SPEC)
+                    SPEC.loader.exec_module(reloaded)
+                    reloaded.STATE_ROOT = assertion.STATE_ROOT
+                    reloaded.LOCK_PATH = assertion.LOCK_PATH
+                    with self.assertRaises(reloaded.TransportAssertionReplay):
+                        reloaded.consume_assertion(
+                            **first, session_id=tool_name, now_unix=102)
+                    self.assertEqual("domain_delegated", reloaded.consume_assertion(
+                        **fresh, session_id=tool_name, now_unix=102)["replay_policy"])
+
+                # Rollback leaves the original opaque packet consumed and
+                # rejects the new-generation signature; re-upgrade preserves
+                # the exact state from the candidate generation.
+                with mock.patch.object(assertion, "DOMAIN_REPLAY_DELEGATED_TO_SEMANTICS", old_policy):
+                    with self.assertRaises(assertion.TransportAssertionReplay):
+                        assertion.consume_assertion(**old, session_id=tool_name, now_unix=103)
+                    with self.assertRaisesRegex(assertion.TransportAssertionError, "runtime binding mismatch"):
+                        assertion.consume_assertion(
+                            **{**fresh, "runtime_binding_sha256": old_runtime},
+                            session_id=tool_name, now_unix=103,
+                        )
                 with self.assertRaises(assertion.TransportAssertionReplay):
-                    assertion.consume_assertion(**first, session_id=tool_name, now_unix=now+1)
-                self.assertEqual("domain_delegated", assertion.consume_assertion(
-                    **fresh, session_id=tool_name, now_unix=now+1)["replay_policy"])
+                    assertion.consume_assertion(**fresh, session_id=tool_name, now_unix=103)
+                self.assertEqual(assertion._replay_filter_path().read_bytes(), legacy)
+
+                # Reuse the initialized-root anchor/corruption contract for
+                # the newly delegated tools. No fresh or repeated packet may
+                # repair a lost initialized store by consuming it anew.
+                exact_root = assertion._exact_replay_root()
+                (exact_root / assertion.EXACT_REPLAY_STATE_NAME).write_text("{}")
+                with self.assertRaises(assertion.TransportAssertionError):
+                    assertion.consume_assertion(**first, session_id=tool_name, now_unix=104)
+                shutil.rmtree(exact_root)
+                for item in (first, packet(new_runtime, "after-loss", 104)):
+                    with self.assertRaisesRegex(assertion.TransportAssertionError,
+                                                "initialized exact replay state missing"):
+                        assertion.consume_assertion(**item, session_id=tool_name, now_unix=104)
+                self.assertFalse(exact_root.exists())
+                self.assertEqual(assertion._replay_filter_path().read_bytes(), legacy)
+
         for tool_name in ("grabowski_task_cancel", "grabowski_task_resume",
                           "grabowski_task_reconcile_resume", "grabowski_job_start"):
             self.assertEqual("durable_transport_replay", assertion._replay_policy_for_call(
