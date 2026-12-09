@@ -6441,9 +6441,20 @@ def _run_worktree_hygiene_reconcile(
                         raise RuntimeError("original physical receipt root differs")
                     import grabowski_physical_checkout as physical_checkout
 
-                    fresh_physical = physical_checkout.verify_physical_checkout_identity(
-                        physical, allow_historical_device_remap=True
-                    )
+                    try:
+                        fresh_physical = physical_checkout.verify_physical_checkout_identity(
+                            physical, allow_historical_device_remap=True
+                        )
+                    except physical_checkout.HistoricalDeviceRemapUnproven:
+                        # No witness means no effect authority. Keep this
+                        # historical checkout protected without degrading the
+                        # periodic hygiene cycle or probing its source audit.
+                        skipped.append({
+                            "path": path,
+                            "reason": "legacy_physical_continuity_unproven",
+                            "state": state,
+                        })
+                        continue
                     # Preserve the original witness for exact-device effects.
                     # Only a verified remap needs the fresh exact-device preimage.
                     physical_parameters = {"expected_physical_identity": (

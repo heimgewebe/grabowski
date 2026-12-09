@@ -24718,10 +24718,15 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
                     cleanup.assert_not_called()
                     if case in {"head_drift", "branch_drift", "source_error", "physical_drift", "receipt_drift", "binding_drift",
                                 "unknown", "merged_ambiguous", "github_unavailable",
-                                "device_remap_no_witness", "device_remap_replaced_witness",
+                                "device_remap_replaced_witness",
                                 "device_remap_incoherent", "physical_root_drift", "original_owner_drift"}:
                         self.assertEqual("blocked", status)
                         self.assertTrue(result["output"]["errors"])
+                    if case == "device_remap_no_witness":
+                        self.assertEqual("passed", status)
+                        self.assertFalse(result["output"]["errors"])
+                        self.assertIn("legacy_physical_continuity_unproven",
+                                      [entry["reason"] for entry in result["output"]["skipped"]])
                     if case in {"source_false", "source_absent", "merged_source_false", "other_source", "live_retention",
                                 "opened", "updated", "successor", "followup", "owned_opened", "cleanup_opened", "merged_mismatch"}:
                         self.assertEqual("passed", status)
