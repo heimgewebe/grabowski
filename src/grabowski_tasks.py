@@ -3340,10 +3340,18 @@ def _bind_grabowski_runtime_python(
     if not enabled:
         return command
     python_index = _unqualified_python_index(command)
-    if python_index is None or target["transport"] != "local":
+    if python_index is None:
+        # Explicit interpreters and unsupported wrapper shapes remain caller-owned.
         return command
-    if not _is_local_grabowski_checkout(cwd):
-        return command
+    if target["transport"] != "local":
+        raise ValueError("runtime_python=True requires local transport; select a remote interpreter explicitly")
+    # The neutral operator home is the documented host-local diagnostic context.
+    # Do not silently run an unrelated interpreter when the caller opts in.
+    if cwd != str(operator.HOME.resolve()) and not _is_local_grabowski_checkout(cwd):
+        raise ValueError(
+            "runtime_python=True requires the operator home or a local Grabowski checkout; "
+            "select the project interpreter explicitly"
+        )
     if not GRABOWSKI_RUNTIME_PYTHON.is_file() or not os.access(
         GRABOWSKI_RUNTIME_PYTHON, os.X_OK
     ):
