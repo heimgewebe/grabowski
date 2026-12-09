@@ -20,6 +20,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import threading
 import uuid
 from typing import Any
 
@@ -46,6 +47,7 @@ BOOKMARK_RESOLUTION_WITH_SECURITY_SCOPE = 1 << 10
 # UIKit declares UIDocumentPickerModeOpen as the C-enum value 1. Juno's
 # Objective-C bridge exposes the initializer but not a Swift enum wrapper.
 PICKER_MODE_OPEN = 1
+PICKER_TIMEOUT_SECONDS = 300
 MAX_GRANT_RECORD_BYTES = 128 * 1024
 GRANT_CLASS_PREFIX = "GrabowskiJunoFolderGrantDelegateV1"
 _RUNTIME_KEY = "_grabowski_juno_storage_grant_runtime_v1"
@@ -292,14 +294,16 @@ def _persist_grant(url: ObjCInstance) -> dict[str, Any]:
 def _complete_picker(picker: ObjCInstance, status: str) -> None:
     # UIDocumentPickerViewController.delegate is weak. Releasing the retained
     # delegate while UIKit is still unwinding its callback can deallocate the
-    # receiver during the native message return and crash Juno. Keep the bounded
-    # delegate/picker pair until the next explicit picker run dismisses and
-    # clears it outside any delegate callback.
+    # receiver during the native message return and crash Juno. The waiting
+    # worker settles the picker on the main thread after this callback returns.
     for retained in _RETAINED.values():
         try:
             if retained.get("picker") == picker:
                 retained["completed_at"] = _utc_now()
                 retained["completion_status"] = status
+                completion = retained.get("completion_event")
+                if completion is not None:
+                    completion.set()
                 return
         except Exception:
             continue
@@ -414,6 +418,7 @@ def _present_picker() -> str:
         "delegate": delegate,
         "picker": picker,
         "created_at": _utc_now(),
+        "completion_event": threading.Event(),
     }
     try:
         presenter.presentViewController_animated_completion_(picker, True, None)
@@ -423,25 +428,63 @@ def _present_picker() -> str:
     return token
 
 
+def _running_on_native_main_thread() -> bool:
+    return bool(_zero_arg(ObjCClass("NSThread").isMainThread))
+
+
+@on_main_thread
+def _settle_picker(token: str) -> str:
+    # Serialize cleanup with UIKit callbacks on the main thread. In particular,
+    # do not drop the weak delegate from the waiting worker while the callback
+    # is still unwinding. Read the status here to handle a timeout/callback race.
+    retained = _RETAINED[token]
+    status = retained.get("completion_status", "timed_out")
+    picker = retained["picker"]
+    picker.setDelegate_(None)
+    if status == "timed_out":
+        picker.dismissViewControllerAnimated_completion_(False, None)
+    _RETAINED.pop(token, None)
+    return status
+
+
+def _await_picker(token: str) -> str:
+    # Current Juno invalidates Python-defined Objective-C callbacks when a
+    # script run ends, even if the delegate itself is retained. Keep this run
+    # alive on its worker thread until the bookmark write or cancellation.
+    completion = _RETAINED[token]["completion_event"]
+    try:
+        completion.wait(PICKER_TIMEOUT_SECONDS)
+    finally:
+        status = _settle_picker(token)
+    return status
+
+
 def main() -> int:
-    if _RETAINED:
-        _dismiss_retained_pickers()
     print("Grabowski/Juno: Bitte genau einen Ordner auswählen.")
     print(
         "Es werden zunächst nur Zugriffsmetadaten und eine "
         "iPadOS-Freigabereferenz gespeichert."
     )
     try:
+        if _running_on_native_main_thread():
+            raise RuntimeError("Ordnerauswahl benötigt einen Python-Worker; UIKit darf nicht blockieren.")
+        if _RETAINED:
+            _dismiss_retained_pickers()
         token = _present_picker()
+        print(
+            "Der iPadOS-Dialog ist geöffnet. Das Skript bleibt bis zur "
+            f"Auswahl aktiv (Vorgang {token[:12]})."
+        )
+        print("Bitte den Dialog abschließen und auf die Freigabemeldung warten.")
+        status = _await_picker(token)
     except Exception as exc:
-        print(f"Ordnerauswahl konnte nicht geöffnet werden: {type(exc).__name__}: {exc}")
+        print(f"Ordneraufnahme fehlgeschlagen: {type(exc).__name__}: {exc}")
         return 1
-    print(
-        "Der iPadOS-Dialog ist geöffnet. Dieses Skript blockiert Junos "
-        f"Hauptthread nicht (Vorgang {token[:12]})."
-    )
-    print("Nach Auswahl oder Abbruch wird das Ergebnis in Junos Konsole ausgegeben.")
-    return 0
+    if status == "granted":
+        return 0
+    if status == "timed_out":
+        print("Zeitlimit der Ordnerauswahl erreicht; keine Freigabe bestätigt.")
+    return 1
 
 
 if __name__ == "__main__":

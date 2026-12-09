@@ -24,8 +24,9 @@ Die Aufnahme besteht aus zwei getrennten Schritten:
 
 1. `tools/juno/juno_storage_grant.py` läuft sichtbar und interaktiv in Juno.
    Es öffnet den iPadOS-Systemdialog und nimmt genau einen vom Nutzer gewählten
-   Ordner auf. Das Skript wartet nicht blockierend auf den Dialog; Auswahl,
-   Abbruch und lokale Bestätigung laufen über den iPadOS-Delegate zurück.
+   Ordner auf. Das Skript bleibt auf dem Python-Worker aktiv, ohne den
+   UIKit-Hauptthread zu blockieren; Auswahl, Abbruch und Fehler beenden die
+   Wartephase. Das Zeitlimit beträgt fünf Minuten.
 2. Die typisierten Grabowski-Werkzeuge lösen die gespeicherte Freigabe später
    im Juno-Agenten auf und führen ausschließlich die jeweils erklärte,
    begrenzte Dateioperation aus.
@@ -64,12 +65,12 @@ Die Aufnahme erfolgt einzeln, damit Zustimmung und Beleg eindeutig bleiben:
 
 1. Juno in den Vordergrund bringen; ein gesunder Hintergrund-Agent besitzt noch kein aktives UIKit-Fenster und kann deshalb keinen Systemdialog präsentieren.
 2. Juno-Agent stoppen, falls er die interaktive Ausführung blockiert.
-3. `juno_storage_grant.py` in Juno öffnen und starten. Der Helfer unterstützt sowohl Juno-Bridges mit als auch ohne exportiertes `ObjCProtocol`; Delegate und Picker bleiben bis zum nächsten expliziten Lauf gehalten, damit UIKit seinen schwachen Delegate nicht innerhalb des Rückrufs verliert. Fehlt ein aktives Juno-Fenster oder scheitert die native Präsentation, wird kein Picker als scheinbar aktiv zurückbehalten.
+3. `juno_storage_grant.py` in Juno öffnen und starten. Der Helfer unterstützt sowohl Juno-Bridges mit als auch ohne exportiertes `ObjCProtocol`; Delegate und Picker bleiben bis zum abgeschlossenen Rückruf erhalten; der Python-Worker wartet, während der UIKit-Hauptthread den Dialog weiter bedient. Fehlt ein aktives Juno-Fenster oder scheitert die native Präsentation, wird kein Picker als scheinbar aktiv zurückbehalten.
 4. Im Systemdialog genau einen Ordner auswählen.
 5. Die iPadOS-Freigabe bestätigen.
-6. Das Skript darf bereits beendet erscheinen; den Systemdialog dennoch
-   abschließen und auf die lokale Meldung `Freigabe gespeichert` mit Grant-ID
-   warten.
+6. Das Skript bleibt bis zur Auswahl oder zum Abbruch aktiv. Auf die lokale
+   Meldung `Freigabe gespeichert` mit Grant-ID warten. Ohne diese Meldung ist
+   die Aufnahme nicht bestätigt. Bei Zeitüberschreitung wird der Dialog beendet.
 7. Juno-Agent erneut starten.
 8. Grabowski führt anschließend Grant-, Lese-, Schreib- und Neustartprüfung aus.
 
