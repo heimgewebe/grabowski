@@ -5,6 +5,7 @@ import json
 from typing import Sequence
 
 import grabowski_tasks
+import grabowski_workers
 
 
 MODE_CHECK = "check"
@@ -130,9 +131,18 @@ def run(arguments: argparse.Namespace) -> dict[str, object]:
     if arguments.mode == MODE_REFRESH:
         if arguments.task_id:
             return grabowski_tasks.reconcile_tasks_refresh(task_id=arguments.task_id)
-        return grabowski_tasks.reconcile_tasks_refresh(
+        result = grabowski_tasks.reconcile_tasks_refresh(
             batch_size=arguments.batch_size
         )
+        # The existing untargeted user refresh owns this bounded operation.
+        # Keep targeted refresh/check/resume contracts unchanged.
+        try:
+            workers = grabowski_workers.reconcile_running_workers(
+                batch_size=min(arguments.batch_size, grabowski_workers.PERIODIC_WORKER_BATCH_LIMIT)
+            )
+        except Exception as exc:
+            workers = {"errors": [{"error_class": type(exc).__name__}], "examined": 0}
+        return {**result, "worker_reconciliation": workers}
     if arguments.mode == MODE_RESUME:
         if not arguments.reason.strip():
             raise ValueError("--reason is required for --mode resume")
