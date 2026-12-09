@@ -128,22 +128,36 @@ class RuntimePythonBindingTests(unittest.TestCase):
         command = ["/usr/bin/env", "-i", "python", "-c", "import sys"]
         self.assertIs(self._bind(command), command)
 
-    def test_foreign_checkout_is_unchanged(self) -> None:
-        command = ["python", "-c", "import sys"]
-        self.assertIs(self._bind(command, checkout=False), command)
+    def test_neutral_operator_home_binds_serving_interpreter_without_git_probe(self) -> None:
+        command = ["python3", "-I", "-B", "-c", "import sys"]
+        with patch.object(tasks, "_is_local_grabowski_checkout") as checkout_probe:
+            result = tasks._bind_grabowski_runtime_python(
+                command,
+                target={"transport": "local"},
+                cwd=str(tasks.operator.HOME.resolve()),
+                enabled=True,
+            )
+        self.assertEqual(result, [str(tasks.GRABOWSKI_RUNTIME_PYTHON), *command[1:]])
+        self.assertEqual(command[0], "python3")
+        checkout_probe.assert_not_called()
 
-    def test_remote_task_is_unchanged_without_checkout_probe(self) -> None:
+    def test_foreign_checkout_explicit_opt_in_is_rejected(self) -> None:
+        command = ["python", "-c", "import sys"]
+        with self.assertRaisesRegex(ValueError, "operator home or a local Grabowski checkout"):
+            self._bind(command, checkout=False)
+
+    def test_remote_explicit_opt_in_is_rejected_without_checkout_probe(self) -> None:
         command = ["python", "-c", "import sys"]
         with patch.object(
             tasks, "_is_local_grabowski_checkout"
         ) as checkout_probe:
-            result = tasks._bind_grabowski_runtime_python(
-                command,
-                target={"transport": "ssh"},
-                cwd="/remote/repository",
-                enabled=True,
-            )
-        self.assertIs(result, command)
+            with self.assertRaisesRegex(ValueError, "requires local transport"):
+                tasks._bind_grabowski_runtime_python(
+                    command,
+                    target={"transport": "ssh"},
+                    cwd="/remote/repository",
+                    enabled=True,
+                )
         checkout_probe.assert_not_called()
 
     def test_missing_runtime_python_fails_before_dispatch(self) -> None:
