@@ -2330,6 +2330,31 @@ globalThis.fetch = async () => ({
         self.assertEqual(run.call_args_list[1].args[0], ["systemctl", "--user", "reset-failed", worker["unit"]])
         self.assertFalse(Path(worker["profile_path"]).exists())
 
+    def test_periodic_worker_failed_unit_evidence_survives_reset_interruption(self):
+        worker = self._running_browser(port=9469)
+        identifier = worker["worker_id"]
+        probe = self._periodic_unit_probe(
+            worker, LoadState="loaded", ActiveState="failed", SubState="failed",
+            Result="exit-code", ExecMainStatus="1", TasksCurrent="0",
+        )
+        with patch.object(workers.operator, "_run", return_value=probe), patch.object(
+            workers, "_browser_native_listener_closed", return_value=True
+        ), patch.object(workers, "_reset_failed_unit", side_effect=RuntimeError("interrupted reset")):
+            observed = workers.reconcile_running_workers()
+        self.assertEqual(observed["errors"], [{"worker_id": identifier, "error_class": "RuntimeError"}])
+        record = workers._row(identifier)
+        stored = json.loads(record["last_observation_json"])
+        self.assertEqual(record["state"], "failed")
+        self.assertEqual(stored["properties"]["ActiveState"], "failed")
+        self.assertTrue(workers._terminalization_core_complete(stored["terminalization"]))
+        self.assertTrue(workers._terminalization_action_required(stored))
+        with patch.object(workers, "_observe", side_effect=AssertionError("failure proof must be reused")), patch.object(
+            workers, "_reset_failed_unit", return_value={"status": "reset"}
+        ):
+            status = workers.worker_status(identifier)
+        self.assertEqual(status["state"], "failed")
+        self.assertTrue(workers._terminalization_settled(status["last_observation"]))
+
     def test_manual_worker_ambiguous_probe_cannot_release_profile(self):
         worker = self._running_browser(port=9466)
         identifier = worker["worker_id"]

@@ -1590,9 +1590,14 @@ def _reconcile_record(
     }
     observation = {**observation, "state": state, "terminalization": terminalization}
     if _terminalization_core_complete(terminalization):
+        if _failed_unit_evidence(observation):
+            # Reset may erase the last native failure marker. Persist the
+            # terminal proof first; an interrupted reset is recovered by the
+            # existing incomplete-terminalization path without losing it.
+            record = _update(record["worker_id"], state, observation=observation)
         terminalization["unit_reset"] = _reset_failed_unit(record, observation)
-    # A crash before publication leaves the running row eligible for another
-    # fresh terminal observation; the existing owner-bound effects are retryable.
+    # A crash during core effects leaves the running row eligible for a fresh
+    # terminal observation; the existing owner-bound effects are retryable.
     stored = _update(record["worker_id"], state, observation=observation)
     return stored, observation
 
