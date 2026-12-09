@@ -6372,6 +6372,10 @@ globalThis.fetch = async () => ({
                 ("set_native_value", "textbox", {}),
                 ("verify_native_value", "textbox", {}),
                 ("download_audio", "button", {}),
+                ("click_gridcell", "gridcell", {}),
+                ("hover_button", "button", {}),
+                ("hover_button", "button", {
+                    "context_scope_role": "group", "context_text_exact": "Fixture A"}),
                 ("click_button", "button", {
                     "context_scope_role": "group", "context_text_exact": "Fixture A"}),
             ):
@@ -7678,6 +7682,51 @@ globalThis.fetch = async () => ({
             self.assertNotIn(value, json.dumps(outcome))
             self.assertNotIn(value, json.dumps([call.args[0] for call in audit.call_args_list]))
 
+    def test_exact_pointer_gateway_resolves_and_revalidates_target(self) -> None:
+        for index, (action, role, effect) in enumerate((
+            ("click_gridcell", "gridcell", "network_navigation"),
+            ("hover_button", "button", "local_ui"),
+        )):
+            with self.subTest(action=action):
+                worker = self._running_browser(port=9770 + index)
+                selection = {"role": role, "name_contains": "Exact target",
+                             "expected_origin": "https://example.invalid"}
+                before = self._semantic_state_payload(
+                    origin=selection["expected_origin"], elements=[{
+                        "backend_node_id": "201", "role": role, "name": "Exact target",
+                    }])
+                before["state"]["observation_filter"] = selection
+                with patch.object(workers.operator, "_require_operator_capability"), patch.object(
+                    workers.operator, "_require_operator_mutation"
+                ), patch.object(workers, "_observe", return_value=self._running_observation()), patch.object(
+                    workers, "_run_node_browser_semantic", side_effect=[before, before, before]
+                ) as run, patch.object(workers.base, "_append_audit_with_digest", return_value="a" * 64):
+                    outcome = workers.grabowski_browser_worker_semantic(
+                        worker["worker_id"], "act", action_kind=action, observation_filter=selection)
+                self.assertTrue(outcome["ok"], outcome)
+                self.assertEqual(outcome["effect_class"], effect)
+                self.assertFalse(outcome["retry_readback"]["retry_authorized"])
+                self.assertEqual([x.args[1]["op"] for x in run.call_args_list],
+                                 ["read_state", "read_state", action])
+                with patch.object(workers.operator, "_require_operator_capability"), patch.object(
+                    workers.operator, "_require_operator_mutation"
+                ), patch.object(workers, "_observe", return_value=self._running_observation()), patch.object(
+                    workers, "_run_node_browser_semantic",
+                    side_effect=[before, before, {"ok": False, "result_code": "element-contract"}]
+                ), patch.object(workers.base, "_append_audit_with_digest", return_value="b" * 64):
+                    rejected = workers.grabowski_browser_worker_semantic(
+                        worker["worker_id"], "act", action_kind=action, observation_filter=selection)
+                self.assertFalse(rejected["ok"])
+                self.assertEqual(rejected["effect_state"], "not_started")
+                for invalid in (None, {"role": role, "name_contains": "Exact target"},
+                                {**selection, "role": "textbox"}):
+                    with patch.object(workers.operator, "_require_operator_capability"), patch.object(
+                        workers, "browser_semantic_observe"
+                    ) as observe, self.assertRaises(ValueError):
+                        workers.browser_semantic_gateway(
+                            worker["worker_id"], "act", action_kind=action, observation_filter=invalid)
+                    observe.assert_not_called()
+
     def test_browser_semantic_button_and_enter_require_right_role_and_readback(self) -> None:
         cases = (("click_button", "button"), ("press_enter", "textbox"))
         for index, (action, role) in enumerate(cases):
@@ -7802,7 +7851,6 @@ class NativeFormChromiumTests(unittest.TestCase):
         import http.server
         import threading
         import time
-        import urllib.request
 
         chrome = shutil.which("google-chrome-stable") or shutil.which("chromium")
         node = shutil.which("node")
@@ -7886,15 +7934,15 @@ document.querySelector('select').addEventListener('change',()=>{
                                    expected_element=state["elements"][0], text_value=desired)
                     self.assertEqual(outcome["ok"], expected, (name, op, outcome))
 
-                # Wait until the fixture has loaded rather than treating a startup
-                # page as an observation of the requested origin.
-                while time.monotonic() < deadline:
-                    try:
-                        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=1) as response:
-                            if any(t.get("url") == origin + "/index.html" for t in json.load(response)):
-                                break
-                    except OSError:
-                        pass
+                # A target URL may appear before the document and AX tree are ready.
+                ready_deadline = time.monotonic() + 20
+                while True:
+                    ready = call("read_state", "combobox", "Visibility")
+                    if (ready["ok"] and ready["state"]["ready_state"] == "complete"
+                            and len(ready["state"]["elements"]) == 1
+                            and ready["state"]["elements"][0]["name"] == "Visibility"):
+                        break
+                    self.assertLess(time.monotonic(), ready_deadline, ready)
                     time.sleep(.1)
 
                 fields = [
@@ -7940,6 +7988,169 @@ document.querySelector('select').addEventListener('change',()=>{
                                expected_state=state, expected_element=state["elements"][0],
                                text_value="x")
                 self.assertFalse(outcome["ok"])
+            finally:
+                if browser is not None:
+                    browser.terminate()
+                    try:
+                        browser.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        browser.kill()
+                        browser.wait()
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+
+    @unittest.skipUnless(os.environ.get("GRABOWSKI_REAL_BROWSER_TEST") == "1",
+                         "explicit real Chromium test opt-in")
+    def test_exact_pointer_controls(self):
+        import http.server
+        import threading
+        import time
+
+        chrome = shutil.which("google-chrome-stable") or shutil.which("chromium")
+        node = shutil.which("node")
+        self.assertTrue(chrome and node)
+        hits = []
+        page = """<!doctype html><meta charset=utf-8><title>Pointer fixture</title>
+<style>[role=gridcell]{display:inline-block;padding:8px;border:1px solid black}</style>
+<div role=grid><div role=row>
+<div role=gridcell aria-label="Day Four" aria-selected=false onclick="this.setAttribute('aria-selected','true')">4</div>
+<div role=gridcell aria-label="Day Close" onclick="this.remove()">5</div>
+<div role=gridcell aria-label="Day Rename" aria-selected=false onclick="this.setAttribute('aria-label','Different calendar label')">10</div>
+<div role=gridcell aria-label="Day Hidden" onclick="this.hidden=true;this.style.display='none'">11</div>
+<div role=gridcell aria-label="Disabled Day" aria-disabled=true onclick="fetch('/wrong')">6</div>
+<div role=gridcell aria-label="Duplicate Day" onclick="fetch('/wrong')">7</div>
+<div role=gridcell aria-label="Duplicate Day" onclick="fetch('/wrong')">7</div>
+<div role=gridcell id=old aria-label="Stale Day" onclick="fetch('/wrong')">8</div>
+<form action="/wrong"><button role=gridcell aria-label="Submit Day">9</button></form>
+<label role=gridcell aria-label="Label Day" for=label-submit>12</label>
+<label for=label-submit><span role=gridcell aria-label="Wrapped Day">13</span></label>
+</div></div>
+<form action="/wrong" onsubmit="event.preventDefault();document.getElementById('label-effect').hidden=false;fetch('/wrong')"><button id=label-submit>Associated Submit</button></form>
+<h2 id=label-effect hidden>Label Submit Triggered</h2>
+<button type=button onclick="const n=document.getElementById('old');n.replaceWith(n.cloneNode(true));this.textContent='Changed'">Change cell</button>
+<div role=group><p>Fixture A</p><button type=button aria-expanded=false onmouseenter="this.setAttribute('aria-expanded','true');document.getElementById('a').hidden=false" onclick="fetch('/wrong')">Voice control</button>
+<button role=menuitem id=a hidden>Menu A</button></div>
+<div role=group><p>Fixture B</p><button type=button onmouseenter="document.getElementById('b').hidden=false" onclick="fetch('/wrong')">Voice control</button>
+<button role=menuitem id=b hidden>Menu B</button></div>
+<button type=button disabled>Disabled hover</button>
+""".encode("utf-8")
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                if self.path == "/wrong":
+                    hits.append(self.path)
+                data = page if self.path == "/" else b""
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            origin = f"http://127.0.0.1:{server.server_port}"
+            profile = root / "profile"
+            script = root / "semantic.mjs"
+            script.write_text(workers.BROWSER_SEMANTIC_NODE_SOURCE, encoding="utf-8")
+            request = root / "request.json"
+            browser = None
+            try:
+                browser = subprocess.Popen(
+                    [chrome, "--headless=new", "--no-first-run", "--disable-background-networking",
+                     "--no-proxy-server", "--remote-debugging-port=0",
+                     "--remote-debugging-address=127.0.0.1", f"--user-data-dir={profile}",
+                     f"--app={origin}/"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, umask=0o077)
+                deadline = time.monotonic() + 20
+                portfile = profile / "DevToolsActivePort"
+                while not portfile.exists() and time.monotonic() < deadline:
+                    self.assertIsNone(browser.poll())
+                    time.sleep(.1)
+                self.assertTrue(portfile.exists())
+                port = int(portfile.read_text().splitlines()[0])
+
+                def call(op, selection=None, **extra):
+                    payload = {"schema_version": 1, "port": port, "timeout_ms": 10000, "op": op, **extra}
+                    if selection is not None:
+                        payload["observation_filter"] = selection
+                    request.write_text(json.dumps(payload), encoding="utf-8")
+                    run = subprocess.run([node, str(script), str(request)], capture_output=True, text=True, timeout=20)
+                    self.assertTrue(run.stdout, run.stderr[-1000:])
+                    return json.loads(run.stdout.strip().splitlines()[-1])
+
+                def filter_for(role, name, **extra):
+                    return {"role": role, "name_contains": name, "expected_origin": origin, **extra}
+
+                def observe(selection, count):
+                    result = call("read_state", selection)
+                    self.assertTrue(result["ok"], result)
+                    self.assertEqual(len(result["state"]["elements"]), count, result)
+                    return result["state"]
+
+                def act(op, selection, state):
+                    return call(op, selection, expected_state=state, expected_element=state["elements"][0])
+
+                selection = filter_for("gridcell", "Day Four")
+                deadline = time.monotonic() + 20
+                while True:
+                    ready = call("read_state", selection)
+                    if ready["ok"] and len(ready["state"]["elements"]) == 1:
+                        break
+                    self.assertLess(time.monotonic(), deadline, ready)
+                    time.sleep(.1)
+                self.assertFalse(any(x["role"] == "gridcell" for x in call("read_state")["state"]["elements"]))
+                self.assertEqual(ready["state"]["elements"][0]["interaction_state"], {"selected": False})
+                selected = act("click_gridcell", selection, ready["state"])
+                self.assertTrue(selected["ok"], selected)
+                self.assertEqual(selected["state"]["elements"][0]["interaction_state"], {"selected": True})
+                selection = filter_for("gridcell", "Day Close")
+                closed = act("click_gridcell", selection, observe(selection, 1))
+                self.assertTrue(closed["ok"], closed)
+                self.assertEqual(closed["state"]["elements"], [])
+                selection = filter_for("gridcell", "Day Rename")
+                renamed = act("click_gridcell", selection, observe(selection, 1))
+                self.assertFalse(renamed["ok"], renamed)
+                self.assertEqual(renamed["result_code"], "navigation-uncorrelated")
+                observe(filter_for("gridcell", "Different calendar label"), 1)
+                selection = filter_for("gridcell", "Day Hidden")
+                hidden = act("click_gridcell", selection, observe(selection, 1))
+                self.assertTrue(hidden["ok"], hidden)
+                self.assertEqual(hidden["state"]["elements"], [])
+                for name, count in (("Disabled Day", 1), ("Duplicate Day", 2), ("Stale Da", 1),
+                                    ("Submit Day", 1), ("Label Day", 1),
+                                    ("Wrapped Day", 1)):
+                    selection = filter_for("gridcell", name)
+                    blocked = act("click_gridcell", selection, observe(selection, count))
+                    self.assertFalse(blocked["ok"], blocked)
+                    self.assertEqual(blocked["result_code"], "element-contract")
+                observe(filter_for("heading", "Label Submit Triggered"), 0)
+                selection = filter_for("gridcell", "Stale Day")
+                stale = observe(selection, 1)
+                change = filter_for("button", "Change cell")
+                self.assertTrue(act("click_button", change, observe(change, 1))["ok"])
+                rejected = act("click_gridcell", selection, stale)
+                self.assertFalse(rejected["ok"])
+                self.assertEqual(rejected["result_code"], "stale-snapshot")
+
+                selection = filter_for("button", "Voice control")
+                duplicate = act("hover_button", selection, observe(selection, 2))
+                self.assertFalse(duplicate["ok"])
+                self.assertEqual(duplicate["result_code"], "element-contract")
+                selection.update(context_scope_role="group", context_text_exact="Fixture A")
+                hover = act("hover_button", selection, observe(selection, 1))
+                self.assertTrue(hover["ok"], hover)
+                self.assertEqual(hover["state"]["elements"][0]["interaction_state"], {"expanded": True})
+                observe(filter_for("menuitem", "Menu A"), 1)
+                observe(filter_for("menuitem", "Menu B"), 0)
+                selection = filter_for("button", "Disabled hover")
+                self.assertFalse(act("hover_button", selection, observe(selection, 1))["ok"])
+                self.assertEqual(hits, [])
             finally:
                 if browser is not None:
                     browser.terminate()
