@@ -425,6 +425,54 @@ class CodingAgentRouterTests(unittest.TestCase):
         self.assertEqual(health["source"], "environment-override")
         self.assertIn("plan-mode route must be review_only", health["error"])
 
+    def test_catalog_route_health_projects_current_native_admission(self) -> None:
+        providers = self.state["catalog"]["providers"]
+        providers["codex"]["review_model_inventory"] = {
+            "status": "observed",
+            "remote_usage_authenticated": True,
+            "models": {"gpt-6.2-sol": ["medium", "high", "xhigh"]},
+        }
+        providers["claude"]["review_model_inventory"] = {
+            "status": "observed",
+            "models": {"claude-sonnet-5-5": ["high"]},
+            "aliases": {"sonnet": "claude-sonnet-5-5"},
+            "qualification_required": [],
+            "subscription_entitlement_verified": False,
+        }
+        self.state["pools"]["openai-agentic"] = {"remaining_ratio": 0.75}
+        self._write_state()
+
+        def catalog_routes():
+            result = router.grabowski_coding_agent_catalog(include_disabled=True)
+            self.assertTrue(result["route_availability_semantics"]["execution_preflight_required"])
+            return {r["route"]: r for model in result["models"] for r in model["routes"]}
+
+        selected = catalog_routes()
+        for route in ("grok-4.7-review-high", "claude-fable-5-review-high",
+                      "antigravity-gemini-pro-review-high"):
+            self.assertEqual("unavailable", selected[route]["runtime_admission"]["status"])
+        self.assertTrue(selected["codex-sol-v62-review-high"]["enabled"])
+        self.assertEqual("available", selected["codex-sol-v62-review-high"]["runtime_admission"]["status"])
+        self.assertEqual("degraded", selected["claude-sonnet-5.5-review-high"]["runtime_admission"]["status"])
+
+        providers["codex"]["review_model_inventory"] = {
+            "status": "unavailable", "reason": "remote_quota_exhausted",
+        }
+        self._write_state()
+        selected = catalog_routes()
+        self.assertEqual("unavailable", selected["codex-sol-v62-review-high"]["runtime_admission"]["status"])
+        self.assertEqual("unavailable", selected["codex-sol-review-high"]["runtime_admission"]["status"])
+        self.assertTrue(selected["codex-sol-v62-review-high"]["enabled"])
+
+        self.state["catalog_sha256"] = "0" * 64
+        self._write_state()
+        selected = catalog_routes()
+        self.assertEqual("degraded", selected["codex-sol-v62-review-high"]["runtime_admission"]["status"])
+        self.assertEqual("degraded", selected["claude-sonnet-5.5-review-high"]["runtime_admission"]["status"])
+        self.state_path.write_text("{invalid", encoding="utf-8")
+        selected = catalog_routes()
+        self.assertEqual("degraded", selected["claude-sonnet-5.5-review-high"]["runtime_admission"]["status"])
+
     def test_catalog_credential_commitment_is_nonce_bound_and_opaque(self) -> None:
         first_nonce = bytes.fromhex("11" * 16)
         second_nonce = bytes.fromhex("22" * 16)
