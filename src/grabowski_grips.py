@@ -1878,9 +1878,20 @@ def _captain_result_readback_projection(result: dict[str, Any]) -> dict[str, Any
         for key in (
             "execution_invoked", "execution_attempted", "command_returned",
             "verification_passed", "merge_queued", "merge_completion_verified",
-            "external_merge_observed", "remote_mutation_observed",
+            "remote_mutation_observed",
         )
     }
+    # Match the Captain audit's canonical reconciliation evidence, retaining
+    # unknown rather than inventing a negative observation when absent.
+    external = execution.get("external_merge_reconciliation")
+    external_observed = None
+    if isinstance(external, dict) and external.get("dispatch_called") is False:
+        observed = external.get("external_merge_observed")
+        if type(observed) is bool:
+            external_observed = observed
+    if flags["execution_invoked"] is False and flags["merge_completion_verified"] is True:
+        external_observed = True
+    flags["external_merge_observed"] = external_observed
     guard = execution.get("merge_lease_guard")
     guard = guard if isinstance(guard, dict) else {}
     guard_status = guard.get("status")
@@ -1916,12 +1927,12 @@ def _captain_result_readback_projection(result: dict[str, Any]) -> dict[str, Any
             codes.append(prefix)
         else:
             redacted_count += 1
-    if flags["merge_completion_verified"] is True:
+    if flags["external_merge_observed"] is True:
+        outcome = "external_merge_observed"
+    elif flags["merge_completion_verified"] is True:
         outcome = "merge_verified"
     elif flags["merge_queued"] is True and flags["verification_passed"] is True:
         outcome = "queue_verified"
-    elif flags["external_merge_observed"] is True:
-        outcome = "external_merge_observed"
     elif receipt.get("status") == "blocked" and (
         (flags["execution_invoked"] is False and dispatch_called is False)
         or (not execution and receipt.get("phase") == "preflight")

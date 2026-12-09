@@ -12491,7 +12491,15 @@ class CaptainResultReadbackTests(unittest.TestCase):
             ("passed", {"merge_completion_verified": True}, "merge_verified"),
             ("passed", {"merge_queued": True, "verification_passed": True,
                         "execution_invoked": False}, "queue_verified"),
-            ("blocked", {"external_merge_observed": True}, "external_merge_observed"),
+            ("blocked", {"execution_invoked": False, "external_merge_reconciliation": {
+                "external_merge_observed": True, "dispatch_called": False
+            }}, "external_merge_observed"),
+            ("passed", {"execution_invoked": False, "merge_completion_verified": True,
+                        "external_merge_reconciliation": {
+                            "external_merge_observed": True, "dispatch_called": False
+                        }}, "external_merge_observed"),
+            ("passed", {"execution_invoked": True, "merge_completion_verified": True},
+             "merge_verified"),
             ("failed", {"execution_invoked": True, "verification_passed": False}, "outcome_unknown"),
             ("blocked", None, "outcome_unknown"),
             ("blocked", {"execution_invoked": False, "merge_lease_guard": {
@@ -15438,6 +15446,9 @@ class CaptainAuthorityPathTests(unittest.TestCase):
             execution["external_merge_reconciliation"]["external_merge_observed"]
         )
         self.assertFalse(execution["external_merge_reconciliation"]["dispatch_called"])
+        projection = grips._captain_result_readback_projection(result)
+        self.assertTrue(projection["effect_boundary"]["external_merge_observed"])
+        self.assertEqual("external_merge_observed", projection["outcome"])
         self.assertEqual([], [call for call in gh.calls if gh.is_merge_dispatch(call)])
         attempted_checks = [
             check
@@ -17442,6 +17453,12 @@ class CaptainAuthorityPathTests(unittest.TestCase):
                 self.assertEqual("blocked", result["receipt"]["status"])
                 self.assertIn(expected_reason, result["output"]["blocked_reasons"])
                 self.assertFalse(result["output"]["executions"][0]["execution_attempted"])
+                if expected_reason == "pr_already_merged_before_execution":
+                    execution = result["output"]["executions"][0]
+                    self.assertTrue(execution["external_merge_reconciliation"]["external_merge_observed"])
+                    projection = grips._captain_result_readback_projection(result)
+                    self.assertTrue(projection["effect_boundary"]["external_merge_observed"])
+                    self.assertEqual("external_merge_observed", projection["outcome"])
                 self.assertEqual([], [call for call in gh.calls if call[:2] == ("pr", "merge")])
 
     def test_captain_run_allows_unstable_when_all_required_checks_pass(self) -> None:
@@ -23701,6 +23718,9 @@ class CaptainAuthorityPathTests(unittest.TestCase):
         self.assertFalse(reconciliation["dispatch_called"])
         self.assertTrue(reconciliation["duplicate_dispatch_prevented"])
         self.assertNotIn("pre_merge_diff_delivery_required", reconciliation)
+        projection = grips._captain_result_readback_projection(result)
+        self.assertTrue(projection["effect_boundary"]["external_merge_observed"])
+        self.assertEqual("external_merge_observed", projection["outcome"])
         self.assertEqual(
             "external_merge_observed_after_merge_guard_block",
             execution["verification_error"],
