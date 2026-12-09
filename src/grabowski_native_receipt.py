@@ -2363,7 +2363,7 @@ def app_release_plan(parameters: dict[str, str] | None) -> dict[str, Any]:
         "steps": ["observe native serving profile and protected main",
                   "reuse the existing exact managed operator build",
                   "converge the existing root-owned release unit through a host-leased task",
-                  "verify the live serving release and unchanged approved system"],
+                  "verify the live serving release and unchanged boot state"],
         "reboot": False,
         "does_not_establish": ["system rollout", "external platform publication"],
     }
@@ -2533,9 +2533,8 @@ def _app_release_manager(live: dict[str, str], *, automatic: bool = False) -> di
 
 
 def _app_staged_release_supported(live: dict[str, str]) -> bool:
-    # During the migration of the existing root unit, do not launch a known
-    # incompatible old executor. This is capability discovery only: the
-    # root-owned executor is the sole authority on actual OneShot validity.
+    # Do not build for a known incompatible old root executor. CLI capability
+    # discovery is not boot admission; the root unit owns exact native boot proof.
     executable = Path(live["booted"]) / "sw/bin/heim-pc-nixos-activation-executor"
     try:
         outcome = subprocess.run([str(executable), "--help"], cwd="/",
@@ -2544,7 +2543,9 @@ def _app_staged_release_supported(live: dict[str, str]) -> bool:
         raise RuntimeError("native staged application release capability unconfirmed") from exc
     if outcome.returncode != 0 or len(outcome.stdout) > 65536:
         raise RuntimeError("native staged application release capability unconfirmed")
-    return re.search(rb"\bobserve-application-release\b", outcome.stdout) is not None
+    return (re.search(rb"\bobserve-application-release\b", outcome.stdout) is not None
+            and (live["booted"] == live["approved"]
+                 or re.search(rb"\bnative-testboot\b", outcome.stdout) is not None))
 
 
 def app_release(operator: Any, parameters: dict[str, str] | None) -> dict[str, Any]:
@@ -2559,8 +2560,12 @@ def app_release(operator: Any, parameters: dict[str, str] | None) -> dict[str, A
         return {"operation": APP_RELEASE_OPERATION, "status": status, "operator_revision": target,
                 "success": status == "already_current", "reboot_requested": False,
                 "system_activation_requested": False, **fields}
-    if any(live[key] != live["approved"] for key in ("current", "booted")):
-        return result("approved_system_required")
+    # Reconciled native testboots do not require persistent promotion.
+    # Reject only obvious identity drift or a recovery-only boot here.
+    if (live["current"] != live["booted"]
+            or (live["booted"] != live["approved"]
+                and (live["profile"] != live["booted"] or live["booted"] == live["recovery"]))):
+        return result("release_reconciliation_required", effect_started=False)
     manager = _app_release_manager(live, automatic=automatic)
     if manager["ActiveState"] in ("activating", "active", "deactivating", "reloading"):
         return result("release_pending", manager=manager)
@@ -2584,10 +2589,9 @@ def app_release(operator: Any, parameters: dict[str, str] | None) -> dict[str, A
             return result("release_target_changed")
         return result("already_current", release_id=release["release_id"], package_path=str(profile),
                       functional_acceptance=acceptance, effect_started=False)
-    # A staged successor is not a running unapproved system. Retain the
-    # complete link/boot identity throughout preparation, but let the existing
-    # root release unit validate EFI selection, staging receipt and both ABIs
-    # under its native lock. Do not invent a second user-level admission gate.
+    # Both pending OneShot and consumed native testboot are handled by the
+    # existing root unit. Retain full boot identity and let that unit prove
+    # EFI selection, staging receipt and both ABIs under the native lock.
     if live["profile"] != live["approved"] and not _app_staged_release_supported(live):
         return result("staged_system_executor_required", effect_started=False)
     home = operator.HOME
@@ -2623,7 +2627,7 @@ def app_release(operator: Any, parameters: dict[str, str] | None) -> dict[str, A
                 return result("build_receipt_required", task_id=build["task_id"])
         if os.path.lexists(plan["active_fence"]):
             return result("build_reconciliation_required")
-        # Exact upstream target and approved boot must still match. The
+        # Exact upstream target and observed boot state must still match. The
         # root-owned unit independently resolves protected main and refuses an
         # unrealized/invalid derivation, or rolls back failed release health.
         if (_protected_app_revision(operator) != target or _protected_revision(operator) != revision

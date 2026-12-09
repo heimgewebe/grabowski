@@ -18,6 +18,10 @@ class PhysicalCheckoutIdentityError(RuntimeError):
     """The checkout's filesystem identity could not be observed safely."""
 
 
+class HistoricalDeviceRemapUnproven(PhysicalCheckoutIdentityError):
+    """A coherent historical device change lacks an original stable witness."""
+
+
 def _canonical_json_bytes(value: Any) -> bytes:
     return json.dumps(
         value,
@@ -1245,6 +1249,14 @@ def verify_physical_checkout_identity(
             == (observed[left]["device"] == observed[right]["device"])
             for left in nodes for right in nodes
         )
+        if (
+            allow_historical_device_remap and not has_witness
+            and same_nodes and same_device_topology
+        ):
+            # This remains a verification failure, never an identity proof.
+            raise HistoricalDeviceRemapUnproven(
+                "physical checkout identity changed since the expected observation"
+            )
         if not (
             allow_historical_device_remap and has_witness
             and same_nodes and same_device_topology

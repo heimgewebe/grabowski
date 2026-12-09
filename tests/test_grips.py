@@ -24478,6 +24478,10 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
                  "original_owner_drift", "protected_reuse", "protected_reuse_missing",
                  "protected_reuse_wrong_generation", "protected_reuse_opt_in",
                  "protected_reuse_physical_drift",
+                 "protected_child", "protected_child_missing",
+                 "protected_child_wrong_generation", "protected_child_opt_in",
+                 "protected_child_physical_drift", "protected_child_parent_drift",
+                 "protected_child_source_drift",
                  "binding_drift", "unsafe_plan", "opened", "updated", "successor",
                  "followup", "unknown", "no_change", "deployed", "merged_opened",
                  "source_false", "source_absent", "merged_source_false", "owned_opened",
@@ -24544,7 +24548,8 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
                 lane = {"lane_id": "b" * 32, "receipt_sha256": "c" * 64,
                         "worktree_receipt": {"lifecycle": original}}
                 successor_lane = None
-                if case.startswith("protected_reuse"):
+                if case.startswith(("protected_reuse", "protected_child")):
+                    child = case.startswith("protected_child")
                     source_id = "e" * 32
                     binding["source"] = {"kind": "work_lane", "id": source_id}
                     original["owner_id"] = "lane:" + source_id
@@ -24552,23 +24557,38 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
                         "checkout_key": item["checkout_key"], "generation_id": "prior"
                     }
                     lane["lane_id"] = source_id
+                    if child:
+                        # The actual child has its own new physical checkout,
+                        # while its lifecycle source remains the parent lane.
+                        original["checkout_key"] = "parent-key"
+                        original["checkout_path"] = str(Path(tmp) / "parent")
+                        original["expected_branch"] = "parent-branch"
+                        original["identity"]["checkout_key"] = (
+                            "wrong" if case == "protected_child_parent_drift" else "parent-key"
+                        )
                     successor_lifecycle = {
                         **binding,
-                        "automatic_cleanup_authorized": case == "protected_reuse_opt_in",
+                        "automatic_cleanup_authorized": case.endswith("_opt_in"),
                         "identity": {
                             "checkout_key": item["checkout_key"], "generation_id": "successor",
-                            "action": "terminal_reuse", "state": "active",
-                            "prior_generation_id": "wrong" if case == "protected_reuse_wrong_generation" else "prior",
+                            "action": "new" if child else "terminal_reuse",
+                            "state": "active",
+                            "prior_generation_id": (
+                                "wrong" if case.endswith("_wrong_generation")
+                                else None if child else "prior"
+                            ),
                         },
                         "physical_checkout": deepcopy(physical),
                     }
-                    if case == "protected_reuse_physical_drift":
+                    if case == "protected_child_source_drift":
+                        successor_lifecycle["source"] = {"kind": "work_lane", "id": "f" * 32}
+                    if case.endswith("_physical_drift"):
                         drifted = successor_lifecycle["physical_checkout"]
                         drifted["git_dir"]["inode"] += 1
                         drifted["physical_identity_sha256"] = physical_checkout._identity_sha256({
                             k: v for k, v in drifted.items() if k != "physical_identity_sha256"
                         })
-                    if case != "protected_reuse_missing":
+                    if not case.endswith("_missing"):
                         successor_lane = {
                             "lane_id": "b" * 32,
                             "inputs": {
@@ -24579,7 +24599,7 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
                         }
 
                 def lane_read(receipt_path):
-                    if case.startswith("protected_reuse") and receipt_path.stem == "b" * 32:
+                    if case.startswith(("protected_reuse", "protected_child")) and receipt_path.stem == "b" * 32:
                         return successor_lane
                     return lane
 
@@ -24663,13 +24683,15 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
                 status = result["receipt"]["status"]
                 if case in {"physical_root_drift", "original_owner_drift",
                             "protected_reuse_missing", "protected_reuse_wrong_generation",
-                            "protected_reuse_opt_in"}:
+                            "protected_reuse_opt_in", "protected_child_missing",
+                            "protected_child_wrong_generation", "protected_child_opt_in",
+                            "protected_child_parent_drift", "protected_child_source_drift"}:
                     capture.assert_not_called()
-                if case.startswith("protected_reuse"):
+                if case.startswith(("protected_reuse", "protected_child")):
                     terminal_evidence.assert_not_called()
                     archive.assert_not_called()
                     cleanup.assert_not_called()
-                    if case == "protected_reuse":
+                    if case in {"protected_reuse", "protected_child"}:
                         self.assertEqual("passed", status)
                         self.assertFalse(result["output"]["errors"])
                         self.assertIn("successor_automatic_cleanup_not_authorized",
@@ -24718,10 +24740,15 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
                     cleanup.assert_not_called()
                     if case in {"head_drift", "branch_drift", "source_error", "physical_drift", "receipt_drift", "binding_drift",
                                 "unknown", "merged_ambiguous", "github_unavailable",
-                                "device_remap_no_witness", "device_remap_replaced_witness",
+                                "device_remap_replaced_witness",
                                 "device_remap_incoherent", "physical_root_drift", "original_owner_drift"}:
                         self.assertEqual("blocked", status)
                         self.assertTrue(result["output"]["errors"])
+                    if case == "device_remap_no_witness":
+                        self.assertEqual("passed", status)
+                        self.assertFalse(result["output"]["errors"])
+                        self.assertIn("legacy_physical_continuity_unproven",
+                                      [entry["reason"] for entry in result["output"]["skipped"]])
                     if case in {"source_false", "source_absent", "merged_source_false", "other_source", "live_retention",
                                 "opened", "updated", "successor", "followup", "owned_opened", "cleanup_opened", "merged_mismatch"}:
                         self.assertEqual("passed", status)

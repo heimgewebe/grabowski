@@ -11055,7 +11055,11 @@ class TaskTests(unittest.TestCase):
                 "reconcile_tasks_refresh",
                 return_value=refreshed,
             ) as refresh,
-            patch("builtins.print"),
+            patch.object(
+                task_reconcile_cli.grabowski_workers, "reconcile_running_workers",
+                return_value={"examined": 1, "terminalized": [], "deferred": [], "errors": []},
+            ) as worker_refresh,
+            patch("builtins.print") as output,
         ):
             self.assertEqual(
                 task_reconcile_cli.main(["--mode", "refresh"]),
@@ -11064,11 +11068,26 @@ class TaskTests(unittest.TestCase):
         refresh.assert_called_once_with(
             batch_size=task_reconcile_cli.DEFAULT_REFRESH_BATCH_SIZE
         )
+        worker_refresh.assert_called_once_with(batch_size=4)
+        self.assertEqual(json.loads(output.call_args.args[0])["worker_reconciliation"]["examined"], 1)
         self.assertEqual(100, task_reconcile_cli.DEFAULT_REFRESH_BATCH_SIZE)
         self.assertIn(
             "in total across terminalization recovery and task scanning",
             " ".join(task_reconcile_cli.parser().format_help().split()),
         )
+
+    def test_reconcile_cli_worker_refresh_failure_is_isolated_and_targeted_unchanged(self):
+        refreshed = {"mode": "refresh", "scanned": 0}
+        with patch.object(task_reconcile_cli.grabowski_tasks, "reconcile_tasks_refresh", return_value=refreshed), patch.object(
+            task_reconcile_cli.grabowski_workers, "reconcile_running_workers", side_effect=RuntimeError("fixture")
+        ) as worker_refresh:
+            targeted = task_reconcile_cli.run(task_reconcile_cli.parser().parse_args(["--mode", "refresh", "--task-id", "a"*24]))
+            self.assertEqual(targeted, refreshed)
+            worker_refresh.assert_not_called()
+            periodic = task_reconcile_cli.run(task_reconcile_cli.parser().parse_args(["--mode", "refresh", "--batch-size", "1"]))
+        worker_refresh.assert_called_once_with(batch_size=1)
+        self.assertEqual(periodic["worker_reconciliation"]["errors"], [{"error_class": "RuntimeError"}])
+        self.assertEqual(periodic["scanned"], 0)
 
     def test_reconcile_cli_resume_requires_reason(self) -> None:
         with patch("sys.stderr", new_callable=io.StringIO):
