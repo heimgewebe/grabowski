@@ -84,6 +84,16 @@ itself reconcile repetition safely.
   task retry/reconcile contract; cancelled work is not reused. After the
   completed-work window expires, an identical unbound execution may start a
   new unit.
+- Task status and logs also use the existing exact, expiry-bound request
+  state. They remain mutation-classified: persisted task scope and blockade
+  checks, serialized terminalization recovery and exact-owner lease maintenance
+  are unchanged. Status observes the current authoritative unit and reuses an
+  existing terminal projection; log retrieval may reconcile that projection
+  or write a bounded native journal reference. Neither path launches, resumes
+  or cancels an execution. A freshly signed observation must reach that domain
+  even if an old body was quarantined; an identical signed packet remains
+  single-use. Cancel, resume and unknown opaque effects retain their existing
+  admission. No new replay store is introduced.
 - grabowski_bureau_candidate_record uses the same exact, expiring transport
   contract. Both record and close require domain-validated idempotency keys;
   the Live Register rejects changed input for an existing key and serializes

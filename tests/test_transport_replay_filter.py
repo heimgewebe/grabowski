@@ -453,6 +453,43 @@ class ReplayFilterTests(unittest.TestCase):
                     )["replay_policy"], "domain_delegated"
                 )
 
+    def test_task_observation_historical_body_quarantine_is_not_domain_authority(self):
+        for index, tool_name in enumerate(("grabowski_task_status", "grabowski_task_logs")):
+            arguments = {"task_id": "a" * 24}
+            args_hash = assertion.canonical_arguments_sha256(arguments)
+            body = hashlib.sha256(tool_name.encode()).hexdigest()
+            now = 100 + 10 * index
+            def packet(rpc, timestamp):
+                item = _task_start_evidence(
+                    now=timestamp, session_id=tool_name, rpc_request_id=rpc, body=body,
+                )
+                item.update(tool_name=tool_name, arguments_sha256=args_hash,
+                            arguments=arguments)
+                item["mac_sha256"] = assertion.assertion_mac(
+                    secret=SECRET, request_id=str(item["request_id"]),
+                    issued_at_unix=timestamp, audience=assertion.ASSERTION_AUDIENCE,
+                    tool_name=tool_name, arguments_sha256=args_hash,
+                    body_sha256=body, runtime_binding_sha256=RUNTIME,
+                )
+                return item
+            assertion.STATE_ROOT.mkdir(mode=0o700, exist_ok=True)
+            assertion._consume_replay_filter(
+                ((SCOPE, assertion._stable_scope_replay_id(body, session_id=tool_name)),)
+            )
+            first, fresh = packet("first", now), packet("fresh", now + 1)
+            with mock.patch.object(assertion, "_open_replay_filter",
+                                   side_effect=AssertionError("legacy filter opened")):
+                self.assertEqual("domain_delegated", assertion.consume_assertion(
+                    **first, session_id=tool_name, now_unix=now)["replay_policy"])
+                with self.assertRaises(assertion.TransportAssertionReplay):
+                    assertion.consume_assertion(**first, session_id=tool_name, now_unix=now+1)
+                self.assertEqual("domain_delegated", assertion.consume_assertion(
+                    **fresh, session_id=tool_name, now_unix=now+1)["replay_policy"])
+        for tool_name in ("grabowski_task_cancel", "grabowski_task_resume",
+                          "grabowski_task_reconcile_resume", "grabowski_job_start"):
+            self.assertEqual("durable_transport_replay", assertion._replay_policy_for_call(
+                tool_name, {"task_id": "a" * 24}))
+
     def test_domain_delegated_request_does_not_open_legacy_filter(self) -> None:
         item = _task_start_evidence(now=100, session_id="no-bloom")
         with mock.patch.object(
