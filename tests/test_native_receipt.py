@@ -2165,9 +2165,9 @@ class NativeAppReleaseTests(unittest.TestCase):
             self.assertFalse(result["success"])
             task.assert_not_called()
 
-    def test_native_app_release_requires_approved_boot_and_existing_authority(self):
-        result, planner, task, _ = self.run_release(live=dict(self.live, approved="different"))
-        self.assertEqual("approved_system_required", result["status"])
+    def test_native_app_release_requires_reconciled_boot_and_existing_authority(self):
+        result, planner, task, _ = self.run_release(live=dict(self.live, current="different"))
+        self.assertEqual("release_reconciliation_required", result["status"])
         planner.assert_not_called()
         task.assert_not_called()
         self.op._trusted_owner_mode.return_value = False
@@ -2200,7 +2200,37 @@ class NativeAppReleaseTests(unittest.TestCase):
         task.assert_not_called()
         for drift in (dict(staged, current=staged["profile"]), dict(staged, booted=staged["profile"])):
             result, planner, task, _ = self.run_release(live=drift, staged_supported=True)
-            self.assertEqual("approved_system_required", result["status"])
+            self.assertEqual("release_reconciliation_required", result["status"])
+            planner.assert_not_called()
+            task.assert_not_called()
+
+    def test_consumed_native_testboot_reuses_release_unit_without_promotion(self):
+        approved = "/nix/store/" + "c" * 32 + "-nixos-system-heim-pc-26.11"
+        live = dict(self.live, approved=approved)
+        result, planner, task, _ = self.run_release(live=live)
+        self.assertEqual("staged_system_executor_required", result["status"])
+        self.assertFalse(result["effect_started"])
+        planner.assert_not_called()
+        task.assert_not_called()
+        result, _, task, _ = self.run_release(live=live, staged_supported=True, package=self.package)
+        self.assertEqual("release_pending", result["status"])
+        self.assertFalse(result["reboot_requested"])
+        self.assertFalse(result["system_activation_requested"])
+        self.assertEqual(["sudo", "-n", "/run/current-system/sw/bin/systemctl",
+                          "start", "grabowski-operator-release@update.service"], task.call_args.kwargs["argv"])
+        self.assertEqual(["host:heim-pc"], task.call_args.kwargs["keys"])
+        result, _, task, _ = self.run_release(live=live, staged_supported=True,
+                                             package=self.package, boot_drift=True)
+        self.assertEqual("release_target_changed", result["status"])
+        task.assert_not_called()
+        result, planner, task, _ = self.run_release(live=live, target=REV)
+        self.assertEqual("already_current", result["status"])
+        planner.assert_not_called()
+        task.assert_not_called()
+        for drift in (dict(live, profile=approved), dict(live, recovery=self.booted)):
+            result, planner, task, _ = self.run_release(live=drift, staged_supported=True)
+            self.assertEqual("release_reconciliation_required", result["status"])
+            self.assertFalse(result["effect_started"])
             planner.assert_not_called()
             task.assert_not_called()
 
@@ -2210,8 +2240,13 @@ class NativeAppReleaseTests(unittest.TestCase):
             self.assertTrue(native._app_staged_release_supported(self.live))
             self.assertEqual([self.live["booted"] + "/sw/bin/heim-pc-nixos-activation-executor", "--help"],
                              run.call_args.args[0])
+            testboot = dict(self.live, approved="previous")
+            self.assertFalse(native._app_staged_release_supported(testboot))
+            run.return_value.stdout += b"\nobserve-application-release\n  observe approved or native-testboot application release boot state"
+            self.assertTrue(native._app_staged_release_supported(testboot))
             run.return_value.stdout = b"usage: {execute-activation}"
             self.assertFalse(native._app_staged_release_supported(self.live))
+            self.assertFalse(native._app_staged_release_supported(testboot))
             run.return_value.returncode = 1
             with self.assertRaisesRegex(RuntimeError, "capability unconfirmed"):
                 native._app_staged_release_supported(self.live)
