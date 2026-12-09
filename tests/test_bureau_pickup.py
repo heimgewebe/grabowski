@@ -5513,6 +5513,104 @@ class BureauPickupTests(unittest.TestCase):
             )
         return intent, key, head, resource, directory, git
 
+    def _intent_projection_pair(self, intent):
+        truth = {"status": "healthy", "execution_blocked": False, "findings": []}
+        intent["runtime_truth_sha256"] = pickup._sha256(truth)
+        mutation = {"schema_version": 1, "attempt": 1,
+                    "expected_task_revision": 1, "expected_task_state": "ready"}
+        supply = {"task_eligible": True, "approval_bound": True,
+                  "lease_required": True, "required_resource_keys": intent["required_resource_keys"],
+                  "workspace_planned": False, "workspace": None, "attempt": 1,
+                  "expected_task_revision": 1, "expected_task_state": "ready",
+                  "open_pr_scope": {"requires_evidence": False, "reservations": [],
+                                    "assessment_sha256": "a" * 64},
+                  "open_pr_scope_resource_mode": "task-default"}
+        first = {"status": "claim-intent", "intent": intent,
+                 "mutation_contract": mutation,
+                 "claim_commit_handoff": {"run_id": intent["run_id"],
+                                          "claim_intent_sha256": intent["intent_sha256"],
+                                          "mutation_contract": mutation},
+                 "idempotent_replay": False, "ready_supply": supply,
+                 "runtime_truth": truth, "runtime_identity": {"registry": "exact"}}
+        replay = json.loads(json.dumps(first))
+        replay["idempotent_replay"] = True
+        replay["runtime_truth"] = {"status": "issuance-replay",
+                                  "runtime_truth_sha256": intent["runtime_truth_sha256"]}
+        replay["ready_supply"]["open_pr_scope"] = {"requires_evidence": False, "reservations": []}
+        return first, replay
+
+    def test_uncommitted_intent_projection_replay_resumes_exact_read_scope(self):
+        intent, key, head, _, _, _ = self.read_scope_fixture(isolation=...)
+        first, replay = self._intent_projection_pair(intent)
+        request = self.request(create_workspace=False)
+        lease = self.lease(key, intent["lease_owner_id"])
+        with (
+            mock.patch.object(pickup.bureau, "_invoke_bureau", side_effect=[
+                first, replay, {"status": "claimed", "run": {"run_id": intent["run_id"]}},
+                self.coordinated_status(intent),
+            ]) as invoke,
+            mock.patch.object(pickup.resources, "acquire_resources",
+                return_value={"owner_id": intent["lease_owner_id"], "leases": [lease]}) as acquire,
+        ):
+            with mock.patch.object(pickup, "_acquire_groups",
+                    side_effect=RuntimeError("interrupted before acquisition")):
+                with self.assertRaisesRegex(RuntimeError, "interrupted before acquisition"):
+                    pickup.grabowski_bureau_pickup_execute(request)
+            acquire.assert_not_called()
+            run_dir = pickup._run_directory(intent["run_id"])
+            original = (run_dir / "intent-result.json").read_bytes()
+            self.assertEqual(pickup._canonical_json(first), original)
+            self.assertFalse((run_dir / "acquisition.json").exists())
+            result = pickup.grabowski_bureau_pickup_execute(request)
+            self.assertEqual("claimed", result["status"])
+            self.assertEqual(original, (run_dir / "intent-result.json").read_bytes())
+            self.assertEqual(intent["run_id"], result["run_id"])
+            acquire.assert_called_once()
+            self.assertEqual(["read"], acquire.call_args.kwargs["metadata"]["scope_manifest"]["effects"])
+            self.assertEqual(head, acquire.call_args.kwargs["metadata"]["scope_manifest"]["head"])
+            self.assertEqual(4, invoke.call_count)
+
+    def test_intent_projection_replay_rejects_stable_binding_drift(self):
+        intent = self.intent()
+        first, replay = self._intent_projection_pair(intent)
+        path = pickup._run_directory(intent["run_id"]) / "intent-result.json"
+        pickup._write_bound_json(path, first)
+        original = path.read_bytes()
+        mutations = [
+            (("intent", "task_sha256"), "9" * 64),
+            (("mutation_contract", "expected_task_revision"), 2),
+            (("claim_commit_handoff", "run_id"), "another-run"),
+            (("ready_supply", "required_resource_keys"), ["path:/tmp/another"]),
+            (("runtime_identity", "registry"), "changed"),
+            (("runtime_truth", "runtime_truth_sha256"), "9" * 64),
+            (("ready_supply", "open_pr_scope"), {"requires_evidence": True}),
+            (("idempotent_replay",), False),
+            (("unknown_authority",), True),
+        ]
+        for keys, value in mutations:
+            with self.subTest(keys=keys):
+                changed = json.loads(json.dumps(replay))
+                cursor = changed
+                for key in keys[:-1]:
+                    cursor = cursor[key]
+                cursor[keys[-1]] = value
+                with self.assertRaisesRegex(pickup.BureauPickupError, "pickup-artifact-conflict"):
+                    pickup._write_claim_intent_result(path, changed)
+                self.assertEqual(original, path.read_bytes())
+        pickup._write_claim_intent_result(path, replay)
+        self.assertEqual(original, path.read_bytes())
+
+    def test_intent_projection_replay_rejects_changed_first_truth(self):
+        intent = self.intent()
+        first, replay = self._intent_projection_pair(intent)
+        first["runtime_truth"]["execution_blocked"] = True
+        path = pickup._run_directory(intent["run_id"]) / "intent-result.json"
+        pickup._write_bound_json(path, first)
+        original = path.read_bytes()
+        with self.assertRaisesRegex(pickup.BureauPickupError, "pickup-artifact-conflict"):
+            pickup._write_claim_intent_result(path, replay)
+        self.assertEqual(original, path.read_bytes())
+
     def test_no_workspace_read_scope_pickup_freezes_server_derived_manifest(self):
         intent, key, head, _, _, git = self.read_scope_fixture()
         request = self.request(create_workspace=False)
