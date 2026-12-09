@@ -745,6 +745,77 @@ def _read_bound_json(path: Path, *, label: str) -> dict[str, Any]:
     return value
 
 
+def _write_claim_intent_result(path: Path, payload: dict[str, Any]) -> None:
+    """Retain the first observation; reconcile only the native issuance replay projection."""
+    try:
+        _write_bound_json(path, payload)
+        return
+    except BureauPickupError as exc:
+        if exc.code != "pickup-artifact-conflict" or payload.get("idempotent_replay") is not True:
+            raise
+        stored = _read_bound_json(path, label="claim-intent-result")
+        if (
+            stored.get("status") != "claim-intent"
+            or payload.get("status") != "claim-intent"
+            or type(stored.get("idempotent_replay")) is not bool
+            or any(
+                not isinstance(stored.get(key), dict)
+                or not isinstance(payload.get(key), dict)
+                or _canonical_json(stored[key]) != _canonical_json(payload[key])
+                for key in ("intent", "mutation_contract", "claim_commit_handoff")
+            )
+            or not isinstance(stored.get("ready_supply"), dict)
+            or not isinstance(payload.get("ready_supply"), dict)
+            or not isinstance(stored.get("runtime_truth"), dict)
+        ):
+            raise
+        intent = payload["intent"]
+        replay_truth = {
+            "status": "issuance-replay",
+            "runtime_truth_sha256": intent.get("runtime_truth_sha256"),
+        }
+        digest = intent.get("runtime_truth_sha256")
+        if not isinstance(digest, str) or SHA256_RE.fullmatch(digest) is None:
+            raise
+        if _canonical_json(payload.get("runtime_truth")) != _canonical_json(replay_truth):
+            raise
+        if stored["idempotent_replay"]:
+            if _canonical_json(stored["runtime_truth"]) != _canonical_json(replay_truth):
+                raise
+        elif _sha256(stored["runtime_truth"]) != digest:
+            raise
+        supplied = intent.get("operator_approval", {}).get("open_pr_nonconflict")
+        replay_scope = (
+            supplied if isinstance(supplied, dict)
+            else {"requires_evidence": False, "reservations": []}
+        )
+        supply = payload["ready_supply"]
+        if (
+            _canonical_json(supply.get("open_pr_scope")) != _canonical_json(replay_scope)
+            or supply.get("open_pr_scope_resource_mode") != (
+                "exact-paths" if replay_scope.get("requires_evidence") is True
+                else "task-default"
+            )
+        ):
+            raise
+
+        def stable_projection(value: dict[str, Any]) -> bytes:
+            result = {
+                k: v for k, v in value.items()
+                if k not in {"idempotent_replay", "runtime_truth", "ready_supply"}
+            }
+            result["ready_supply"] = {
+                k: v for k, v in value["ready_supply"].items()
+                if k not in {"open_pr_scope", "open_pr_scope_resource_mode"}
+            }
+            return _canonical_json(result)
+
+        if stable_projection(stored) != stable_projection(payload):
+            raise
+        # The original full result remains immutable. Request, registry and
+        # intent journals, acquisition and claim-commit keep their native guards.
+
+
 def _text(value: Any, *, label: str, maximum: int = 512) -> str:
     if not isinstance(value, str):
         raise ValueError(f"{label} must be text")
@@ -8544,7 +8615,7 @@ def grabowski_bureau_pickup_execute(
                 ],
             },
         )
-        _write_bound_json(run_dir / "intent-result.json", intent_payload)
+        _write_claim_intent_result(run_dir / "intent-result.json", intent_payload)
         _write_bound_json(run_dir / "intent.json", intent)
         acquisition = _acquire_groups(
             intent,
