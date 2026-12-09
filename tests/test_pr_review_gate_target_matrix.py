@@ -29,6 +29,88 @@ pr_review_gate = _load_gate()
 
 
 class PrReviewGateTargetMatrixTests(unittest.TestCase):
+    def _native_pr_state(self):
+        return {
+            "repoName": "alexdermohr/geistreiche",
+            "headRepoName": "alexdermohr/geistreiche",
+            "pr": {
+                "number": 53,
+                "url": "https://github.com/alexdermohr/geistreiche/pull/53",
+                "state": "OPEN", "baseRefName": "main",
+                "headRefOid": "a" * 40, "baseRefOid": "b" * 40,
+            },
+        }
+
+    def test_native_required_checks_without_local_catalog(self) -> None:
+        state = self._native_pr_state()
+        repo = Path("/tmp/geistreiche")
+        with (
+            mock.patch.object(pr_review_gate, "_required_check_catalog_text_at_revision", return_value=None),
+            mock.patch.object(pr_review_gate, "_workflow_text_at_revision", return_value=None),
+            mock.patch.object(pr_review_gate, "_run_json", side_effect=[
+                [{"name": "scratch-validation", "state": "SUCCESS", "bucket": "pass"}],
+                state["pr"],
+            ]) as query,
+        ):
+            self.assertEqual(pr_review_gate.expected_check_names_for_pr(repo, state), ("scratch-validation",))
+        self.assertEqual(query.call_args_list, [
+            mock.call(repo, ["gh", "pr", "checks", "53", "--repo", "alexdermohr/geistreiche",
+                             "--required", "--json", "name,state,bucket"]),
+            mock.call(repo, ["gh", "pr", "view", "53", "--repo", "alexdermohr/geistreiche",
+                             "--json", "number,url,state,baseRefName,baseRefOid,headRefOid"]),
+        ])
+
+    def test_native_fallback_cannot_mask_bad_or_explicit_repository_policy(self) -> None:
+        repo, state = Path("/tmp/geistreiche"), self._native_pr_state()
+        for policy in ('not-json', '{"schema_version":1,"required_checks":["special-required"]}'):
+            with (self.subTest(policy=policy),
+                mock.patch.object(pr_review_gate, "_required_check_catalog_text_at_revision", return_value=policy),
+                mock.patch.object(pr_review_gate, "_run_json", side_effect=AssertionError("no native fallback")),
+            ):
+                if policy == 'not-json':
+                    with self.assertRaisesRegex(pr_review_gate.GateInputError, "not valid JSON"):
+                        pr_review_gate.expected_check_names_for_pr(repo, state)
+                else:
+                    self.assertEqual(pr_review_gate.expected_check_names_for_pr(repo, state), ("special-required",))
+
+    def test_native_fallback_fails_closed_on_missing_duplicate_failed_or_drifting_evidence(self) -> None:
+        repo, state = Path("/tmp/geistreiche"), self._native_pr_state()
+        passed = {"name": "scratch-validation", "state": "SUCCESS", "bucket": "pass"}
+        for label, responses in (
+            ("provider error", [RuntimeError("query failed")]),
+            ("empty", [[]]),
+            ("malformed", [{"checks": [passed]}]),
+            ("duplicate", [[passed, passed]]),
+            ("pending", [[{**passed, "bucket": "pending"}]]),
+            ("skipped", [[{**passed, "bucket": "skipping"}]]),
+            ("head drift", [[passed], {**state["pr"], "headRefOid": "c" * 40}]),
+            ("base drift", [[passed], {**state["pr"], "baseRefOid": "c" * 40}]),
+        ):
+            with (self.subTest(label=label),
+                mock.patch.object(pr_review_gate, "_required_check_catalog_text_at_revision", return_value=None),
+                mock.patch.object(pr_review_gate, "_workflow_text_at_revision", return_value=None),
+                mock.patch.object(pr_review_gate, "_run_json", side_effect=responses),
+            ):
+                with self.assertRaises(pr_review_gate.GateInputError):
+                    pr_review_gate.expected_check_names_for_pr(repo, state)
+
+    def test_native_fallback_requires_target_identity_and_does_not_change_private_cas_policy(self) -> None:
+        state = self._native_pr_state()
+        repo = Path("/tmp/geistreiche")
+        with (
+            mock.patch.object(pr_review_gate, "_required_check_catalog_text_at_revision", return_value=None),
+            mock.patch.object(pr_review_gate, "_workflow_text_at_revision", return_value=None),
+            mock.patch.object(pr_review_gate, "_run_json", side_effect=AssertionError("no unbound native query")),
+        ):
+            with self.assertRaises(pr_review_gate.MissingRepositoryCheckPolicy):
+                pr_review_gate.expected_check_names_for_repo(
+                    repo, repo_name=state["repoName"],
+                    head_sha=state["pr"]["headRefOid"], base_sha=state["pr"]["baseRefOid"],
+                )
+            state["repoName"] = "unrelated/geistreiche"
+            with self.assertRaisesRegex(pr_review_gate.GateInputError, "exact open PR identity"):
+                pr_review_gate.expected_check_names_for_pr(repo, state)
+
     def test_base_catalog_governs_current_pr_and_head_catalog_is_only_validated(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             repo = Path(raw)
