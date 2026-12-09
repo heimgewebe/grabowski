@@ -6367,19 +6367,25 @@ def _run_worktree_hygiene_reconcile(
                     if not isinstance(original, dict) or original.get("automatic_cleanup_authorized") is not True:
                         skipped.append({"path": path, "reason": "source_automatic_cleanup_not_authorized", "state": state})
                         continue
-                    # A terminal reuse can retain the historical lifecycle source
-                    # while the current owner has explicitly opted out. Recognize
-                    # only that exact protected successor; never inherit cleanup
-                    # permission from the prior generation. Archived candidates
-                    # and unverified owner mismatches retain the existing checks.
+                    # A successor may retain the historical lifecycle source
+                    # through terminal reuse or a distinct new child checkout.
+                    # Never inherit cleanup permission from the parent. Require
+                    # an exact protected successor receipt in either case.
+                    checkout_fields = ("checkout_key", "checkout_path", "expected_branch")
+                    same_checkout = all(
+                        original.get(key) == binding.get(key) for key in checkout_fields
+                    )
+                    distinct_checkout = all(
+                        isinstance(original.get(key), str) and original[key]
+                        and original[key] != binding.get(key) for key in checkout_fields
+                    )
                     if (
                         state == "completed_retained"
                         and original.get("owner_id") == f"lane:{source_id}"
                         and original.get("owner_id") != candidate_owner
                         and isinstance(candidate_owner, str)
                         and re.fullmatch(r"lane:[0-9a-f]{32}", candidate_owner)
-                        and all(original.get(key) == binding.get(key) for key in
-                                ("checkout_key", "checkout_path", "expected_branch"))
+                        and (same_checkout or distinct_checkout)
                     ):
                         successor_id = candidate_owner.removeprefix("lane:")
                         successor = work_acquire._read_state(
@@ -6400,14 +6406,24 @@ def _run_worktree_hygiene_reconcile(
                                 and all(current.get(key) == binding.get(key) for key in
                                         ("checkout_key", "checkout_path", "expected_branch"))
                                 and current.get("automatic_cleanup_authorized") is False
-                                and current_identity.get("action") == "terminal_reuse"
                                 and current_identity.get("state") == "active"
                                 and current_identity.get("checkout_key") == item.get("checkout_key")
-                                and prior_identity.get("checkout_key") == item.get("checkout_key")
+                                and prior_identity.get("checkout_key") == original.get("checkout_key")
                                 and isinstance(prior_identity.get("generation_id"), str)
                                 and isinstance(current_identity.get("generation_id"), str)
                                 and current_identity.get("generation_id") != prior_identity.get("generation_id")
-                                and current_identity.get("prior_generation_id") == prior_identity.get("generation_id")
+                                and (
+                                    (
+                                        same_checkout
+                                        and current_identity.get("action") == "terminal_reuse"
+                                        and current_identity.get("prior_generation_id") == prior_identity.get("generation_id")
+                                    )
+                                    or (
+                                        distinct_checkout
+                                        and current_identity.get("action") == "new"
+                                        and current_identity.get("prior_generation_id") is None
+                                    )
+                                )
                             ):
                                 import grabowski_physical_checkout as physical_checkout
 
