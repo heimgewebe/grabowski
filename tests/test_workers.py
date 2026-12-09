@@ -56,6 +56,10 @@ def result(returncode: int = 0, stdout: str = "") -> dict[str, object]:
         "stderr_truncated": False,
     }
 
+def inactive_unit_result() -> dict[str, object]:
+    return result(stdout="LoadState=loaded\nActiveState=inactive\nSubState=dead\n")
+
+
 class WorkerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
@@ -344,7 +348,8 @@ globalThis.fetch = async () => ({
         return execution, json.loads(lines[-1])
 
     def _run_browser_semantic_node(
-        self, scenario: str
+        self, scenario: str, *, observation_filter: dict[str, str] | None = None,
+        drop_stdout_callback: bool = False
     ) -> tuple[subprocess.CompletedProcess[str], dict[str, object]]:
         node = shutil.which("node")
         if node is None:
@@ -360,11 +365,33 @@ globalThis.fetch = async () => ({
         preload_path.write_text(
             r"""
 const scenario = process.env.GRABOWSKI_TEST_SCENARIO;
+if (process.env.GRABOWSKI_TEST_DROP_STDOUT_CALLBACK === '1') {
+  // Emulate an open transport after a receipt has been written, but its
+  // stdout completion callback was lost. Keep the process alive until exit.
+  setInterval(() => {}, 1000);
+  const write = process.stdout.write.bind(process.stdout);
+  process.stdout.write = (chunk, ...args) => {
+    if (typeof args[args.length - 1] === 'function') args.pop();
+    return write(chunk, ...args);
+  };
+}
+
+const readVisibleTextScenario = scenario.startsWith('read-visible-text');
+const enterSelectionScenario = scenario === 'enter-selection-readback';
+const largeSelectionScenario = scenario === 'read-large-selection' || scenario === 'scroll-large-selection' || enterSelectionScenario;
+let entered = false;
+let enterDown = 0;
+let enterUp = 0;
+let resultReads = 0;
+if (enterSelectionScenario) {
+  process.on('exit', () => console.error(JSON.stringify({enterDown, enterUp, resultReads})));
+}
 let frameTreeCalls = 0;
 let historyCalls = 0;
 let describeCalls = 0;
 const activateScenario = scenario.startsWith('activate-');
-const readNameFallbackScenario = scenario === 'read-name-fallback';
+const readNameFailureScenario = scenario === 'read-name-lookup-failure' || scenario === 'read-name-snapshot-failure';
+const readNameFallbackScenario = scenario === 'read-name-fallback' || readNameFailureScenario;
 const readSensitiveDescendantFallbackScenario = scenario === 'read-sensitive-descendant-fallback';
 const readSensitiveRootFallbackScenario = scenario === 'read-sensitive-root-fallback';
 const readRoleTokenDescendantFallbackScenario = scenario === 'read-role-token-descendant-fallback';
@@ -415,7 +442,17 @@ function makeSemanticSnapshot(spec, child = null) {
     if (index < 0) { index = strings.length; strings.push(text); }
     return index;
   };
-  const makeDocument = (documentSpec) => {
+  const makeDocument = (documentSpec, frameName) => {
+    if (readVisibleTextScenario) {
+      // Real CDP includes an unstyled #document layout row, above HTML elements.
+      documentSpec = [
+        {parent: -1, backendNodeId: 9000 + documentSpec[0].backendNodeId,
+          nodeName: '#document', nodeType: 9, emptyStyle: true},
+        ...documentSpec.map((node, i) => ({...node, parent: node.parent + 1,
+          emptyStyle: (scenario === 'read-visible-text-empty-element-style' && i === 0) ||
+            (scenario === 'read-visible-text-partial' && node.backendNodeId === 102)})),
+      ];
+    }
     const nodes = {
       parentIndex: [], nodeType: [], nodeName: [], backendNodeId: [], attributes: [],
       contentDocumentIndex: {index: [], value: []},
@@ -426,10 +463,12 @@ function makeSemanticSnapshot(spec, child = null) {
       nodes.nodeType.push(node.nodeType || (node.nodeName === '#text' ? 3 : 1));
       nodes.nodeName.push(stringIndex(node.nodeName));
       nodes.backendNodeId.push(node.backendNodeId);
-      nodes.attributes.push((node.attributes || []).map(stringIndex));
+      // Native CDP uses -1 as the empty attribute-value sentinel, not a string.
+      nodes.attributes.push((node.attributes || []).map((value, index) =>
+        typeof value === 'number' ? value : index % 2 === 1 && value === '' ? -1 : stringIndex(value)));
       if (node.layout === false) return;
       layout.nodeIndex.push(nodeIndex);
-      layout.styles.push([
+      layout.styles.push(node.emptyStyle ? [] : [
         stringIndex(node.visibility || 'visible'),
         stringIndex(node.opacity === undefined ? '1' : node.opacity),
         stringIndex(node.contentVisibility || 'visible'),
@@ -451,23 +490,81 @@ function makeSemanticSnapshot(spec, child = null) {
     });
     const contentWidth = Math.max(1200, ...layout.bounds.map((box) => Number(box[0]) + Number(box[2])));
     const contentHeight = Math.max(800, ...layout.bounds.map((box) => Number(box[1]) + Number(box[3])));
-    return {nodes, layout, contentWidth, contentHeight};
+    const documentURL = stringIndex(scenario === 'read-visible-text-wrong-root'
+      ? 'https://other.invalid/' : 'https://before.invalid/messages');
+    if (scenario === 'read-visible-text-invalid-layout' && frameName === 'main-frame') {
+      layout.nodeIndex[1] = nodes.backendNodeId.length;
+    }
+    if (frameName === 'main-frame') {
+      const duplicateId = {
+        'read-visible-text-duplicate-unrelated': 112,
+        'read-visible-text-duplicate-target': 102,
+        'read-visible-text-duplicate-ancestor': 101,
+      }[scenario];
+      if (duplicateId !== undefined) {
+        const nodeIndex = nodes.backendNodeId.indexOf(duplicateId);
+        const row = layout.nodeIndex.indexOf(nodeIndex);
+        if (row < 0) throw new Error('missing duplicate fixture');
+        layout.nodeIndex.push(nodeIndex);
+        layout.styles.push(layout.styles[row]);
+        layout.bounds.push(layout.bounds[row]);
+        layout.text.push(stringIndex('ambiguous-' + 'se' + 'cret'));
+      }
+    }
+    const frameId = stringIndex(
+      scenario === 'read-visible-text-wrong-frame' && frameName === 'main-frame'
+        ? 'foreign-frame' : frameName);
+    return {nodes, layout, contentWidth, contentHeight, documentURL, frameId};
   };
-  const documents = [makeDocument(spec)];
+  const documents = [makeDocument(spec, 'main-frame')];
   if (child) {
     if (!Number.isInteger(child.ownerNodeIndex) || child.ownerNodeIndex < 0 ||
         child.ownerNodeIndex >= spec.length || !Array.isArray(child.spec)) {
       throw new Error('invalid child semantic snapshot fixture');
     }
-    documents[0].nodes.contentDocumentIndex.index.push(child.ownerNodeIndex);
+    documents[0].nodes.contentDocumentIndex.index.push(child.ownerNodeIndex + (readVisibleTextScenario ? 1 : 0));
     documents[0].nodes.contentDocumentIndex.value.push(1);
-    documents.push(makeDocument(child.spec));
+    documents.push(makeDocument(child.spec, 'child-frame'));
   }
   return {strings, documents};
 }
 
 function fallbackSnapshot() {
   const marker = 'se' + 'cret';
+  if (scenario === 'read-visible-text-capped') return makeSemanticSnapshot([
+    {parent: -1, backendNodeId: 101, nodeName: 'DIV'},
+    ...Array.from({length: 513}, (_, i) => ({
+      parent: 0, backendNodeId: 1000 + i, nodeName: '#text', layoutText: 'Visible ' + i,
+    })),
+  ]);
+  if (readVisibleTextScenario) return makeSemanticSnapshot([
+    {parent: -1, backendNodeId: 101, nodeName: 'DIV', attributes: ({
+      'read-visible-text-empty-class': ['class', '', 'data-large', 'x'.repeat(5000), 'role', '', 'aria-hidden', ''],
+      'read-visible-text-empty-hidden': ['hidden', ''],
+      'read-visible-text-empty-inert': ['inert', ''],
+      'read-visible-text-empty-editable': ['contenteditable', ''],
+      'read-visible-text-malformed-proof': ['role', -2],
+      'read-visible-text-malformed-name': [-1, ''],
+      'read-visible-text-duplicate-proof': ['aria-hidden', 'false', 'aria-hidden', 'true'],
+    })[scenario] || []},
+    {parent: 0, backendNodeId: 102, nodeName: '#text', layoutText: 'Bitte bis Montag anrufen'},
+    {parent: 0, backendNodeId: 103, nodeName: 'DIV', attributes: ['hidden', '']},
+    {parent: 2, backendNodeId: 104, nodeName: '#text', layoutText: 'hidden-' + marker},
+    {parent: 0, backendNodeId: 105, nodeName: 'TEXTAREA'},
+    {parent: 4, backendNodeId: 106, nodeName: '#text', layoutText: 'form-' + marker},
+    {parent: 0, backendNodeId: 107, nodeName: 'DIV', attributes: ['contenteditable', 'true']},
+    {parent: 6, backendNodeId: 108, nodeName: '#text', layoutText: 'draft-' + marker},
+    {parent: 0, backendNodeId: 109, nodeName: '#text', layoutText: 'Termin Dienstag ' + 'x'.repeat(200)},
+    {parent: 0, backendNodeId: 110, nodeName: '#text', layoutText: 'transparent-' + marker, color: 'transparent'},
+    {parent: 0, backendNodeId: 111, nodeName: 'IFRAME'},
+    {parent: 0, backendNodeId: 112, nodeName: 'SPAN'},
+    {parent: 0, backendNodeId: 113, nodeName: 'svg'},
+    {parent: 12, backendNodeId: 114, nodeName: 'text', attributes: ['fill', 'none', 'stroke', 'none']},
+    {parent: 13, backendNodeId: 115, nodeName: '#text', layoutText: 'svg-' + marker},
+  ], {ownerNodeIndex: 10, spec: [
+    {parent: -1, backendNodeId: 201, nodeName: 'DIV'},
+    {parent: 0, backendNodeId: 202, nodeName: '#text', layoutText: 'frame-' + marker},
+  ]});
   if (readNameFallbackScenario) return makeSemanticSnapshot([
     {parent: -1, backendNodeId: 101, nodeName: 'BUTTON', attributes: ['aria-label', '   ', 'title', '\\t']},
     {parent: 0, backendNodeId: 102, nodeName: 'SPAN'},
@@ -728,7 +825,7 @@ class FakeWebSocket {
         const loaderId = ['correlated-new-document', 'activate-correlated-new-document'].includes(scenario) && after
           ? 'loader-after' : 'loader-before';
         const frameTree = {frame: {id: 'main-frame', loaderId}};
-        if (readChildDesignModeFallbackScenario || readEmbeddingOpacityFallbackScenario) {
+        if (readChildDesignModeFallbackScenario || readEmbeddingOpacityFallbackScenario || readVisibleTextScenario) {
           frameTree.childFrames = [{frame: {id: 'child-frame', loaderId: 'child-loader'}}];
         }
         reply({frameTree});
@@ -737,9 +834,10 @@ class FakeWebSocket {
       case 'Page.createIsolatedWorld': {
         const params = request.params || {};
         const validFrame = params.frameId === 'main-frame' ||
-          ((readChildDesignModeFallbackScenario || readEmbeddingOpacityFallbackScenario) && params.frameId === 'child-frame');
+          ((readChildDesignModeFallbackScenario || readEmbeddingOpacityFallbackScenario || readVisibleTextScenario) && params.frameId === 'child-frame');
         if (!validFrame || params.worldName !== 'grabowski-semantic-design-mode-v1' ||
-            params.grantUniveralAccess !== false) {
+            params.grantUniveralAccess !== false ||
+            (scenario === 'read-visible-text-child-unavailable' && params.frameId === 'child-frame')) {
           fail();
           return;
         }
@@ -749,7 +847,7 @@ class FakeWebSocket {
       case 'Page.getNavigationHistory': {
         historyCalls += 1;
         const after = historyCalls > 1;
-        const entryId = scenario === 'correlated-same-document' && after ? 8 : 7;
+        const entryId = (scenario === 'correlated-same-document' || scenario === 'read-visible-text-navigation-drift') && after ? 8 : 7;
         reply({currentIndex: 0, entries: [{id: entryId, url: 'about:blank'}]});
         return;
       }
@@ -761,7 +859,8 @@ class FakeWebSocket {
             return;
           }
           const enabled = readDesignModeFallbackScenario ||
-            (readChildDesignModeFallbackScenario && contextId === 902);
+            (readChildDesignModeFallbackScenario && contextId === 902) ||
+            (scenario === 'read-visible-text-root-editable' && contextId === 901);
           reply({result: {value: enabled ? 'on' : 'off'}});
           return;
         }
@@ -772,6 +871,40 @@ class FakeWebSocket {
         return;
       }
       case 'Accessibility.getFullAXTree':
+        if (scenario === 'read-visible-text-ax-unavailable') {
+          fail();
+          return;
+        }
+        if (readVisibleTextScenario) {
+          reply({nodes: [102, 104, 106, 108, 109, 110, 112, 115, 202].map(id => ({
+            backendDOMNodeId: id, ignored: false, role: {value: 'StaticText'},
+            name: {value: 'untrusted-AX-name-secret'}, value: {value: 'AX-value-secret'},
+          }))});
+          return;
+        }
+        if (largeSelectionScenario) {
+          const ax = (id, role, name, extra = {}) => ({
+            backendDOMNodeId: id, ignored: false, role: {value: role},
+            name: {value: name}, ...extra,
+          });
+          if (enterSelectionScenario) {
+            if (entered) resultReads += 1;
+            reply({nodes: [
+              ax(301, 'searchbox', 'Quellen durchsuchen'),
+              ...(entered ? [ax(302, 'link', 'Quellen Ergebnis')] : []),
+            ]});
+            return;
+          }
+          reply({nodes: [
+            ...Array.from({length: 100}, (_, i) => ax(i + 1, 'heading', 'Heading ' + i)),
+            ...Array.from({length: 100}, (_, i) => ax(i + 101, 'link', 'Unrelated ' + i)),
+            ax(301, 'searchbox', 'Quellen durchsuchen', {value: {value: 'credential-value-must-not-leak'}}),
+            ax(302, 'link', 'Titan in Benin'),
+            ax(303, 'link', 'Titan hidden', {ignored: true}),
+            ax(304, 'link', 'Other', {value: {value: 'Titan secret-value'}}),
+          ]});
+          return;
+        }
         reply({nodes: [{
           backendDOMNodeId: 101,
           ignored: false,
@@ -780,6 +913,11 @@ class FakeWebSocket {
         }]});
         return;
       case 'Accessibility.getPartialAXTree':
+        if (largeSelectionScenario) {
+          reply({nodes: [{backendDOMNodeId: 301, ignored: false,
+            role: {value: 'searchbox'}, name: {value: 'Quellen durchsuchen'}}]});
+          return;
+        }
         reply({nodes: [{
           backendDOMNodeId: 101,
           ignored: false,
@@ -791,6 +929,10 @@ class FakeWebSocket {
         reply({object: {objectId: 'link-object'}});
         return;
       case 'Runtime.callFunctionOn':
+        if (largeSelectionScenario) {
+          reply({result: {value: true}});
+          return;
+        }
         if (readNameFallbackScenario || readSensitiveDescendantFallbackScenario || readSensitiveRootFallbackScenario || readRoleTokenDescendantFallbackScenario || readLongRoleTokenFallbackScenario || readMeterRoleFallbackScenario || readHiddenDescendantFallbackScenario || readCssHiddenFallbackScenario || readInheritedContentEditableFallbackScenario || readContentEditableFalseBoundaryScenario || readInheritedValueRoleFallbackScenario || readInheritedValueTagFallbackScenario || readAncestorOpacityFallbackScenario || readAncestorFilterOpacityFallbackScenario || readUrlFilterFallbackScenario || readAncestorAriaHiddenFallbackScenario || readAncestorInertFallbackScenario || readTextHeavyPageFallbackScenario || readLongUnrelatedTextFallbackScenario || readTransformZeroFallbackScenario || readTransformZeroDescendantFallbackScenario || readOffCanvasFallbackScenario || readClipPathFallbackScenario || readMaskImageFallbackScenario || readPaintContainmentFallbackScenario || readBackfaceHiddenFallbackScenario || readEmbeddingOpacityFallbackScenario || readOverflowClippedFallbackScenario || readOverflowContainedFallbackScenario || readTransparentColorFallbackScenario || readTransparentFillFallbackScenario || readSvgTextFallbackScenario || readVisibilityOverrideFallbackScenario || readDesignModeFallbackScenario || readChildDesignModeFallbackScenario || readValueRoleFallbackScenario || scrollFallbackRevalidationFailureScenario) {
           fail();
           return;
@@ -813,6 +955,10 @@ class FakeWebSocket {
           fail();
           return;
         }
+        if (scenario === 'read-name-snapshot-failure') {
+          fail();
+          return;
+        }
         const snapshot = fallbackSnapshot();
         if (!snapshot) {
           fail();
@@ -827,7 +973,17 @@ class FakeWebSocket {
           return;
         }
         describeCalls += 1;
+        if (largeSelectionScenario) {
+          reply({node: {backendNodeId: request.params.backendNodeId,
+            nodeType: 1, localName: 'a', nodeName: 'A',
+            attributes: ['href', '/research/titan/']}});
+          return;
+        }
         if (readNameFallbackScenario) {
+          if (scenario === 'read-name-lookup-failure') {
+            fail();
+            return;
+          }
           reply({node: {
             backendNodeId: 101,
             nodeType: 1,
@@ -1102,6 +1258,18 @@ class FakeWebSocket {
         }});
         return;
       }
+      case 'Input.dispatchKeyEvent': {
+        if (!enterSelectionScenario) { reply(); return; }
+        const p = request.params;
+        if (p.key !== 'Enter' || p.code !== 'Enter' ||
+            p.windowsVirtualKeyCode !== 13 || p.nativeVirtualKeyCode !== 13) {
+          fail(); return;
+        }
+        if (p.type === 'keyDown') enterDown += 1;
+        else if (p.type === 'keyUp') { enterUp += 1; entered = true; }
+        else { fail(); return; }
+        reply(); return;
+      }
       case 'Page.navigate': {
         if (['stale-before-navigate', 'activate-target-drift', 'activate-backslash-target'].includes(scenario)) {
           throw new Error('Page.navigate must not run after stale revalidation');
@@ -1185,7 +1353,19 @@ globalThis.fetch = async () => ({
                 "elements": [expected_element],
             },
         }
-        if activate or scroll:
+        if observation_filter is not None:
+            request["observation_filter"] = observation_filter
+            request["expected_state"]["observation_filter"] = observation_filter
+        if scenario in ("scroll-large-selection", "enter-selection-readback"):
+            expected_element = {
+                "backend_node_id": "301", "role": "textbox",
+                "name": "Quellen durchsuchen", "navigation_target_sha256": None,
+            }
+            request["expected_state"]["elements"] = [expected_element]
+        if scenario == "enter-selection-readback":
+            request["op"] = "press_enter"
+            request["expected_element"] = expected_element
+        elif activate or scroll:
             request["expected_element"] = expected_element
         elif not read_only:
             request["navigation_target"] = (
@@ -1198,7 +1378,8 @@ globalThis.fetch = async () => ({
         execution = subprocess.run(
             [node, "--import", str(preload_path), str(helper_path), str(request_path)],
             cwd=fixture_root,
-            env={**os.environ, "GRABOWSKI_TEST_SCENARIO": scenario},
+            env={**os.environ, "GRABOWSKI_TEST_SCENARIO": scenario,
+                 "GRABOWSKI_TEST_DROP_STDOUT_CALLBACK": "1" if drop_stdout_callback else "0"},
             text=True,
             capture_output=True,
             timeout=5,
@@ -1220,6 +1401,7 @@ globalThis.fetch = async () => ({
         self.assertEqual(worker["state"], "running")
         self.assertIn("--remote-debugging-address=127.0.0.1", worker["argv"])
         self.assertIn("--remote-debugging-port=9222", worker["argv"])
+        self.assertNotIn("--remote-debugging-pipe", worker["argv"])
         record = workers._row(worker["worker_id"])
         config = json.loads(Path(record["config_path"]).read_text(encoding="utf-8"))
         self.assertEqual(config["environment"]["XDG_CONFIG_HOME"], worker["profile_path"])
@@ -1518,6 +1700,119 @@ globalThis.fetch = async () => ({
         self.assertEqual(Path(worker["profile_path"]).stat().st_mode & 0o777, 0o700)
         self.assertEqual(worker["control_plane"]["profile"]["scope_kind"], "managed-operator-profile")
 
+    def test_managed_profile_ensure_starts_and_reuses_exact_worker(self) -> None:
+        managed_root = self.root / "managed-browser-profiles"
+        args = ["--app=https://example.test/"]
+        active_probe = result(stdout=(
+            "LoadState=loaded\nActiveState=active\nSubState=running\n"
+            "Result=success\nExecMainCode=0\nExecMainStatus=0\n"
+            "RuntimeMaxUSec=6h\nActiveEnterTimestampMonotonic=1000000\n"
+            "ActiveExitTimestampMonotonic=0\n"
+        ))
+        with patch.object(
+            workers.base, "OPERATOR_BROWSER_PROFILE_ROOT", managed_root
+        ), patch.object(
+            workers.base, "_load_policy", return_value={}
+        ), patch.object(
+            workers.base, "_profile_values", return_value=[str(managed_root)]
+        ), patch.dict(
+            os.environ, {"GRABOWSKI_BROWSER_EXECUTABLES": str(self.binary)}
+        ), patch.object(
+            workers.operator, "_run", return_value=active_probe
+        ) as run, patch.object(
+            workers.resources.operator, "_require_operator_mutation"
+        ), patch.object(
+            workers, "_browser_cdp_target_health", return_value={"state": "ready"}
+        ):
+            first = workers.browser_start(operator_profile="test-app", args=args)
+            second = workers.browser_start(operator_profile="test-app", args=args)
+            self.assertFalse(first["reused"])
+            self.assertTrue(second["reused"])
+            self.assertEqual(first["worker"]["worker_id"], second["worker"]["worker_id"])
+            self.assertEqual(Path(first["worker"]["executable"]), self.binary.resolve())
+            self.assertGreaterEqual(first["worker"]["port"], 1024)
+            self.assertIn("--remote-debugging-pipe", first["worker"]["argv"])
+            launches = [c.args[0] for c in run.call_args_list if c.args[0][0] == "systemd-run"]
+            self.assertEqual(len(launches), 1)
+            self.assertIn("--property=KillMode=mixed", launches[0])
+            self.assertFalse(any(arg.startswith("--property=ExecStop=") for arg in launches[0]))
+            with self.assertRaisesRegex(RuntimeError, "launch identity differs"):
+                workers.browser_start(operator_profile="test-app", args=["--app=https://other.test/"])
+            with patch.object(
+                workers, "_browser_cdp_target_health",
+                side_effect=lambda record, require_single=False: {
+                    "state": "target_unavailable" if require_single else "ready"
+                },
+            ):
+                with self.assertRaisesRegex(RuntimeError, "not ready"):
+                    workers.browser_start(operator_profile="test-app", args=args)
+
+    def test_managed_profile_ensure_resolves_new_generation_after_stop(self) -> None:
+        managed_root = self.root / "managed-browser-profiles"
+        second_binary = self.root / "new-generation" / "google-chrome"
+        second_binary.parent.mkdir()
+        second_binary.write_text("#!/bin/sh\nexit 0\n")
+        second_binary.chmod(0o755)
+        args = ["--app=https://example.test/"]
+        with patch.object(
+            workers.base, "OPERATOR_BROWSER_PROFILE_ROOT", managed_root
+        ), patch.object(
+            workers.base, "_load_policy", return_value={}
+        ), patch.object(
+            workers.base, "_profile_values", return_value=[str(managed_root)]
+        ), patch.object(
+            workers.operator, "_run", return_value=result()
+        ), patch.object(workers.resources.operator, "_require_operator_mutation"):
+            with patch.dict(os.environ, {"GRABOWSKI_BROWSER_EXECUTABLES": str(self.binary)}):
+                first = workers.browser_start(operator_profile="test-app", args=args)["worker"]
+            marker = Path(first["profile_path"]) / "synthetic-session-marker"
+            marker.write_text("persistent", encoding="utf-8")
+            with patch.object(workers.operator, "_run", return_value=inactive_unit_result()), patch.object(
+                workers, "_browser_native_listener_closed", return_value=True
+            ):
+                stopped = workers.worker_stop(first["worker_id"], expected_kind="browser")
+            self.assertEqual(stopped["worker"]["state"], "stopped")
+            with patch.dict(os.environ, {"GRABOWSKI_BROWSER_EXECUTABLES": str(second_binary)}):
+                second = workers.browser_start(operator_profile="test-app", args=args)
+            self.assertFalse(second["reused"])
+            self.assertNotEqual(first["worker_id"], second["worker"]["worker_id"])
+            self.assertEqual(first["profile_path"], second["worker"]["profile_path"])
+            self.assertEqual(Path(second["worker"]["executable"]), second_binary.resolve())
+            self.assertEqual(marker.read_text(encoding="utf-8"), "persistent")
+
+    def test_managed_profile_ensure_requires_unique_declared_chrome(self) -> None:
+        for declaration in ("", os.pathsep.join([str(self.binary), str(self.binary)])):
+            with self.subTest(declaration=declaration), patch.dict(
+                os.environ, {"GRABOWSKI_BROWSER_EXECUTABLES": declaration}
+            ), patch.object(
+                workers, "_operator_browser_profile_path",
+                return_value=self.root / "must-not-start",
+            ):
+                with self.assertRaisesRegex(PermissionError, "unique explicitly configured"):
+                    workers.browser_start(operator_profile="test-app")
+        self.assertFalse((self.root / "must-not-start").exists())
+
+    def test_managed_profile_ensure_does_not_replace_active_unleased_worker(self) -> None:
+        managed_root = self.root / "managed-browser-profiles"
+        with patch.object(
+            workers.base, "OPERATOR_BROWSER_PROFILE_ROOT", managed_root
+        ), patch.object(
+            workers.base, "_load_policy", return_value={}
+        ), patch.object(
+            workers.base, "_profile_values", return_value=[str(managed_root)]
+        ), patch.dict(
+            os.environ, {"GRABOWSKI_BROWSER_EXECUTABLES": str(self.binary)}
+        ), patch.object(
+            workers.operator, "_run", return_value=result()
+        ), patch.object(workers.resources.operator, "_require_operator_mutation"):
+            first = workers.browser_start(operator_profile="test-app")["worker"]
+            workers.resources.release_resources(
+                f"worker:{first['worker_id']}", first["lease_keys"]
+            )
+            with patch.object(workers, "worker_status", return_value=first):
+                with self.assertRaisesRegex(RuntimeError, "lacks a live profile lease"):
+                    workers.browser_start(operator_profile="test-app")
+
     def test_active_managed_profile_blocks_raw_persistent_descendant(self) -> None:
         managed_root = self.root / "managed-browser-profiles"
         with patch.object(
@@ -1671,7 +1966,10 @@ globalThis.fetch = async () => ({
             first = workers.browser_start(str(self.binary), port=9246, persistent_profile=str(profile), runtime_seconds=60)["worker"]
             marker = profile / "session-state-marker"
             marker.write_text("survives", encoding="utf-8")
-            stopped = workers.worker_stop(first["worker_id"], expected_kind="browser")
+            with patch.object(workers.operator, "_run", return_value=inactive_unit_result()), patch.object(
+                workers, "_browser_native_listener_closed", return_value=True
+            ):
+                stopped = workers.worker_stop(first["worker_id"], expected_kind="browser")
             self.assertEqual(stopped["worker"]["state"], "stopped")
             self.assertTrue(profile.is_dir())
             second = workers.browser_start(str(self.binary), port=9247, persistent_profile=str(profile), runtime_seconds=60)["worker"]
@@ -1679,6 +1977,153 @@ globalThis.fetch = async () => ({
         self.assertNotEqual(first["worker_id"], second["worker_id"])
         self.assertEqual(first["profile_path"], second["profile_path"])
         self.assertEqual(marker.read_text(encoding="utf-8"), "survives")
+
+    def test_native_close_pipe_is_bound_to_child_and_nul_framed(self) -> None:
+        import time
+
+        child = self.root / "native-close-fixture.py"
+        child.write_text(
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "ready, received = map(Path, sys.argv[1:3])\n"
+            "ready.touch()\n"
+            "data = b''\n"
+            "while not data.endswith(bytes([0])):\n"
+            "    block = os.read(3, 4096)\n"
+            "    if not block: raise SystemExit(2)\n"
+            "    data += block\n"
+            "received.write_bytes(data)\n"
+            "os.write(4, b'{}' + bytes([0]))\n"
+            "raise SystemExit(int(sys.argv[3]))\n",
+            encoding="utf-8",
+        )
+        for exit_code in (0, 7):
+            with self.subTest(exit_code=exit_code):
+                ready = self.root / f"ready-{exit_code}"
+                received = self.root / f"received-{exit_code}"
+                config = self.root / f"native-close-{exit_code}.json"
+                config.write_text(json.dumps({
+                    "schema_version": 1,
+                    "kind": "browser",
+                    "argv": [sys.executable, "-B", str(child), str(ready), str(received),
+                             str(exit_code), "--remote-debugging-pipe"],
+                    "environment": {},
+                    "xvfb_argv": None,
+                }), encoding="utf-8")
+                process = subprocess.Popen(
+                    [sys.executable, "-B", str(SRC / "grabowski_worker_process.py"),
+                     "--config", str(config)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                )
+                try:
+                    deadline = time.monotonic() + 5
+                    while not ready.exists() and time.monotonic() < deadline:
+                        self.assertIsNone(process.poll())
+                        time.sleep(0.02)
+                    self.assertTrue(ready.exists())
+                    process.terminate()
+                    _, stderr = process.communicate(timeout=9)
+                    self.assertEqual(process.returncode, 0 if exit_code == 0 else 1)
+                    self.assertEqual(
+                        received.read_bytes(),
+                        b'{"id":1,"method":"Browser.close"}' + bytes([0]),
+                    )
+                    self.assertEqual(b"native browser close not confirmed" in stderr,
+                                     exit_code != 0)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.communicate(timeout=5)
+
+    def test_deactivating_persistent_browser_keeps_profile_and_port_leases(self) -> None:
+        profile_root = self.root / "browser-profiles"
+        profile_root.mkdir()
+        profile = profile_root / "provider"
+        with patch.object(workers.base, "_load_policy", return_value={}), patch.object(
+            workers.base, "_profile_values", return_value=[str(profile_root)]
+        ), patch.object(workers, "_executable", return_value=self.binary.resolve()), patch.object(
+            workers.operator, "_run", return_value=result()
+        ):
+            worker = workers.browser_start(
+                str(self.binary), port=9249, persistent_profile=str(profile), runtime_seconds=60
+            )["worker"]
+        probe = result(stdout=(
+            "LoadState=loaded\nActiveState=deactivating\nSubState=stop-sigterm\n"
+            "Result=timeout\nExecMainStatus=0\n"
+        ))
+        with patch.object(workers.operator, "_run", return_value=probe), patch.object(
+            workers, "_browser_cdp_target_health", side_effect=AssertionError("stopping browser must not be used")
+        ):
+            status = workers.worker_status(worker["worker_id"], expected_kind="browser")
+            with self.assertRaisesRegex(RuntimeError, "is stopping"):
+                workers._browser_semantic_preflight(worker["worker_id"])
+        self.assertEqual(status["state"], "running")
+        self.assertEqual(status["control_plane"]["outcome"]["control_state"], "process_stopping")
+        self.assertFalse(status["control_plane"]["outcome"]["recovery"]["profile_reusable"])
+        for key in worker["lease_keys"]:
+            self.assertEqual(workers.resources.inspect_resource(key)["owner_id"],
+                             f"worker:{worker['worker_id']}")
+        self.assertTrue(profile.is_dir())
+        terminal = inactive_unit_result()
+        with patch.object(workers.operator, "_run", return_value=terminal), patch.object(
+            workers, "_browser_native_listener_closed", return_value=False
+        ):
+            status = workers.worker_status(worker["worker_id"], expected_kind="browser")
+            self.assertEqual(status["state"], "running")
+            self.assertEqual(status["control_plane"]["outcome"]["control_state"], "process_stopping")
+            stopped = workers.worker_stop(worker["worker_id"], expected_kind="browser")
+            self.assertEqual(stopped["worker"]["state"], "running")
+        self.assertIsNotNone(workers.resources.inspect_resource("port:9249"))
+        with patch.object(workers.operator, "_run", return_value=terminal), patch.object(
+            workers, "_browser_native_listener_closed", return_value=True
+        ):
+            status = workers.worker_status(worker["worker_id"], expected_kind="browser")
+        self.assertEqual(status["state"], "completed")
+        for key in worker["lease_keys"]:
+            self.assertIsNone(workers.resources.inspect_resource(key))
+        self.assertTrue(profile.is_dir())
+
+    def test_native_persistent_profile_waits_for_confirmed_terminal_state(self) -> None:
+        profile_root = self.root / "browser-profiles"
+        profile_root.mkdir()
+        profile = profile_root / "provider"
+        with patch.object(workers.base, "_load_policy", return_value={}), patch.object(
+            workers.base, "_profile_values", return_value=[str(profile_root)]
+        ), patch.object(workers, "_executable", return_value=self.binary.resolve()), patch.object(
+            workers.operator, "_run", return_value=result()
+        ):
+            worker = workers.browser_start(
+                str(self.binary), port=9249, persistent_profile=str(profile), runtime_seconds=60
+            )["worker"]
+        # A closed listener does not prove that the profile-owning process
+        # has exited. The observation can fail during the browser's final flush.
+        terminal = inactive_unit_result()
+        probes = (
+            result(returncode=1),
+            result(stdout="LoadState=loaded\n"),
+            {**terminal, "timed_out": True},
+            {**terminal, "stdout_truncated": True},
+        )
+        for probe in probes:
+            with self.subTest(probe=probe), patch.object(
+                workers.operator, "_run", return_value=probe
+            ), patch.object(workers, "_browser_native_listener_closed", return_value=True):
+                status = workers.worker_status(worker["worker_id"], expected_kind="browser")
+                self.assertEqual(status["state"], "running")
+                self.assertEqual(status["control_plane"]["outcome"]["control_state"], "process_stopping")
+                with self.assertRaisesRegex(RuntimeError, "is stopping"):
+                    workers._browser_semantic_preflight(worker["worker_id"])
+                for key in worker["lease_keys"]:
+                    self.assertEqual(workers.resources.inspect_resource(key)["owner_id"],
+                                     f"worker:{worker['worker_id']}")
+        with patch.object(workers.operator, "_run", return_value=terminal), patch.object(
+            workers, "_browser_native_listener_closed", return_value=True
+        ):
+            status = workers.worker_status(worker["worker_id"], expected_kind="browser")
+        self.assertEqual(status["state"], "completed")
+        for key in worker["lease_keys"]:
+            self.assertIsNone(workers.resources.inspect_resource(key))
+        self.assertTrue(profile.is_dir())
 
     def test_persistent_profile_survives_runtime_timeout_terminalization(self) -> None:
         profile_root = self.root / "browser-profiles"
@@ -1800,6 +2245,8 @@ globalThis.fetch = async () => ({
             for argument in (
                 "--remote-debugging-address=0.0.0.0",
                 "--remote-debugging-port=9999",
+                "--remote-debugging-pipe",
+                "--remote-debugging-pipe=true",
                 "--user-data-dir=/tmp/x",
             ):
                 with self.assertRaises(ValueError):
@@ -3291,7 +3738,7 @@ globalThis.fetch = async () => ({
         config_path = Path(workers._row(worker["worker_id"])["config_path"])
         handle_key = config_path.parent / ".semantic-handle-key"
         self.assertTrue(handle_key.is_file())
-        with patch.object(workers.operator, "_run", return_value=result()):
+        with patch.object(workers.operator, "_run", side_effect=[result(), inactive_unit_result()]):
             stopped = workers.worker_stop(worker["worker_id"], expected_kind="browser")
         self.assertEqual(stopped["worker"]["state"], "stopped")
         self.assertTrue(config_path.exists())
@@ -3301,6 +3748,45 @@ globalThis.fetch = async () => ({
         self.assertEqual(terminalization["release"]["status"], "released")
         self.assertEqual(terminalization["cleanup"]["status"], "completed")
         self.assertIn(str(handle_key), terminalization["cleanup"]["removed"])
+
+    def test_stop_probes_and_resets_native_failed_marker_without_prior_failure(self) -> None:
+        with patch.object(workers, "_executable", return_value=self.binary.resolve()), patch.object(
+            workers.operator, "_run", return_value=result()
+        ):
+            worker = workers.browser_start(str(self.binary), port=9388, runtime_seconds=60)["worker"]
+        failed_probe = result(stdout="LoadState=loaded\nActiveState=failed\nSubState=failed\n")
+        with patch.object(
+            workers.operator, "_run", side_effect=[result(), failed_probe, result()]
+        ) as run:
+            stopped = workers.worker_stop(worker["worker_id"], expected_kind="browser")
+        terminalization = stopped["worker"]["last_observation"]["terminalization"]
+        self.assertEqual(stopped["worker"]["state"], "stopped")
+        self.assertEqual(terminalization["release"]["status"], "released")
+        self.assertEqual(terminalization["cleanup"]["status"], "completed")
+        self.assertEqual(terminalization["unit_reset"]["status"], "reset")
+        self.assertEqual(terminalization["unit_reset"]["probe"]["status"], "failed")
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual(run.call_args_list[0].args[0], ["systemctl", "--user", "stop", worker["unit"]])
+        self.assertEqual(run.call_args_list[1].args[0][:4], ["systemctl", "--user", "show", worker["unit"]])
+        self.assertEqual(run.call_args_list[2].args[0], ["systemctl", "--user", "reset-failed", worker["unit"]])
+
+    def test_stop_unknown_native_probe_remains_incomplete_until_reobserved(self) -> None:
+        with patch.object(workers, "_executable", return_value=self.binary.resolve()), patch.object(
+            workers.operator, "_run", return_value=result()
+        ):
+            worker = workers.browser_start(str(self.binary), port=9389, runtime_seconds=60)["worker"]
+        with patch.object(
+            workers.operator, "_run", side_effect=[result(), result(returncode=1)]
+        ) as run:
+            stopped = workers.worker_stop(worker["worker_id"], expected_kind="browser")
+        self.assertEqual(stopped["worker"]["last_observation"]["terminalization"]["unit_reset"]["status"], "incomplete")
+        self.assertEqual(run.call_count, 2)
+        with patch.object(workers.operator, "_run", return_value=inactive_unit_result()) as run:
+            reconciled = workers.worker_status(worker["worker_id"], expected_kind="browser")
+        self.assertEqual(reconciled["last_observation"]["terminalization"]["unit_reset"]["status"], "not-required")
+        self.assertEqual(run.call_count, 1)
+        with patch.object(workers.operator, "_run", side_effect=AssertionError("verified stopped state must not reprobe")):
+            workers.worker_status(worker["worker_id"], expected_kind="browser")
 
     def test_stop_unlinks_semantic_handle_key_symlink_without_following_target(self) -> None:
         with patch.object(workers, "_executable", return_value=self.binary.resolve()), patch.object(
@@ -3315,7 +3801,7 @@ globalThis.fetch = async () => ({
         handle_key.unlink()
         handle_key.symlink_to(target)
 
-        with patch.object(workers.operator, "_run", return_value=result()):
+        with patch.object(workers.operator, "_run", side_effect=[result(), inactive_unit_result()]):
             stopped = workers.worker_stop(worker["worker_id"], expected_kind="browser")
 
         self.assertFalse(handle_key.exists())
@@ -3338,7 +3824,7 @@ globalThis.fetch = async () => ({
         )
         self.assertTrue(session_path.is_file())
 
-        with patch.object(workers.operator, "_run", return_value=result()):
+        with patch.object(workers.operator, "_run", side_effect=[result(), inactive_unit_result()]):
             stopped = workers.worker_stop(worker["worker_id"], expected_kind="browser")
 
         self.assertFalse(session_path.exists())
@@ -3352,7 +3838,7 @@ globalThis.fetch = async () => ({
         ):
             started = workers.browser_start(str(self.binary), port=9384, runtime_seconds=60)
         worker = started["worker"]
-        with patch.object(workers.operator, "_run", return_value=result()):
+        with patch.object(workers.operator, "_run", side_effect=[result(), inactive_unit_result()]):
             stopped = workers.worker_stop(worker["worker_id"], expected_kind="browser")
         self.assertEqual(stopped["worker"]["state"], "stopped")
         record = workers._row(worker["worker_id"])
@@ -3379,7 +3865,7 @@ globalThis.fetch = async () => ({
         ):
             started = workers.browser_start(str(self.binary), port=9385, runtime_seconds=60)
         worker = started["worker"]
-        with patch.object(workers.operator, "_run", return_value=result()):
+        with patch.object(workers.operator, "_run", side_effect=[result(), inactive_unit_result()]):
             stopped = workers.worker_stop(worker["worker_id"], expected_kind="browser")
         record = workers._row(worker["worker_id"])
         terminal_observation = json.loads(record["last_observation_json"])
@@ -3408,7 +3894,7 @@ globalThis.fetch = async () => ({
         ):
             started = workers.browser_start(str(self.binary), port=9387, runtime_seconds=60)
         worker = started["worker"]
-        with patch.object(workers.operator, "_run", return_value=result()):
+        with patch.object(workers.operator, "_run", side_effect=[result(), inactive_unit_result()]):
             workers.worker_stop(worker["worker_id"], expected_kind="browser")
         record = workers._row(worker["worker_id"])
         terminal_observation = json.loads(record["last_observation_json"])
@@ -3447,7 +3933,7 @@ globalThis.fetch = async () => ({
         target.write_text("preserve-me", encoding="utf-8")
         session_path.symlink_to(target)
 
-        with patch.object(workers.operator, "_run", return_value=result()):
+        with patch.object(workers.operator, "_run", side_effect=[result(), inactive_unit_result()]):
             stopped = workers.worker_stop(worker["worker_id"], expected_kind="browser")
 
         self.assertFalse(session_path.exists())
@@ -3482,7 +3968,7 @@ globalThis.fetch = async () => ({
         workers._write_private_action_file(group_readable, "not-ours")
         group_readable.chmod(0o644)
 
-        with patch.object(workers.operator, "_run", return_value=result()):
+        with patch.object(workers.operator, "_run", side_effect=[result(), inactive_unit_result()]):
             stopped = workers.worker_stop(
                 worker["worker_id"], expected_kind="browser"
             )
@@ -3518,7 +4004,7 @@ globalThis.fetch = async () => ({
         instance_directory = Path(record["config_path"]).parent
         shutil.rmtree(instance_directory)
 
-        with patch.object(workers.operator, "_run", return_value=result()):
+        with patch.object(workers.operator, "_run", side_effect=[result(), inactive_unit_result()]):
             stopped = workers.worker_stop(
                 worker["worker_id"], expected_kind="browser"
             )
@@ -3617,7 +4103,7 @@ globalThis.fetch = async () => ({
         self.assertIsNone(workers.resources.inspect_resource("port:9353"))
         self.assertEqual(workers.worker_list("browser", limit=10)["count"], 0)
 
-    def test_stopped_status_migrates_legacy_failed_unit_with_exact_probe(self) -> None:
+    def test_stopped_status_migrates_legacy_unprobed_not_required_with_exact_probe(self) -> None:
         with patch.object(workers, "_executable", return_value=self.binary.resolve()), patch.object(
             workers.operator, "_run", return_value=result()
         ):
@@ -3627,6 +4113,7 @@ globalThis.fetch = async () => ({
         terminalization = {
             "release": workers._release(record),
             "cleanup": workers._cleanup(record),
+            "unit_reset": {"status": "not-required"},
         }
         workers._update(
             worker["worker_id"],
@@ -3688,7 +4175,7 @@ globalThis.fetch = async () => ({
             purpose="foreign replacement",
             ttl_seconds=60,
         )
-        with patch.object(workers.operator, "_run", return_value=result()):
+        with patch.object(workers.operator, "_run", side_effect=[result(), inactive_unit_result()]):
             stopped = workers.worker_stop(worker["worker_id"], expected_kind="browser")
         self.assertEqual(stopped["worker"]["state"], "stopped")
         self.assertEqual(
@@ -4887,6 +5374,371 @@ globalThis.fetch = async () => ({
         self.assertEqual(outcome["observation"]["snapshot_id"], observation["snapshot_id"])
         self.assertEqual(run.call_count, 2)
 
+    def test_visible_text_observation_is_explicit_origin_bound_and_rendered(self) -> None:
+        selection = {"role": "text", "expected_origin": "https://before.invalid"}
+        execution, payload = self._run_browser_semantic_node("read-visible-text")
+        self.assertEqual(execution.returncode, 0, execution.stderr)
+        self.assertEqual(payload["state"]["elements"], [])
+        execution, payload = self._run_browser_semantic_node(
+            "read-visible-text", observation_filter=selection
+        )
+        self.assertEqual(execution.returncode, 0, execution.stderr)
+        rows = payload["state"]["elements"]
+        self.assertEqual([row["role"] for row in rows], ["text", "text"])
+        self.assertEqual(rows[0]["name"], "Bitte bis Montag anrufen")
+        self.assertTrue(rows[1]["name"].startswith("Termin Dienstag "))
+        self.assertEqual(len(rows[1]["name"]), 160)
+        self.assertNotIn("secret", json.dumps(rows))
+        self.assertTrue(all(row["navigation_target_sha256"] is None for row in rows))
+        self.assertEqual(payload["state"]["text_coverage"], {
+            "inspected": 7, "unverified": 0, "truncated": False
+        })
+        for scenario in ("read-visible-text-ax-unavailable", "read-visible-text-child-unavailable"):
+            with self.subTest(scenario=scenario):
+                execution, payload = self._run_browser_semantic_node(scenario, observation_filter=selection)
+                self.assertEqual(execution.returncode, 0, execution.stderr)
+                self.assertEqual([r["name"] for r in payload["state"]["elements"]],
+                                 [r["name"] for r in rows])
+                self.assertEqual(payload["state"]["text_coverage"]["unverified"], 0)
+        execution, payload = self._run_browser_semantic_node(
+            "read-visible-text-partial", observation_filter=selection
+        )
+        self.assertEqual(execution.returncode, 0, execution.stderr)
+        self.assertEqual([r["name"] for r in payload["state"]["elements"]], [rows[1]["name"]])
+        self.assertEqual(payload["state"]["text_coverage"]["unverified"], 1)
+        self.assertNotIn("secret", json.dumps(payload["state"]["elements"]))
+        execution, payload = self._run_browser_semantic_node(
+            "read-visible-text-empty-element-style", observation_filter=selection
+        )
+        self.assertEqual(execution.returncode, 0, execution.stderr)
+        self.assertEqual(payload["state"]["elements"], [])
+        self.assertGreater(payload["state"]["text_coverage"]["unverified"], 0)
+        execution, payload = self._run_browser_semantic_node(
+            "read-visible-text", observation_filter={**selection, "name_contains": "MONTAG"}
+        )
+        self.assertEqual(execution.returncode, 0, execution.stderr)
+        self.assertEqual([r["name"] for r in payload["state"]["elements"]], ["Bitte bis Montag anrufen"])
+        for scenario, scope in (
+            ("read-visible-text", {**selection, "expected_origin": "https://other.invalid"}),
+            ("read-visible-text-wrong-root", selection),
+            ("read-visible-text-wrong-frame", selection),
+            ("read-visible-text-root-editable", selection),
+            ("read-visible-text-invalid-layout", selection),
+            ("read-visible-text-navigation-drift", selection),
+        ):
+            with self.subTest(scenario=scenario, scope=scope):
+                execution, payload = self._run_browser_semantic_node(scenario, observation_filter=scope)
+                self.assertNotEqual(execution.returncode, 0)
+                self.assertFalse(payload["ok"])
+                self.assertIsNone(payload["state"])
+
+    def test_visible_text_snapshot_attributes_only_require_proof_values(self) -> None:
+        selection = {"role": "text", "expected_origin": "https://before.invalid"}
+        execution, payload = self._run_browser_semantic_node(
+            "read-visible-text-empty-class", observation_filter=selection
+        )
+        self.assertEqual(execution.returncode, 0, execution.stderr)
+        state = payload["state"]
+        self.assertEqual(len(state["elements"]), 2)
+        self.assertEqual(state["elements"][0]["name"], "Bitte bis Montag anrufen")
+        self.assertTrue(state["elements"][1]["name"].startswith("Termin Dienstag "))
+        self.assertEqual(state["text_coverage"]["unverified"], 0)
+        self.assertNotIn("secret", json.dumps(state["elements"]))
+        for attribute in ("hidden", "inert", "editable"):
+            with self.subTest(attribute=attribute):
+                execution, payload = self._run_browser_semantic_node(
+                    "read-visible-text-empty-" + attribute, observation_filter=selection
+                )
+                self.assertEqual(execution.returncode, 0, execution.stderr)
+                self.assertEqual(payload["state"]["elements"], [])
+                self.assertEqual(payload["state"]["text_coverage"]["unverified"], 0)
+        for malformed in ("malformed-proof", "malformed-name", "duplicate-proof"):
+            with self.subTest(malformed=malformed):
+                execution, payload = self._run_browser_semantic_node(
+                    "read-visible-text-" + malformed, observation_filter=selection
+                )
+                self.assertEqual(execution.returncode, 0, execution.stderr)
+                self.assertEqual(payload["state"]["elements"], [])
+                self.assertGreater(payload["state"]["text_coverage"]["unverified"], 0)
+
+    def test_visible_text_duplicate_layout_rows_are_local_failures(self) -> None:
+        selection = {"role": "text", "expected_origin": "https://before.invalid"}
+        for scenario, expected_count, expected_unverified in (
+            ("read-visible-text-duplicate-unrelated", 2, 0),
+            ("read-visible-text-duplicate-target", 1, 1),
+            ("read-visible-text-duplicate-ancestor", 0, 3),
+        ):
+            with self.subTest(scenario=scenario):
+                execution, payload = self._run_browser_semantic_node(
+                    scenario, observation_filter=selection
+                )
+                self.assertEqual(execution.returncode, 0, execution.stderr)
+                state = payload["state"]
+                self.assertEqual(len(state["elements"]), expected_count)
+                self.assertEqual(state["text_coverage"]["unverified"], expected_unverified)
+                self.assertEqual(state["text_coverage"]["inspected"], 7)
+                self.assertNotIn("secret", json.dumps(state["elements"]))
+                if expected_count == 1:
+                    self.assertTrue(state["elements"][0]["name"].startswith("Termin Dienstag "))
+
+    def test_visible_text_coverage_reports_both_bounds(self) -> None:
+        selection = {"role": "text", "expected_origin": "https://before.invalid"}
+        execution, payload = self._run_browser_semantic_node(
+            "read-visible-text-capped", observation_filter=selection
+        )
+        self.assertEqual(execution.returncode, 0, execution.stderr)
+        self.assertEqual(len(payload["state"]["elements"]), 80)
+        self.assertEqual(payload["state"]["text_coverage"], {
+            "inspected": 80, "unverified": 0, "truncated": True
+        })
+        execution, payload = self._run_browser_semantic_node(
+            "read-visible-text-capped",
+            observation_filter={**selection, "name_contains": "unmatched"},
+        )
+        self.assertEqual(execution.returncode, 0, execution.stderr)
+        self.assertEqual(payload["state"]["elements"], [])
+        self.assertEqual(payload["state"]["text_coverage"], {
+            "inspected": 512, "unverified": 0, "truncated": True
+        })
+        for scenario, expected in (
+            ("read-visible-text-root-editable", "text-snapshot-unavailable"),
+            ("read-visible-text-wrong-frame", "text-root-unavailable"),
+            ("read-visible-text-invalid-layout", "text-layout-unavailable"),
+        ):
+            with self.subTest(scenario=scenario):
+                execution, payload = self._run_browser_semantic_node(
+                    scenario, observation_filter=selection
+                )
+                self.assertNotEqual(execution.returncode, 0)
+                self.assertEqual(payload["result_code"], expected)
+                self.assertIsNone(payload["state"])
+
+    def test_visible_text_coverage_public_contract(self) -> None:
+        selection = {"role": "text", "expected_origin": "https://before.invalid"}
+        coverage = {"inspected": 7, "unverified": 2, "truncated": True}
+        raw = {
+            "origin": "https://before.invalid", "ready_state": "complete",
+            "title": "Synthetic", "main_frame_id": "main-frame", "loader_id": "loader",
+            "navigation_entry_id": "1", "elements": [],
+            "observation_filter": selection, "text_coverage": coverage,
+        }
+        state = workers._bounded_browser_state(raw)
+        self.assertEqual(state["text_coverage"], coverage)
+        observation = workers._browser_observation("a" * 20, state, b"k" * 32)
+        public = workers._browser_public_observation(observation)
+        self.assertEqual(public["text_coverage"], coverage)
+        self.assertNotIn("origin", public)
+        self.assertNotIn("title", public)
+        for malformed in (None, {}, {"inspected": 1, "unverified": 2, "truncated": False},
+                          {"inspected": 513, "unverified": 0, "truncated": False},
+                          {"inspected": True, "unverified": 0, "truncated": False},
+                          {"inspected": 1, "unverified": 0, "truncated": 1}):
+            with self.subTest(coverage=malformed), self.assertRaises(workers._BrowserSemanticError):
+                workers._bounded_browser_state({**raw, "text_coverage": malformed})
+        with self.assertRaises(workers._BrowserSemanticError):
+            workers._bounded_browser_state({**raw, "observation_filter": None})
+
+    def test_visible_text_scope_cannot_authorize_actions(self) -> None:
+        selection = {"role": "text", "expected_origin": "https://before.invalid"}
+        self.assertEqual(workers._normalize_browser_observation_filter(selection), selection)
+        for bad in ({"role": "text"}, {**selection, "expected_origin": "https://before.invalid/path"},
+                    {**selection, "expected_origin": "https://name:password@before.invalid"},
+                    {"role": "button", "expected_origin": "https://before.invalid"}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                workers._normalize_browser_observation_filter(bad)
+        with patch.object(workers.operator, "_require_operator_capability"), patch.object(
+            workers, "browser_semantic_act"
+        ) as act:
+            with self.assertRaisesRegex(ValueError, "read-only"):
+                workers.browser_semantic_gateway("a" * 20, "act", observation_filter=selection)
+            act.assert_not_called()
+
+    def test_selected_ax_observation_reaches_late_searchbox_and_link(self) -> None:
+        execution, unfiltered = self._run_browser_semantic_node("read-large-selection")
+        self.assertEqual(execution.returncode, 0)
+        self.assertEqual(len(unfiltered["state"]["elements"]), 80)
+        self.assertTrue(all(x["role"] == "heading" for x in unfiltered["state"]["elements"]))
+        for selection, expected_role, expected_name, expected_id in (
+            ({"role": "textbox"}, "textbox", "Quellen durchsuchen", "301"),
+            ({"role": "link", "name_contains": "titan"}, "link", "Titan in Benin", "302"),
+        ):
+            with self.subTest(selection=selection):
+                execution, payload = self._run_browser_semantic_node(
+                    "read-large-selection", observation_filter=selection
+                )
+                self.assertEqual(execution.returncode, 0, execution.stderr)
+                state = payload["state"]
+                self.assertEqual(state["observation_filter"], selection)
+                self.assertEqual(len(state["elements"]), 1)
+                row = state["elements"][0]
+                self.assertEqual((row["role"], row["name"], row["backend_node_id"]),
+                                 (expected_role, expected_name, expected_id))
+                self.assertNotIn("credential-value-must-not-leak", json.dumps(state))
+                self.assertNotIn("secret-value", json.dumps(state))
+                self.assertNotIn("Titan hidden", json.dumps(state))
+        execution, payload = self._run_browser_semantic_node(
+            "scroll-large-selection", observation_filter={"role": "textbox"}
+        )
+        self.assertEqual(execution.returncode, 0, execution.stderr)
+        self.assertTrue(payload["ok"])
+
+    def test_selected_enter_readback_requires_visible_effect_in_scope(self) -> None:
+        # Enter changes only a result link, not the selected textbox or page identity.
+        # A dispatch ACK is not sufficient to certify an observed effect.
+        for selection, observed in (
+            ({"role": "textbox"}, False),
+            (None, True),
+            ({"name_contains": "Quellen"}, True),
+        ):
+            with self.subTest(selection=selection):
+                execution, payload = self._run_browser_semantic_node(
+                    "enter-selection-readback", observation_filter=selection
+                )
+                counts = json.loads(execution.stderr.strip().splitlines()[-1])
+                self.assertEqual(counts["enterDown"], 1)
+                self.assertEqual(counts["enterUp"], 1)
+                self.assertGreaterEqual(counts["resultReads"], 1)
+                self.assertEqual(payload["ok"], observed)
+                if observed:
+                    self.assertEqual(execution.returncode, 0)
+                    self.assertEqual(payload["result_code"], "ok")
+                    self.assertEqual(
+                        [(row["role"], row["name"]) for row in payload["state"]["elements"]],
+                        [("textbox", "Quellen durchsuchen"), ("link", "Quellen Ergebnis")],
+                    )
+                else:
+                    self.assertNotEqual(execution.returncode, 0)
+                    self.assertEqual(payload["result_code"], "navigation-uncorrelated")
+                    self.assertIsNone(payload["state"])
+
+    def test_selected_enter_unknown_allows_fresh_readback_not_retry(self) -> None:
+        worker = self._running_browser(port=9783)
+        worker_id = worker["worker_id"]
+        target = {"role": "textbox"}
+        result_filter = {"role": "link", "name_contains": "Quellen"}
+        before = self._semantic_state_payload(elements=[{
+            "backend_node_id": "301", "role": "textbox", "name": "Quellen durchsuchen",
+        }])
+        before["state"]["observation_filter"] = target
+        unknown = {
+            "schema_version": 1, "ok": False,
+            "result_code": "navigation-uncorrelated", "state": None,
+        }
+        after = self._semantic_state_payload(elements=[self._semantic_link(
+            name="Quellen Ergebnis", target="https://example.invalid/research",
+            backend_node_id="302",
+        )])
+        after["state"]["observation_filter"] = result_filter
+        with patch.object(workers, "_observe", return_value=self._running_observation()), patch.object(
+            workers, "_run_node_browser_semantic", side_effect=[before, before, unknown, after]
+        ) as transport, patch.object(workers.operator, "_require_operator_capability"), patch.object(
+            workers.operator, "_require_operator_mutation"
+        ), patch.object(workers.base, "_append_audit_with_digest", return_value="a" * 64):
+            first = workers.browser_semantic_observe(worker_id, observation_filter=target)
+            outcome = workers.grabowski_browser_worker_semantic(
+                worker_id, "act", snapshot_id=first["snapshot_id"], action_kind="press_enter",
+                element_id=first["elements"][0]["element_id"], observation_filter=target,
+            )
+            fresh = workers.browser_semantic_observe(worker_id, observation_filter=result_filter)
+        self.assertEqual(
+            [call.args[1]["op"] for call in transport.call_args_list],
+            ["read_state", "read_state", "press_enter", "read_state"],
+        )
+        self.assertEqual(
+            [call.args[1].get("observation_filter") for call in transport.call_args_list],
+            [target, target, target, result_filter],
+        )
+        self.assertFalse(outcome["ok"])
+        self.assertEqual(outcome["result_code"], "outcome_unknown")
+        self.assertEqual(outcome["effect_state"], "unknown")
+        self.assertIsNone(outcome["post_action_snapshot_id"])
+        self.assertFalse(outcome["retry_readback"]["retry_authorized"])
+        self.assertTrue(outcome["retry_readback"]["authoritative_readback_required"])
+        self.assertFalse(outcome["retry_readback"]["readback_grants_retry_authority"])
+        self.assertEqual(fresh["elements"][0]["role"], "link")
+        self.assertEqual(fresh["elements"][0]["name"], "Quellen Ergebnis")
+        self.assertNotEqual(first["snapshot_id"], fresh["snapshot_id"])
+
+    def test_selected_ax_name_lookup_failure_is_not_an_empty_match(self) -> None:
+        selection = {"role": "button", "name_contains": "onboarding"}
+        for scenario in ("read-name-lookup-failure", "read-name-snapshot-failure"):
+            with self.subTest(scenario=scenario):
+                execution, payload = self._run_browser_semantic_node(
+                    scenario, observation_filter=selection
+                )
+                self.assertNotEqual(execution.returncode, 0)
+                self.assertFalse(payload["ok"])
+                self.assertEqual(payload["result_code"], "protocol")
+                self.assertIsNone(payload["state"])
+        execution, payload = self._run_browser_semantic_node(
+            "read-name-fallback", observation_filter={"role": "button", "name_contains": "absent"}
+        )
+        self.assertEqual(execution.returncode, 0, execution.stderr)
+        self.assertEqual(payload["state"]["elements"], [])
+
+    def test_observation_filter_validation_and_snapshot_scope(self) -> None:
+        for bad in ({}, {"selector": "#password"}, {"role": "password"},
+                    {"name_contains": ""}, {"name_contains": "x" * 161},
+                    {"name_contains": "x" + chr(0) + "y"}, {"role": 10}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                workers._normalize_browser_observation_filter(bad)
+        self.assertEqual(
+            workers._normalize_browser_observation_filter({"name_contains": "  Titan   in Benin "}),
+            {"name_contains": "Titan in Benin"},
+        )
+        state = workers._bounded_browser_state(self._semantic_state_payload()["state"])
+        key = b"k" * 32
+        selected = {**state, "observation_filter": {"role": "button"}}
+        self.assertNotEqual(
+            workers._browser_snapshot_id("worker", state, key),
+            workers._browser_snapshot_id("worker", selected, key),
+        )
+
+    def test_scoped_handle_requires_same_filter_and_adapter_readback(self) -> None:
+        worker = self._running_browser(port=9782)
+        selection = {"role": "textbox", "name_contains": "Quellen"}
+        payload = self._semantic_state_payload(elements=[{
+            "backend_node_id": "301", "role": "textbox", "name": "Quellen durchsuchen",
+            "value": "credential-value-must-not-leak",
+        }])
+        scoped = {**payload, "state": {**payload["state"], "observation_filter": selection}}
+        with patch.object(workers, "_observe", return_value=self._running_observation()), patch.object(
+            workers, "_run_node_browser_semantic", return_value=scoped
+        ) as transport:
+            observed = workers.browser_semantic_observe(
+                worker["worker_id"], observation_filter=selection
+            )
+            self.assertEqual(transport.call_args.args[1]["observation_filter"], selection)
+        self.assertNotIn("observation_filter", observed)
+        self.assertNotIn("credential-value-must-not-leak", json.dumps(observed))
+        with patch.object(workers, "_observe", return_value=self._running_observation()), patch.object(
+            workers, "_run_node_browser_semantic", return_value=payload
+        ) as transport:
+            wrong = workers.browser_semantic_act(
+                worker["worker_id"], observed["snapshot_id"], "fill_text",
+                element_id=observed["elements"][0]["element_id"], text_value="Titan"
+            )
+            self.assertFalse(wrong["ok"])
+            self.assertEqual(wrong["result_code"], "stale_snapshot")
+            transport.assert_called_once()
+        with patch.object(workers, "_observe", return_value=self._running_observation()), patch.object(
+            workers, "_run_node_browser_semantic", return_value=payload
+        ):
+            with self.assertRaises(workers._BrowserSemanticError):
+                workers.browser_semantic_observe(worker["worker_id"], observation_filter=selection)
+        with patch.object(workers, "_observe", return_value=self._running_observation()), patch.object(
+            workers, "_run_node_browser_semantic", side_effect=[scoped, scoped]
+        ) as transport:
+            outcome = workers.browser_semantic_act(
+                worker["worker_id"], observed["snapshot_id"], "fill_text",
+                element_id=observed["elements"][0]["element_id"], text_value="Titan",
+                observation_filter=selection,
+            )
+            self.assertTrue(outcome["ok"])
+            self.assertEqual(transport.call_count, 2)
+            for call in transport.call_args_list:
+                self.assertEqual(call.args[1]["observation_filter"], selection)
+
     def test_browser_semantic_node_uses_bounded_dom_name_fallback_for_empty_ax_name(self) -> None:
         execution, receipt = self._run_browser_semantic_node("read-name-fallback")
 
@@ -5248,6 +6100,33 @@ globalThis.fetch = async () => ({
         self.assertRegex(element["navigation_target_sha256"], r"^[0-9a-f]{64}$")
         self.assertNotIn("private.invalid/issues", json.dumps(receipt, sort_keys=True))
 
+    def test_browser_semantic_node_exit_is_bounded_after_receipt(self) -> None:
+        for scenario, expected_status, expected_code in (
+            ("activate-correlated-new-document", 0, "ok"),
+            ("activate-target-drift", 1, "stale-snapshot"),
+        ):
+            with self.subTest(scenario=scenario):
+                try:
+                    execution, receipt = self._run_browser_semantic_node(
+                        scenario, drop_stdout_callback=True
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    output = exc.stdout or b""
+                    if isinstance(output, bytes):
+                        output = output.decode("utf-8")
+                    lines = [line for line in output.splitlines() if line.strip()]
+                    self.assertEqual(len(lines), 1)
+                    self.assertEqual(json.loads(lines[0])["result_code"], expected_code)
+                    self.fail("helper did not exit after complete receipt")
+                self.assertEqual(execution.returncode, expected_status, execution.stderr)
+                self.assertEqual(receipt["result_code"], expected_code)
+                self.assertEqual(receipt["ok"], expected_status == 0)
+                self.assertEqual(len(execution.stdout.splitlines()), 1)
+                if expected_status == 0:
+                    self.assertEqual(receipt["navigation_correlation"], "new-document")
+                else:
+                    self.assertIsNone(receipt["state"])
+
     def test_browser_semantic_node_activate_target_drift_stops_before_navigation(self) -> None:
         execution, receipt = self._run_browser_semantic_node("activate-target-drift")
 
@@ -5480,6 +6359,266 @@ globalThis.fetch = async () => ({
         self.assertEqual(audit_record["result_code"], "ok")
         self.assertFalse(audit_record["retry_authorized"])
         self.assertEqual(result_payload["audit"]["outcome"]["record_sha256"], "a" * 64)
+
+    def test_browser_exact_control_name_limit(self):
+        for name in ("x" * 159, "😀" * 79, "Download"):
+            workers._require_exact_browser_control_name({"name_contains": name})
+        for name in ("x" * 160, "😀" * 80):
+            base = {"name_contains": name, "expected_origin": "https://fixture.test"}
+            # Ordinary bounded substring observations must remain available.
+            self.assertEqual(workers._normalize_browser_observation_filter(
+                {**base, "role": "button"})["name_contains"], name)
+            for action, role, context in (
+                ("set_native_value", "textbox", {}),
+                ("verify_native_value", "textbox", {}),
+                ("download_audio", "button", {}),
+                ("click_button", "button", {
+                    "context_scope_role": "group", "context_text_exact": "Fixture A"}),
+            ):
+                selection = {**base, "role": role, **context}
+                with self.subTest(action=action, name=name), patch.object(
+                    workers.operator, "_require_operator_capability"
+                ), patch.object(workers, "browser_semantic_observe") as observe, patch.object(
+                    workers, "browser_semantic_act"
+                ) as act:
+                    with self.assertRaisesRegex(ValueError, "exact browser control name"):
+                        workers.browser_semantic_gateway(
+                            "a" * 20, "act", action_kind=action, observation_filter=selection)
+                    observe.assert_not_called()
+                    act.assert_not_called()
+
+    def test_browser_context_filter_and_private_binding(self):
+        selection = {"role": "button", "name_contains": "Download",
+                     "expected_origin": "https://fixture.test",
+                     "context_scope_role": "group", "context_text_exact": "Private anchor"}
+        self.assertEqual(workers._normalize_browser_observation_filter(selection), selection)
+        for changes in ({"context_scope_role": "region"}, {"context_scope_role": []},
+                        {"context_text_exact": ""}, {"context_text_exact": "x"*160},
+                        {"context_text_exact": "😀"*80},
+                        {"role": "textbox"}, {"expected_origin": "https://fixture.test/path"}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                workers._normalize_browser_observation_filter({**selection, **changes})
+        for key in ("context_scope_role", "context_text_exact", "expected_origin", "name_contains"):
+            with self.subTest(missing=key), self.assertRaises(ValueError):
+                workers._normalize_browser_observation_filter({k:v for k,v in selection.items() if k != key})
+        element = {"backend_node_id": "101", "role": "button", "name": "Download",
+                   "context_binding": {"scope": "201", "text": "301"}}
+        raw = self._semantic_state_payload(origin=selection["expected_origin"], elements=[element])["state"]
+        raw["observation_filter"] = selection
+        first = workers._bounded_browser_state(raw)
+        second = workers._bounded_browser_state({**raw, "elements": [{**element,
+            "context_binding": {"scope": "201", "text": "302"}}]})
+        key = b"k"*32
+        self.assertNotEqual(workers._browser_snapshot_id("worker-a", first, key),
+                            workers._browser_snapshot_id("worker-a", second, key))
+        public = workers._browser_public_observation(workers._browser_observation("worker-a",first,key))
+        self.assertNotIn("context_binding", json.dumps(public))
+        self.assertNotIn("Private anchor", json.dumps(public))
+        for binding in (None, {}, {"scope": "101", "text": "301"},
+                        {"scope": "201", "text": "301", "extra": "x"}):
+            with self.subTest(binding=binding), self.assertRaises(workers._BrowserSemanticError):
+                workers._bounded_browser_state({**raw, "elements": [{**element,"context_binding":binding}]})
+        with self.assertRaises(workers._BrowserSemanticError):
+            workers._bounded_browser_state({**raw, "elements": [{k:v for k,v in element.items() if k!="context_binding"}]})
+        with self.assertRaises(workers._BrowserSemanticError):
+            workers._bounded_browser_state({k:v for k,v in raw.items() if k!="observation_filter"})
+
+    def test_browser_context_binding_change_refuses_effect(self):
+        worker = self._running_browser(port=9484)
+        identifier = worker["worker_id"]
+        selection = {"role":"button","name_contains":"Download","expected_origin":"https://fixture.test",
+                     "context_scope_role":"group","context_text_exact":"Fixture A"}
+        element = {"backend_node_id":"101","role":"button","name":"Download",
+                   "context_binding":{"scope":"201","text":"301"}}
+        first = self._semantic_state_payload(origin=selection["expected_origin"],elements=[element])
+        first["state"]["observation_filter"] = selection
+        changed = self._semantic_state_payload(origin=selection["expected_origin"],elements=[
+            {**element,"context_binding":{"scope":"201","text":"302"}}])
+        changed["state"]["observation_filter"] = selection
+        with patch.object(workers,"_observe",return_value=self._running_observation()), patch.object(
+            workers,"_run_node_browser_semantic",side_effect=[first,changed]
+        ) as transport:
+            observed = workers.browser_semantic_observe(identifier,observation_filter=selection)
+            outcome = workers.browser_semantic_act(identifier,observed["snapshot_id"],"download_audio",
+                element_id=observed["elements"][0]["element_id"],observation_filter=selection)
+        self.assertFalse(outcome["ok"])
+        self.assertEqual(outcome["result_code"],"stale_snapshot")
+        self.assertEqual(outcome["effect_state"],"not_started")
+        self.assertEqual([c.args[1]["op"] for c in transport.call_args_list],["read_state","read_state"])
+
+    def _audio_download_fixture(self):
+        # A synthetic Ogg BOS page with Opus identification header. Decoder
+        # validity is tested separately using real encoded local audio.
+        return b"OggS" + bytes([0, 2]) + bytes(20) + bytes([1, 19]) + b"OpusHead" + bytes(11)
+
+    def test_browser_audio_download_artifact_checks_owner_type_and_exact_slot(self) -> None:
+        directory = self.root / "audio-slot"
+        directory.mkdir(mode=0o700)
+        guid = "12345678-1234-1234-1234-123456789abc"
+        payload = self._audio_download_fixture()
+        target = directory / guid
+        target.write_bytes(payload)
+        target.chmod(0o600)
+        expected = workers._browser_audio_artifact(directory, guid, len(payload))
+        self.assertEqual(expected["sha256"], hashlib.sha256(payload).hexdigest())
+        self.assertEqual(expected["path"], str(target))
+        self.assertEqual(expected["lifetime"], "until_worker_stop")
+        for bad in ("../escape", "", "not-a-guid"):
+            with self.subTest(bad=bad), self.assertRaises(workers._BrowserSemanticError):
+                workers._browser_audio_artifact(directory, bad, len(payload))
+        for size in (0, len(payload) + 1, workers.BROWSER_AUDIO_DOWNLOAD_MAX_BYTES + 1):
+            with self.subTest(size=size), self.assertRaises(workers._BrowserSemanticError):
+                workers._browser_audio_artifact(directory, guid, size)
+        target.chmod(0o644)
+        with self.assertRaises(workers._BrowserSemanticError):
+            workers._browser_audio_artifact(directory, guid, len(payload))
+        target.chmod(0o600)
+        extra = directory / "extra"
+        extra.touch()
+        with self.assertRaises(workers._BrowserSemanticError):
+            workers._browser_audio_artifact(directory, guid, len(payload))
+        extra.unlink()
+        alias = self.root / "outside-hardlink"
+        os.link(target, alias)
+        with self.assertRaises(workers._BrowserSemanticError):
+            workers._browser_audio_artifact(directory, guid, len(payload))
+        alias.unlink()
+        target.write_bytes(b"x" * len(payload))
+        with self.assertRaises(workers._BrowserSemanticError):
+            workers._browser_audio_artifact(directory, guid, len(payload))
+        target.unlink()
+        target.symlink_to(self.root / "outside")
+        with self.assertRaises(OSError):
+            workers._browser_audio_artifact(directory, guid, len(payload))
+
+    def test_browser_audio_download_gateway_returns_only_private_verified_artifact(self) -> None:
+        worker = self._running_browser(port=9461)
+        identifier = worker["worker_id"]
+        selection = {"role": "menuitem", "name_contains": "Download audio", "expected_origin": "https://fixture.test"}
+        payload = self._semantic_state_payload(origin=selection["expected_origin"], elements=[
+            {"backend_node_id": "101", "role": "menuitem", "name": "Download audio"},
+        ])
+        payload["state"]["observation_filter"] = selection
+        guid = "12345678-1234-1234-1234-123456789abc"
+        audio = self._audio_download_fixture()
+        with patch.object(workers, "_observe", return_value=self._running_observation()), patch.object(
+            workers, "_run_node_browser_semantic", return_value=payload
+        ):
+            observed = workers.browser_semantic_observe(identifier, observation_filter=selection)
+        def run(record, request, **kwargs):
+            if request["op"] == "read_state":
+                return payload
+            self.assertEqual(request["op"], "download_audio")
+            self.assertEqual(request["expected_element"]["backend_node_id"], "101")
+            self.assertEqual(request["download_max_bytes"], workers.BROWSER_AUDIO_DOWNLOAD_MAX_BYTES)
+            lease = workers.resources.inspect_resource(f"component:browser-action:{identifier}")
+            self.assertIsNotNone(lease)
+            directory = Path(request["download_directory"])
+            self.assertEqual(directory, workers._browser_audio_directory(record))
+            self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+            target = directory / guid
+            target.write_bytes(audio)
+            target.chmod(0o600)
+            return {**payload, "audio_download": {"guid": guid, "bytes": len(audio), "disarmed": True}}
+        with patch.object(workers.operator, "_require_operator_capability"), patch.object(
+            workers.operator, "_require_operator_mutation"
+        ), patch.object(workers, "_observe", return_value=self._running_observation()), patch.object(
+            workers, "_run_node_browser_semantic", side_effect=run
+        ), patch.object(workers.base, "_append_audit_with_digest", return_value="a" * 64) as audit:
+            outcome = workers.grabowski_browser_worker_semantic(
+                identifier, "act", observed["snapshot_id"], "download_audio",
+                observed["elements"][0]["element_id"], observation_filter=selection,
+            )
+        self.assertTrue(outcome["ok"], outcome)
+        artifact = outcome["artifact"]
+        self.assertEqual(artifact["sha256"], hashlib.sha256(audio).hexdigest())
+        self.assertEqual(artifact["bytes"], len(audio))
+        self.assertEqual(Path(artifact["path"]).read_bytes(), audio)
+        self.assertNotIn(artifact["path"], json.dumps([c.args[0] for c in audit.call_args_list]))
+        self.assertIsNone(workers.resources.inspect_resource(f"component:browser-action:{identifier}"))
+        with patch.object(workers.operator, "_run", return_value=result()):
+            stopped = workers.worker_stop(identifier, expected_kind="browser")
+        self.assertEqual(stopped["worker"]["state"], "stopped")
+        self.assertFalse(Path(artifact["path"]).exists())
+
+    def test_terminal_status_reconciles_late_audio_slot(self) -> None:
+        for index, state in enumerate(("stopped", "completed", "failed")):
+            with self.subTest(state=state):
+                worker = self._running_browser(port=9488 + index)
+                identifier = worker["worker_id"]
+                with patch.object(workers.operator, "_run", side_effect=[result(), inactive_unit_result()]):
+                    stopped = workers.worker_stop(identifier, expected_kind="browser")
+                self.assertEqual(stopped["worker"]["state"], "stopped")
+                record = workers._row(identifier)
+                observation = json.loads(record["last_observation_json"])
+                self.assertTrue(workers._terminalization_settled(observation), observation)
+                workers._update(identifier, state, observation=observation)
+                slot = workers._browser_audio_directory(record)
+                slot.mkdir(mode=0o700)
+                (slot / "late").write_bytes(self._audio_download_fixture())
+                reconciled = workers.worker_status(identifier, expected_kind="browser")
+                self.assertEqual(reconciled["state"], state)
+                self.assertFalse(slot.exists())
+                cleanup = reconciled["last_observation"]["terminalization"]
+                self.assertIn(str(slot), cleanup["private_session_cleanup"]["removed"])
+                self.assertEqual(cleanup["private_session_cleanup"]["status"], "completed")
+
+    def test_browser_audio_download_ambiguous_label_does_not_arm_transfer(self) -> None:
+        worker = self._running_browser(port=9462)
+        identifier = worker["worker_id"]
+        selection = {"role": "button", "name_contains": "Download", "expected_origin": "https://fixture.test"}
+        payload = self._semantic_state_payload(origin=selection["expected_origin"], elements=[
+            {"backend_node_id": "101", "role": "button", "name": "Download"},
+            {"backend_node_id": "102", "role": "button", "name": "Download"},
+        ])
+        payload["state"]["observation_filter"] = selection
+        with patch.object(workers, "_observe", return_value=self._running_observation()), patch.object(
+            workers, "_run_node_browser_semantic", return_value=payload
+        ) as transport:
+            observed = workers.browser_semantic_observe(identifier, observation_filter=selection)
+            outcome = workers.browser_semantic_act(
+                identifier, observed["snapshot_id"], "download_audio",
+                element_id=observed["elements"][0]["element_id"], observation_filter=selection,
+            )
+        self.assertFalse(outcome["ok"])
+        self.assertEqual(outcome["effect_state"], "not_started")
+        self.assertEqual(outcome["result_code"], "element_contract")
+        self.assertEqual([c.args[1]["op"] for c in transport.call_args_list], ["read_state", "read_state"])
+        self.assertFalse(workers._browser_audio_directory(workers._row(identifier)).exists())
+
+    def test_browser_audio_download_uses_existing_action_lease_and_retains_on_uncertain_stop(self) -> None:
+        worker = self._running_browser(port=9463)
+        identifier = worker["worker_id"]
+        selection = {"role": "button", "name_contains": "Download", "expected_origin": "https://fixture.test"}
+        snapshot = workers.BROWSER_SNAPSHOT_ID_PREFIX + "a" * 64
+        element = workers.BROWSER_ELEMENT_ID_PREFIX + "b" * 64
+        key = f"component:browser-action:{identifier}"
+        with patch.object(workers.operator, "_require_operator_capability"), patch.object(
+            workers.operator, "_require_operator_mutation"
+        ), patch.object(workers.base, "_append_audit_with_digest", return_value="a" * 64):
+            workers.resources.acquire_resources("browser-action:other", [key],
+                purpose="existing action", ttl_seconds=60)
+            with patch.object(workers, "browser_semantic_act") as act:
+                blocked = workers.grabowski_browser_worker_semantic(
+                    identifier, "act", snapshot, "download_audio", element,
+                    observation_filter=selection,
+                )
+            act.assert_not_called()
+            self.assertEqual(blocked["result_code"], "action_unavailable")
+            self.assertEqual(blocked["effect_state"], "not_started")
+            workers.resources.release_resources("browser-action:other", [key])
+            with patch.object(workers, "browser_semantic_act", side_effect=RuntimeError("lost runner")), patch.object(
+                workers, "worker_stop", return_value={"worker": {"state": "running"}}
+            ) as stop:
+                unknown = workers.grabowski_browser_worker_semantic(
+                    identifier, "act", snapshot, "download_audio", element,
+                    observation_filter=selection,
+                )
+            stop.assert_called_once_with(identifier, expected_kind="browser")
+            self.assertEqual(unknown["effect_state"], "unknown")
+            self.assertFalse(unknown["download_cleanup"]["worker_terminal_confirmed"])
+            self.assertNotIn("artifact", unknown)
+            self.assertIsNotNone(workers.resources.inspect_resource(key))
 
     def test_browser_semantic_gateway_act_preserves_post_action_readback(self) -> None:
         worker = self._running_browser(port=9371)
@@ -6498,6 +7637,47 @@ globalThis.fetch = async () => ({
         self.assertNotIn('"text_value"', serialized)
         self.assertFalse(result_payload["retry_readback"]["retry_authorized"])
 
+    def test_native_form_gateway_resolves_target_and_separates_read_authority(self) -> None:
+        worker = self._running_browser(port=9766)
+        selection = {"role": "combobox", "name_contains": "Visibility",
+                     "expected_origin": "https://example.invalid"}
+        value = "Private-unique-no-echo"
+        before = self._semantic_state_payload(
+            origin=selection["expected_origin"], elements=[{
+                "backend_node_id": "201", "role": "combobox", "name": "Visibility",
+            }],
+        )
+        before["state"]["observation_filter"] = selection
+        for action, effect, mutation in [
+            ("set_native_value", "form_field_mutation", True),
+            ("verify_native_value", "read", False),
+        ]:
+            with self.subTest(action=action), patch.object(
+                workers.operator, "_require_operator_capability"
+            ), patch.object(
+                workers.operator, "_require_operator_mutation"
+            ) as require_mutation, patch.object(
+                workers, "_observe", return_value=self._running_observation()
+            ), patch.object(
+                workers, "_run_node_browser_semantic", side_effect=[before, before, before]
+            ) as run, patch.object(
+                workers.base, "_append_audit_with_digest", return_value="a" * 64
+            ) as audit:
+                outcome = workers.grabowski_browser_worker_semantic(
+                    worker["worker_id"], "act", action_kind=action,
+                    observation_filter=selection, text_value=value,
+                )
+            self.assertTrue(outcome["ok"], outcome)
+            self.assertEqual(outcome["effect_class"], effect)
+            self.assertEqual(outcome["effect_state"], "observed" if mutation else "not_applicable")
+            self.assertEqual(require_mutation.call_count, int(mutation))
+            self.assertEqual([call.args[1]["op"] for call in run.call_args_list],
+                             ["read_state", "read_state", action])
+            self.assertEqual(run.call_args_list[-1].args[1]["text_value"], value)
+            self.assertFalse(outcome["retry_readback"]["retry_authorized"])
+            self.assertNotIn(value, json.dumps(outcome))
+            self.assertNotIn(value, json.dumps([call.args[0] for call in audit.call_args_list]))
+
     def test_browser_semantic_button_and_enter_require_right_role_and_readback(self) -> None:
         cases = (("click_button", "button"), ("press_enter", "textbox"))
         for index, (action, role) in enumerate(cases):
@@ -6610,6 +7790,415 @@ globalThis.fetch = async () => ({
         self.assertIn("DOM.describeNode", node)
         self.assertIn("JSON.stringify(element.interaction_state || null)", node)
         self.assertIn("JSON.stringify(expected.interaction_state || null)", node)
+
+
+
+class NativeFormChromiumTests(unittest.TestCase):
+    """Exercise the actual semantic CDP program, not a mocked browser."""
+    @unittest.skipUnless(os.environ.get("GRABOWSKI_REAL_BROWSER_TEST") == "1",
+                         "explicit real Chromium test opt-in")
+    def test_native_form_states(self):
+        import functools
+        import http.server
+        import threading
+        import time
+        import urllib.request
+
+        chrome = shutil.which("google-chrome-stable") or shutil.which("chromium")
+        node = shutil.which("node")
+        self.assertTrue(chrome and node, "real Chrome and Node are required")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "index.html").write_text("""<!doctype html><meta charset=utf-8>
+<title>Native form fixture</title><form>
+<label>Visibility <select required><option>Public</option><option>Private</option></select></label>
+<label>Title <input required></label>
+<label>Notes <textarea></textarea></label>
+<label>Day <input type=date required></label>
+<label>Hour <input type=time required></label>
+<label>Count <input type=number min=1 max=10 step=1 required></label>
+<label>Confirmed <input type=checkbox></label>
+<label>First <input type=radio name=choice checked></label>
+<label>Second <input type=radio name=choice></label>
+<label>Locked <input disabled></label>
+<label>Readonly <input readonly></label>
+<label>Password <input type=password></label>
+<label>Duplicate <input></label><label>Duplicate <input></label>
+<label>Changing <input onchange="this.replaceWith(this.cloneNode())"></label>
+<label>Moved field <input oninput="this.setAttribute('form','alternate')" onchange="document.getElementById('drift-events').value++"></label>
+<label>Changed type <input oninput="this.type='search'" onchange="document.getElementById('drift-events').value++"></label>
+<label>Changed label <input oninput="this.setAttribute('aria-label','Different label')" onchange="document.getElementById('drift-events').value++"></label>
+<label>Changed option <select oninput="this.selectedOptions[0].value='changed'" onchange="document.getElementById('drift-events').value++"><option>Initial</option><option>Target</option></select></label>
+<label>Drift count <input id=drift-events value=0></label>
+<label>Mandatory check <input type=checkbox required checked onchange="document.getElementById(\'invalid-events\').value++"></label>
+<label>Mandatory choice <select required onchange="document.getElementById(\'invalid-events\').value++"><option value="">Choose</option><option selected>Ready</option></select></label>
+<label>Protected <input aria-readonly=true></label>
+<label>Invisible <input style="opacity:0"></label>
+<label>Invalid events <input id=invalid-events value=0></label>
+<label>Select changes <input type=text value=0></label>
+<script>
+document.querySelector('select').addEventListener('change',()=>{
+ document.querySelectorAll('input')[document.querySelectorAll('input').length-1].value++;
+});
+</script></form><form id=alternate></form>""", encoding="utf-8")
+            handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=directory)
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            origin = f"http://127.0.0.1:{server.server_port}"
+            profile = root / "profile"
+            script = root / "semantic.mjs"
+            script.write_text(workers.BROWSER_SEMANTIC_NODE_SOURCE, encoding="utf-8")
+            request = root / "request.json"
+            browser = None
+            try:
+                browser = subprocess.Popen(
+                    [chrome, "--headless", "--no-first-run", "--no-default-browser-check",
+                     "--disable-background-networking", "--remote-debugging-port=0",
+                     "--remote-debugging-address=127.0.0.1", f"--user-data-dir={profile}",
+                     origin + "/index.html"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                portfile = profile / "DevToolsActivePort"
+                deadline = time.monotonic() + 20
+                while not portfile.exists() and time.monotonic() < deadline:
+                    self.assertIsNone(browser.poll(), "Chrome exited during startup")
+                    time.sleep(.1)
+                self.assertTrue(portfile.exists(), "Chrome did not expose CDP")
+                port = int(portfile.read_text().splitlines()[0])
+
+                def call(op, role, name, **extra):
+                    payload = {"port":port, "timeout_ms":5000, "op":op,
+                               "observation_filter":{"role":role, "name_contains":name,
+                                                     "expected_origin":origin}, **extra}
+                    request.write_text(json.dumps(payload), encoding="utf-8")
+                    run = subprocess.run([node, str(script), str(request)],
+                                         capture_output=True, text=True, timeout=20)
+                    self.assertTrue(run.stdout, run.stderr[-1000:])
+                    return json.loads(run.stdout)
+
+                def operation(op, role, name, desired, expected=True):
+                    observed = call("read_state", role, name)
+                    self.assertTrue(observed["ok"], observed)
+                    state = observed["state"]
+                    self.assertEqual(len(state["elements"]), 1, (name, state["elements"]))
+                    outcome = call(op, role, name, expected_state=state,
+                                   expected_element=state["elements"][0], text_value=desired)
+                    self.assertEqual(outcome["ok"], expected, (name, op, outcome))
+
+                # Wait until the fixture has loaded rather than treating a startup
+                # page as an observation of the requested origin.
+                while time.monotonic() < deadline:
+                    try:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=1) as response:
+                            if any(t.get("url") == origin + "/index.html" for t in json.load(response)):
+                                break
+                    except OSError:
+                        pass
+                    time.sleep(.1)
+
+                fields = [
+                    ("combobox", "Visibility", "Private"),
+                    ("textbox", "Title", "Example"),
+                    ("textbox", "Notes", "Line one\nLine two"),
+                    ("date", "Day", "2026-12-07"),
+                    ("time", "Hour", "09:15"),
+                    ("spinbutton", "Count", "3"),
+                    ("checkbox", "Confirmed", "true"),
+                    ("radio", "Second", "true"),
+                ]
+                for role, name, value in fields:
+                    with self.subTest(field=name):
+                        operation("set_native_value", role, name, value)
+                        operation("verify_native_value", role, name, value)
+                operation("set_native_value", "combobox", "Visibility", "Private")
+                operation("verify_native_value", "textbox", "Select changes", "1")
+                operation("verify_native_value", "radio", "First", "false")
+                operation("verify_native_value", "combobox", "Visibility", "Public", False)
+                operation("set_native_value", "spinbutton", "Count", "99", False)
+                operation("set_native_value", "textbox", "Locked", "x", False)
+                operation("set_native_value", "textbox", "Readonly", "x", False)
+                operation("set_native_value", "textbox", "Password", "dummy", False)
+                operation("set_native_value", "textbox", "Changing", "x", False)
+                operation("set_native_value", "textbox", "Moved field", "x", False)
+                operation("set_native_value", "textbox", "Changed type", "x", False)
+                operation("set_native_value", "textbox", "Changed label", "x", False)
+                operation("set_native_value", "combobox", "Changed option", "Target", False)
+                operation("verify_native_value", "textbox", "Drift count", "0")
+                operation("set_native_value", "checkbox", "Mandatory check", "false", False)
+                operation("verify_native_value", "checkbox", "Mandatory check", "true")
+                operation("set_native_value", "combobox", "Mandatory choice", "Choose", False)
+                operation("verify_native_value", "combobox", "Mandatory choice", "Ready")
+                operation("set_native_value", "textbox", "Protected", "x", False)
+                operation("set_native_value", "textbox", "Invisible", "x", False)
+                operation("verify_native_value", "textbox", "Invalid events", "0")
+                duplicate = call("read_state", "textbox", "Duplicate")
+                self.assertTrue(duplicate["ok"])
+                self.assertEqual(len(duplicate["state"]["elements"]), 2)
+                state = duplicate["state"]
+                outcome = call("set_native_value", "textbox", "Duplicate",
+                               expected_state=state, expected_element=state["elements"][0],
+                               text_value="x")
+                self.assertFalse(outcome["ok"])
+            finally:
+                if browser is not None:
+                    browser.terminate()
+                    try:
+                        browser.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        browser.kill()
+                        browser.wait()
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+
+    @unittest.skipUnless(os.environ.get("GRABOWSKI_REAL_BROWSER_TEST") == "1",
+                         "explicit real Chromium test opt-in")
+    def test_native_audio_download(self):
+        import http.server
+        import threading
+        import time
+
+        chrome = shutil.which("google-chrome-stable") or shutil.which("chromium")
+        node = shutil.which("node")
+        self.assertTrue(chrome and node, "real Chrome and Node are required")
+        audio = b"OggS" + bytes([0, 2]) + bytes(20) + bytes([1, 19]) + b"OpusHead" + bytes(11)
+        hits = {"voice": 0, "wrong": 0, "submit": 0, "large": 0}
+        html = ("""<!doctype html><meta charset=utf-8><title>Audio fixture</title>
+<button type=button onclick="location.href='/voice'">Download voice</button>
+<button type=button onclick="location.href='/voice'">Duplicate voice</button>
+<button type=button onclick="location.href='/wrong'">Duplicate voice</button>
+<form action="/submit"><button>Submit voice</button></form>
+<button type=button onclick="location.href='/large'">Large voice</button>
+<button type=button id=blob>Blob voice</button>
+<div role="group"><p>Fixture A</p><button type=button onclick="location.href='/voice'">Context voice</button></div>
+<div role="group"><p>Fixture B</p><button type=button onclick="location.href='/wrong'">Context voice</button></div>
+<div role="group"><p hidden>Fixture A</p><button type=button onclick="location.href='/wrong'">Hidden voice</button></div>
+<div role="group"><p>Fixture A</p><div role="article"><p>Fixture B</p><button type=button onclick="location.href='/wrong'">Nested wrong</button></div></div>
+<div role="group"><button type=button onclick="location.href='/wrong'">Nested voice</button><div role="group"><p>Fixture A</p><button type=button onclick="location.href='/voice'">Nested voice</button></div></div>
+<div role="group"><p>Fixture A</p><p>Fixture A</p><button type=button onclick="location.href='/wrong'">Duplicate anchor</button></div>
+<div role="group"><p>Fixture A</p><button type=button onclick="location.href='/voice'">Ambiguous context voice</button></div>
+<div role="group"><p>Fixture A</p><button type=button onclick="location.href='/wrong'">Ambiguous context voice</button></div>
+<div role="group"><p>Fixture A</p><div style="overflow:hidden;width:20px;height:20px"><button type=button style="margin-left:200px" onclick="location.href='/wrong'">Clipped voice</button></div></div>
+<div role="group"><p id=stale-anchor>Fixture A</p><button type=button onclick="location.href='/wrong'">Stale voice</button></div>
+<button type=button onclick="document.getElementById('stale-anchor').textContent='Fixture B';this.textContent='Changed fixture'">Change fixture</button>
+<div role="group"><p>Fixture A</p><button type=button aria-expanded=false onclick="this.setAttribute('aria-expanded','true');document.getElementById('menu-download').hidden=false">Menu fixture</button><button type=button id=menu-download role=menuitem hidden onclick="location.href='/voice'">Menu download fixture</button></div>
+<div role="group"><p>Fixture B</p><button type=button aria-expanded=false onclick="location.href='/wrong'">Menu fixture</button></div>
+<div role="group"><p>Fixture A</p><form action="/submit"><button>Context submit</button></form></div>
+<div role="group"><p>Fixture A</p><button type=button id=long-ascii onclick="location.href='/wrong'">Long ASCII</button></div>
+<div role="group"><p>Fixture A</p><button type=button id=long-unicode onclick="location.href='/wrong'">Long Unicode</button></div>
+<script>
+document.getElementById('long-ascii').setAttribute('aria-label', 'X'.repeat(160) + ' suffix');
+document.getElementById('long-unicode').setAttribute('aria-label', '😀'.repeat(80) + ' suffix');
+document.getElementById('blob').onclick = () => {
+  const blob = new Blob([new Uint8Array(""" + json.dumps(list(audio)) +
+                """)], {type:'audio/ogg'});
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(blob);
+  link.download = 'synthetic.opus';
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+};
+</script>""").encode("utf-8")
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                key = self.path.removeprefix("/")
+                if self.path == "/":
+                    data, mime, attachment = html, "text/html; charset=utf-8", False
+                elif key in hits:
+                    hits[key] += 1
+                    data = audio if key != "large" else audio + bytes(8192)
+                    mime, attachment = "audio/ogg", key != "submit"
+                else:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.send_header("Content-Length", str(len(data)))
+                if attachment:
+                    self.send_header("Content-Disposition", 'attachment; filename="synthetic.opus"')
+                self.end_headers()
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            origin = f"http://127.0.0.1:{server.server_port}"
+            profile = root / "profile"
+            script = root / "semantic.mjs"
+            script.write_text(workers.BROWSER_SEMANTIC_NODE_SOURCE, encoding="utf-8")
+            request = root / "request.json"
+            browser = None
+            try:
+                browser = subprocess.Popen(
+                    [chrome, "--headless=new", "--no-first-run",
+                     "--disable-background-networking", "--no-proxy-server",
+                     "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1",
+                     f"--user-data-dir={profile}", f"--app={origin}/"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, umask=0o077,
+                )
+                deadline = time.monotonic() + 20
+                portfile = profile / "DevToolsActivePort"
+                while not portfile.exists() and time.monotonic() < deadline:
+                    self.assertIsNone(browser.poll(), "Chrome exited during startup")
+                    time.sleep(.1)
+                self.assertTrue(portfile.exists(), "Chrome did not expose CDP")
+                port = int(portfile.read_text().splitlines()[0])
+
+                def call(op, name, **extra):
+                    payload = {"schema_version": 1, "port": port, "timeout_ms": 10000,
+                               "op": op, "observation_filter": {
+                                   "role": "button", "name_contains": name,
+                                   "expected_origin": origin}, **extra}
+                    request.write_text(json.dumps(payload), encoding="utf-8")
+                    run = subprocess.run([node, str(script), str(request)],
+                                         capture_output=True, text=True, timeout=20)
+                    self.assertTrue(run.stdout, run.stderr[-1000:])
+                    return json.loads(run.stdout.strip().splitlines()[-1])
+
+                def download(name, count, limit=1024):
+                    deadline = time.monotonic() + 20
+                    while True:
+                        observed = call("read_state", name)
+                        if (observed["ok"] and
+                                len(observed["state"]["elements"]) == count):
+                            break
+                        self.assertLess(time.monotonic(), deadline, observed)
+                        time.sleep(.1)
+                    state = observed["state"]
+                    slot = root / ("slot-" + hashlib.sha256(name.encode("utf-8")).hexdigest()[:16])
+                    slot.mkdir(mode=0o700)
+                    result = call("download_audio", name, expected_state=state,
+                                  expected_element=state["elements"][0],
+                                  download_directory=str(slot), download_max_bytes=limit)
+                    return result, slot
+
+                for name in ("Download voice", "Blob voice"):
+                    with self.subTest(name=name):
+                        result, slot = download(name, 1)
+                        self.assertTrue(result["ok"], result)
+                        evidence = result["audio_download"]
+                        self.assertTrue(evidence["disarmed"])
+                        artifact = workers._browser_audio_artifact(
+                            slot, evidence["guid"], evidence["bytes"])
+                        self.assertEqual(artifact["sha256"], hashlib.sha256(audio).hexdigest())
+                        self.assertEqual(Path(artifact["path"]).read_bytes(), audio)
+                self.assertEqual(hits["voice"], 1)
+                duplicate, slot = download("Duplicate voice", 2)
+                self.assertFalse(duplicate["ok"])
+                self.assertEqual(duplicate["result_code"], "element-contract")
+                self.assertEqual(list(slot.iterdir()), [])
+                self.assertEqual(hits["voice"], 1)
+                self.assertEqual(hits["wrong"], 0)
+
+                submit, slot = download("Submit voice", 1)
+                self.assertFalse(submit["ok"])
+                self.assertEqual(submit["result_code"], "element-contract")
+                self.assertEqual(hits["submit"], 0)
+                self.assertEqual(list(slot.iterdir()), [])
+
+                large, _ = download("Large voice", 1)
+                self.assertFalse(large["ok"])
+                self.assertNotIn("audio_download", large)
+                self.assertEqual(hits["large"], 1)
+                def context_filter(name, role="button"):
+                    return {"role":role,"name_contains":name,"expected_origin":origin,
+                            "context_scope_role":"group","context_text_exact":"Fixture A"}
+
+                def contextual_state(name, count):
+                    selection = context_filter(name)
+                    observed = call("read_state",name,observation_filter=selection)
+                    self.assertTrue(observed["ok"],observed)
+                    state = observed["state"]
+                    self.assertEqual(len(state["elements"]),count,state)
+                    return selection,state
+
+                for name in ("Context voice","Nested voice"):
+                    selection,state = contextual_state(name,1)
+                    self.assertEqual(set(state["elements"][0]["context_binding"]),{"scope","text"})
+                    slot = root / ("context-"+name.replace(" ","-"))
+                    slot.mkdir(mode=0o700)
+                    result = call("download_audio",name,observation_filter=selection,
+                                  expected_state=state,expected_element=state["elements"][0],
+                                  download_directory=str(slot),download_max_bytes=1024)
+                    self.assertTrue(result["ok"],result)
+                    evidence = result["audio_download"]
+                    artifact = workers._browser_audio_artifact(slot,evidence["guid"],evidence["bytes"])
+                    self.assertEqual(artifact["sha256"],hashlib.sha256(audio).hexdigest())
+                for name in ("Hidden voice","Nested wrong","Duplicate anchor","Clipped voice"):
+                    contextual_state(name,0)
+                for name in ("X" * 160, "😀" * 80):
+                    # An accessible name truncated at the public limit is
+                    # observable as a substring, never an exact action target.
+                    contextual_state(name, 0)
+                    clipped, slot = download(name, 1)
+                    self.assertFalse(clipped["ok"], clipped)
+                    self.assertEqual(clipped["result_code"], "element-contract")
+                    self.assertEqual(list(slot.iterdir()), [])
+                self.assertEqual(hits["wrong"], 0)
+                selection,state=contextual_state("Ambiguous context voice",2)
+                slot=root/"context-ambiguous"
+                slot.mkdir(mode=0o700)
+                ambiguous=call("download_audio","Ambiguous context voice",observation_filter=selection,
+                    expected_state=state,expected_element=state["elements"][0],
+                    download_directory=str(slot),download_max_bytes=1024)
+                self.assertFalse(ambiguous["ok"],ambiguous)
+                self.assertEqual(ambiguous["result_code"],"element-contract")
+                self.assertEqual(list(slot.iterdir()),[])
+                selection,state = contextual_state("Stale voice",1)
+                change = call("read_state","Change fixture")["state"]
+                self.assertTrue(call("click_button","Change fixture",expected_state=change,
+                    expected_element=change["elements"][0])["ok"])
+                slot = root / "context-stale"
+                slot.mkdir(mode=0o700)
+                stale = call("download_audio","Stale voice",observation_filter=selection,
+                             expected_state=state,expected_element=state["elements"][0],
+                             download_directory=str(slot),download_max_bytes=1024)
+                self.assertFalse(stale["ok"],stale)
+                self.assertEqual(stale["result_code"],"stale-snapshot")
+                self.assertEqual(list(slot.iterdir()),[])
+                selection,state = contextual_state("Menu fixture",1)
+                opened = call("click_button","Menu fixture",observation_filter=selection,
+                              expected_state=state,expected_element=state["elements"][0])
+                self.assertTrue(opened["ok"],opened)
+                menu_filter={"role":"menuitem","name_contains":"Menu download fixture","expected_origin":origin}
+                menu = call("read_state","Menu download fixture",observation_filter=menu_filter)["state"]
+                self.assertEqual(len(menu["elements"]),1)
+                slot=root/"menu-download"
+                slot.mkdir(mode=0o700)
+                result=call("download_audio","Menu download fixture",observation_filter=menu_filter,
+                            expected_state=menu,expected_element=menu["elements"][0],
+                            download_directory=str(slot),download_max_bytes=1024)
+                self.assertTrue(result["ok"],result)
+                selection,state=contextual_state("Context submit",1)
+                blocked=call("click_button","Context submit",observation_filter=selection,
+                             expected_state=state,expected_element=state["elements"][0])
+                self.assertFalse(blocked["ok"],blocked)
+                self.assertEqual(hits["voice"],4)
+                self.assertEqual(hits["wrong"],0)
+                self.assertEqual(hits["submit"],0)
+            finally:
+                if browser is not None:
+                    browser.terminate()
+                    try:
+                        browser.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        browser.kill()
+                        browser.wait()
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+
 
 
 if __name__ == "__main__":

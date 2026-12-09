@@ -4665,7 +4665,7 @@ class AgentWorkspaceTests(unittest.TestCase):
         self.assertEqual(
             prepared.command[:4], (str(sandbox.sandbox_python_executable()), "-I", "-S", "-c")
         )
-        self.assertIn(str(sandbox.CODEX_SANDBOX_AUTH_LOCK), prepared.command)
+        self.assertEqual(prepared.command[4], sandbox._CODEX_AUTH_SERIALIZED_LAUNCH_SOURCE)
         self.assertIn(str(sandbox.CODEX_SANDBOX_EXECUTABLE), prepared.command)
         expected_codex_args = [
             "-c",
@@ -4693,16 +4693,12 @@ class AgentWorkspaceTests(unittest.TestCase):
             ),
             writable_bindings,
         )
-        self.assertIn(
-            (
-                str((auth_root / ".auth.lock").resolve()),
-                str(sandbox.CODEX_SANDBOX_AUTH_LOCK),
-            ),
-            writable_bindings,
-        )
+        self.assertEqual(writable_bindings, [
+            (str(auth.resolve()), str(sandbox.CODEX_SANDBOX_CONFIG_DIR / "auth.json")),
+        ])
         self.assertEqual(auth.read_text(), "{}\n")
         self.assertEqual(stat.S_IMODE(auth.stat().st_mode), 0o600)
-        self.assertEqual(stat.S_IMODE((auth_root / ".auth.lock").stat().st_mode), 0o600)
+        self.assertFalse((auth_root / ".auth.lock").exists())
         self.assertEqual(stat.S_IMODE(auth_root.stat().st_mode), 0o700)
         self.assertNotIn(str(Path.home() / ".codex"), argv)
 

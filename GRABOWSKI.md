@@ -95,23 +95,23 @@ The live context tools compute runtime and checkout state on every call. Static 
 
 Before any Grabowski-assisted PR merge, the current pull-request diff must pass a head- and diff-bound Grabowski self-review. External reviews are optional diagnostics. They are never required, never replace self-review, and are not read from PR comments or GitHub review bodies.
 
-Generate a create-only self-review template for the current PR head and diff:
+Generate a create-only self-review template for the current PR head and diff in the managed preparation directory, outside the reviewed checkout:
 
 ```bash
-python3 tools/pr_review_gate.py --pr <number> --write-self-review-template .review-audits/pr-<number>-self-review.json --json
+python3 tools/pr_review_gate.py --pr <number> --managed-artifacts --write-self-review-template self-review.json --json
 ```
 
-Complete the template only after reviewing the actual `gh pr diff` on all required axes, then run the repeatable gate and write an immutable audit receipt when useful:
+Complete the file at the returned template path (keep mode 0600) only after reviewing the actual `gh pr diff` on all required axes, then run the repeatable gate and write an immutable audit receipt when useful:
 
 ```bash
 python3 tools/pr_review_gate.py \
   --pr <number> \
-  --self-review .review-audits/pr-<number>-self-review.json \
-  --write-self-review-audit .review-audits/pr-<number>-self-review-audit.json \
+  --managed-artifacts --self-review self-review.json \
+  --write-self-review-audit self-review-audit.json \
   --json
 ```
 
-A `BLOCK` verdict blocks merge. The gate derives repository identity from the live pull request target URL, checks the current head and SHA-256 of `gh pr diff`, requires exact changed-file coverage, terminal finding triage, and green checks named `validate (3.10)` and `validate (3.12)`. A PR comment, review body, approval, or inline comment is not self-review evidence and is not fetched as a merge prerequisite.
+All nonzero gate exits block merge: 2 is evaluated BLOCK, 3 is a technical input/execution error (see `execution_status`). For native first-party review, use `prepare-firstparty` as described in [review evidence provenance](docs/review-evidence-provenance.md); do not create an untracked template in the checkout. A `BLOCK` verdict blocks merge. The gate derives repository identity from the live pull request target URL, checks the current head and SHA-256 of `gh pr diff`, requires exact changed-file coverage, terminal finding triage, and green checks named `validate (3.10)` and `validate (3.12)`. A PR comment, review body, approval, or inline comment is not self-review evidence and is not fetched as a merge prerequisite.
 
 Review depth is risk-scaled:
 

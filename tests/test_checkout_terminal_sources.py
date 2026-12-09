@@ -82,6 +82,17 @@ class CheckoutTerminalSourcesTests(unittest.TestCase):
             ),
         ):
             evidence = sources.work_lane_terminal_evidence(lane_id)
+            event = work_acquire._terminal_closeout_audit_event(record, assessment)
+            with patch.object(work_acquire, "_find_terminal_closeout_audit",
+                              side_effect=AssertionError("batch must not rescan")):
+                from unittest.mock import Mock
+                lookup = Mock(return_value="f" * 64)
+                batched = sources.source_terminal_evidence(
+                    {"source": {"kind": "work_lane", "id": lane_id}},
+                    _audit_lookup_fn=lookup,
+                )
+                lookup.assert_called_once_with(event)
+            self.assertEqual(batched, evidence)
         self.assertEqual(evidence["kind"], "work_lane")
         self.assertEqual(evidence["source_id"], lane_id)
         self.assertEqual(

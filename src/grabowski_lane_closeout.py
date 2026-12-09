@@ -188,6 +188,19 @@ def validate_terminal_assessment(value: Mapping[str, Any]) -> dict[str, Any]:
         _validate_successor_handoff_assessment(value)
     elif "successor_handoff" in value:
         raise LaneCloseoutError("non-handoff assessment contains successor handoff binding")
+    publication_head = value.get("published_head_sha")
+    descendant = "open_pr_descendant_head_bound" in value.get("reason_codes", [])
+    if descendant != ("published_head_sha" in value) or (
+        descendant and (
+            value.get("closeout_state") not in {"pr_opened", "pr_updated"}
+            or not isinstance(publication_head, str)
+            or SHA.fullmatch(publication_head) is None
+            or terminal_head_sha is None
+            or publication_head == terminal_head_sha
+            or value.get("lease_release_ready") is not True
+        )
+    ):
+        raise LaneCloseoutError("terminal descendant publication binding is invalid")
     supplied = value.get("assessment_sha256")
     material = {
         key: item for key, item in value.items()
@@ -385,7 +398,9 @@ def _rescue_result(
     }
 
 
-def classify(observation: LaneCloseoutObservation) -> dict[str, Any]:
+def classify(
+    observation: LaneCloseoutObservation, *, verified_descendant_publication: bool = False
+) -> dict[str, Any]:
     """Classify lane completion without performing Git, process, lease, or PR effects."""
 
     data = _validated(observation)
@@ -524,6 +539,25 @@ def classify(observation: LaneCloseoutObservation) -> dict[str, Any]:
     if open_pr_complete:
         state = "pr_updated" if data["pr_origin"] == "updated" else "pr_opened"
         return _terminal_result(data, state, ["open_pr_exact_head_bound"])
+
+    # Only the native publication readback may establish ancestry. Generic
+    # caller observations continue to require exact published-head equality.
+    if (
+        verified_descendant_publication is True
+        and data["pr_state"] == "open"
+        and data["pr_number"] is not None
+        and head is not None
+        and remote is not None
+        and remote != head
+        and pr_head == remote
+        and data["git_dirty"] is False
+        and data["ahead_commits"] == 0
+    ):
+        state = "pr_updated" if data["pr_origin"] == "updated" else "pr_opened"
+        return {
+            **_terminal_result(data, state, ["open_pr_descendant_head_bound"]),
+            "published_head_sha": remote,
+        }
 
     candidate_adoption_bound = bool(
         data["candidate_id"] is not None
@@ -689,9 +723,12 @@ def assess(
     *,
     observed_at_unix: int | None = None,
     append_audit: AuditAppender | None = None,
+    verified_descendant_publication: bool = False,
 ) -> dict[str, Any]:
     data = _validated(observation)
-    assessment = classify(observation)
+    assessment = classify(
+        observation, verified_descendant_publication=verified_descendant_publication,
+    )
     observed_at = _timestamp(observed_at_unix)
     material = {
         "schema_version": SCHEMA_VERSION,

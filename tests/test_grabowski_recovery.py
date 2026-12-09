@@ -435,10 +435,11 @@ class NativeNixOSResticProofTests(unittest.TestCase):
         self.assertIsNone(start)
         self.assertEqual(run.call_count, 2)
         read.assert_called_once_with(
-            not_before_unix=self.now - 4800,
+            not_before_unix=self.now - recovery.MAX_AGE_SECONDS,
             not_before_mtime_ns=1,
             now=self.now,
             expected_backup_uuid=self.target["backup_uuid"],
+            completed_reuse=True,
         )
 
     def test_old_or_wrong_root_receipt_requires_new_broker_proof(self) -> None:
@@ -544,6 +545,34 @@ class NativeNixOSResticProofTests(unittest.TestCase):
                     recovery._validated_nixos_root_proof(
                         case, not_before_unix=self.now - 5, now=self.now,
                         expected_backup_uuid=self.target["backup_uuid"],
+                    )
+
+    def test_completed_proof_reuse_does_not_extend_snapshot_freshness(self) -> None:
+        proof = dict(self._root_proof(), started_at_unix=self.now - 800,
+                     completed_at_unix=self.now - 300,
+                     snapshot_time_unix=self.now - 1200)
+        args = {
+            "not_before_unix": self.now - recovery.MAX_AGE_SECONDS,
+            "now": self.now,
+            "expected_backup_uuid": self.target["backup_uuid"],
+        }
+        with self.assertRaisesRegex(RuntimeError, "stale or out of order"):
+            recovery._validated_nixos_root_proof(proof, **args)
+        self.assertEqual(
+            recovery._validated_nixos_root_proof(proof, completed_reuse=True, **args),
+            proof,
+        )
+        for invalid in (
+            dict(proof, snapshot_time_unix=self.now - recovery.MAX_AGE_SECONDS - 1),
+            dict(proof, completed_at_unix=self.now + 1),
+            dict(proof, repository_id="a" * 64),
+            dict(proof, backup_uuid="wrong"),
+            dict(proof, restore_probe_valid=False),
+        ):
+            with self.subTest(invalid=invalid):
+                with self.assertRaises(RuntimeError):
+                    recovery._validated_nixos_root_proof(
+                        invalid, completed_reuse=True, **args,
                     )
 
     def test_root_proof_started_before_dispatch_is_replayed_and_rejected(self) -> None:
@@ -905,13 +934,13 @@ class NativeNixOSResticProofTests(unittest.TestCase):
             expected_backup_uuid=self.target["backup_uuid"],
         )
         marker.assert_called_once_with(
-            completed_at_unix=self.now,
+            completed_at_unix=proof["completed_at_unix"],
             snapshot_id="c" * 8,
             snapshot_time_unix=self.now - 60,
         )
         publish.assert_called_once_with(
             source_record_sha256=digest,
-            generated_at_unix=self.now,
+            generated_at_unix=proof["completed_at_unix"],
         )
         self.assertEqual(result["restore_sha256"], "d" * 64)
         self.assertTrue(result["root_proof"]["validated"])
@@ -962,42 +991,70 @@ class NativeNixOSResticProofTests(unittest.TestCase):
         )
         latest.assert_called_once_with(proof)
 
-    def test_recent_completed_root_proof_publishes_without_new_restic(self) -> None:
+    def test_completed_root_proof_republishes_actual_completion_without_new_restic(self) -> None:
         import tempfile
-        proof = self._root_proof()
+        proof = dict(self._root_proof(), started_at_unix=self.now - 800,
+                     completed_at_unix=self.now - 300,
+                     snapshot_time_unix=self.now - 1200)
         digest = "a" * 64
-        with tempfile.TemporaryDirectory() as tmp, patch.object(
-            recovery.operator, "STATE_DIR", Path(tmp)
-        ), patch.object(
-            recovery.time, "time", return_value=self.now
-        ), patch.object(
-            recovery.time, "time_ns", return_value=self.now * 1_000_000_000
-        ), patch.object(
-            recovery, "_nixos_existing_root_proof",
-            return_value=("reuse", proof, None),
-        ), patch.object(
-            recovery.privileged, "start_nixos_root_restic_unit_reference"
-        ) as broker_start, patch.object(
-            recovery, "_await_nixos_root_proof"
-        ) as await_proof, patch.object(
-            recovery, "_timer_probe", return_value={"ok": True}
-        ), patch.object(
-            recovery, "_write_server_marker",
-            return_value={"source_record_sha256": digest}
-        ), patch.object(
-            recovery.privileged, "publish_recovery_marker_reference",
-            return_value={"success": True}
-        ), patch.object(
-            recovery, "_canonical_server_marker",
-            return_value={"valid": True, "source_record_sha256": digest,
-                          "record_sha256": "b" * 64}
-        ), patch.object(
-            recovery, "_server_source_marker", return_value={"valid": True}
-        ), patch.object(recovery.base, "_append_audit"):
-            result = recovery._nixos_local_recovery_probe_locked(self.target)
-        self.assertEqual(result["root_proof"]["mode"], "reuse")
-        broker_start.assert_not_called()
-        await_proof.assert_not_called()
+        # A previously published, still-valid record may have used the old
+        # publication-time convention. Retain that generation, but neither an
+        # invalid record nor a different snapshot may extend the proof stamp.
+        matching = {
+            "valid": True, "snapshot_id": "c" * 8,
+            "snapshot_time_unix": proof["snapshot_time_unix"],
+            "target": recovery.SERVER_RECOVERY_TARGET,
+            "generated_at_unix": proof["completed_at_unix"] + 3,
+        }
+        for previous, expected_stamp in (
+            ({"valid": False}, proof["completed_at_unix"]),
+            (matching, matching["generated_at_unix"]),
+            (dict(matching, snapshot_id="e" * 8), proof["completed_at_unix"]),
+            (dict(matching, valid=False), proof["completed_at_unix"]),
+            (dict(matching, generated_at_unix=self.now), proof["completed_at_unix"]),
+        ):
+            with self.subTest(previous=previous), tempfile.TemporaryDirectory() as tmp, patch.object(
+                recovery.operator, "STATE_DIR", Path(tmp)
+            ), patch.object(
+                recovery.time, "time", return_value=self.now
+            ), patch.object(
+                recovery.time, "time_ns", return_value=self.now * 1_000_000_000
+            ), patch.object(
+                recovery, "_nixos_existing_root_proof",
+                return_value=("reuse", proof, None),
+            ), patch.object(
+                recovery.privileged, "start_nixos_root_restic_unit_reference"
+            ) as broker_start, patch.object(
+                recovery, "_await_nixos_root_proof"
+            ) as await_proof, patch.object(
+                recovery, "_timer_probe", return_value={"ok": True}
+            ), patch.object(
+                recovery, "_write_server_marker",
+                return_value={"source_record_sha256": digest}
+            ) as marker, patch.object(
+                recovery.privileged, "publish_recovery_marker_reference",
+                return_value={"success": True}
+            ) as publish, patch.object(
+                recovery, "_canonical_server_marker",
+                side_effect=[previous, {
+                    "valid": True, "source_record_sha256": digest,
+                    "record_sha256": "b" * 64,
+                }],
+            ), patch.object(
+                recovery, "_server_source_marker", return_value={"valid": True}
+            ), patch.object(recovery.base, "_append_audit") as audit:
+                result = recovery._nixos_local_recovery_probe_locked(self.target)
+            self.assertEqual(result["root_proof"]["mode"], "reuse")
+            broker_start.assert_not_called()
+            await_proof.assert_not_called()
+            marker.assert_called_once_with(
+                completed_at_unix=expected_stamp, snapshot_id="c" * 8,
+                snapshot_time_unix=proof["snapshot_time_unix"],
+            )
+            publish.assert_called_once_with(
+                source_record_sha256=digest, generated_at_unix=expected_stamp,
+            )
+            self.assertEqual(audit.call_args.args[0]["timestamp_unix"], self.now)
 
     def test_valid_nixos_source_replaces_only_legacy_local_marker(self) -> None:
         source = {

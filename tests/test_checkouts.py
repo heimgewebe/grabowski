@@ -3869,6 +3869,179 @@ class CheckoutLifecycleTests(unittest.TestCase):
         # Bypass only this class's isolation mock to exercise the real scanner.
         self.assertEqual(_review_source_paths_real(root), {str(self.checkout), str(legacy)})
 
+    def test_review_source_independence_is_targeted_and_requires_exact_recoverable_proof(self) -> None:
+        import grabowski_self_review_execution as review
+
+        root = self.root / "review-state"
+        session_id = "a" * 32
+        batch_id = "b" * 32
+        session_root = root / "first-party-self-reviews" / "sessions" / session_id
+        session_root.mkdir(parents=True)
+        audits = root / "self-review-executions" / "batches"
+        audits.mkdir(parents=True)
+        plans = root / "self-review-executions" / "plans"
+        plans.mkdir()
+        (self.checkout / "reviewed.txt").write_text("reviewed change")
+        self._git("add", "reviewed.txt", cwd=self.checkout)
+        self._git("commit", "-m", "reviewed change", cwd=self.checkout)
+        reviewed_head = self._git("rev-parse", "HEAD", cwd=self.checkout).stdout.strip()
+        (self.repo / "main.txt").write_text("divergent")
+        self._git("add", "main.txt")
+        self._git("commit", "-m", "divergent main")
+        divergent = self._git("rev-parse", "HEAD").stdout.strip()
+        binding = {
+            "repo": "heimgewebe/repo", "pr": 1, "base_sha": self.head,
+            "head_sha": reviewed_head, "diff_sha256": "c" * 64,
+            "review_batch_id": batch_id, "review_purpose": "pull_request",
+        }
+        original = {
+            "kind": review.FIRST_PARTY_SESSION_KIND,
+            "worktree": str(self.checkout), "binding": binding,
+            "expires_at_unix": int(time.time()) - 10,
+        }
+        original_audit = {
+            **binding, "kind": "grabowski_self_review_audit",
+            "review_origin": review.FIRST_PARTY_AUDIT_ORIGIN, "gate_verdict": "PASS",
+            "review_pass_receipts": [{"session_id": session_id} for _ in review.REQUIRED_AXES],
+        }
+        unrelated = root / "first-party-self-reviews" / "sessions" / ("d" * 32)
+        unrelated.mkdir()
+        (unrelated / "session.json").write_text(json.dumps({
+            "kind": review.FIRST_PARTY_SESSION_KIND, "worktree": str(self.root / "unrelated"),
+        }))
+        recovery_ref = checkouts.ARCHIVE_REF_ROOT + "/test/recovery/head"
+        self._git("update-ref", recovery_ref, reviewed_head)
+        verified_refs = checkouts._verify_recovery_refs(
+            self.repo, [{"ref": recovery_ref, "target": reviewed_head}],
+        )
+        cases = ("valid", "active", "frozen", "missing_audit", "wrong_session",
+                 "binding_drift", "rejected", "unreachable", "bad_signature",
+                 "signed_record_drift", "verification_failed", "legacy",
+                 "missing_recovery", "mismatched_recovery")
+        for case in cases:
+            with self.subTest(case=case):
+                value = json.loads(json.dumps(original))
+                audit = json.loads(json.dumps(original_audit))
+                if case == "active":
+                    value["expires_at_unix"] = int(time.time()) + 3600
+                if case == "frozen":
+                    value["binding"]["review_purpose"] = "post_merge_release"
+                if case == "wrong_session":
+                    audit["review_pass_receipts"][0]["session_id"] = "e" * 32
+                if case == "binding_drift":
+                    audit["diff_sha256"] = "0" * 64
+                if case == "rejected":
+                    audit["gate_verdict"] = "REJECT"
+                if case == "unreachable":
+                    value["binding"]["head_sha"] = audit["head_sha"] = divergent
+                (session_root / "session.json").write_text(json.dumps(value))
+                audit_path = audits / (batch_id + ".json")
+                if case == "missing_audit":
+                    audit_path.unlink(missing_ok=True)
+                else:
+                    audit_path.write_text(json.dumps(audit))
+                legacy = plans / ("f" * 32 + ".json")
+                if case == "legacy":
+                    legacy.write_text(json.dumps({
+                        "kind": "grabowski_self_review_execution_plan", "worktree": str(self.checkout),
+                    }))
+                else:
+                    legacy.unlink(missing_ok=True)
+                signed = {**value, "worktree": str(self.root / "different")} if case == "signed_record_drift" else value
+                with (
+                    patch.object(review, "_load_first_party_session_record",
+                                 return_value=(signed, session_root),
+                                 side_effect=ValueError("invalid signature") if case == "bad_signature" else None) as load,
+                    patch.object(review, "review_receipt_errors",
+                                 return_value=["invalid"] if case == "verification_failed" else []) as verify,
+                ):
+                    # The broad inventory never verifies the whole review history.
+                    self.assertIn(str(self.checkout), _review_source_paths_real(root))
+                    load.assert_not_called()
+                    verify.assert_not_called()
+                    result = _review_source_paths_real(
+                        root, checkout_path=self.checkout, repo=self.repo,
+                        expected_head=reviewed_head,
+                        verified_recovery_refs=(
+                            [] if case == "missing_recovery" else
+                            [{**verified_refs[0], "present": False}]
+                            if case == "mismatched_recovery" else verified_refs
+                        ),
+                    )
+                    self.assertEqual(set() if case == "valid" else {str(self.checkout)}, result)
+                    if case in {"valid", "verification_failed"}:
+                        verify.assert_called_once()
+                        self.assertEqual(self.repo, verify.call_args.kwargs["_repository"])
+                        self.assertEqual(audit, verify.call_args.args[0])
+                    else:
+                        verify.assert_not_called()
+                    if case not in {"valid", "verification_failed", "bad_signature", "signed_record_drift"}:
+                        load.assert_not_called()
+
+    def test_signed_review_source_independence_survives_native_worktree_removal(self) -> None:
+        # Reuse the real signed-review fixture, not a mocked PASS verifier.
+        import test_self_review_first_party as fixture
+
+        f = fixture.FirstPartySemanticReviewTests()
+        self.addCleanup(f.doCleanups)
+        f.setUp()
+        review = fixture.review
+        canonical = f.repo
+        state_root = f.root / "hygiene-state"
+        state_root.mkdir(mode=0o700)
+        f.state = state_root / "first-party-self-reviews"
+        pool = f.root / ".grabowski-worktrees"
+        pool.mkdir()
+        target = pool / "historical-review"
+        f._git("worktree", "add", "--detach", str(target), f.head)
+        f.repo = target
+        plan = f._first_party_plan()
+        started = f._start_plan(plan)
+        for number, axis in enumerate(review.REQUIRED_AXES, 1):
+            f._submit_axis(started, axis, number)
+        audit, receipts = f._seal_direct(plan)
+        self.assertEqual("PASS", audit["gate_verdict"])
+        archive = state_root / "self-review-executions"
+        receipts.rename(archive)
+        f.now += review.FIRST_PARTY_SESSION_TTL_SECONDS + 1
+        allowed_signers = review._allowed_signers
+
+        # Substitute only the temporary test trust configuration. All actual
+        # signature, signed-record, Git and audit verification remains real.
+        with (
+            patch.object(review, "_allowed_signers",
+                         side_effect=lambda *args, **kwargs: allowed_signers(
+                             f.signers, root_owned=False)),
+            patch.object(checkouts, "_now", return_value=f.now),
+        ):
+            self.assertIn(str(target), _review_source_paths_real(state_root))
+            self.assertEqual({str(target)}, _review_source_paths_real(
+                state_root, checkout_path=target, repo=canonical, expected_head=f.head,
+            ))
+            f.repo = canonical
+            recovery_ref = checkouts.ARCHIVE_REF_ROOT + "/test/recovery/head"
+            recovery_refs = [{"ref": recovery_ref, "target": f.head}]
+            self.assertEqual({str(target)}, _review_source_paths_real(
+                state_root, checkout_path=target, repo=canonical, expected_head=f.head,
+                verified_recovery_refs=checkouts._verify_recovery_refs(canonical, recovery_refs),
+            ))
+            f._git("update-ref", recovery_ref, f.head)
+            self.assertEqual(set(), _review_source_paths_real(
+                state_root, checkout_path=target, repo=canonical, expected_head=f.head,
+                verified_recovery_refs=checkouts._verify_recovery_refs(canonical, recovery_refs),
+            ))
+            f._git("worktree", "remove", str(target))
+            self.assertFalse(target.exists())
+            self.assertEqual(f.head, f._git("rev-parse", recovery_ref).strip())
+            self.assertEqual([], review.review_receipt_errors(
+                audit, _receipts=archive, _first_party_root=f.state,
+                _repository=canonical, _now_unix=f.now,
+            ))
+            self.assertEqual(set(), _review_source_paths_real(
+                state_root, checkout_path=target, repo=canonical, expected_head=f.head,
+                verified_recovery_refs=checkouts._verify_recovery_refs(canonical, recovery_refs),
+            ))
+
     def test_review_source_dependency_blocks_cleanup_and_late_dependency(self) -> None:
         self._publish_remote()
         archive = self._archive()["archive"]
@@ -6345,6 +6518,58 @@ class CheckoutLifecycleTests(unittest.TestCase):
             )
         self.assertEqual(inventory["observed_worktree_count"], 2)
         read_leases.assert_called_once_with()
+
+    def test_inventory_reuses_process_observation_but_effect_check_is_fresh(self) -> None:
+        main_process = {"pid": 101, "cwd": str(self.repo), "command": "main"}
+        topic_process = {
+            "pid": 102, "cwd": str(self.checkout / "nested"), "command": "worker",
+            "systemd_units": ["example.service"],
+        }
+        sibling_process = {
+            "pid": 103, "cwd": str(self.checkout.with_name("topic-other")),
+            "command": "unrelated",
+        }
+        late_process = {"pid": 104, "cwd": str(self.checkout), "command": "late"}
+
+        def observe(paths):
+            return [
+                item for item in (main_process, topic_process, sibling_process)
+                if checkouts._path_inside_any(Path(item["cwd"]), paths)
+            ]
+
+        with patch.object(checkouts, "_processes_under", side_effect=observe) as probe:
+            inventory = checkouts.checkout_inventory(
+                self.repo, include_tasks=False, include_resources=False,
+            )
+            self.assertEqual(probe.call_count, 1)
+            rows = {item["path"]: item for item in inventory["worktrees"]}
+            self.assertEqual(rows[str(self.repo)]["coordination"]["processes"], [main_process])
+            self.assertEqual(rows[str(self.checkout)]["coordination"]["processes"], [topic_process])
+            self.assertTrue(rows[str(self.checkout)]["coordination"]["blocking"])
+            probe.side_effect = None
+            probe.return_value = [late_process]
+            fresh = checkouts._linked_checkout_coordination(
+                self.checkout, self.repo, self.repo / ".git",
+                include_tasks=False, include_resources=False,
+            )
+            self.assertEqual(fresh["processes"], [late_process])
+            self.assertTrue(fresh["blocking"])
+            probe.assert_called_with([self.checkout])
+            # A second inventory must observe the current process set again.
+            again = checkouts.checkout_inventory(
+                self.repo, include_tasks=False, include_resources=False,
+            )
+            rows = {item["path"]: item for item in again["worktrees"]}
+            self.assertEqual(rows[str(self.checkout)]["coordination"]["processes"], [late_process])
+            self.assertEqual(rows[str(self.repo)]["coordination"]["processes"], [])
+            self.assertEqual(probe.call_count, 3)
+
+        with patch.object(checkouts, "_processes_under") as probe:
+            checkouts.checkout_inventory(
+                self.repo, include_processes=False, include_tasks=False,
+                include_resources=False,
+            )
+            probe.assert_not_called()
 
     def test_bounded_inventory_does_not_probe_expired_capacity_paths(self) -> None:
         binding = self._managed_binding()

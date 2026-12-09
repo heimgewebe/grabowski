@@ -1438,7 +1438,7 @@ def classify_complexity(
         minimum_self_review_iterations = 3
     elif large_documentation_change:
         review_tier = "standard"
-        minimum_self_review_iterations = 2
+        minimum_self_review_iterations = 1
     elif docs_only:
         review_tier = "documentation"
         minimum_self_review_iterations = 1
@@ -1447,7 +1447,22 @@ def classify_complexity(
         minimum_self_review_iterations = 1
     else:
         review_tier = "standard"
-        minimum_self_review_iterations = 2
+        minimum_self_review_iterations = 1
+
+    # A clean, substantive single standard record is an alternative to the
+    # legacy two-record evidence shape. Retain the old floor for existing
+    # multi-record reviews so their v5 audits re-evaluate without rewriting.
+    # A concrete material finding requires targeted follow-up; uncertainty
+    # or many findings already escalates to the critical tier.
+    if review_tier == "standard" and isinstance(self_review, dict):
+        iterations = self_review.get("review_iterations")
+        first_material = self_review.get("material_findings_after_first_review")
+        if (
+            type(first_material) is not int or first_material != 0
+            or not isinstance(iterations, list) or len(iterations) != 1
+            or not isinstance(iterations[0], dict)
+        ):
+            minimum_self_review_iterations = 2
 
     depth_reasons = list(high_critical_reasons)
     if important_repo and not docs_only and not high_critical_reasons:
@@ -2127,6 +2142,41 @@ def _valid_iteration(item: Any) -> bool:
     if isinstance(material, bool) or not isinstance(material, int) or material < 0:
         return False
     return True
+
+
+def _single_standard_review_errors(iteration: dict[str, Any], pr: dict[str, Any]) -> list[str]:
+    """Require substantive source-anchored evidence, not a second summary counter.
+
+    This is the existing ordinary-review trust boundary, not a new signed
+    first-party proof. The surrounding gate still checks all focus areas,
+    complete reviewed paths, exact revision/diff, findings and required CI.
+    """
+    failures: list[str] = []
+    summary = iteration.get("summary")
+    if (
+        not isinstance(summary, str)
+        or len(" ".join(summary.split())) < MIN_SUBSTANTIVE_REVIEW_SUMMARY_CHARS
+    ):
+        failures.append("single standard review lacks a substantive summary")
+    paths, path_errors = _current_pr_paths_failures(pr)
+    changed = {_normalized_review_path(path) for path in paths}
+    revisions = (None, pr.get("baseRefOid"), pr.get("headRefOid"))
+    refs = iteration.get("evidence_refs")
+    anchored = False
+    if isinstance(refs, list) and all(isinstance(ref, str) for ref in refs):
+        for ref in refs:
+            match = review_provenance.REF.fullmatch(ref)
+            if (
+                match is not None
+                and _normalized_review_path(match["path"]) in changed
+                and match["source_revision"] in revisions
+                and int(match["end"] or match["start"]) >= int(match["start"])
+            ):
+                anchored = True
+                break
+    if path_errors or not anchored:
+        failures.append("single standard review lacks a current changed-source evidence reference")
+    return failures
 
 
 def _normalized_review_path(value: str) -> str | None:
@@ -3278,8 +3328,9 @@ def _write_private_packet_file(
     directory_descriptor: int,
     name: str,
     payload: bytes,
+    *, create_only: bool = False,
 ) -> None:
-    """Atomically replace one packet file with an exact private 0600 inode."""
+    """Publish one exact private 0600 inode; optionally never replace."""
     temporary_name = ""
     descriptor = -1
     try:
@@ -3329,12 +3380,18 @@ def _write_private_packet_file(
             raise GateInputError(f"private packet file identity is unsafe: {name}")
         os.close(descriptor)
         descriptor = -1
-        os.replace(
-            temporary_name,
-            name,
-            src_dir_fd=directory_descriptor,
-            dst_dir_fd=directory_descriptor,
-        )
+        if create_only:
+            try:
+                review_provenance._rename_private_record(directory_descriptor, temporary_name, name)
+            except review_provenance.ReviewExecutionRejected as exc:
+                if isinstance(exc.__cause__, OSError):
+                    raise exc.__cause__ from exc
+                raise GateInputError(f"cannot publish private packet file {name}: {exc}") from exc
+        else:
+            os.replace(
+                temporary_name, name, src_dir_fd=directory_descriptor,
+                dst_dir_fd=directory_descriptor,
+            )
         linked = os.stat(
             name,
             dir_fd=directory_descriptor,
@@ -3354,6 +3411,10 @@ def _write_private_packet_file(
         temporary_name = ""
     except GateInputError:
         raise
+    except FileExistsError as exc:
+        if create_only:
+            raise GateInputError(f"managed review artifact already exists: {name}") from exc
+        raise GateInputError(f"cannot write private packet file {name}: {exc}") from exc
     except OSError as exc:
         raise GateInputError(f"cannot write private packet file {name}: {exc}") from exc
     finally:
@@ -3480,7 +3541,29 @@ def write_external_review_packet(output_dir: Path, state: dict[str, Any], pr_dif
         os.close(directory_descriptor)
 
 
-def write_self_review_template(output_path: Path, state: dict[str, Any]) -> dict[str, Any]:
+def _write_review_json(output_path: Path, value: dict[str, Any], *, label: str, managed: bool) -> None:
+    if managed:
+        _, fd = _open_private_packet_directory(output_path.parent)
+        try:
+            _write_private_packet_file(
+                fd, output_path.name, (json.dumps(value, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+                create_only=True,
+            )
+        finally:
+            os.close(fd)
+        return
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with output_path.open("x", encoding="utf-8") as handle:
+            json.dump(value, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+    except FileExistsError as exc:
+        raise GateInputError(f"{label} already exists: {output_path}") from exc
+
+
+def write_self_review_template(
+    output_path: Path, state: dict[str, Any], *, managed: bool = False,
+) -> dict[str, Any]:
     repo_name = _canonical_repo_slug(state.get("repoName"))
     if repo_name is None:
         raise GateInputError("cannot write self-review template without repo name")
@@ -3503,7 +3586,6 @@ def write_self_review_template(output_path: Path, state: dict[str, Any]) -> dict
     if path_failures:
         raise GateInputError("cannot write self-review template without complete current PR file list: " + "; ".join(path_failures))
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
     template = {
         "schema_version": 1,
         "kind": SELF_REVIEW_KIND,
@@ -3530,12 +3612,7 @@ def write_self_review_template(output_path: Path, state: dict[str, Any]) -> dict
         "stop_reason": "clean_pass|diminishing_returns|residual_only_with_reason|small_trivial_change",
         "residual_risk": {"accepted": False, "reason": ""},
     }
-    try:
-        with output_path.open("x", encoding="utf-8") as handle:
-            json.dump(template, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-    except FileExistsError as exc:
-        raise GateInputError(f"self-review template already exists: {output_path}") from exc
+    _write_review_json(output_path, template, label="self-review template", managed=managed)
     return {
         "schema_version": 1,
         "kind": "self_review_template",
@@ -3640,15 +3717,10 @@ def write_self_review_audit(
     state: dict[str, Any],
     result: dict[str, Any],
     self_review: dict[str, Any] | None,
+    *, managed: bool = False,
 ) -> dict[str, Any]:
-    output_path.parent.mkdir(parents=True, exist_ok=True)
     audit = build_self_review_audit(state, result, self_review)
-    try:
-        with output_path.open("x", encoding="utf-8") as handle:
-            json.dump(audit, handle, indent=2, sort_keys=True)
-            handle.write("\n")
-    except FileExistsError as exc:
-        raise GateInputError(f"self-review audit already exists: {output_path}") from exc
+    _write_review_json(output_path, audit, label="self-review audit", managed=managed)
     return {**audit, "path": str(output_path)}
 
 
@@ -4298,6 +4370,12 @@ def evaluate_review_gate(
             ]
             if len(iteration_summaries) == len(iterations) and len(set(iteration_summaries)) != len(iteration_summaries):
                 self_review_failures.append("self-review iteration summaries must be distinct")
+            if (
+                complexity["review_tier"] == "standard"
+                and len(iterations) == 1
+                and isinstance(iterations[0], dict)
+            ):
+                self_review_failures.extend(_single_standard_review_errors(iterations[0], pr))
             if complexity["review_tier"] == "high_critical":
                 observed_axes = [
                     item.get("axis") if isinstance(item, dict) else None
@@ -4595,6 +4673,61 @@ def resolve_inside_repo(repo: Path, raw: str | None, *, label: str = "self-revie
     return resolved
 
 
+
+def _managed_artifact_directory(repo: Path, state: dict[str, Any]) -> Path:
+    """Derive one non-authoritative preparation directory from the live PR."""
+    pr = state.get("pr")
+    if not isinstance(pr, dict):
+        raise GateInputError("managed review preparation requires exact PR identity")
+    identity = {
+        "repo": _canonical_repo_slug(state.get("repoName")),
+        "pr": pr.get("number"),
+        "head": pr.get("headRefOid"),
+        "base": pr.get("baseRefOid"),
+        "diff": _normalize_sha256(state.get("pr_diff_sha256")),
+    }
+    if (
+        identity["repo"] is None
+        or type(identity["pr"]) is not int
+        or identity["pr"] < 1
+        or any(not isinstance(identity[key], str)
+               or re.fullmatch(r"[a-f0-9]{40}", identity[key]) is None
+               for key in ("head", "base"))
+        or identity["diff"] is None
+    ):
+        raise GateInputError("managed review preparation requires exact PR identity")
+    directory = (
+        review_provenance.RECEIPT_ROOT / "preparation"
+        / review_provenance._digest(identity)
+    )
+    if directory.resolve().is_relative_to(repo.resolve()):
+        raise GateInputError("managed review preparation must be outside the checkout")
+    directory, fd = _open_private_packet_directory(directory)
+    os.close(fd)
+    return directory
+
+
+def _managed_artifact_path(root: Path, raw: str | None, *, label: str) -> Path | None:
+    if raw is None:
+        return None
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", raw) is None:
+        raise GateInputError(f"{label} must be a single managed artifact name")
+    path = root / raw
+    try:
+        metadata = path.lstat()
+    except FileNotFoundError:
+        return path
+    if (
+        stat.S_ISLNK(metadata.st_mode)
+        or metadata.st_uid != os.getuid()
+        or stat.S_IMODE(metadata.st_mode) & 0o077
+        or not (stat.S_ISDIR(metadata.st_mode) if label == "external review packet"
+                else stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1)
+    ):
+        raise GateInputError(f"{label} managed artifact identity is unsafe")
+    return path
+
+
 def _sanitize_for_log(value: Any) -> str:
     text = str(value)
     patterns = [
@@ -4633,14 +4766,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--write-external-review-packet")
     parser.add_argument("--write-self-review-template")
     parser.add_argument("--write-self-review-audit")
+    parser.add_argument(
+        "--managed-artifacts", action="store_true",
+        help="Resolve review artifact names in private revision-bound state, not the checkout",
+    )
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     repo = args.repo.resolve()
     try:
-        self_review = load_self_review(resolve_inside_repo(repo, args.self_review, label="self-review"))
-        claude_evidence = load_claude_evidence(resolve_inside_repo(repo, args.claude_evidence, label="Claude evidence"))
-        external_review_evidence_path = resolve_inside_repo(
-            repo,
+        state = load_pr_state(repo, args.pr) if args.managed_artifacts else None
+        managed_root = _managed_artifact_directory(repo, state) if state is not None else None
+
+        def artifact(raw: str | None, *, label: str) -> Path | None:
+            if managed_root is not None:
+                return _managed_artifact_path(managed_root, raw, label=label)
+            return resolve_inside_repo(repo, raw, label=label)
+
+        self_review = load_self_review(artifact(args.self_review, label="self-review"))
+        claude_evidence = load_claude_evidence(artifact(args.claude_evidence, label="Claude evidence"))
+        external_review_evidence_path = artifact(
             args.external_review_evidence,
             label="external review evidence",
         )
@@ -4648,16 +4792,19 @@ def main(argv: list[str] | None = None) -> int:
             external_review_evidence_path
         )
         policy_waiver = load_policy_waiver(resolve_inside_repo(repo, args.policy_waiver, label="Claude policy waiver"))
-        state = load_pr_state(repo, args.pr)
+        if state is None:
+            state = load_pr_state(repo, args.pr)
         packet = None
         self_review_template = None
         if args.write_self_review_template:
-            template_path = resolve_inside_repo(repo, args.write_self_review_template, label="self-review template")
+            template_path = artifact(args.write_self_review_template, label="self-review template")
             if template_path is None:
                 raise GateInputError("self-review template path is required")
-            self_review_template = write_self_review_template(template_path, state)
+            self_review_template = write_self_review_template(
+                template_path, state, managed=managed_root is not None,
+            )
         if args.write_external_review_packet:
-            packet_dir = resolve_inside_repo(repo, args.write_external_review_packet, label="external review packet")
+            packet_dir = artifact(args.write_external_review_packet, label="external review packet")
             if packet_dir is None:
                 raise GateInputError("external review packet path is required")
             packet = write_external_review_packet(
@@ -4672,7 +4819,7 @@ def main(argv: list[str] | None = None) -> int:
             external_review_artifact_root=(
                 external_review_evidence_path.parent
                 if external_review_evidence_path is not None
-                else repo
+                else managed_root or repo
             ),
             policy_waiver=policy_waiver,
             expected_check_names=expected_check_names_for_repo(
@@ -4683,28 +4830,31 @@ def main(argv: list[str] | None = None) -> int:
                 base_sha=state.get("pr", {}).get("baseRefOid"),
             ),
         )
+        result["execution_status"] = "evaluated"
+        if managed_root is not None:
+            result["managed_artifact_directory"] = str(managed_root)
         if self_review_template is not None:
             result["self_review_template"] = self_review_template
         if packet is not None:
             result["external_review_packet"] = packet
         if args.write_self_review_audit:
-            audit_path = resolve_inside_repo(
-                repo, args.write_self_review_audit, label="self-review audit"
-            )
+            audit_path = artifact(args.write_self_review_audit, label="self-review audit")
             if audit_path is None:
                 raise GateInputError("self-review audit path is required")
             result["self_review_audit"] = write_self_review_audit(
-                audit_path, state, result, self_review
+                audit_path, state, result, self_review, managed=managed_root is not None,
             )
     except GateInputError as exc:
         # GateInputError messages are authored by this module and form part of
         # the CLI's actionable validation contract.
-        result = {"schema_version": 1, "verdict": "BLOCK", "failures": [str(exc)], "warnings": []}
+        result = {"schema_version": 1, "verdict": "BLOCK", "execution_status": "input_error",
+                  "failures": [str(exc)], "warnings": []}
     except Exception:
         # Unknown exceptions can embed arbitrary external payloads.
         result = {
             "schema_version": 1,
             "verdict": "BLOCK",
+            "execution_status": "execution_error",
             "failures": ["review gate evaluation failed"],
             "warnings": [],
         }
@@ -4717,10 +4867,14 @@ def main(argv: list[str] | None = None) -> int:
         )
     else:
         print(result["verdict"])
+        if result.get("execution_status") != "evaluated":
+            print("ERROR: " + result["execution_status"])
         for item in result.get("failures", []):
             print(f"BLOCK: {_sanitize_for_log(item)}")
         for item in result.get("warnings", []):
             print(f"WARN: {_sanitize_for_log(item)}")
+    if result.get("execution_status") != "evaluated":
+        return 3
     return 0 if result.get("verdict") == "PASS" else 2
 
 

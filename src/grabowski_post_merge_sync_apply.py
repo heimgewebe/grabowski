@@ -1561,6 +1561,15 @@ _OPERATOR_ENTRY_TARGETS = (
     ".local/lib/heim-pc/managed-build/scripts/storage_inventory.py",
     ".local/lib/heim-pc/managed-build/config/managed-build.v1.json",
 )
+# The installed projection is derived from these exact checkout inputs. The
+# checker additionally reads .ai-context.yml; neither child writes the checkout.
+_OPERATOR_ENTRY_INPUTS = (
+    "manifest/operator-entry.v1.json", "config/agents/home-AGENTS.md",
+    "config/agents/repos-root-AGENTS.md", "config/agents/home-README.md",
+    "scripts/managed_build.py", "scripts/storage_inventory.py",
+    "config/managed-build.v1.json", ".ai-context.yml",
+    "scripts/install_operator_entry.py", "scripts/check_operator_entry.py",
+)
 _OPERATOR_ENTRY_STATE = ".local/state/heim-pc"
 
 
@@ -1605,7 +1614,9 @@ def converge_operator_entry(
     lifecycle intent can resume from an already-synced checkout, but the
     Git-only signed replay exception never enters this function.
     """
-    from grabowski_operator import _require_operator_mutation
+    # The deployed grabowski_operator module is the assembled MCP entrypoint.
+    # Import the existing authority function from the core, not the entrypoint.
+    from grabowski_operator_core import _require_operator_mutation
 
     home = Path.home().resolve()
     owner = "operator:operator-entry-" + secrets.token_hex(12)
@@ -1616,8 +1627,9 @@ def converge_operator_entry(
         *targets, receipt_path, state_root / "operator-entry-install.lock",
         state_root / "operator-entry-backups",
     ]
-    snapshots = None
-    keys = []
+    source_paths = [repo / relative for relative in _OPERATOR_ENTRY_INPUTS]
+    snapshots: list[dict[str, Any]] = []
+    keys: list[str] = []
     output: dict[str, Any] = {
         "status": "blocked", "state": "not_started", "effect_started": False,
         "source_head": expected_remote_head, "retry_authorized": False,
@@ -1635,50 +1647,47 @@ def converge_operator_entry(
                             expected_remote_head=expected_remote_head):
             raise PostMergeSyncApplyError("operator-entry source is not exact clean main")
         # These are fixed server-owned paths, not a caller or receipt-supplied scope.
-        for path in write_paths:
+        for path in [*source_paths, *write_paths]:
             if path.resolve() != path:
-                raise PostMergeSyncApplyError("operator-entry target is not canonical")
+                raise PostMergeSyncApplyError("operator-entry source or target is not canonical")
         _require_operator_mutation("terminal_execute", path=str(repo), repo=str(repo))
         for path in write_paths:
             _require_operator_mutation("terminal_execute", path=str(path))
-        keys = resources.normalize_resource_keys([
-            f"repo:{repo}", f"path:{repo}",
-            f"path:{initial['identity']['git_common_dir']}",
+        # The Git sync itself retains its broad worktree-admin guard. This
+        # separate projection does not write the repository. Hold exact source,
+        # target, and physical checkout/Git-directory resources first: the
+        # resource store checks existing broad-repository leases for path-only
+        # acquisitions, and later broad acquisitions conflict with these paths.
+        # Acquire the main branch separately so branch-only mutation attempts
+        # also serialize, without the mixed repo-key acquisition's asymmetric
+        # broad-lease check. Both groups must be held before any child executes.
+        path_keys = resources.normalize_resource_keys([
+            f"path:{repo}", f"path:{initial['identity']['git_common_dir']}",
             *_physical_checkout_resource_keys(physical),
-            *(f"path:{path}" for path in write_paths),
+            *(f"path:{path}" for path in [*source_paths, *write_paths]),
         ])
-        scope = {
-            "schema_version": 1, "repository": str(repo),
-            "task_id": owner.removeprefix("operator:"),
-            "base_head": expected_remote_head, "head": expected_remote_head,
-            "branch": "main", "worktree": str(repo), "effects": ["worktree-admin"],
-            "paths": [str(repo)], "components": [], "runtime_resources": [],
-            "processes": [], "deployments": [], "migrations": [],
-            "generated_artifacts": [], "shared_gates": ["repository-worktree-admin"],
-        }
+        branch_keys = resources.normalize_resource_keys([f"repo:{repo}:branch:main"])
+        keys = resources.normalize_resource_keys([*path_keys, *branch_keys])
         output.update(lease_owner_id=owner, resource_keys=keys)
-        acquisition = resources.acquire_resources(
-            owner, keys, purpose="canonical operator-entry user projection convergence",
-            ttl_seconds=LEASE_TTL_SECONDS, metadata={"scope_manifest": scope},
-            _work_admission_mode="convergence",
-        )
-        snapshots = acquisition.get("leases")
-        if (
-            not isinstance(snapshots, list) or len(snapshots) != len(keys)
-            or any(not isinstance(lease, dict) or lease.get("owner_id") != owner
-                   for lease in snapshots)
-            or {lease.get("resource_key") for lease in snapshots} != set(keys)
-        ):
-            output.update(lease_cleanup_required=True)
-            snapshots = None
-            raise PostMergeSyncApplyError("operator-entry lease acquisition unverified")
+        for group in (path_keys, branch_keys):
+            acquisition = resources.acquire_resources(
+                owner, group, purpose="canonical operator-entry user projection convergence",
+                ttl_seconds=LEASE_TTL_SECONDS,
+            )
+            acquired = acquisition.get("leases")
+            if (
+                not isinstance(acquired, list) or len(acquired) != len(group)
+                or any(not isinstance(lease, dict) or lease.get("owner_id") != owner
+                       for lease in acquired)
+                or {lease.get("resource_key") for lease in acquired} != set(group)
+            ):
+                output.update(lease_cleanup_required=True)
+                raise PostMergeSyncApplyError("operator-entry lease acquisition unverified")
+            snapshots.extend(acquired)
 
         def verify_source() -> None:
             live = resources.inspect_resources(keys)
-            if set(live) != set(keys) or any(
-                not isinstance(value, dict) or value.get("owner_id") != owner
-                for value in live.values()
-            ):
+            if live != {lease["resource_key"]: lease for lease in snapshots}:
                 raise PostMergeSyncApplyError("operator-entry lease binding changed")
             if remote_head_reader("operator-entry", output["effect_started"]) != expected_remote_head:
                 raise PostMergeSyncApplyError("operator-entry remote main changed")
@@ -1694,9 +1703,9 @@ def converge_operator_entry(
                 )
             ):
                 raise PostMergeSyncApplyError("operator-entry source changed under lease")
-            for path in write_paths:
+            for path in [*source_paths, *write_paths]:
                 if path.resolve() != path:
-                    raise PostMergeSyncApplyError("operator-entry target changed under lease")
+                    raise PostMergeSyncApplyError("operator-entry source or target changed under lease")
 
         installer = repo / "scripts/install_operator_entry.py"
         checker = repo / "scripts/check_operator_entry.py"
@@ -1747,12 +1756,15 @@ def converge_operator_entry(
             error_class=type(exc).__name__, readback_required=output["effect_started"],
         )
     finally:
-        if snapshots is not None:
+        if snapshots:
             try:
-                released = resources.release_resources(owner, keys, expected_leases=snapshots)
-                if len(released.get("released", [])) != len(keys):
+                # A failed second acquisition must release only the verified
+                # first group; never release another owner's branch reservation.
+                held_keys = sorted(lease["resource_key"] for lease in snapshots)
+                released = resources.release_resources(owner, held_keys, expected_leases=snapshots)
+                if len(released.get("released", [])) != len(held_keys):
                     raise PostMergeSyncApplyError("operator-entry lease release incomplete")
-                output["lease_release"] = {"status": "released", "count": len(keys)}
+                output["lease_release"] = {"status": "released", "count": len(held_keys)}
             except Exception as exc:
                 output.update(status="blocked", lease_cleanup_required=True,
                               lease_release={"status": "failed", "error_class": type(exc).__name__})

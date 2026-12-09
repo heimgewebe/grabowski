@@ -185,8 +185,12 @@ def local_pr_git_environment() -> dict[str, str]:
 def bound_local_pr_git_diff(
     repo: "Path", *, merge_base: str, head: str,
     timeout: int = 90, max_diff_bytes: int = LOCAL_PR_DIFF_MAX_BYTES,
+    binary: bool = False,
 ) -> bytes:
     """Produce a full SHA-bound diff using only HEAD's attribute blobs.
+
+    Binary mode includes the actual Git binary patch for review-input proof.
+    The default remains the provider-compatible binary summary.
 
     Git 2.34 cannot select the attribute source by SHA. Use an isolated
     worktree with only HEAD's tracked .gitattributes, an empty temporary
@@ -201,6 +205,7 @@ def bound_local_pr_git_diff(
         or re.fullmatch(r"[0-9a-f]{40}", merge_base) is None
         or re.fullmatch(r"[0-9a-f]{40}", head) is None
         or max_diff_bytes <= 0 or max_diff_bytes > LOCAL_PR_DIFF_MAX_BYTES
+        or type(binary) is not bool
     ):
         raise BoundLocalDiffError("invalid local PR revision or byte budget")
     repo = Path(repo).resolve()
@@ -295,6 +300,7 @@ def bound_local_pr_git_diff(
                              env=isolated, timeout=remaining_timeout(), stdout_limit=8192)
         return _bounded_git_capture(
             [*flags, "diff", "--no-ext-diff", "--no-textconv",
-             "--no-renames", "--ignore-submodules=none", "--no-color", merge_base, head, "--"],
+             "--no-renames", "--ignore-submodules=none", "--no-color",
+             *(["--binary"] if binary else []), merge_base, head, "--"],
             cwd=str(root), env=isolated, timeout=remaining_timeout(), stdout_limit=max_diff_bytes,
         )

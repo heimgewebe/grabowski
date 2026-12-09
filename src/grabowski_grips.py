@@ -575,7 +575,7 @@ GRIP_SPECS: dict[str, GripSpec] = {
             "gateway under the mutating grip envelope."
         ),
         effect=MUTATING,
-        required_parameters=("worker_id", "snapshot_id", "action_kind"),
+        required_parameters=("worker_id", "action_kind"),
         acceptance_ids=(
             "canonical-semantic-gateway",
             "mutation-envelope",
@@ -4501,7 +4501,7 @@ def _run_bureau_pickup_orphan_reconcile(
     return {**output, "receipt_status": "passed"}
 
 
-_BROWSER_SEMANTIC_OBSERVE_FIELDS = frozenset({"worker_id", "timeout_seconds"})
+_BROWSER_SEMANTIC_OBSERVE_FIELDS = frozenset({"worker_id", "timeout_seconds", "observation_filter"})
 _BROWSER_SEMANTIC_ACT_FIELDS = frozenset(
     {
         "worker_id",
@@ -4511,6 +4511,7 @@ _BROWSER_SEMANTIC_ACT_FIELDS = frozenset(
         "navigation_target",
         "text_value",
         "timeout_seconds",
+        "observation_filter",
     }
 )
 
@@ -4532,8 +4533,13 @@ def _browser_semantic_gateway_call(
     kwargs: dict[str, Any] = {}
     if "timeout_seconds" in parameters:
         kwargs["timeout_seconds"] = parameters["timeout_seconds"]
+    if "observation_filter" in parameters:
+        kwargs["observation_filter"] = parameters["observation_filter"]
     if operation == "act":
-        kwargs["snapshot_id"] = parameters["snapshot_id"]
+        if "snapshot_id" in parameters:
+            kwargs["snapshot_id"] = parameters["snapshot_id"]
+        elif parameters["action_kind"] not in {"set_native_value", "verify_native_value"}:
+            raise GripPreflightError("snapshot_id is required for this action")
         kwargs["action_kind"] = parameters["action_kind"]
         if "element_id" in parameters:
             kwargs["element_id"] = parameters["element_id"]
@@ -5963,6 +5969,12 @@ def _run_worktree_hygiene_reconcile(
             f"confirmation must be exactly {WORKTREE_HYGIENE_CONFIRMATION!r}"
         )
     max_actions = parameters.get("max_actions", WORKTREE_HYGIENE_MAX_ACTIONS)
+    max_candidates = parameters.get("max_candidates", WORKTREE_HYGIENE_MAX_CANDIDATES)
+    scan_epoch = parameters.get("scan_epoch")
+    if type(max_candidates) is not int or not 1 <= max_candidates <= WORKTREE_HYGIENE_MAX_CANDIDATES:
+        raise GripPreflightError("max_candidates must be within the existing candidate bound")
+    if scan_epoch is not None and (type(scan_epoch) is not int or scan_epoch < 0):
+        raise GripPreflightError("scan_epoch must be a non-negative integer")
     archive_new_candidates = parameters.get("archive_new_candidates", True)
     include_terminal_owners = parameters.get("include_terminal_owners", False)
     if not isinstance(include_terminal_owners, bool):
@@ -6027,22 +6039,135 @@ def _run_worktree_hygiene_reconcile(
             continue
         if observed_owner is not None:
             foreign_owned_count += 1
+    # Exclude paths outside the authorized maintenance scope before spending
+    # the rotating candidate budget. The effect loop still checks fresh paths.
+    outside_scope: list[dict[str, Any]] = []
+    if allowed_checkout_roots:
+        in_scope = []
+        for item in candidates:
+            path = str(item.get("path"))
+            try:
+                checkout_path = Path(path).expanduser().resolve(strict=False)
+            except (OSError, RuntimeError, ValueError):
+                # Unobservable paths retain the existing per-candidate failure path.
+                in_scope.append(item)
+                continue
+            if any(
+                checkout_path == root or checkout_path.is_relative_to(root)
+                for root in allowed_checkout_roots
+            ):
+                in_scope.append(item)
+            else:
+                outside_scope.append({
+                    "path": path, "reason": "outside_allowed_checkout_roots",
+                    "state": str(item.get("lifecycle_state")),
+                })
+        candidates = in_scope
     candidates.sort(key=lambda item: (
         0 if include_terminal_owners and item.get("lifecycle_state") == "cleanup_candidate" else 1,
         str(item.get("path")),
     ))
 
+    # The periodic caller rotates each cohort independently, even if failed
+    # candidates consume the entire budget. Alternate the first cohort so
+    # newly completed checkouts cannot displace cleanup indefinitely (or vice
+    # versa). The existing effect loop and shared bounds remain authoritative.
+    if scan_epoch is not None and len(candidates) > 1:
+        import math
+
+        def rotate(items: list[dict[str, Any]], epoch: int) -> list[dict[str, Any]]:
+            if len(items) < 2:
+                return items
+            stride = min(max_candidates, len(items) - 1)
+            while math.gcd(stride, len(items)) != 1:
+                stride -= 1
+            offset = (epoch * stride) % len(items)
+            return items[offset:] + items[:offset]
+
+        if include_terminal_owners and archive_new_candidates:
+            cleanup = [item for item in candidates if item.get("lifecycle_state") == "cleanup_candidate"]
+            other = [item for item in candidates if item.get("lifecycle_state") != "cleanup_candidate"]
+            if cleanup and other:
+                cleanup = rotate(cleanup, scan_epoch // 2)
+                other = rotate(other, scan_epoch // 2)
+                candidates = cleanup + other if scan_epoch % 2 == 0 else other + cleanup
+            else:
+                candidates = rotate(candidates, scan_epoch)
+        else:
+            candidates = rotate(candidates, scan_epoch)
+    deferred = candidates[max_candidates:]
+    candidates = candidates[:max_candidates]
+
     archived: list[dict[str, Any]] = []
     cleanup_plans: list[dict[str, Any]] = []
     cleaned: list[dict[str, Any]] = []
-    skipped: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = outside_scope + [
+        {"path": str(item.get("path")), "reason": "candidate_budget_deferred",
+         "state": str(item.get("lifecycle_state"))}
+        for item in deferred
+    ]
     github_queries = 0
     candidate_pr_queries = 0
-    review_source_paths: set[str] | None = None
+    candidate_attempts = 0
     default_branch: str | None = None
     default_branch_error: dict[str, Any] | None = None
     actions = 0
     errors: list[dict[str, str]] = []
+
+    # Lazy, invocation-local batch: only bounded selected lane events, no
+    # audit scan if all candidates fail the cheap identity checks. Effects
+    # still revalidate their exact source against the current audit chain.
+    audit_lookup: Callable[[dict[str, Any]], str | None] | None = None
+    audit_lookup_error: str | None = None
+
+    def batch_audit_lookup(event: dict[str, Any]) -> str | None:
+        nonlocal audit_lookup, audit_lookup_error
+        if audit_lookup_error is not None:
+            raise RuntimeError(audit_lookup_error)
+        if audit_lookup is None:
+            import grabowski_work_acquire as work_acquire
+
+            events = [event]
+            for pending in candidates:
+                lifecycle = pending.get("lifecycle")
+                binding = lifecycle.get("binding") if isinstance(lifecycle, dict) else None
+                source = binding.get("source") if isinstance(binding, dict) else None
+                if not isinstance(source, dict) or source.get("kind") != "work_lane":
+                    continue
+                source_id = source.get("id")
+                if not isinstance(source_id, str) or re.fullmatch(r"[0-9a-f]{32}", source_id) is None:
+                    continue
+                if source_id == event.get("lane_id"):
+                    continue
+                try:
+                    lane = work_acquire._read_state(work_acquire._state_root() / f"{source_id}.json")
+                    if not isinstance(lane, dict) or lane.get("lane_id") != source_id:
+                        continue
+                    assessment = work_acquire._terminal_closeout_assessment(lane)
+                    if assessment is not None:
+                        events.append(work_acquire._terminal_closeout_audit_event(lane, assessment))
+                except (ValueError, RuntimeError, OSError, KeyError, TypeError):
+                    # Prefetch is not admission. The individual candidate
+                    # still validates its own live source and fails closed.
+                    continue
+            try:
+                audit_lookup = work_acquire._terminal_closeout_audit_lookup(events)
+            except (ValueError, RuntimeError, OSError) as exc:
+                audit_lookup_error = f"verified hygiene audit batch unavailable: {exc}"
+                raise RuntimeError(audit_lookup_error) from exc
+        return audit_lookup(event)
+
+    def refresh_effect_source(binding: dict[str, Any], evidence: dict[str, Any]) -> None:
+        if audit_lookup is None:
+            return
+        import grabowski_checkout_terminal_sources as terminal_sources
+
+        fresh = terminal_sources.source_terminal_evidence(binding)
+        if (
+            fresh.get("evidence_sha256") != evidence.get("evidence_sha256")
+            or fresh.get("lane_receipt_sha256") != evidence.get("lane_receipt_sha256")
+        ):
+            raise RuntimeError("terminal source changed after hygiene batch observation")
 
     for item in candidates:
         try:
@@ -6059,6 +6184,7 @@ def _run_worktree_hygiene_reconcile(
             if actions >= max_actions:
                 skipped.append({"path": path, "reason": "max_actions_reached", "state": state})
                 continue
+            candidate_attempts += 1
             checkout_path = Path(path).expanduser().resolve(strict=False)
             if allowed_checkout_roots and not any(
                 checkout_path == root or checkout_path.is_relative_to(root)
@@ -6126,9 +6252,61 @@ def _run_worktree_hygiene_reconcile(
                     if not isinstance(original, dict) or original.get("automatic_cleanup_authorized") is not True:
                         skipped.append({"path": path, "reason": "source_automatic_cleanup_not_authorized", "state": state})
                         continue
-                    source_terminal = terminal_sources.source_terminal_evidence(binding)
-                    if lane.get("receipt_sha256") != source_terminal.get("lane_receipt_sha256"):
-                        raise RuntimeError("terminal source receipt changed")
+                    # A terminal reuse can retain the historical lifecycle source
+                    # while the current owner has explicitly opted out. Recognize
+                    # only that exact protected successor; never inherit cleanup
+                    # permission from the prior generation. Archived candidates
+                    # and unverified owner mismatches retain the existing checks.
+                    if (
+                        state == "completed_retained"
+                        and original.get("owner_id") == f"lane:{source_id}"
+                        and original.get("owner_id") != candidate_owner
+                        and isinstance(candidate_owner, str)
+                        and re.fullmatch(r"lane:[0-9a-f]{32}", candidate_owner)
+                        and all(original.get(key) == binding.get(key) for key in
+                                ("checkout_key", "checkout_path", "expected_branch"))
+                    ):
+                        successor_id = candidate_owner.removeprefix("lane:")
+                        successor = work_acquire._read_state(
+                            work_acquire._state_root() / f"{successor_id}.json"
+                        )
+                        if isinstance(successor, dict) and successor.get("lane_id") == successor_id:
+                            successor_inputs = successor.get("inputs", {})
+                            current = successor.get("worktree_receipt", {}).get("lifecycle", {})
+                            prior_identity = original.get("identity", {})
+                            current_identity = current.get("identity", {})
+                            if (
+                                successor_inputs.get("lease_owner_id") == candidate_owner
+                                and successor_inputs.get("target_path") == path
+                                and successor_inputs.get("branch") == branch
+                                and successor_inputs.get("source") == source
+                                and current.get("source") == source
+                                and current.get("owner_id") == candidate_owner
+                                and all(current.get(key) == binding.get(key) for key in
+                                        ("checkout_key", "checkout_path", "expected_branch"))
+                                and current.get("automatic_cleanup_authorized") is False
+                                and current_identity.get("action") == "terminal_reuse"
+                                and current_identity.get("state") == "active"
+                                and current_identity.get("checkout_key") == item.get("checkout_key")
+                                and prior_identity.get("checkout_key") == item.get("checkout_key")
+                                and isinstance(prior_identity.get("generation_id"), str)
+                                and isinstance(current_identity.get("generation_id"), str)
+                                and current_identity.get("generation_id") != prior_identity.get("generation_id")
+                                and current_identity.get("prior_generation_id") == prior_identity.get("generation_id")
+                            ):
+                                import grabowski_physical_checkout as physical_checkout
+
+                                successor_physical = current.get("physical_checkout")
+                                if (
+                                    not isinstance(successor_physical, dict)
+                                    or successor_physical.get("root", {}).get("path") != path
+                                ):
+                                    raise RuntimeError("protected successor physical receipt differs")
+                                physical_checkout.verify_physical_checkout_identity(
+                                    successor_physical, allow_historical_device_remap=True
+                                )
+                                skipped.append({"path": path, "reason": "successor_automatic_cleanup_not_authorized", "state": state})
+                                continue
                     physical = original.get("physical_checkout")
                     if (
                         original.get("owner_id") != candidate_owner
@@ -6138,8 +6316,37 @@ def _run_worktree_hygiene_reconcile(
                         or not isinstance(physical, dict)
                     ):
                         raise RuntimeError("original physical receipt binding differs")
-                    grabowski_checkouts._verify_expected_physical_checkout_identity(Path(path), physical)
-                    physical_parameters = {"expected_physical_identity": physical}
+                    # The source receipt is historical; a reboot or mount namespace
+                    # may renumber devices without replacing the filesystem objects.
+                    # Bind the original root before probing and only accept the
+                    # existing witness-backed coherent remap contract. Archive and
+                    # cleanup still perform their own exact live effect checks.
+                    root = physical.get("root")
+                    if not isinstance(root, dict) or root.get("path") != path:
+                        raise RuntimeError("original physical receipt root differs")
+                    import grabowski_physical_checkout as physical_checkout
+
+                    fresh_physical = physical_checkout.verify_physical_checkout_identity(
+                        physical, allow_historical_device_remap=True
+                    )
+                    # Preserve the original witness for exact-device effects.
+                    # Only a verified remap needs the fresh exact-device preimage.
+                    physical_parameters = {"expected_physical_identity": (
+                        physical if fresh_physical["physical_identity_sha256"]
+                        == physical["physical_identity_sha256"] else fresh_physical
+                    )}
+                    # Source-terminal verification searches the historical audit
+                    # chain. Reject invalid original bindings and physical
+                    # identities first, without relaxing any effect precondition.
+                    source_terminal = (
+                        terminal_sources.source_terminal_evidence(
+                            binding, _audit_lookup_fn=batch_audit_lookup
+                        )
+                        if len(candidates) > 1
+                        else terminal_sources.source_terminal_evidence(binding)
+                    )
+                    if lane.get("receipt_sha256") != source_terminal.get("lane_receipt_sha256"):
+                        raise RuntimeError("terminal source receipt changed")
                     # Operator opt-in never overrides the original source permission.
                     # A signed closeout alone can still describe ongoing PR work.
                     reason = None
@@ -6183,14 +6390,8 @@ def _run_worktree_hygiene_reconcile(
                     errors.append({"path": path, "error": str(exc)})
                     continue
 
-            # Existing review verifiers still reopen their original physical
-            # source. Keep those exact paths, not every old checkout or plan.
-            if review_source_paths is None:
-                review_source_paths = grabowski_checkouts._review_source_paths()
-            if str(checkout_path) in review_source_paths:
-                skipped.append({"path": path, "reason": "review_source_dependency", "state": state})
-                continue
-
+            # Archive only preserves refs; the native cleanup plan and effect
+            # own review-source protection. No duplicate scan or proof here.
             if include_terminal_owners and ((state == "cleanup_candidate" and archived)
                     or (state != "cleanup_candidate" and cleanup_plans)):
                 skipped.append({"path": path, "reason": "separate_archive_cleanup_invocations", "state": state})
@@ -6218,6 +6419,12 @@ def _run_worktree_hygiene_reconcile(
                         "retention_until_unix": retention_until_unix,
                     })
                     continue
+                if terminal_owner_scope:
+                    try:
+                        refresh_effect_source(binding, source_terminal)
+                    except (ValueError, RuntimeError, OSError) as exc:
+                        errors.append({"path": path, "error": str(exc)})
+                        continue
                 dry = grabowski_checkouts.grabowski_checkout_cleanup(
                     repo=str(repo),
                     checkout_path=path,
@@ -6229,7 +6436,10 @@ def _run_worktree_hygiene_reconcile(
                     **physical_parameters,
                 )
                 plan = dry["plan"]
-                if include_terminal_owners and plan["safe_to_apply"] is not True:
+                blockers = plan.get("cleanup_blockers") or []
+                if plan["safe_to_apply"] is not True and blockers == ["review_source_dependency"]:
+                    skipped.append({"path": path, "reason": "review_source_dependency", "state": state})
+                elif include_terminal_owners and plan["safe_to_apply"] is not True:
                     errors.append({"path": path, "error": "cleanup plan is not safe to apply"})
                 actions += 1
                 cleanup_plans.append({
@@ -6321,6 +6531,12 @@ def _run_worktree_hygiene_reconcile(
                         "terminal_evidence": terminal,
                     })
                     continue
+            if terminal_owner_scope:
+                try:
+                    refresh_effect_source(binding, source_terminal)
+                except (ValueError, RuntimeError, OSError) as exc:
+                    errors.append({"path": path, "error": str(exc)})
+                    continue
             if owner_mode == "adopt_unowned_after_terminal_proof":
                 adopted_unowned_count += 1
             retention = lifecycle.get("retention") if isinstance(lifecycle.get("retention"), dict) else {}
@@ -6408,6 +6624,9 @@ def _run_worktree_hygiene_reconcile(
         "actions": actions,
         "github_queries": github_queries,
         "candidate_pr_queries": candidate_pr_queries,
+        "candidate_attempts": candidate_attempts,
+        "candidate_budget": max_candidates,
+        "candidate_budget_deferred": len(deferred),
         "default_branch": default_branch,
         "archived": archived,
         "cleanup_plans": cleanup_plans,
@@ -8675,6 +8894,68 @@ def _run_pr_base_converge(
         if conflict_plan is not None:
             raise GripPreflightError("conflict resolution refused: head already contains exact base")
         _check(receipt, "base_contained_before", "pass", ancestry_before)
+        # A previous CAS can be remotely complete while its local object
+        # import failed. Reconcile only the missing immutable object here;
+        # never repeat the push or alter the checkout or shallow boundary.
+        local_import: dict[str, Any] = {
+            "status": "failed", "head_sha": expected_head,
+            "reason": "not_verified",
+        }
+
+        def object_present(sha: str) -> bool:
+            return _git_optional(repo, runner, [
+                "--no-replace-objects", "cat-file", "-e", f"{sha}^{{commit}}",
+            ]).get("returncode") == 0
+
+        try:
+            if object_present(expected_head) and object_present(expected_base_sha):
+                local_import.update(status="verified", reason=None)
+            else:
+                remote_url = str(_git(repo, runner, [
+                    "remote", "get-url", "origin",
+                ]).get("stdout", "")).strip()
+                repo_slug = grabowski_merge_guard._merge_guard_github_repository_identity(remote_url)
+                if (
+                    grabowski_merge_guard._pr_head_cas_github_ssh_login(remote_url, repo_slug) is None
+                    or str(before.get("url", "")).casefold()
+                    != f"https://github.com/{repo_slug}/pull/{pr_number}".casefold()
+                ):
+                    raise RuntimeError("converged PR origin identity mismatch")
+                commit = _json_stdout(_github(repo, github_runner, [
+                    "api", f"repos/{repo_slug}/git/commits/{expected_head}",
+                ]))
+                if not isinstance(commit, dict) or commit.get("sha") != expected_head:
+                    raise RuntimeError("converged PR commit identity mismatch")
+                parents = commit.get("parents")
+                tree = commit.get("tree")
+                if (
+                    not isinstance(parents, list)
+                    or not all(isinstance(p, dict) and isinstance(p.get("sha"), str)
+                               and re.fullmatch(r"[a-f0-9]{40}", p["sha"]) for p in parents)
+                    or not isinstance(tree, dict)
+                    or not isinstance(tree.get("sha"), str)
+                    or re.fullmatch(r"[a-f0-9]{40}", tree["sha"]) is None
+                ):
+                    raise RuntimeError("converged PR commit metadata invalid")
+
+                def run_import(stage, root, args, *, timeout=60):
+                    # The existing grip runner bounds every Git command to 30s.
+                    del stage, timeout
+                    return _git_optional(root, runner, args)
+
+                local_import = grabowski_merge_guard._import_published_head_object(
+                    repo, remote_url=remote_url, merge_sha=expected_head,
+                    parent_fields=[expected_head, *(p["sha"] for p in parents)],
+                    merge_tree_sha=tree["sha"], run=run_import,
+                    required_base_sha=expected_base_sha,
+                )
+        except Exception as exc:
+            local_import.update(status="failed", reason=f"import_exception:{type(exc).__name__}")
+        _check(
+            receipt, "local_object_import",
+            "pass" if local_import["status"] == "verified" else "warn",
+            str(local_import["reason"] or "verified"),
+        )
         current = read_pr()
         if current.get("number") != pr_number or current.get("state") != "OPEN":
             _check(
@@ -8736,6 +9017,7 @@ def _run_pr_base_converge(
         _check(receipt, "base_contained_after", "pass", ancestry_before)
         return {
             "action": "unchanged",
+            "local_object_import": local_import,
             "pr_number": pr_number,
             "base": base,
             "base_sha": expected_base_sha,
@@ -9008,6 +9290,15 @@ def _run_pr_create_or_update(
         body = body_value
     else:
         raise GripPreflightError("body parameter must be a string when provided")
+    binding_ids = _publication_task_ids(body)
+    if len(binding_ids) > 1 or (binding_ids and _publication_binding_exception(body)):
+        raise GripPreflightError("PR body has conflicting Bureau task markers")
+    if len(_publication_run_ids(body)) > 1:
+        raise GripPreflightError("PR body has conflicting Bureau run markers")
+    bound_id = binding_ids[0] if binding_ids else None
+    if not _publication_title_compatible(title, bound_id, body):
+        raise GripPreflightError("PR title conflicts with the Bureau task binding")
+    binding_fields = ",title,body,labels"
     requested_draft: bool | None = None
     if "draft" in parameters:
         requested_draft = _bool_parameter(parameters, "draft", False)
@@ -9060,7 +9351,7 @@ def _run_pr_create_or_update(
             "--state",
             "open",
             "--json",
-            "number,url,baseRefName,headRefName,headRefOid,isDraft",
+            "number,url,baseRefName,headRefName,headRefOid,isDraft" + binding_fields,
         ],
     ))
     existing = _open_pr_from_stdout(lookup)
@@ -9071,6 +9362,28 @@ def _run_pr_create_or_update(
         if existing.get("headRefOid") != expected_head:
             _check(receipt, "pr_head", "fail", f"actual={existing.get('headRefOid')} expected={expected_head}")
             raise GripPreflightError("existing PR head does not match expected_head")
+        existing_body = existing.get("body")
+        if (
+            not isinstance(existing_body, str)
+            or (_publication_binding_exception(existing_body) and
+                (bound_id is not None or not _publication_binding_exception(body)))
+            or any(item != bound_id for item in _publication_task_ids(existing_body))
+            or (_publication_run_ids(existing_body) and
+                _publication_run_ids(existing_body) != _publication_run_ids(body))
+            or not _publication_title_compatible(existing.get("title"), bound_id, body)
+            # A run marker takes precedence over a task marker in Bureau.
+            # Preserve observed run identity rather than introducing an
+            # unverified run on an explicitly task-bound publication.
+            or (
+                bound_id is not None
+                and not set(_publication_run_ids(body)).issubset(
+                    _publication_run_ids(existing_body)
+                    + _publication_run_ids(existing["title"])
+                )
+            )
+            or not _publication_binding_labels_compatible(existing, bound_id)
+        ):
+            raise GripPreflightError("existing PR Bureau binding is conflicting or unavailable")
         existing_draft = existing.get("isDraft")
         if not isinstance(existing_draft, bool):
             _check(receipt, "existing_pr_draft_state", "fail", f"actual={existing_draft!r}")
@@ -9129,7 +9442,7 @@ def _run_pr_create_or_update(
             "view",
             view_target,
             "--json",
-            "number,url,state,baseRefName,headRefName,headRefOid,isDraft,mergeable",
+            "number,url,state,baseRefName,headRefName,headRefOid,isDraft,mergeable" + binding_fields,
         ],
     ))
     if not isinstance(viewed, dict):
@@ -9138,6 +9451,18 @@ def _run_pr_create_or_update(
         _check(receipt, "pr_verify", "fail", json.dumps(viewed, sort_keys=True))
         raise GripActionError("PR verification did not match requested branch/base/head")
     _check(receipt, "pr_verify", "pass", str(viewed.get("number")))
+    viewed_body = viewed.get("body")
+    if (
+        not isinstance(viewed_body, str)
+        or (bound_id is not None and viewed_body != body)
+        or (_publication_binding_exception(viewed_body) and
+            (bound_id is not None or not _publication_binding_exception(body)))
+        or any(item != bound_id for item in _publication_task_ids(viewed_body))
+        or _publication_run_ids(viewed_body) != _publication_run_ids(body)
+        or not _publication_title_compatible(viewed.get("title"), bound_id, body)
+        or not _publication_binding_labels_compatible(viewed, bound_id)
+    ):
+        raise GripActionError("PR Bureau binding readback is not exact")
     viewed_draft = viewed.get("isDraft")
     if not isinstance(viewed_draft, bool):
         _check(receipt, "pr_draft_state", "fail", f"actual={viewed_draft!r}")
@@ -10926,6 +11251,120 @@ def _candidate_lane_lease_preservation_readback(
     return {"leases_preserved": None, "lease_state": "ambiguous_or_partial"}
 
 
+def _publication_task_ids(body: str) -> list[str]:
+    # Preserve duplicate structured declarations, but also recognize the
+    # consumer's legacy inline single-task markers without double-counting.
+    items = [
+        item
+        for match in re.finditer(r"(?im)^\s*Bureau-Tasks?\s*:\s*([^\n#]+)\s*$", body)
+        for item in re.split(r"[,\s]+", match.group(1).strip())
+        if item
+    ]
+    for item in re.findall(r"Bureau-Task:\s*([A-Za-z0-9][A-Za-z0-9._/-]*)", body):
+        if item not in items:
+            items.append(item)
+    return items
+
+
+def _publication_run_ids(text: str) -> list[str]:
+    return list(dict.fromkeys(re.findall(r"Bureau-Run:\s*([A-Za-z0-9][A-Za-z0-9._/-]*)", text)))
+
+
+def _publication_binding_exception(body: str) -> bool:
+    return re.search(
+        r"(?im)^\s*Bureau[-_ ](?:PR[-_ ])?Task[-_ ]Binding[-_ ]Exception\s*:", body
+    ) is not None
+
+
+def _publication_title_compatible(title: Any, task_id: str | None, body: str) -> bool:
+    return (
+        isinstance(title, str)
+        and not any(value != task_id for value in _publication_task_ids(title))
+        and set(_publication_run_ids(title)).issubset(_publication_run_ids(body))
+        and not (_publication_binding_exception(title) and
+                 (task_id is not None or not _publication_binding_exception(body)))
+    )
+
+
+def _verified_lane_publication_body(
+    manifest: dict[str, Any], inputs: dict[str, Any], body: str,
+    runner: CommandRunner,
+) -> str:
+    """Bind PR metadata to an exact open repository task, not a caller hint.
+
+    This establishes identity only; the existing lane and lease contracts
+    remain responsible for write and publication authority.
+    """
+    # This producer verifies a task identity, not a run identity. Bureau gives
+    # run markers precedence over task markers; accepting an unverified run
+    # here can make a correctly bound publication ambiguous or taskless.
+    if _publication_run_ids(body):
+        raise GripPreflightError("candidate publication cannot declare an unverified Bureau run binding")
+    binding = manifest.get("binding")
+    source = inputs.get("source")
+    if not any(
+        isinstance(value, dict) and value.get("kind") == "bureau_task"
+        for value in (binding, source)
+    ):
+        if _publication_task_ids(body):
+            raise GripPreflightError("external publication cannot declare an unverified Bureau task binding")
+        return body
+    if not isinstance(binding, dict) or binding != source:
+        raise GripPreflightError("Bureau publication source binding drifted")
+    task_id = binding.get("id")
+    if not isinstance(task_id, str) or re.fullmatch(r"[A-Z0-9][A-Z0-9._-]{2,127}", task_id) is None:
+        raise GripPreflightError("Bureau publication task identity is invalid")
+    repository = manifest.get("repository")
+    if not isinstance(repository, str) or repository != inputs.get("repo"):
+        raise GripPreflightError("Bureau publication repository binding drifted")
+    remote = str(_git(Path(repository), runner, ["remote", "get-url", "origin"]).get("stdout", "")).strip()
+    match = re.fullmatch(
+        r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
+        r"(heimgewebe/[A-Za-z0-9_.-]+?)(?:\.git)?", remote
+    )
+    if match is None:
+        raise GripPreflightError("Bureau publication repository identity is unavailable")
+    from grabowski_bureau_intake import grabowski_bureau_task_find
+
+    observed = grabowski_bureau_task_find(match.group(1), task_id=task_id, limit=1)
+    tasks = observed.get("tasks") if isinstance(observed, dict) else None
+    if (
+        not isinstance(observed, dict)
+        or observed.get("status") != "ok"
+        or observed.get("matching_count") != 1
+        or not isinstance(tasks, list)
+        or len(tasks) != 1
+        or not isinstance(tasks[0], dict)
+        or tasks[0].get("task_id") != task_id
+        or tasks[0].get("effective_state") not in {"inbox", "planned", "ready", "blocked", "stale"}
+    ):
+        raise GripPreflightError("Bureau publication task is not a verified open repository task")
+    declared = _publication_task_ids(body)
+    if _publication_binding_exception(body) or (declared and declared != [task_id]):
+        raise GripPreflightError("PR body conflicts with the verified Bureau task binding")
+    if declared:
+        return body
+    return (body.rstrip() + "\n\n" if body.strip() else "") + f"Bureau-Task: {task_id}"
+
+
+def _publication_binding_labels_compatible(pr: dict[str, Any], task_id: str | None) -> bool:
+    labels = pr.get("labels")
+    if not isinstance(labels, list):
+        return False
+    for label in labels:
+        name = label.get("name") if isinstance(label, dict) else None
+        if not isinstance(name, str):
+            return False
+        if re.match(r"(?i)^\s*Bureau[-_ ](?:PR[-_ ])?Task[-_ ]Binding[-_ ]Exception\s*(?::|/|=)", name):
+            if task_id is not None:
+                return False
+            continue
+        match = re.match(r"(?i)^\s*Bureau[-_ ]Tasks?\s*(?::|/|=)\s*(.+?)\s*$", name)
+        if match and match.group(1).strip() != task_id:
+            return False
+    return True
+
+
 def _candidate_open_pr_readback(
     repo: Path,
     github_runner: GithubRunner,
@@ -10933,14 +11372,18 @@ def _candidate_open_pr_readback(
     branch: str,
     base: str,
     expected_head: str,
+    expected_body: str | None = None,
 ) -> dict[str, Any] | None:
+    binding_ids = _publication_task_ids(expected_body or "")
+    bound_id = binding_ids[0] if len(binding_ids) == 1 else None
+    fields = "number,url,state,baseRefName,headRefName,headRefOid,isDraft,title,body,labels"
     value = _json_stdout(
         _github(
             repo,
             github_runner,
             [
                 "pr", "list", "--head", branch, "--state", "open", "--json",
-                "number,url,state,baseRefName,headRefName,headRefOid,isDraft",
+                fields,
             ],
         )
     )
@@ -10958,6 +11401,14 @@ def _candidate_open_pr_readback(
         and item.get("headRefName") == branch
         and item.get("headRefOid") == expected_head
         and item.get("isDraft") is False
+        and isinstance(item.get("body"), str)
+        and (bound_id is None or item.get("body") == expected_body)
+        and not (_publication_binding_exception(item["body"]) and
+                 (bound_id is not None or not _publication_binding_exception(expected_body or "")))
+        and not any(value != bound_id for value in _publication_task_ids(item["body"]))
+        and _publication_run_ids(item["body"]) == _publication_run_ids(expected_body or "")
+        and _publication_title_compatible(item.get("title"), bound_id, expected_body or "")
+        and _publication_binding_labels_compatible(item, bound_id)
     ):
         return dict(item)
     return None
@@ -11011,6 +11462,9 @@ def _delivery_pr_readback(
     body: str,
     draft: bool,
 ) -> dict[str, Any]:
+    binding_ids = _publication_task_ids(body)
+    bound_id = binding_ids[0] if len(binding_ids) == 1 else None
+    fields = "number,url,state,baseRefName,headRefName,headRefOid,isDraft,title,body,labels"
     try:
         value = _json_stdout(
             _github(
@@ -11024,7 +11478,7 @@ def _delivery_pr_readback(
                     "--state",
                     "open",
                     "--json",
-                    "number,url,state,baseRefName,headRefName,headRefOid,isDraft,title,body",
+                    fields,
                 ],
             )
         )
@@ -11046,6 +11500,16 @@ def _delivery_pr_readback(
         and isinstance(item.get("number"), int)
     )
     if not structural_exact:
+        return {"state": "drifted", "pr": dict(item)}
+    if (
+        not isinstance(item.get("body"), str)
+        or (_publication_binding_exception(item["body"]) and
+            (bound_id is not None or not _publication_binding_exception(body)))
+        or any(value != bound_id for value in _publication_task_ids(item["body"]))
+        or _publication_run_ids(item["body"]) != _publication_run_ids(body)
+        or not _publication_title_compatible(item.get("title"), bound_id, body)
+        or not _publication_binding_labels_compatible(item, bound_id)
+    ):
         return {"state": "drifted", "pr": dict(item)}
     metadata_exact = bool(
         item.get("isDraft") is draft
@@ -11249,6 +11713,10 @@ def _run_candidate_delivery_profile(
             expected_candidate_id=expected_candidate_id,
             expected_result_sha256=expected_result_sha256,
         )
+        body = _verified_lane_publication_body(context["manifest"], context["inputs"], body, runner)
+        binding_ids = _publication_task_ids(body)
+        if not _publication_title_compatible(title, binding_ids[0] if binding_ids else None, body):
+            raise GripPreflightError("PR title conflicts with the Bureau task binding")
         if context["terminal_closeout"] is None:
             _candidate_lane_lease_snapshots(
                 resource_store,
@@ -11952,6 +12420,15 @@ def _run_candidate_integration_ready(
     ):
         raise GripPreflightError("workspace Work Lane identity is invalid")
 
+    record = _candidate_lane_record(work_acquire, lane_id)
+    inputs = record.get("inputs")
+    if not isinstance(inputs, dict):
+        raise GripPreflightError("source Work Lane inputs are missing")
+    body = _verified_lane_publication_body(manifest, inputs, body, runner)
+    binding_ids = _publication_task_ids(body)
+    if not _publication_title_compatible(title, binding_ids[0] if binding_ids else None, body):
+        raise GripPreflightError("PR title conflicts with the Bureau task binding")
+
     try:
         adoption = workspace.grabowski_agent_workspace_adopt(workspace_id, expected_candidate_id, expected_result_sha256)
     except Exception as exc:
@@ -12095,6 +12572,7 @@ def _run_candidate_integration_ready(
                 branch=branch,
                 base=base,
                 expected_head=adopted_commit,
+                expected_body=body,
             )
         except GripActionError as exc:
             _check(receipt, "pr-exact-head", "fail", "open PR readback unavailable")

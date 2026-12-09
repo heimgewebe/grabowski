@@ -95,13 +95,20 @@ class FirstPartyResumeTests(unittest.TestCase):
             f._read(resumed, axis, "diff", "", "head", 1, 1)
         f._read(started, axis, "diff", "", "head", 1, 1)
 
-    def test_resume_rejects_drift(self):
+    def test_resume_preserves_committed_objects_and_rejects_origin_drift(self):
         f = self.f
         plan, started = self._start()
+        expected = f._git("show", f.head + ":" + f.source_path).splitlines()[0] + "\n"
         (f.repo / f.source_path).write_text("DRIFT = True\n", encoding="utf-8")
+        f._git("remote", "set-url", "origin", "https://github.com/other/untrusted.git")
         with self.assertRaises(review.ReviewExecutionRejected):
             self._resume(plan)
         self.assertFalse((self._session(started) / "resume-credentials").exists())
+        f._git("remote", "set-url", "origin", "https://github.com/heimgewebe/grabowski.git")
+        resumed = self._resume(plan)
+        self.assertEqual(started["review_session_id"], resumed["review_session_id"])
+        observed = f._read(resumed, review.REQUIRED_AXES[0], "source", f.source_path, "head", 1, 1)
+        self.assertEqual(expected, observed["content"])
 
 
 if __name__ == "__main__":

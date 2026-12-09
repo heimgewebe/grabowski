@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 from collections.abc import Iterator
@@ -44,6 +45,7 @@ import grabowski_resources as resources
 import grabowski_nonconflict as nonconflict
 import grabowski_consumer_surface as consumer_surface
 import grabowski_command_identity as command_identity
+import grabowski_git_ssh
 import grabowski_bureau_runtime_refresh_executor as bureau_runtime_refresh_executor
 import grabowski_lifecycle_projection as lifecycle_projection
 import grabowski_sqlite_store as sqlite_store
@@ -116,13 +118,17 @@ GRABOWSKI_REPOSITORY_SLUG = "heimgewebe/grabowski"
 MANAGED_BUILD_RESOLVER = (
     operator.HOME / ".local/lib/heim-pc/managed-build/scripts/managed_build.py"
 )
-MANAGED_BUILD_PYTHON = Path("/usr/bin/python3")
 MANAGED_CARGO_CACHE_ROOT = operator.HOME / ".cache/heim-pc/managed-builds/cargo"
 MANAGED_BUILD_STATE_ROOT = operator.HOME / ".local/state/heim-pc/managed-builds"
 MANAGED_CARGO_LOCK_ROOT = MANAGED_BUILD_STATE_ROOT / "cache-locks" / "cargo"
 MANAGED_CARGO_PROFILE = "operator-task"
 SYSTEMD_ENV_EXECUTABLE = "/usr/bin/env"
-FLOCK_EXECUTABLE = "/usr/bin/flock"
+FLOCK_EXECUTABLES = ("/usr/bin/flock", "/run/current-system/sw/bin/flock")
+# Keep the stable root-managed system alias in persisted argv across generations.
+FLOCK_EXECUTABLE = (
+    FLOCK_EXECUTABLES[1] if Path("/run/current-system").is_symlink()
+    else FLOCK_EXECUTABLES[0]
+)
 SCRIPT_EXECUTABLES = frozenset({"bash", "sh", "zsh", "fish", "python", "python3"})
 CARGO_TOKEN = re.compile(r"(?:^|[^A-Za-z0-9_])cargo(?:$|[^A-Za-z0-9_])")
 JUST_TOKEN = re.compile(r"(?:^|[^A-Za-z0-9_])just(?:$|[^A-Za-z0-9_])")
@@ -1261,27 +1267,42 @@ def _write_outcome_receipt(
             pass
     raise RuntimeError("Task lifecycle receipt could not be persisted")
 
-def _classify_observation(result: dict[str, Any], properties: dict[str, str]) -> str:
-    active = properties.get("ActiveState")
-    load = properties.get("LoadState")
-    unit_result = properties.get("Result")
-    exec_code = properties.get("ExecMainCode")
-    exec_status = properties.get("ExecMainStatus")
-    if unit_result == "success" and exec_status in {None, "", "0"}:
-        return "completed" if active not in {"active", "activating", "reloading"} else "running"
-    if active in {"active", "activating", "reloading"}:
-        return "running"
+def _classify_terminal_result(
+    unit_result: str | None, exec_code: str | None, exec_status: str | None,
+) -> str:
+    # The manager's service result includes stop/finalization failures, not
+    # merely the main process. In particular SIGTERM may be Result=success.
     if unit_result == "timeout":
         return "timed_out"
-    if unit_result in {"signal", "core-dump"} or exec_code in {"2", "3"}:
+    if unit_result in {"signal", "core-dump"} or exec_code in {"2", "3", "killed", "dumped"}:
         return "signalled"
-    if unit_result in {"exit-code", "resources", "protocol", "watchdog"} or active == "failed":
+    if unit_result in {"exit-code", "resources", "protocol", "watchdog", "oom-kill", "start-limit-hit"}:
         return "failed"
-    if result["returncode"] != 0 or load in {None, "not-found"}:
-        return "outcome_unknown"
-    if active in {"inactive", "deactivating"}:
-        return "completed" if unit_result in {None, "", "success"} else "failed"
+    if unit_result == "success" and exec_code in {"1", "exited"} and exec_status == "0":
+        return "completed"
     return "outcome_unknown"
+
+
+def _classify_observation(result: dict[str, Any], properties: dict[str, str]) -> str:
+    if (
+        result.get("returncode") != 0
+        or result.get("timed_out")
+        or result.get("outcome_unknown")
+        or result.get("stdout_truncated")
+    ):
+        return "outcome_unknown"
+    active = properties.get("ActiveState")
+    load = properties.get("LoadState")
+    if load not in {None, "", "not-found"} and active in {
+        "active", "activating", "reloading", "deactivating"
+    }:
+        return "running"
+    if load != "loaded" or active not in {"inactive", "failed"}:
+        return "outcome_unknown"
+    state = _classify_terminal_result(
+        properties.get("Result"), properties.get("ExecMainCode"), properties.get("ExecMainStatus")
+    )
+    return "outcome_unknown" if state == "completed" and active == "failed" else state
 
 
 TASK_SCHEMA_V5_COLUMN_SHAPES = {
@@ -2222,6 +2243,51 @@ def _task_unit(task_id: str, attempt: int) -> str:
 BUREAU_RUNTIME_REFRESH_PRELAUNCH_MIN_REMAINING_SECONDS = 600
 
 
+class _RuntimeRefreshPrelaunchDenied(ValueError):
+    """Definitive no-dispatch rejection at a named prelaunch boundary."""
+
+    def __init__(self, reason_code: str, message: str) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+
+
+def _runtime_refresh_prelaunch_denial(
+    request: dict[str, Any], intent: dict[str, Any], denied: _RuntimeRefreshPrelaunchDenied
+) -> dict[str, Any]:
+    # Only call before dispatch, after this invocation's journal/lease
+    # compensation is proven. This does not certify prior invocations.
+    return {
+        "task": None,
+        "runtime_refresh_prelaunch_denial": {
+            "schema_version": 1,
+            "kind": "grabowski_bureau_runtime_refresh_prelaunch_denial",
+            "status": "not_started",
+            "reason_code": denied.reason_code,
+            "intent_sha256": request["expected_intent_sha256"],
+            "target_sha256": intent["target_sha256"],
+            "approval_task_id": request["lease_task_id"],
+            "lease_owner": request["lease_owner"],
+            "no_task_record_created": True,
+            "no_process_started": True,
+            "current_invocation_prelaunch_cleanup_complete": True,
+            "does_not_establish": [
+                "absence of previous invocation or effects",
+                "future lease availability",
+                "future authority or deployment eligibility",
+            ],
+        },
+    }
+
+
+def _runtime_refresh_prelaunch_authority(intent: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return bureau_runtime_refresh_executor.validate_authority_execution_contract(intent)
+    except bureau_runtime_refresh_executor.BureauRuntimeRefreshExecutorError as exc:
+        raise _RuntimeRefreshPrelaunchDenied(
+            "authority_validation_denied", "Bureau runtime-refresh authority validation denied"
+        ) from exc
+
+
 def _runtime_refresh_prelaunch_lease_binding_request(
     request: dict[str, str],
     intent: dict[str, Any],
@@ -2246,31 +2312,41 @@ def _runtime_refresh_prelaunch_lease_binding_request(
         raise ValueError(
             "Bureau runtime-refresh prelaunch intent digest no longer matches its payload"
         )
-    lease_task_id = request.get("lease_task_id")
-    if not isinstance(lease_task_id, str) or intent.get("approval_task_id") != lease_task_id:
-        raise ValueError(
-            "Bureau runtime-refresh prelaunch authority task differs from the intent"
-        )
-    intent_authority = intent.get("authority_task_spec")
-    authority_task_id = authority_contract.get("task_id")
-    authority_revision = authority_contract.get("revision")
-    authority_spec_sha256 = authority_contract.get("spec_sha256")
-    if (
-        not isinstance(intent_authority, dict)
-        or authority_task_id != lease_task_id
-        or intent_authority.get("task_id") != lease_task_id
-        or isinstance(authority_revision, bool)
-        or not isinstance(authority_revision, int)
-        or authority_revision < 1
-        or intent_authority.get("revision") != authority_revision
-        or not isinstance(authority_spec_sha256, str)
-        or bureau_runtime_refresh_executor.SHA256_RE.fullmatch(authority_spec_sha256) is None
-        or intent_authority.get("spec_sha256") != authority_spec_sha256
-        or intent_authority.get("state") not in {"ready", "active"}
-    ):
-        raise ValueError(
-            "Bureau runtime-refresh prelaunch authority binding is invalid"
-        )
+    routine = bureau_runtime_refresh_executor.reserved_executor_intent(intent)
+    if routine:
+        if request.get("lease_task_id") != "" or authority_contract != (
+            bureau_runtime_refresh_executor.reserved_executor_contract()
+        ):
+            raise ValueError("routine refresh execution contract is invalid")
+        lease_task_id = None
+        authority_revision = None
+        authority_spec_sha256 = None
+    else:
+        lease_task_id = request.get("lease_task_id")
+        if not isinstance(lease_task_id, str) or intent.get("approval_task_id") != lease_task_id:
+            raise ValueError(
+                "Bureau runtime-refresh prelaunch authority task differs from the intent"
+            )
+        intent_authority = intent.get("authority_task_spec")
+        authority_task_id = authority_contract.get("task_id")
+        authority_revision = authority_contract.get("revision")
+        authority_spec_sha256 = authority_contract.get("spec_sha256")
+        if (
+            not isinstance(intent_authority, dict)
+            or authority_task_id != lease_task_id
+            or intent_authority.get("task_id") != lease_task_id
+            or isinstance(authority_revision, bool)
+            or not isinstance(authority_revision, int)
+            or authority_revision < 1
+            or intent_authority.get("revision") != authority_revision
+            or not isinstance(authority_spec_sha256, str)
+            or bureau_runtime_refresh_executor.SHA256_RE.fullmatch(authority_spec_sha256) is None
+            or intent_authority.get("spec_sha256") != authority_spec_sha256
+            or intent_authority.get("state") not in {"ready", "active"}
+        ):
+            raise ValueError(
+                "Bureau runtime-refresh prelaunch authority binding is invalid"
+            )
     target_sha256 = intent.get("target_sha256")
     if (
         not isinstance(target_sha256, str)
@@ -2288,7 +2364,9 @@ def _runtime_refresh_prelaunch_lease_binding_request(
         raise ValueError("Bureau runtime-refresh prelaunch expiry is invalid")
     remaining_seconds = int((expires - datetime.now(timezone.utc)).total_seconds())
     if remaining_seconds < BUREAU_RUNTIME_REFRESH_PRELAUNCH_MIN_REMAINING_SECONDS:
-        raise ValueError("Bureau runtime-refresh prelaunch intent expires too soon")
+        raise _RuntimeRefreshPrelaunchDenied(
+            "intent_expiring", "Bureau runtime-refresh prelaunch intent expires too soon"
+        )
     lease_owner = request.get("lease_owner")
     expected_lease_owner = f"runtime-refresh:{expected_intent[:16]}"
     if (
@@ -2330,8 +2408,10 @@ def _runtime_refresh_prelaunch_lease_binding_request(
         "target_sha256": target_sha256,
         "lease_owner": lease_owner,
         "lease_task_id": lease_task_id,
-        "authority_revision": authority_revision,
-        "authority_spec_sha256": authority_spec_sha256,
+        **({} if routine else {
+            "authority_revision": authority_revision,
+            "authority_spec_sha256": authority_spec_sha256,
+        }),
         "task_id": task_id,
         "executor_unit": unit,
         "resource_keys": canonical_keys,
@@ -2353,9 +2433,10 @@ def _acquire_missing_runtime_refresh_prelaunch_leases(
         key for key, lease in current.items() if lease.get("owner_id") != owner
     )
     if foreign:
-        raise PermissionError(
+        raise _RuntimeRefreshPrelaunchDenied(
+            "resource_conflict",
             "Bureau runtime-refresh prelaunch resource lease is owned by another owner: "
-            + foreign[0]
+            + foreign[0],
         )
     missing = [key for key in keys if key not in current]
     if not missing:
@@ -2372,8 +2453,9 @@ def _acquire_missing_runtime_refresh_prelaunch_leases(
         raise ValueError("Bureau runtime-refresh prelaunch expiry is invalid")
     remaining_seconds = int((expires - datetime.now(timezone.utc)).total_seconds())
     if remaining_seconds <= BUREAU_RUNTIME_REFRESH_PRELAUNCH_MIN_REMAINING_SECONDS:
-        raise ValueError(
-            "Bureau runtime-refresh prelaunch approval expires too soon for lease acquisition"
+        raise _RuntimeRefreshPrelaunchDenied(
+            "intent_expiring",
+            "Bureau runtime-refresh prelaunch approval expires too soon for lease acquisition",
         )
     acquisition_marker = {
         "schema_version": 1,
@@ -2381,17 +2463,25 @@ def _acquire_missing_runtime_refresh_prelaunch_leases(
         "executor_unit": request["executor_unit"],
         "request_sha256": request["request_sha256"],
     }
-    acquired = resources.acquire_resources(
-        owner,
-        missing,
-        purpose=f"Bureau runtime-refresh prelaunch {request['intent_sha256'][:16]}",
-        ttl_seconds=min(resources.MAX_TTL_SECONDS, remaining_seconds),
-        metadata={
-            "approval_task_id": request["lease_task_id"],
-            "intent_sha256": request["intent_sha256"],
-            BUREAU_RUNTIME_REFRESH_PRELAUNCH_ACQUISITION_METADATA_KEY: acquisition_marker,
-        },
-    )
+    try:
+        acquired = resources.acquire_resources(
+            owner,
+            missing,
+            purpose=f"Bureau runtime-refresh prelaunch {request['intent_sha256'][:16]}",
+            ttl_seconds=min(resources.MAX_TTL_SECONDS, remaining_seconds),
+            metadata={
+                **({"approval_task_id": request["lease_task_id"]}
+                   if request["lease_task_id"] is not None else {}),
+                "intent_sha256": request["intent_sha256"],
+                BUREAU_RUNTIME_REFRESH_PRELAUNCH_ACQUISITION_METADATA_KEY: acquisition_marker,
+            },
+        )
+    except (resources.ResourceConflict, resources.ResourceUncertaintyConflict) as exc:
+        # The resource transaction rolls back on conflict. The caller still
+        # must remove its own acquisition journal before reporting no dispatch.
+        raise _RuntimeRefreshPrelaunchDenied(
+            "resource_conflict", "Bureau runtime-refresh atomic lease acquisition denied"
+        ) from exc
     return {
         "owner_id": owner,
         "resource_keys": missing,
@@ -2469,8 +2559,7 @@ def _runtime_refresh_prelaunch_acquisition_journal(
         or not isinstance(lease_owner, str)
         or bureau_runtime_refresh_executor.OWNER_RE.fullmatch(lease_owner) is None
         or lease_owner != f"runtime-refresh:{intent_sha256[:16]}"
-        or not isinstance(lease_task_id, str)
-        or not lease_task_id
+        or (lease_task_id is not None and (not isinstance(lease_task_id, str) or not lease_task_id))
         or not isinstance(raw_keys, list)
         or any(not isinstance(item, str) for item in raw_keys)
     ):
@@ -2544,8 +2633,7 @@ def _normalize_runtime_refresh_prelaunch_acquisition_journal(
         or not isinstance(owner, str)
         or bureau_runtime_refresh_executor.OWNER_RE.fullmatch(owner) is None
         or owner != f"runtime-refresh:{intent_sha256[:16]}"
-        or not isinstance(lease_task_id, str)
-        or not lease_task_id
+        or (lease_task_id is not None and (not isinstance(lease_task_id, str) or not lease_task_id))
         or not isinstance(raw_keys, list)
         or any(not isinstance(item, str) for item in raw_keys)
     ):
@@ -3411,19 +3499,73 @@ def _bounded_script_mentions_cargo(candidate: Path, root: Path) -> bool:
     text = _bounded_regular_text(candidate, root)
     return text is not None and _text_may_invoke_cargo(text, root)
 
-def _command_may_invoke_cargo(command: list[str], *, cwd: str, root: Path) -> bool:
+def _native_nonbuild_cargo(command: list[str]) -> bool:
+    # Do not infer native Cargo identity from a basename or PATH lookup.
+    if command[0] not in {"/usr/bin/cargo", "/run/current-system/sw/bin/cargo"}:
+        return False
+    if not (
+        command[1:] in (["--version"], ["-V"])
+        or (
+            len(command) > 1
+            and command[1] in {
+                "metadata", "tree", "fetch", "update", "generate-lockfile",
+                "locate-project", "pkgid", "verify-project",
+            }
+        )
+    ):
+        return False
+    try:
+        resolved = grabowski_git_ssh._root_managed_resolution(Path(command[0]))
+    except (OSError, RuntimeError):
+        return False
+    return (
+        resolved.is_file() and os.access(resolved, os.X_OK)
+        and (
+            command[0] == "/usr/bin/cargo"
+            or resolved.is_relative_to(Path("/nix/store"))
+        )
+    )
+
+
+def _command_may_invoke_cargo(
+    command: list[str], *, cwd: str, root: Path, direct: bool = True,
+) -> bool:
     executable = Path(command[0]).name
     if executable == "cargo":
-        return True
+        return not (direct and _native_nonbuild_cargo(command))
     if executable in {"just", "make"}:
         return _wrapper_definition_mentions_cargo(executable, root)
     if executable in {"env", "command"}:
         for index, item in enumerate(command[1:], start=1):
             if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", item):
                 continue
-            return _command_may_invoke_cargo(command[index:], cwd=cwd, root=root)
+            return _command_may_invoke_cargo(command[index:], cwd=cwd, root=root, direct=False)
         return False
-    if executable in SCRIPT_EXECUTABLES:
+    runtime_python = command[0] == str(GRABOWSKI_RUNTIME_PYTHON)
+    if executable in SCRIPT_EXECUTABLES or runtime_python:
+        # A direct, explicitly bound interpreter with isolated/no-site startup
+        # and a single literal print has no build effect. Unknown executables
+        # and env wrappers keep the previous conservative text classification.
+        if (
+            direct and runtime_python
+            and len(command) == 5 and command[1:4] == ["-I", "-S", "-c"]
+        ):
+            try:
+                body = ast.parse(command[4]).body
+            except (SyntaxError, ValueError, RecursionError):
+                body = []
+            if len(body) == 1 and isinstance(body[0], ast.Expr):
+                call = body[0].value
+                if (
+                    isinstance(call, ast.Call)
+                    and isinstance(call.func, ast.Name)
+                    and call.func.id == "print"
+                    and len(call.args) == 1
+                    and isinstance(call.args[0], ast.Constant)
+                    and isinstance(call.args[0].value, str)
+                    and not call.keywords
+                ):
+                    return False
         if _text_may_invoke_cargo(" ".join(command[1:]), root):
             return True
         for item in command[1:]:
@@ -3474,6 +3616,7 @@ def _managed_cargo_request_root(
     target: dict[str, Any],
     cwd: str,
     execution_backend: str,
+    direct_exemptions: bool = True,
 ) -> Path | None:
     if target["transport"] != "local" or execution_backend != "systemd-user":
         return None
@@ -3482,7 +3625,7 @@ def _managed_cargo_request_root(
     root = _local_git_root(cwd)
     if root is None or not _regular_cargo_lock(root):
         return None
-    if not _command_may_invoke_cargo(command, cwd=cwd, root=root):
+    if not _command_may_invoke_cargo(command, cwd=cwd, root=root, direct=direct_exemptions):
         return None
     return root
 
@@ -3504,7 +3647,7 @@ def _resolve_managed_cargo_target_dir(
         return None
     try:
         resolver_info = MANAGED_BUILD_RESOLVER.lstat()
-        python_resolved = MANAGED_BUILD_PYTHON.resolve(strict=True)
+        python_resolved = GRABOWSKI_RUNTIME_PYTHON.resolve(strict=True)
         python_info = python_resolved.stat()
     except OSError as exc:
         raise RuntimeError("Managed-build resolver runtime is unavailable") from exc
@@ -3512,13 +3655,13 @@ def _resolve_managed_cargo_target_dir(
         stat.S_ISLNK(resolver_info.st_mode)
         or not stat.S_ISREG(resolver_info.st_mode)
         or not stat.S_ISREG(python_info.st_mode)
-        or python_resolved.parent != Path("/usr/bin")
+        or not os.access(python_resolved, os.X_OK)
     ):
         raise RuntimeError("Managed-build resolver runtime is unsafe")
     profile = _managed_cargo_profile(command)
     result = operator._run(
         [
-            str(MANAGED_BUILD_PYTHON),
+            str(python_resolved),
             str(MANAGED_BUILD_RESOLVER),
             "prepare-environment",
             "--repo",
@@ -3620,8 +3763,14 @@ def _managed_cargo_lifecycle_lock(cargo_target_dir: str) -> Path:
         or not MANAGED_CARGO_LOCK_ROOT.is_dir()
     ):
         raise RuntimeError("managed Cargo lifecycle lock root is unsafe")
-    if not Path(FLOCK_EXECUTABLE).is_file() or not os.access(FLOCK_EXECUTABLE, os.X_OK):
+    try:
+        flock_path = grabowski_git_ssh._root_managed_resolution(Path(FLOCK_EXECUTABLE))
+    except OSError as exc:
+        raise RuntimeError("managed Cargo lifecycle lock executable is unavailable") from exc
+    if not flock_path.is_file() or not os.access(flock_path, os.X_OK):
         raise RuntimeError("managed Cargo lifecycle lock executable is unavailable")
+    if FLOCK_EXECUTABLE == FLOCK_EXECUTABLES[1] and not flock_path.is_relative_to(Path("/nix/store")):
+        raise RuntimeError("managed Cargo lifecycle lock executable is unsafe")
     return lifecycle_lock
 
 
@@ -5332,7 +5481,7 @@ def _record_matches_unprepared_managed_cargo_command(
     if len(stored) == len(command) + 3 and stored[3:] == command:
         target_dir = _explicit_managed_cargo_target_dir(command)
         if (
-            stored[0] != FLOCK_EXECUTABLE
+            stored[0] not in FLOCK_EXECUTABLES
             or stored[1] != "--shared"
             or target_dir is None
         ):
@@ -5347,7 +5496,7 @@ def _record_matches_unprepared_managed_cargo_command(
     if len(stored) != len(command) + 5 or stored[5:] != command:
         return False
     if (
-        stored[0] != FLOCK_EXECUTABLE
+        stored[0] not in FLOCK_EXECUTABLES
         or stored[1] != "--shared"
         or Path(stored[3]).name != Path(SYSTEMD_ENV_EXECUTABLE).name
         or not stored[4].startswith("CARGO_TARGET_DIR=")
@@ -5370,17 +5519,18 @@ def _managed_cargo_command_sql_predicate(
     parameters: list[Any] = [_canonical_json(command)]
     explicit_target = _explicit_managed_cargo_target_dir(command)
     if explicit_target is not None:
-        clauses.append("argv_json=?")
-        parameters.append(
-            _canonical_json(
-                [
-                    FLOCK_EXECUTABLE,
-                    "--shared",
-                    str(_managed_cargo_lifecycle_lock_path(explicit_target)),
-                    *command,
-                ]
+        for executable in FLOCK_EXECUTABLES:
+            clauses.append("argv_json=?")
+            parameters.append(
+                _canonical_json(
+                    [
+                        executable,
+                        "--shared",
+                        str(_managed_cargo_lifecycle_lock_path(explicit_target)),
+                        *command,
+                    ]
+                )
             )
-        )
 
     target_prefix = "CARGO_TARGET_DIR="
     wrapper_terms = [
@@ -5388,7 +5538,7 @@ def _managed_cargo_command_sql_predicate(
         "json_type(argv_json)='array'",
         "json_array_length(argv_json)=?",
         "json_type(argv_json, '$[0]')='text'",
-        "json_extract(argv_json, '$[0]')=?",
+        "json_extract(argv_json, '$[0]') IN (?,?)",
         "json_type(argv_json, '$[1]')='text'",
         "json_extract(argv_json, '$[1]')=?",
         "json_type(argv_json, '$[2]')='text'",
@@ -5400,7 +5550,7 @@ def _managed_cargo_command_sql_predicate(
     ]
     wrapper_parameters: list[Any] = [
         len(command) + 5,
-        FLOCK_EXECUTABLE,
+        *FLOCK_EXECUTABLES,
         "--shared",
         Path(SYSTEMD_ENV_EXECUTABLE).name,
         len(target_prefix),
@@ -5664,6 +5814,9 @@ def _guard_unprepared_managed_cargo_retry(
         target=target,
         cwd=cwd,
         execution_backend=execution_backend,
+        # A newly exempt command may still have an older wrapped identity.
+        # Check that history without forcing new resolver preparation.
+        direct_exemptions=False,
     )
     explicit_managed_target = (
         _explicit_managed_cargo_target_dir(command) if local_systemd else None
@@ -5768,13 +5921,57 @@ def _effective_observed_state(record: dict[str, Any], observed_state: str) -> st
     return stored_state if _is_terminal_state(stored_state) else observed_state
 
 
+def _task_launch_acknowledged(record: dict[str, Any]) -> bool:
+    # Not-found during an outstanding or ambiguous dispatch does not establish
+    # that the task cannot start later. Keep its existing fencing in place.
+    try:
+        launcher = json.loads(record.get("launcher_json") or "{}")
+    except (ValueError, TypeError):
+        return False
+    return (
+        isinstance(launcher, dict) and record.get("state") != "launching"
+        and type(launcher.get("returncode")) is int and launcher["returncode"] == 0
+        and not launcher.get("pending") and not launcher.get("timed_out")
+        and not launcher.get("outcome_unknown") and not launcher.get("launch_not_dispatched")
+    )
+
+
+def _confirmed_task_unit_absence(observation: dict[str, Any] | None) -> bool:
+    observation = observation or {}
+    probe, props = observation.get("probe"), observation.get("properties")
+    return (
+        isinstance(probe, dict) and isinstance(props, dict)
+        and type(probe.get("returncode")) is int
+        and probe["returncode"] in {0, 1, 3, 4}
+        and not probe.get("timed_out")
+        and not probe.get("outcome_unknown")
+        and not probe.get("stdout_truncated")
+        and props.get("LoadState") == "not-found"
+        and props.get("ActiveState") == "inactive"
+        and props.get("SubState") == "dead"
+        and props.get("Result") in {None, "", "success"}
+        and props.get("ExecMainCode") in {None, "", "0"}
+        and props.get("ExecMainStatus") in {None, "", "0"}
+    )
+
+
 @_serialize_task_mutation
 def _maintain_record_resources(
     record: dict[str, Any],
     state: str,
+    *,
+    observation: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     if state not in LEASE_MAINTENANCE_TASK_STATES:
         return None
+    if (
+        state == "outcome_unknown"
+        and _task_launch_acknowledged(record)
+        and _confirmed_task_unit_absence(observation)
+    ):
+        # The result remains unknown, but no supervised process exists to renew
+        # or reacquire a writer lease for. Existing leases retain their TTL.
+        return {"maintained": False, "mode": "not_renewed_confirmed_absence"}
     keys = _record_resource_keys(record)
     if not keys:
         return None
@@ -6815,8 +7012,11 @@ def _launch_argv(
         "--property=PrivateTmp=no",
         "--property=MemoryDenyWriteExecute=no",
         "--property=UMask=0077",
-        "--property=StandardOutput=null",
+        # User stdout/stderr are still captured by the existing wrapper;
+        # only the native post-hook needs the manager-owned journal stream.
+        "--property=StandardOutput=journal",
         "--property=StandardError=journal",
+        command_identity.task_terminal_post_property(record["argv_sha256"]),
         f"--property=LogRateLimitIntervalSec={TASK_LOG_RATE_LIMIT_INTERVAL_SECONDS}s",
         f"--property=LogRateLimitBurst={TASK_LOG_RATE_LIMIT_BURST}",
         f"--property=RuntimeMaxSec={record['runtime_seconds']}s",
@@ -8637,8 +8837,134 @@ def _set_state(
     chronik.record_task_state_safely(updated, state)
     return updated
 
+def _task_terminal_journal_evidence(
+    record: dict[str, Any], result: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Accept only a unique native journal result for this exact task attempt.
+
+    Journald metadata binds unit and invocation; same-UID code is not an
+    independent security boundary. Missing, truncated, malformed or conflicting
+    records establish no outcome. The journal may be rotated or unavailable.
+    """
+    if (
+        result.get("returncode") != 0 or result.get("timed_out")
+        or result.get("outcome_unknown") or result.get("stdout_truncated")
+    ):
+        return None
+    stdout = result.get("stdout")
+    if not isinstance(stdout, str):
+        return None
+    lines = stdout.splitlines()
+    if not 0 < len(lines) < command_identity.TASK_TERMINAL_JOURNAL_LINES:
+        return None
+    unit = _authoritative_unit(record)
+    unit_field = "_SYSTEMD_UNIT" if _is_root_systemd_backend(record) else "_SYSTEMD_USER_UNIT"
+    try:
+        launcher = json.loads(record.get("launcher_json") or "{}")
+        if not isinstance(launcher, dict):
+            return None
+        match = re.search(r"invocation ID: ([0-9a-fA-F]{32})\b", str(launcher.get("stderr", "")))
+        proofs = set()
+        for line in lines:
+            entry = json.loads(line)
+            if not isinstance(entry, dict):
+                return None
+            if (
+                entry.get(unit_field) != unit
+                or entry.get("_TRANSPORT") != "stdout"
+                or (_is_root_systemd_backend(record) and entry.get("_UID") != "0")
+            ):
+                return None
+            invocation = entry.get("_SYSTEMD_INVOCATION_ID")
+            if (
+                not isinstance(invocation, str) or re.fullmatch(r"[0-9a-f]{32}", invocation) is None
+                or invocation == "0"*32 or (match and invocation != match.group(1).lower())
+            ):
+                return None
+            timestamp = int(entry["__REALTIME_TIMESTAMP"])
+            if timestamp <= 0:
+                return None
+            # The journal's clock is host-local. Never compare its timestamp
+            # to the operator host's wall clock across SSH.
+            message = entry.get("MESSAGE")
+            if not isinstance(message, str):
+                return None
+            parsed = re.fullmatch(
+                re.escape(command_identity.TASK_TERMINAL_MESSAGE_PREFIX)
+                + r"argv_sha256=([0-9a-f]{64}) service_result=([a-z-]+) "
+                r"exit_code=([a-z-]*) exit_status=([A-Za-z0-9_-]*) invocation=([0-9a-f]{32})",
+                message,
+            )
+            if not parsed or parsed[1] != record["argv_sha256"] or parsed[5] != invocation:
+                return None
+            proofs.add((invocation, parsed[2], parsed[3], parsed[4]))
+        if len(proofs) != 1:
+            return None
+        invocation, service_result, exit_code, exit_status = proofs.pop()
+        return {
+            "source": "systemd-journal-terminal-v1", "unit": unit,
+            "invocation_id": invocation, "argv_sha256": record["argv_sha256"],
+            "service_result": service_result, "exit_code": exit_code, "exit_status": exit_status,
+        }
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def _resolve_collected_task_outcome(
+    record: dict[str, Any], observation: dict[str, Any], *, bound_local_user: bool = False,
+    effect_only: bool = False,
+) -> dict[str, Any]:
+    if (
+        observation["state"] != "outcome_unknown"
+        or _is_terminal_state(str(record.get("state")))
+        or not _confirmed_task_unit_absence(observation)
+    ):
+        return observation
+    if effect_only and _task_launch_acknowledged(record):
+        # The drain caller needs only absence of a live effect. It must not
+        # query the journal for a result that cannot change that decision.
+        # Ambiguous launches still need positive evidence of termination.
+        return observation
+    try:
+        launcher = json.loads(record.get("launcher_json") or "{}")
+        if (
+            not isinstance(launcher, dict)
+            or launcher.get(command_identity.TASK_TERMINAL_JOURNAL_BINDING) is not True
+        ):
+            # Legacy attempts cannot have this terminal marker. Do not query
+            # their journal indefinitely. New pending launches carry the same
+            # binding before dispatch, so crash recovery can still observe them.
+            return observation
+        unit = _authoritative_unit(record)
+        if _is_root_systemd_backend(record):
+            result = privileged.root_task_systemd_request(
+                _root_task_payload(
+                    record, "journal", max_lines=command_identity.TASK_TERMINAL_JOURNAL_LINES,
+                    terminal_result=True,
+                ), timeout_seconds=30, max_output_bytes=8192,
+            )
+        elif bound_local_user:
+            result = operator._run(
+                command_identity.task_terminal_journal_argv(unit, root=False),
+                cwd=operator.HOME, timeout_seconds=30, max_output_bytes=8192,
+            )
+        else:
+            resolved_host, _, _ = _resolve_task_dispatch_host(str(record["host"]))
+            result = fleet.run_fleet_task_terminal_journal(
+                resolved_host, unit, expected_target=_task_output_remote_target(record),
+                timeout_seconds=30, max_output_bytes=8192,
+            )["result"]
+        proof = _task_terminal_journal_evidence(record, result)
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, PermissionError):
+        proof = None
+    if proof is not None:
+        state = _classify_terminal_result(proof["service_result"], proof["exit_code"], proof["exit_status"])
+        return {**observation, "state": state, "exit_evidence": proof}
+    return observation
+
+
 def _observe(
-    record: dict[str, Any], *, bound_local_user: bool = False
+    record: dict[str, Any], *, bound_local_user: bool = False, effect_only: bool = False
 ) -> dict[str, Any]:
     if bound_local_user and (
         _is_root_systemd_backend(record)
@@ -8664,18 +8990,18 @@ def _observe(
             "systemd_scope": _systemd_scope(record),
         }
         properties: dict[str, str] = {}
-        for line in result.get("stdout", "").splitlines():
+        for line in str(result.get("stdout") or "").splitlines():
             if "=" in line:
                 key, value = line.split("=", 1)
                 properties[key] = value
         state = "outcome_unknown" if result.get("outcome_unknown") else _classify_observation(result, properties)
-        return {
+        return _resolve_collected_task_outcome(record, {
             "state": state,
             "properties": properties,
             "probe": result,
             "observer": observer,
             "observed_at_unix": _now(),
-        }
+        }, effect_only=effect_only)
 
     command = [
         "systemctl",
@@ -8735,18 +9061,18 @@ def _observe(
                 "fallback_from": "fleet-dispatch-permission-denied",
             }
     properties: dict[str, str] = {}
-    for line in result.get("stdout", "").splitlines():
+    for line in str(result.get("stdout") or "").splitlines():
         if "=" in line:
             key, value = line.split("=", 1)
             properties[key] = value
     state = _classify_observation(result, properties)
-    return {
+    return _resolve_collected_task_outcome(record, {
         "state": state,
         "properties": properties,
         "probe": result,
         "observer": observer,
         "observed_at_unix": _now(),
-    }
+    }, bound_local_user=bound_local_user, effect_only=effect_only)
 
 
 
@@ -8807,12 +9133,18 @@ def recovery_active_task_effects(
     for row in rows:
         record = dict(row)
         try:
-            observation = _observe(record)
+            observation = _observe(record, effect_only=True)
         except Exception as exc:
             raise RuntimeError(
                 f"recovery_task_observation_unavailable:{record.get('task_id', 'unknown')}"
             ) from exc
         observed_state = str(observation.get("state") or "outcome_unknown")
+        if (
+            observed_state == "outcome_unknown"
+            and _task_launch_acknowledged(record)
+            and _confirmed_task_unit_absence(observation)
+        ):
+            continue
         if observed_state in active_states or observed_state == "outcome_unknown":
             effects.append(
                 "task:"
@@ -9245,11 +9577,10 @@ def grabowski_task_start(
             )
         executor_request = bureau_runtime_refresh_executor.parse_reserved_task_request(argv)
         executor_intent = bureau_runtime_refresh_executor.load_bound_intent(executor_request)
-        executor_authority_contract = (
-            bureau_runtime_refresh_executor.validate_authority_execution_contract(
-                executor_intent
-            )
-        )
+        try:
+            executor_authority_contract = _runtime_refresh_prelaunch_authority(executor_intent)
+        except _RuntimeRefreshPrelaunchDenied as denied:
+            return _runtime_refresh_prelaunch_denial(executor_request, executor_intent, denied)
         command = bureau_runtime_refresh_executor.build_executor_command(
             executor_request, runtime_python=GRABOWSKI_RUNTIME_PYTHON
         )
@@ -9305,15 +9636,16 @@ def grabowski_task_start(
             raise RuntimeError(
                 "Bureau runtime-refresh executor authority vanished before prelaunch validation"
             )
-        executor_lease_binding_request = (
-            _runtime_refresh_prelaunch_lease_binding_request(
+        try:
+            executor_lease_binding_request = _runtime_refresh_prelaunch_lease_binding_request(
                 executor_request,
                 executor_intent,
                 executor_authority_contract,
                 task_id,
                 _task_unit(task_id, 1),
             )
-        )
+        except _RuntimeRefreshPrelaunchDenied as denied:
+            return _runtime_refresh_prelaunch_denial(executor_request, executor_intent, denied)
     executor_prelaunch_recovery: dict[str, Any] | None = None
     if executor_request is not None:
         operator._require_operator_mutation(
@@ -9332,24 +9664,24 @@ def grabowski_task_start(
         recovery_executor_intent = (
             bureau_runtime_refresh_executor.load_bound_intent(executor_request)
         )
-        recovery_executor_authority_contract = (
-            bureau_runtime_refresh_executor.validate_authority_execution_contract(
+        try:
+            recovery_executor_authority_contract = _runtime_refresh_prelaunch_authority(
                 recovery_executor_intent
             )
-        )
-        recovery_executor_lease_binding_request = (
-            _runtime_refresh_prelaunch_lease_binding_request(
+            recovery_executor_lease_binding_request = _runtime_refresh_prelaunch_lease_binding_request(
                 executor_request,
                 recovery_executor_intent,
                 recovery_executor_authority_contract,
                 task_id,
                 _task_unit(task_id, 1),
             )
-        )
-        if recovery_executor_lease_binding_request != executor_lease_binding_request:
-            raise RuntimeError(
-                "Bureau runtime-refresh prelaunch authority changed before recovery"
-            )
+            if recovery_executor_lease_binding_request != executor_lease_binding_request:
+                raise _RuntimeRefreshPrelaunchDenied(
+                    "authority_validation_denied",
+                    "Bureau runtime-refresh prelaunch authority changed before recovery",
+                )
+        except _RuntimeRefreshPrelaunchDenied as denied:
+            return _runtime_refresh_prelaunch_denial(executor_request, executor_intent, denied)
         executor_intent = recovery_executor_intent
         executor_authority_contract = recovery_executor_authority_contract
         executor_lease_binding_request = recovery_executor_lease_binding_request
@@ -9830,6 +10162,7 @@ def grabowski_task_start(
         "launcher_json": _canonical_json(
             {
                 "pending": True,
+                command_identity.TASK_TERMINAL_JOURNAL_BINDING: True,
                 **(
                     {TASK_OUTPUT_LAUNCHER_BINDING_KEY: task_output_managed_from_attempt}
                     if task_output_managed_from_attempt is not None
@@ -9895,10 +10228,8 @@ def grabowski_task_start(
             live_executor_intent = (
                 bureau_runtime_refresh_executor.load_bound_intent(executor_request)
             )
-            live_executor_authority_contract = (
-                bureau_runtime_refresh_executor.validate_authority_execution_contract(
-                    live_executor_intent
-                )
+            live_executor_authority_contract = _runtime_refresh_prelaunch_authority(
+                live_executor_intent
             )
             revalidated_executor_lease_binding_request = (
                 _runtime_refresh_prelaunch_lease_binding_request(
@@ -9914,8 +10245,9 @@ def grabowski_task_start(
                 or revalidated_executor_lease_binding_request
                 != executor_lease_binding_request
             ):
-                raise RuntimeError(
-                    "Bureau runtime-refresh prelaunch authority changed before mutation"
+                raise _RuntimeRefreshPrelaunchDenied(
+                    "authority_validation_denied",
+                    "Bureau runtime-refresh prelaunch authority changed before mutation",
                 )
             executor_intent = live_executor_intent
             executor_authority_contract = live_executor_authority_contract
@@ -9933,6 +10265,22 @@ def grabowski_task_start(
                     executor_lease_binding_request, executor_intent
                 )
             )
+            if bureau_runtime_refresh_executor.reserved_executor_intent(executor_intent):
+                # Exact operation reuse was already resolved above. With the
+                # resource set now exclusively owned, never launch a second
+                # executor for a previously recorded target attempt.
+                refresh_root = Path(executor_intent["state_root"])
+                attempt_root = refresh_root / "attempts" / executor_intent["target_sha256"]
+                no_effect = refresh_root / "no-effect-results" / (
+                    executor_intent["intent_sha256"] + ".json"
+                )
+                if any(os.path.lexists(path) for path in (
+                    attempt_root / "started.json", attempt_root / "result.json", no_effect,
+                )):
+                    raise _RuntimeRefreshPrelaunchDenied(
+                        "target_attempt_exists",
+                        "Bureau runtime-refresh already has an attempt or no-effect result",
+                    )
             executor_lease_binding_plan = (
                 resources.prepare_runtime_refresh_executor_lease_binding(
                     executor_lease_binding_request["lease_owner"],
@@ -9974,6 +10322,9 @@ def grabowski_task_start(
                 "intent_sha256": executor_lease_binding_request["intent_sha256"],
                 "request_sha256": executor_lease_binding_request["request_sha256"],
                 "binding_sha256": executor_lease_binding["binding_sha256"],
+                # Retain exact post-bind snapshots in the existing task record.
+                # A terminal pre-effect failure has no Bureau attempt result.
+                "bound_leases": executor_lease_binding["bound_leases"],
                 "binding_plan_sha256": executor_lease_binding_plan["plan_sha256"],
                 "journal_sha256": executor_lease_binding_journal["journal_sha256"],
                 "executor_unit": unit,
@@ -10135,9 +10486,24 @@ def grabowski_task_start(
                         + compensation_detail
                     )
                 raise failure from exc
+        if (
+            isinstance(exc, _RuntimeRefreshPrelaunchDenied)
+            and executor_request is not None
+            and executor_intent is not None
+            and executor_lease_binding is None
+            and safe_acquisition_cleanup
+            and executor_acquisition_compensation_error is None
+            and executor_lease_binding_journal is None
+            and not task_resources
+        ):
+            # These typed denials occur strictly before task persistence and
+            # before binding any executor lease. The native compensation above
+            # has removed the acquisition journal, if one was created.
+            return _runtime_refresh_prelaunch_denial(executor_request, executor_intent, exc)
         raise
     launcher = {
         **_launch(record),
+        command_identity.TASK_TERMINAL_JOURNAL_BINDING: True,
         **(
             {
                 TASK_OUTPUT_REMOTE_TARGET_BINDING_KEY: task_output_remote_target,
@@ -10341,7 +10707,7 @@ def _task_status_after_mutation_guard(
     record = _task_row_after_scope_snapshot(task_id, snapshot)
     observation = _observe(record)
     effective_state = _effective_observed_state(record, observation["state"])
-    lease_maintenance = _maintain_record_resources(record, effective_state)
+    lease_maintenance = _maintain_record_resources(record, effective_state, observation=observation)
     if lease_maintenance is not None:
         observation["lease_maintenance"] = lease_maintenance
     stored = _set_state(
@@ -10738,6 +11104,7 @@ def grabowski_task_resume(
             "launching",
             launcher={
                 "pending": True,
+                command_identity.TASK_TERMINAL_JOURNAL_BINDING: True,
                 **(
                     {
                         "coding_agent_pre_dispatch_admission": dict(
@@ -10792,7 +11159,7 @@ def grabowski_task_resume(
             lease_mode = (
                 "reconciled" if lease_result.get("preserved") else "reacquired"
             )
-    launcher = _launch(candidate)
+    launcher = {**_launch(candidate), command_identity.TASK_TERMINAL_JOURNAL_BINDING: True}
     if task_output_remote_target is not None:
         launcher = {
             **launcher,
@@ -11355,11 +11722,16 @@ def _reconcile_task_candidate_page(
         if has_more
         else None
     )
+    # Reuse the same bounded native snapshot for pending-phase filtering
+    # and terminal convergence checks. Actual refresh effects still
+    # re-observe and validate their individual task state.
+    terminalizations = resources.task_terminalization_records(
+        [str(record["task_id"]) for record in examined],
+        include_projection=True,
+    )
     candidates: list[dict[str, Any]] = []
     for record in examined:
-        terminalization = resources.task_terminalization_record(
-            str(record["task_id"])
-        )
+        terminalization = terminalizations.get(str(record["task_id"]))
         if (
             terminalization is not None
             and terminalization["phase"] != "projected"
@@ -11370,7 +11742,9 @@ def _reconcile_task_candidate_page(
             # terminalization recovery budget through _set_state().
             continue
         if _is_terminal_state(str(record["state"])):
-            terminal_valid, lease_valid = _terminal_convergence_evidence(record)
+            terminal_valid, lease_valid = _terminal_convergence_evidence(
+                record, terminalization=terminalization
+            )
             if terminal_valid and lease_valid:
                 continue
         candidates.append(record)
@@ -11632,7 +12006,7 @@ def _terminal_retry_command(record: dict[str, Any]) -> list[str]:
         str(record["host"]) != "local"
         or _execution_backend(record) != "systemd-user"
         or len(command) < 6
-        or command[0] != FLOCK_EXECUTABLE
+        or command[0] not in FLOCK_EXECUTABLES
         or command[1] != "--shared"
         or Path(command[3]).name != Path(SYSTEMD_ENV_EXECUTABLE).name
     ):
@@ -13272,7 +13646,7 @@ def _reconcile_tasks_refresh_locked(
             denied.append(_reconcile_unknown_host(record, exc))
             continue
         effective_state = _effective_observed_state(record, observation["state"])
-        lease_maintenance = _maintain_record_resources(record, effective_state)
+        lease_maintenance = _maintain_record_resources(record, effective_state, observation=observation)
         if lease_maintenance is not None:
             observation["lease_maintenance"] = lease_maintenance
         stored = _set_state(
@@ -13493,7 +13867,7 @@ def reconcile_tasks_resume(
             continue
 
         effective_state = _effective_observed_state(record, observation["state"])
-        lease_maintenance = _maintain_record_resources(record, effective_state)
+        lease_maintenance = _maintain_record_resources(record, effective_state, observation=observation)
         if lease_maintenance is not None:
             observation["lease_maintenance"] = lease_maintenance
         stored = _set_state(

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import importlib.util
 import json
 import os
+import shutil
 from pathlib import Path
 import tempfile
 import unittest
@@ -106,6 +108,79 @@ class ReplayFilterTests(unittest.TestCase):
         assertion.STATE_ROOT = root
         assertion.LOCK_PATH = root / ".lock"
 
+    def _checkout_packet(self, index, arguments, *, body="a" * 64):
+        packet = _evidence(index)
+        packet.update(
+            tool_name="grabowski_checkout_cleanup",
+            arguments_sha256=assertion.canonical_arguments_sha256(arguments),
+            body_sha256=body,
+            arguments=arguments,
+        )
+        packet["mac_sha256"] = assertion.assertion_mac(
+            secret=SECRET, request_id=packet["request_id"],
+            issued_at_unix=packet["issued_at_unix"],
+            audience=packet["audience"], tool_name=packet["tool_name"],
+            arguments_sha256=packet["arguments_sha256"], body_sha256=body,
+            runtime_binding_sha256=RUNTIME,
+        )
+        return packet
+
+    def test_checkout_fresh_dry_run_reaches_domain_exact_replay_does_not(self):
+        arguments = {
+            "repo": "/home/alex/repos/test", "checkout_path": "/tmp/checkout",
+            "owner_id": "operator:cleanup", "dry_run": True,
+        }
+        first = self._checkout_packet(11, arguments)
+        fresh = self._checkout_packet(12, arguments)
+        self.assertEqual("domain_delegated", assertion.consume_assertion(
+            **first, now_unix=101
+        )["replay_policy"])
+        with self.assertRaises(assertion.TransportAssertionReplay):
+            assertion.consume_assertion(**first, now_unix=101)
+        self.assertEqual("domain_delegated", assertion.consume_assertion(
+            **fresh, now_unix=101
+        )["replay_policy"])
+        self.assertFalse((assertion.STATE_ROOT / assertion.REPLAY_FILTER_FILENAME).exists())
+
+    def test_checkout_apply_and_unknown_modes_remain_opaque(self):
+        ordinary = {
+            "repo": "/home/alex/repos/test", "checkout_path": "/tmp/checkout",
+            "owner_id": "operator:cleanup",
+        }
+        self.assertEqual("domain_delegated", assertion._replay_policy_for_call(
+            "grabowski_checkout_cleanup", ordinary
+        ))
+        for fields in (
+            {"dry_run": False}, {"dry_run": "true"}, {"dry_run": 1},
+            {"dry_run": None}, {"plan_id": "x"}, {"confirmation": "remove-linked-checkout"},
+            {"expected_plan_sha256": "a" * 64}, {"unknown": True},
+        ):
+            with self.subTest(fields=fields):
+                self.assertEqual("durable_transport_replay", assertion._replay_policy_for_call(
+                    "grabowski_checkout_cleanup", {**ordinary, **fields}
+                ))
+        self.assertEqual("durable_transport_replay", assertion._replay_policy_for_call(
+            "grabowski_checkout_cleanup", None
+        ))
+        apply = {**ordinary, "dry_run": False, "confirmation": "remove-linked-checkout"}
+        self.assertEqual("durable_transport_replay", assertion.consume_assertion(
+            **self._checkout_packet(13, apply), now_unix=101
+        )["replay_policy"])
+        with self.assertRaises(assertion.TransportAssertionReplay):
+            assertion.consume_assertion(**self._checkout_packet(14, apply), now_unix=101)
+
+    def test_checkout_replay_policy_cannot_be_rebound_to_other_signed_arguments(self):
+        ordinary = {
+            "repo": "/home/alex/repos/test", "checkout_path": "/tmp/checkout",
+            "owner_id": "operator:cleanup",
+        }
+        packet = self._checkout_packet(15, {**ordinary, "dry_run": False})
+        packet["arguments"] = ordinary
+        with self.assertRaisesRegex(assertion.TransportAssertionError, "arguments digest mismatch"):
+            assertion.consume_assertion(**packet, now_unix=101)
+        self.assertFalse((assertion.STATE_ROOT / assertion.REPLAY_FILTER_FILENAME).exists())
+        self.assertFalse(assertion._exact_replay_root().exists())
+
     def test_fixed_size_bounded_files_and_replay(self) -> None:
         for index in range(256):
             assertion.consume_assertion(**_evidence(index), now_unix=101)
@@ -194,22 +269,200 @@ class ReplayFilterTests(unittest.TestCase):
             now_unix=100,
         )
 
-        self.assertTrue(assertion.STATE_ROOT.exists())
-        self.assertTrue(
-            assertion._replay_filter_contains(
-                assertion._replay_scope_sha256(SECRET),
-                str(item["request_id"]),
-            )
+        self.assertFalse(assertion._replay_filter_path().exists())
+        state = assertion._read_exact_replay_state(assertion._exact_replay_root())
+        key = assertion._sha256_json({
+            "scope": assertion._replay_scope_sha256(SECRET),
+            "runtime": RUNTIME,
+            "request_id": item["request_id"],
+        })
+        self.assertEqual(state["requests"], {key: 190})
+
+    def test_exact_request_expiry_and_clock_rollback(self) -> None:
+        item = _task_start_evidence(now=100, session_id="expiry")
+        assertion.consume_assertion(**item, now_unix=100)
+        with self.assertRaises(assertion.TransportAssertionReplay):
+            assertion.consume_assertion(**item, now_unix=190)
+        later = _task_start_evidence(now=191, session_id="new")
+        assertion.consume_assertion(**later, now_unix=191)
+        state = assertion._read_exact_replay_state(assertion._exact_replay_root())
+        self.assertEqual(len(state["requests"]), 1)
+        self.assertEqual(state["highwater"], 191)
+        with self.assertRaisesRegex(assertion.TransportAssertionError, "stale"):
+            assertion.consume_assertion(**item, now_unix=100)
+        # A newly signed request with the same logical ID reaches task semantics.
+        fresh = _task_start_evidence(now=192, session_id="expiry")
+        self.assertEqual(fresh["request_id"], item["request_id"])
+        self.assertEqual(
+            assertion.consume_assertion(**fresh, now_unix=192)["state"], "consumed"
         )
-        self.assertFalse(
-            assertion._replay_filter_contains(
-                SCOPE,
-                assertion._stable_scope_replay_id(
-                    str(item["body_sha256"]),
-                    session_id=session_id,
-                ),
-            )
+
+    def test_exact_state_corruption_and_missing_state_fail_closed(self) -> None:
+        item = _task_start_evidence(now=100, session_id="corrupt")
+        assertion.consume_assertion(**item, now_unix=100)
+        state_file = assertion._exact_replay_root() / assertion.EXACT_REPLAY_STATE_NAME
+        state_file.write_text("{}", encoding="utf-8")
+        fresh = _task_start_evidence(now=101, session_id="fresh")
+        with self.assertRaises(assertion.TransportAssertionError):
+            assertion.consume_assertion(**fresh, now_unix=101)
+        state_file.unlink()
+        with self.assertRaisesRegex(assertion.TransportAssertionError, "missing"):
+            assertion.consume_assertion(**fresh, now_unix=101)
+
+    def test_exact_initialized_root_loss_is_not_first_use(self) -> None:
+        item = _task_start_evidence(now=100, session_id="lost-root")
+        assertion.consume_assertion(**item, now_unix=100)
+        shutil.rmtree(assertion._exact_replay_root())
+        for packet in (item, _task_start_evidence(now=101, session_id="fresh")):
+            with self.assertRaisesRegex(assertion.TransportAssertionError, "initialized exact replay state missing"):
+                assertion.consume_assertion(**packet, now_unix=101)
+        self.assertFalse(assertion._exact_replay_root().exists())
+
+    def test_exact_lock_anchor_adopts_verified_preexisting_state(self) -> None:
+        item = _task_start_evidence(now=100, session_id="old-exact")
+        assertion.consume_assertion(**item, now_unix=100)
+        # A previous exact-state implementation used an empty lock.
+        assertion.LOCK_PATH.write_bytes(b"")
+        with self.assertRaises(assertion.TransportAssertionReplay):
+            assertion.consume_assertion(**item, now_unix=101)
+        self.assertEqual(assertion.LOCK_PATH.read_bytes(), assertion.EXACT_REPLAY_LOCK_ANCHOR)
+        shutil.rmtree(assertion._exact_replay_root())
+        with self.assertRaisesRegex(assertion.TransportAssertionError, "initialized exact replay state missing"):
+            assertion.consume_assertion(**item, now_unix=101)
+
+    def test_exact_invalid_lock_anchor_fails_closed(self) -> None:
+        item = _task_start_evidence(now=100, session_id="anchor-corrupt")
+        assertion.consume_assertion(**item, now_unix=100)
+        assertion.LOCK_PATH.write_bytes(b"partial")
+        fresh = _task_start_evidence(now=101, session_id="fresh")
+        with self.assertRaisesRegex(assertion.TransportAssertionError, "exact replay lock anchor"):
+            assertion.consume_assertion(**fresh, now_unix=101)
+
+    def test_exact_anchor_failure_before_receipt_keeps_state(self) -> None:
+        item = _task_start_evidence(now=100, session_id="anchor-crash")
+        with mock.patch.object(assertion, "_install_exact_replay_anchor", side_effect=OSError("fault")):
+            with self.assertRaises(OSError):
+                assertion.consume_assertion(**item, now_unix=100)
+        # State was durable before anchor failure; no receipt was returned.
+        self.assertTrue(assertion._exact_replay_root().is_dir())
+        with self.assertRaises(assertion.TransportAssertionReplay):
+            assertion.consume_assertion(**item, now_unix=101)
+        self.assertEqual(assertion.LOCK_PATH.read_bytes(), assertion.EXACT_REPLAY_LOCK_ANCHOR)
+
+    def test_exact_request_runtime_generation_isolation(self) -> None:
+        old = _task_start_evidence(now=100, session_id="generation")
+        assertion.consume_assertion(**old, now_unix=100)
+        new_runtime = "3" * 64
+        new = _task_start_evidence(
+            now=101, session_id="generation", runtime=new_runtime
         )
+        self.assertEqual(old["request_id"], new["request_id"])
+        self.assertEqual(
+            assertion.consume_assertion(**new, now_unix=101)["state"], "consumed"
+        )
+        with self.assertRaises(assertion.TransportAssertionReplay):
+            assertion.consume_assertion(**new, now_unix=102)
+        with self.assertRaises(assertion.TransportAssertionReplay):
+            assertion.consume_assertion(**old, now_unix=102)
+
+    def test_exact_packet_remains_consumed_after_connector_identity_reassignment(self):
+        item = _task_start_evidence(now=100, session_id="scope-reassignment")
+        assertion.consume_assertion(**item, now_unix=100)
+        # The signed material and credential are unchanged. Only the server
+        # enrollment label has changed; that must not revive the same packet.
+        reassigned = {**item, "client_scope_sha256": "f" * 64}
+        with self.assertRaises(assertion.TransportAssertionReplay):
+            assertion.consume_assertion(**reassigned, now_unix=101)
+
+    def test_exact_concurrent_replay_admits_only_one_consumer(self) -> None:
+        item = _task_start_evidence(now=100, session_id="parallel")
+
+        def consume(_: int) -> str:
+            try:
+                assertion.consume_assertion(**item, now_unix=100)
+                return "consumed"
+            except assertion.TransportAssertionReplay:
+                return "replayed"
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            outcomes = list(pool.map(consume, range(16)))
+        self.assertEqual(outcomes.count("consumed"), 1)
+        self.assertEqual(outcomes.count("replayed"), 15)
+
+    def test_exact_failed_replace_preserves_preimage(self) -> None:
+        first = _task_start_evidence(now=100, session_id="first")
+        assertion.consume_assertion(**first, now_unix=100)
+        fresh = _task_start_evidence(now=101, session_id="second")
+        with mock.patch.object(assertion.os, "replace", side_effect=OSError("fault")):
+            with self.assertRaises(OSError):
+                assertion.consume_assertion(**fresh, now_unix=101)
+        with self.assertRaises(assertion.TransportAssertionReplay):
+            assertion.consume_assertion(**first, now_unix=101)
+        self.assertEqual(
+            assertion.consume_assertion(**fresh, now_unix=101)["state"], "consumed"
+        )
+
+    def test_candidate_record_and_close_fresh_signed_reentry(self) -> None:
+        # The transport authenticates the raw arguments digest. The domain
+        # validates the candidate record/close schema, idempotency key and CAS.
+        for index, operation in enumerate(("record", "close")):
+            arguments = {"request": {"operation": operation, "idempotency_key": operation}}
+            args_hash = assertion.canonical_arguments_sha256(arguments)
+            body = hashlib.sha256(operation.encode()).hexdigest()
+
+            def evidence(rpc: str, now: int) -> dict[str, object]:
+                item = _task_start_evidence(
+                    now=now, session_id="candidate", rpc_request_id=rpc, body=body
+                )
+                item["tool_name"] = "grabowski_bureau_candidate_record"
+                item["arguments_sha256"] = args_hash
+                item["mac_sha256"] = assertion.assertion_mac(
+                    secret=SECRET,
+                    request_id=str(item["request_id"]),
+                    issued_at_unix=now,
+                    audience=assertion.ASSERTION_AUDIENCE,
+                    tool_name=str(item["tool_name"]),
+                    arguments_sha256=args_hash,
+                    body_sha256=body,
+                    runtime_binding_sha256=RUNTIME,
+                )
+                return item
+
+            now = 100 + index * 10
+            first = evidence("first", now)
+            fresh = evidence("fresh", now + 1)
+            assertion.STATE_ROOT.mkdir(mode=0o700, exist_ok=True)
+            assertion._consume_replay_filter(
+                ((SCOPE, assertion._stable_scope_replay_id(body, session_id="candidate")),)
+            )
+            with mock.patch.object(
+                assertion, "_open_replay_filter", side_effect=AssertionError("legacy filter opened")
+            ):
+                self.assertEqual(
+                    assertion.consume_assertion(
+                        **first, session_id="candidate", now_unix=now
+                    )["replay_policy"], "domain_delegated"
+                )
+                with self.assertRaises(assertion.TransportAssertionReplay):
+                    assertion.consume_assertion(
+                        **first, session_id="candidate", now_unix=now + 1
+                    )
+                self.assertEqual(
+                    assertion.consume_assertion(
+                        **fresh, session_id="candidate", now_unix=now + 1
+                    )["replay_policy"], "domain_delegated"
+                )
+
+    def test_domain_delegated_request_does_not_open_legacy_filter(self) -> None:
+        item = _task_start_evidence(now=100, session_id="no-bloom")
+        with mock.patch.object(
+            assertion, "_open_replay_filter", side_effect=AssertionError("legacy filter opened")
+        ):
+            self.assertEqual(
+                assertion.consume_assertion(**item, now_unix=100)["state"], "consumed"
+            )
+            with self.assertRaises(assertion.TransportAssertionReplay):
+                assertion.consume_assertion(**item, now_unix=101)
 
     def test_task_start_ignores_historical_body_quarantine_for_fresh_request(
         self,

@@ -7,7 +7,6 @@ No provider output, account ID, token or raw error is retained.
 """
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import os
@@ -38,7 +37,45 @@ class CodexPreflightDenied(RuntimeError):
         self.phase: str | None = None
         self.rpc_error_code: int | None = None
         self.rpc_error_kind: str | None = None
+        self.quota_diagnostic: dict[str, int] | None = None
         super().__init__(code)
+
+
+def _exhausted_main_window(limits: dict[str, Any]) -> dict[str, int] | None:
+    """Only numeric, current main-subscription evidence; no provider strings."""
+    by_limit = limits.get("rateLimitsByLimitId")
+    if by_limit is not None:
+        if not isinstance(by_limit, dict):
+            return None
+        value = by_limit.get("codex")
+    else:
+        value = limits.get("rateLimits")
+    if not isinstance(value, dict) or value.get("limitId") != "codex":
+        return None
+    exhausted = []
+    now = time.time()
+    for label in ("primary", "secondary"):
+        window = value.get(label)
+        if window is None and label == "secondary":
+            continue
+        if not isinstance(window, dict):
+            return None
+        used = window.get("usedPercent")
+        reset = window.get("resetsAt")
+        minutes = window.get("windowDurationMins")
+        if (
+            type(used) not in (int, float)
+            or not 0 <= used <= 100
+            or type(reset) is not int
+            or not 0 < reset <= 253402300799
+            or type(minutes) is not int
+            or minutes <= 0
+        ):
+            return None
+        if used == 100 and reset > now:
+            exhausted.append({"used_percent": 100, "reset_at_unix": reset,
+                              "window_minutes": minutes})
+    return max(exhausted, key=lambda row: row["reset_at_unix"], default=None)
 
 
 def _exact_reviewer_model(command: list[str], route: dict[str, Any]) -> tuple[str, str]:
@@ -317,10 +354,19 @@ def _check_protocol(argv: list[str], *, model: str | None, effort: str | None, d
         limits = rpc.call(3, "account/rateLimits/read", {
             "supportsLunaReserve": False, "excludeResetCreditDetails": True,
         })
-        if limits.get("ordinaryUsageAllowed") is not True or not isinstance(limits.get("rateLimits"), dict):
-            raise CodexPreflightDenied("remote_usage_unavailable")
         if limits.get("accountId") != routing["chatgptAccountId"]:
             raise CodexPreflightDenied("credential_workspace_mismatch")
+        allowed = limits.get("ordinaryUsageAllowed")
+        if allowed is False:
+            quota = (_exhausted_main_window(limits)
+                     if isinstance(limits.get("rateLimits"), dict) else None)
+            denial = CodexPreflightDenied(
+                "remote_quota_exhausted" if quota is not None else "remote_usage_denied"
+            )
+            denial.quota_diagnostic = quota
+            raise denial
+        if allowed is not True or not isinstance(limits.get("rateLimits"), dict):
+            raise CodexPreflightDenied("remote_usage_unavailable")
         phase = "models"
         cursor = None
         matched = False
@@ -464,24 +510,15 @@ def _inventory_auth_lock_busy(prepared: Any) -> bool:
     launcher still takes the same serialized lock under its RPC deadline,
     including if a reviewer wins the lock after this check.
     """
-    from grabowski_agent_sandbox import CODEX_SANDBOX_AUTH_LOCK, _private_lock_descriptor
+    from grabowski_agent_sandbox import CODEX_SANDBOX_CONFIG_DIR, codex_auth_lock_busy
 
     matches = [
         source for source, target in prepared.extra_read_write
-        if target == CODEX_SANDBOX_AUTH_LOCK
+        if target == CODEX_SANDBOX_CONFIG_DIR / "auth.json"
     ]
     if len(matches) != 1:
         raise CodexPreflightDenied("sandbox_unavailable")
-    fd = _private_lock_descriptor(matches[0], "Codex dedicated auth lock")
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        return False
-    finally:
-        os.close(fd)
+    return codex_auth_lock_busy(matches[0])
 
 
 def _authenticated_codex_metadata(*, model: str | None, effort: str | None) -> dict[str, Any]:
@@ -519,9 +556,17 @@ def _authenticated_codex_metadata(*, model: str | None, effort: str | None) -> d
             ):
                 raise CodexPreflightDenied("sandbox_unavailable")
             # Runtime resolution pins argv[0] to the verified bwrap binary.
-            # Its --unshare-pid/--die-with-parent gate prevents descendants
-            # outliving the leader even when the launcher is reaped.
-            argv = runtime_sandbox_argv(sandbox_argv)
+            # The PID namespace and parent-death mechanism bind the payload
+            # lifecycle. The auth wrapper also restores PDEATHSIG after the
+            # sandbox exec and checks the original launcher pidfd; the private
+            # process-associated lock remains authoritative until payload exit.
+            # The periodic inventory is a fixed no-model native maintenance
+            # call. It may atomically persist the provider's ordinary refresh
+            # in the dedicated store, under the same host lock as reviewers.
+            argv = (
+                runtime_sandbox_argv(sandbox_argv, codex_metadata_maintenance=True)
+                if model is None else runtime_sandbox_argv(sandbox_argv)
+            )
             return _check_protocol(argv, model=model, effort=effort)
     except CodexPreflightDenied:
         raise

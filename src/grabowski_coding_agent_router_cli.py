@@ -267,7 +267,10 @@ def _binary_versions(catalog: dict[str, Any]) -> dict[str, Any]:
     }
     result: dict[str, Any] = {}
     for harness, specification in catalog["harnesses"].items():
-        path = _resolve_executable(specification.get("binary"))
+        binary = specification.get("binary")
+        if harness == "claude":
+            binary = os.environ.get("GRABOWSKI_CLAUDE_BIN") or binary
+        path = _resolve_executable(binary)
         record: dict[str, Any] = {
             "binary": path,
             "available": harness == "grabowski" or path is not None,
@@ -322,6 +325,101 @@ def _claude_auth_summary(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
         return {}
     return _claude_auth_summary_from_codes(*_claude_auth_status_codes(value))
+
+
+
+def _claude_signin_lifetime(
+    status: dict[str, Any], *, now: datetime
+) -> dict[str, Any]:
+    """Project only documented sign-in dates, never raw native status output."""
+    if status.get("ok") is not True:
+        return {"status": "unobserved"}
+    lines = [
+        line.strip() for line in str(status.get("stdout", "")).splitlines()
+        if line.strip().startswith("Sign-in ")
+    ]
+    if len(lines) != 1:
+        return {"status": "unobserved"}
+    line = lines[0]
+    if line.startswith("Sign-in ") and (
+        "any day now" in line or "may have ended" in line
+    ):
+        return {"status": "renewal_due"}
+    match = re.fullmatch(
+        r"Sign-in ends: between (\d{4}-\d{2}-\d{2}) and "
+        r"(\d{4}-\d{2}-\d{2}) \((\d{4}-\d{2}-\d{2}T"
+        r"\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z)\)",
+        line,
+    )
+    if match is None:
+        return {"status": "unobserved"}
+    try:
+        early = datetime.fromisoformat(match[1]).date()
+        late = datetime.fromisoformat(match[2]).date()
+        end = datetime.fromisoformat(match[3].replace("Z", "+00:00"))
+    except ValueError:
+        return {"status": "unobserved"}
+    if early > late or end.date() != late:
+        return {"status": "unobserved"}
+    days = (early - now.astimezone(timezone.utc).date()).days
+    return {
+        "status": "renewal_due" if days <= 0 else (
+            "renewal_soon" if days <= 10 else "valid_until_window"
+        ),
+        "renew_by": early.isoformat(),
+        "latest_end_date": late.isoformat(),
+    }
+
+
+def _claude_auth_metadata(
+    harnesses: dict[str, Any], catalog: dict[str, Any], arguments: list[str],
+) -> dict[str, Any]:
+    """When dedicated headless auth is selected, observe the same isolated home as reviews."""
+    try:
+        from grabowski_agent_sandbox import (
+            claude_headless_settings_path, prepare_external_agent_command,
+            minimal_sandbox_argv, runtime_sandbox_argv,
+        )
+        if claude_headless_settings_path() is None:
+            return _run_harness_metadata(harnesses, "claude", arguments, catalog)
+        executable = harnesses.get("claude", {}).get("binary")
+        if not isinstance(executable, str) or not Path(executable).is_absolute():
+            return {"ok": False, "error_type": "binary_unavailable"}
+        prepared = prepare_external_agent_command(["claude", *arguments], claude_executable=executable)
+        with tempfile.TemporaryDirectory(prefix="grabowski-claude-auth-metadata-") as directory:
+            argv = runtime_sandbox_argv(minimal_sandbox_argv(
+                workspace=Path(directory),
+                command=list(prepared.command),
+                workspace_writable=False,
+                extra_read_only=prepared.extra_read_only,
+                extra_read_write=prepared.extra_read_write,
+                extra_directories=prepared.extra_directories,
+            ))
+            return _run_metadata(argv, catalog)
+    except Exception:
+        return {"ok": False, "error_type": "sandbox_unavailable"}
+
+
+def _claude_native_signin_status(
+    harnesses: dict[str, Any], catalog: dict[str, Any],
+    status: dict[str, Any], auth: dict[str, Any],
+) -> dict[str, Any]:
+    if auth.get("logged_in") is False and status.get("returncode") == 1:
+        return {"status": "sign_in_required"}
+    if auth.get("logged_in") is not True:
+        return {"status": "unobserved"}
+    if auth.get("auth_method") == "oauth_token":
+        return {"status": "long_lived_end_unobserved"}
+    if auth.get("auth_method") != "claude.ai":
+        return {"status": "unobserved"}
+    versions = harnesses.get("claude", {}).get("version", [])
+    version = re.match(r"^(\d+)\.(\d+)\.(\d+)\b", versions[0]) if (
+        isinstance(versions, list) and versions and isinstance(versions[0], str)
+    ) else None
+    if version is not None and tuple(map(int, version.groups())) < (2, 1, 318):
+        return {"status": "unsupported_cli"}
+    observed = _claude_auth_metadata(harnesses, catalog, ["auth", "status", "--text"])
+    return _claude_signin_lifetime(observed, now=datetime.now(timezone.utc))
 
 
 def _grok_subscription_auth_status(
@@ -815,6 +913,8 @@ def _codex_review_inventory(catalog: dict[str, Any], *, available: bool) -> dict
         return {"status": "unavailable", "reason": exc.code, "phase": exc.phase,
                 "rpc_error_code": exc.rpc_error_code,
                 "rpc_error_kind": exc.rpc_error_kind,
+                **({"quota_diagnostic": exc.quota_diagnostic}
+                   if exc.quota_diagnostic is not None else {}),
                 "models": {}, "unconfigured_models": []}
     models = observation["models"]
     return {
@@ -919,6 +1019,7 @@ def _claude_picker_projection(stdout: str, catalog: dict[str, Any]) -> dict[str,
 
 def _claude_review_inventory(
     catalog: dict[str, Any], *, available: bool, auth: dict[str, Any],
+    executable: str | None = None,
 ) -> dict[str, Any]:
     def unavailable(reason: str) -> dict[str, Any]:
         return {"status": "unavailable", "reason": reason, "models": {},
@@ -929,6 +1030,8 @@ def _claude_review_inventory(
         return unavailable("binary_unavailable")
     if not router._claude_subscription_route_authenticated(auth):
         return unavailable("subscription_auth_unavailable")
+    if not isinstance(executable, str) or not Path(executable).is_absolute():
+        return unavailable("binary_unavailable")
     try:
         from grabowski_agent_sandbox import (
             prepare_external_agent_command, minimal_sandbox_argv, runtime_sandbox_argv,
@@ -939,7 +1042,7 @@ def _claude_review_inventory(
             "claude", "-p", "--safe-mode", "--strict-mcp-config", "--tools=",
             "--permission-mode", "plan", "--no-session-persistence", "--model", "opus",
             "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-        ])
+        ], claude_executable=executable)
         request = {
             "type": "control_request",
             "request_id": _CLAUDE_PICKER_REQUEST_ID,
@@ -987,27 +1090,31 @@ def _probe(catalog: dict[str, Any]) -> dict[str, Any]:
         ),
     }
 
-    claude_status = _run_harness_metadata(
-        harnesses, "claude", ["auth", "status"], catalog
-    )
+    claude_status = _claude_auth_metadata(harnesses, catalog, ["auth", "status"])
     claude_auth: dict[str, Any] = {}
-    if claude_status.get("ok") is True:
+    if claude_status.get("ok") is True or claude_status.get("returncode") == 1:
         try:
             value = json.loads(str(claude_status.get("stdout", "")))
         except json.JSONDecodeError:
             value = None
-        claude_auth = _claude_auth_summary_from_codes(
-            *_claude_auth_status_codes(value)
-        )
+        # The CLI deliberately exits 1 when signed out. A transport failure
+        # or malformed payload must not be interpreted as a known sign-out.
+        if isinstance(value, dict) and isinstance(value.get("loggedIn"), bool):
+            if claude_status.get("ok") is True or value["loggedIn"] is False:
+                claude_auth = _claude_auth_summary(value)
     providers["claude"] = {
         "available": harnesses.get("claude", {}).get("available") is True,
         "auth": claude_auth,
+        "signin_lifetime": _claude_native_signin_status(
+            harnesses, catalog, claude_status, claude_auth
+        ),
         "models": _configured_models(catalog, "claude"),
         "models_source": "configured-only",
         "review_model_inventory": _claude_review_inventory(
             catalog,
             available=harnesses.get("claude", {}).get("available") is True,
             auth=claude_auth,
+            executable=harnesses.get("claude", {}).get("binary"),
         ),
     }
 
@@ -1184,6 +1291,8 @@ def _load_mutable_state(catalog_sha256: str) -> dict[str, Any]:
     if value.get("catalog_sha256") != catalog_sha256:
         reset = _default_state(catalog_sha256)
         reset["history"] = value["history"]
+        if "provider_auth_attention" in value:
+            reset["provider_auth_attention"] = value["provider_auth_attention"]
         return reset
     return value
 
@@ -1302,6 +1411,93 @@ def _atomic_write_private_json(path: Path, value: dict[str, Any]) -> None:
             pass
 
 
+def _provider_auth_attention(probe: dict[str, Any]) -> dict[str, str]:
+    """Only explicit native evidence changes an authentication incident."""
+    providers = probe.get("providers", {})
+    claude = providers.get("claude", {})
+    codex = providers.get("codex", {}).get("review_model_inventory", {})
+    result: dict[str, str] = {}
+    lifetime = claude.get("signin_lifetime", {}).get("status")
+    if lifetime in {"renewal_due", "renewal_soon"}:
+        result["claude"] = "renewal_due"
+    elif lifetime == "sign_in_required":
+        result["claude"] = "sign_in_required"
+    elif lifetime == "valid_until_window" and claude.get("auth", {}).get("logged_in") is True:
+        result["claude"] = "healthy"
+    elif lifetime == "long_lived_end_unobserved" and (
+        claude.get("auth", {}).get("logged_in") is True
+        and claude.get("review_model_inventory", {}).get("status") == "observed"
+    ):
+        # A newly selected, observed headless session can clear an old
+        # interactive-login incident. A CLI downgrade or unknown lifetime
+        # by itself cannot clear a known upcoming expiry.
+        result["claude"] = "healthy"
+    if codex.get("status") == "observed" and codex.get("remote_usage_authenticated") is True:
+        result["codex"] = "healthy"
+    elif codex.get("rpc_error_kind") == "credential_rejected":
+        result["codex"] = "sign_in_required"
+    elif codex.get("status") == "unavailable" and codex.get("reason") == "chatgpt_auth_unavailable":
+        # Missing remote account is not proof of revocation or expiry.
+        result["codex"] = "dedicated_account_unavailable"
+    return result
+
+
+def _advance_provider_auth_attention(
+    state: dict[str, Any], probe: dict[str, Any],
+) -> dict[str, Any]:
+    attention = state.get("provider_auth_attention", {})
+    if not isinstance(attention, dict):
+        raise CodingAgentRouterCliError("provider auth attention state is invalid")
+    next_attention = dict(attention)
+    for provider, status in _provider_auth_attention(probe).items():
+        if status == "healthy":
+            next_attention.pop(provider, None)
+            continue
+        previous = next_attention.get(provider)
+        if isinstance(previous, dict) and previous.get("status") == status:
+            continue
+        next_attention[provider] = {
+            "status": status, "started_at": probe["observed_at"],
+            "dispatch_scheduled": False,
+        }
+    return next_attention
+
+
+def _enqueue_provider_auth_attention(attention: dict[str, Any]) -> bool:
+    # Called only after the incident was persisted, so a process crash can
+    # replay the same immutable outbox identity. No credentials or raw
+    # provider output cross the alert boundary.
+    changed = False
+    for provider in ("claude", "codex"):
+        entry = attention.get(provider)
+        if not isinstance(entry, dict) or entry.get("dispatch_scheduled") is True:
+            continue
+        status = entry.get("status")
+        started = entry.get("started_at")
+        if status not in {"renewal_due", "sign_in_required", "dedicated_account_unavailable"}:
+            continue
+        if router._parse_time(started) is None:
+            continue
+        try:
+            from grabowski_alert_outbox import enqueue_and_schedule
+            result = enqueue_and_schedule(
+                event_class="owner_decision" if status != "dedicated_account_unavailable" else "blocked_operation",
+                producer="coding-agent-probe",
+                subject=provider,
+                correlation_key=f"provider-auth-{provider}",
+                deduplication_key=f"{status}:{started}",
+                fields={"state": status, "operation": "provider-auth-continuity"},
+            )
+        except Exception:
+            # The next scheduled probe retries the same incident; probe
+            # metadata must not become unusable because notification failed.
+            continue
+        if result.get("dispatch_scheduled") is True:
+            entry["dispatch_scheduled"] = True
+            changed = True
+    return changed
+
+
 def _write_probe_locked(probe: dict[str, Any], validation: dict[str, Any]) -> None:
     observed_at = probe.get("observed_at")
     if router._parse_time(observed_at) is None:
@@ -1327,7 +1523,12 @@ def _write_probe_locked(probe: dict[str, Any], validation: dict[str, Any]) -> No
         elif isinstance(pool, dict):
             pool.pop("verified_at", None)
     state["updated_at"] = _iso_now()
+    attention = _advance_provider_auth_attention(state, probe)
+    if attention or "provider_auth_attention" in state:
+        state["provider_auth_attention"] = attention
     _atomic_write_private_json(router._state_path(), state)
+    if _enqueue_provider_auth_attention(attention):
+        _atomic_write_private_json(router._state_path(), state)
 
 
 def _write_probe(probe: dict[str, Any], validation: dict[str, Any]) -> None:
@@ -1670,16 +1871,21 @@ def main(argv: list[str] | None = None) -> int:
         elif arguments.command == "codex-review-inventory":
             output = _codex_review_inventory(catalog, available=True)
         elif arguments.command == "claude-review-inventory":
-            executable = _resolve_executable(catalog["harnesses"]["claude"]["binary"])
-            auth_result = (_run_metadata([executable, "auth", "status"], catalog)
-                           if executable is not None else {})
+            executable = _resolve_executable(
+                os.environ.get("GRABOWSKI_CLAUDE_BIN") or catalog["harnesses"]["claude"]["binary"]
+            )
+            auth_result = (_claude_auth_metadata(
+                {"claude": {"binary": executable}}, catalog, ["auth", "status"])
+                if executable is not None else {})
             auth = {}
             if auth_result.get("ok") is True:
                 try:
                     auth = _claude_auth_summary(json.loads(str(auth_result.get("stdout", ""))))
                 except json.JSONDecodeError:
                     pass
-            output = _claude_review_inventory(catalog, available=executable is not None, auth=auth)
+            output = _claude_review_inventory(
+                catalog, available=executable is not None, auth=auth, executable=executable,
+            )
         elif arguments.command == "inventory":
             output = router.grabowski_coding_agent_catalog(include_disabled=True)
         elif arguments.command == "status":

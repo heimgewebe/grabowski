@@ -2742,6 +2742,153 @@ class OperatorEntryLifecycleTests(unittest.TestCase):
                     self.assertFalse(result["effect_started"])
                     self.assertEqual([], observations)
 
+    def test_projection_real_store_preserves_conflicts_in_both_directions(self):
+        # Only the broad-write admission decision is stubbed for this disposable
+        # fixture. All actual SQLite resource conflict/acquisition/release rules
+        # run unmodified, including the branch-only mutation resource.
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            repo, head, digest = self.fixture(home)
+            store = sync_apply.resources
+            main_key = f"repo:{repo}:branch:main"
+            broad_key = f"repo:{repo}"
+            source_key = f"path:{repo / 'scripts/install_operator_entry.py'}"
+            target_key = f"path:{home / 'AGENTS.md'}"
+            foreign = [f"repo:{repo}:branch:fix/ipad",
+                       f"path:{repo / 'nixos/system/modules/ipad.nix'}"]
+            writer = "operator:entry-test-writer"
+            ipad = "operator:entry-test-ipad"
+            receipt = {
+                "kind": "heim_pc_operator_entry_install_receipt",
+                "valid": True, "apply": True, "home": str(home),
+                "receiptPath": str(home / sync_apply._OPERATOR_ENTRY_STATE /
+                                   "operator-entry-install-receipt.v1.json"),
+                "convergence": {"status": "applied", "sourceCommit": head},
+                "files": [{"target": str(home / relative)}
+                          for relative in sync_apply._OPERATOR_ENTRY_TARGETS],
+                "sourceContractSha256": "a" * 64,
+            }
+            check = {
+                "kind": "heim_pc_operator_entry_check_receipt", "valid": True,
+                "requireInstalled": True, "contractSha256": "a" * 64, "errors": [],
+            }
+            observed = []
+
+            def acquire(owner, keys):
+                return store.acquire_resources(
+                    owner, keys, purpose="isolated operator-entry regression",
+                    admission_assessor=lambda **_: {
+                        "decision": "allow", "blockers": [], "read_only": True,
+                    },
+                )
+
+            def command(source, script, args):
+                observed.append(script.name)
+                required = [main_key, f"path:{repo}", f"path:{repo / '.git'}",
+                            *sync_apply._physical_checkout_resource_keys(
+                                physical_checkout.capture_physical_checkout_identity(repo)),
+                            *(f"path:{repo / relative}"
+                              for relative in sync_apply._OPERATOR_ENTRY_INPUTS),
+                            *(f"path:{home / relative}"
+                              for relative in sync_apply._OPERATOR_ENTRY_TARGETS)]
+                live = store.inspect_resources(required)
+                self.assertEqual(set(required), set(live))
+                self.assertEqual(1, len({lease["owner_id"] for lease in live.values()}))
+                self.assertTrue(all(lease["owner_id"] == ipad
+                                    for lease in store.inspect_resources(foreign).values()))
+                if script.name.startswith("install"):
+                    for key in (broad_key, main_key, source_key, target_key):
+                        with self.assertRaises(store.ResourceConflict, msg=key):
+                            acquire(writer, [key])
+                    return receipt
+                return check
+
+            def converge():
+                return sync_apply.converge_operator_entry(
+                    repo=repo, expected_remote_head=head,
+                    expected_physical_identity_sha256=digest,
+                    remote_target="https://github.com/heimgewebe/heim-pc.git",
+                    runner=git, remote_head_reader=lambda *_: head,
+                )
+
+            with (
+                patch.object(Path, "home", return_value=home),
+                patch("grabowski_operator._require_operator_mutation"),
+                patch.object(store, "RESOURCE_DB", home / "resource-test.sqlite3"),
+                patch.object(sync_apply, "_operator_entry_command", side_effect=command),
+            ):
+                # A pre-existing broad reservation must block even though the
+                # projection itself only holds exact resources.
+                acquire(writer, [broad_key])
+                result = converge()
+                self.assertFalse(result["effect_started"], result)
+                self.assertEqual("blocked", result["status"])
+                self.assertEqual(writer, store.inspect_resources([broad_key])[broad_key]["owner_id"])
+                store.release_resources(writer, [broad_key])
+
+                # Failure acquiring the second group releases only our first
+                # group, never the existing branch owner or its resources.
+                acquire(ipad, foreign)
+                acquire(writer, [main_key])
+                result = converge()
+                self.assertFalse(result["effect_started"], result)
+                self.assertEqual("blocked", result["status"])
+                self.assertEqual("released", result["lease_release"]["status"])
+                self.assertEqual(writer, store.inspect_resources([main_key])[main_key]["owner_id"])
+                self.assertEqual([], store.list_resources(owner_id=result["lease_owner_id"]))
+                self.assertEqual([], observed)
+                store.release_resources(writer, [main_key])
+
+                # A disjoint Worktree branch/path writer stays live during
+                # projection; exact writers in either acquisition order block.
+                result = converge()
+                self.assertEqual("passed", result["status"], result)
+                self.assertTrue(result["post_state_verified"])
+                self.assertEqual(["install_operator_entry.py", "check_operator_entry.py"], observed)
+                self.assertEqual([], store.list_resources(owner_id=result["lease_owner_id"]))
+                self.assertEqual(set(foreign), set(store.inspect_resources(foreign)))
+                store.release_resources(ipad, foreign)
+                self.assertEqual([], store.list_resources())
+
+    def test_projection_uses_core_without_importing_packaged_entrypoint(self):
+        # The installed module map names the assembled runtime grabowski_operator
+        # and the actual authority implementation grabowski_operator_core.
+        # Importing the runtime again after python -m reassembles its tool registry.
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            repo, head, digest = self.fixture(home)
+            calls = []
+            core = types.ModuleType("grabowski_operator_core")
+
+            def deny(capability, **scope):
+                calls.append((capability, scope))
+                raise PermissionError("test authority denial")
+
+            core._require_operator_mutation = deny
+            with (
+                patch.object(Path, "home", return_value=home),
+                patch.dict(sys.modules, {
+                    "grabowski_operator": None,
+                    "grabowski_operator_core": core,
+                }),
+                patch.object(sync_apply.resources, "acquire_resources") as acquire,
+                patch.object(sync_apply, "_operator_entry_command") as install,
+            ):
+                result = sync_apply.converge_operator_entry(
+                    repo=repo, expected_remote_head=head,
+                    expected_physical_identity_sha256=digest,
+                    remote_target="https://github.com/heimgewebe/heim-pc.git",
+                    runner=git, remote_head_reader=lambda *_: head,
+                )
+            self.assertEqual([("terminal_execute", {
+                "path": str(repo), "repo": str(repo),
+            })], calls)
+            self.assertEqual("blocked", result["status"])
+            self.assertEqual("PermissionError", result["error_class"])
+            self.assertFalse(result["effect_started"])
+            acquire.assert_not_called()
+            install.assert_not_called()
+
     def test_lifecycle_rejects_noncanonical_checkout_or_remote(self):
         home = Path("/home/lifecycle-test")
         canonical = home / "repos/heim-pc"

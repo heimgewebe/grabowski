@@ -1374,6 +1374,7 @@ class ReadSurfaceTests(unittest.TestCase):
         self.assertEqual(liveness["service"], "grabowski-mcp")
         self.assertEqual(liveness["health_scope"], "mcp_tool_dispatch")
         self.assertIs(liveness["dispatch_healthy"], True)
+        self.assertIs(liveness["bureau_runtime_refresh_routine_supported"], True)
         self.assertIs(liveness["integrity_evaluated"], False)
         self.assertNotIn("healthy", liveness)
         self.assertNotIn("audit_valid", liveness)

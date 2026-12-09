@@ -116,11 +116,55 @@ späterer Worker kann dasselbe Profil nach erneutem exklusivem
 `browser-profile:<pfad>`-Lease verwenden. Für benannte Operatorprofile gilt ohne
 explizite Runtime ein weiterhin begrenzter Default von sechs Stunden.
 
+Neue persistente Chrome/CDP-Worker verwenden zusätzlich zum unveränderten
+Loopback-CDP-Port eine ausschließlich intern an den gestarteten Browserprozess
+gebundene native DevTools-Pipe. Bei einem regulären Stop oder RuntimeMaxSec
+signalisiert systemd mit `KillMode=mixed` zunächst den vorhandenen Worker-Prozess,
+der seinen eigenen Chrome-Child über die Pipe mit `Browser.close` geordnet
+beendet und dessen Exit abwartet. Damit können Browserdaten vor dem Prozessende
+geschrieben werden. Die Pipe ist keine weitere öffentliche Browser-Schnittstelle;
+ein caller-seitiges `--remote-debugging-pipe` wird abgewiesen. Sandbox, Profil-
+und Port-Leases bleiben unverändert. Während `deactivating` werden die Leases
+nicht freigegeben. Bei fehlgeschlagener nativer Beendigung terminiert der Worker
+seinen Child begrenzt; daraus folgt kein Nachweis erfolgreicher Datenpersistenz.
+Ephemere Worker behalten ihren bisherigen Start-/Stop-Pfad. Gesunde exakt
+passende ältere Worker ohne Pipe können bis zu ihrem normalen Stop
+weiterverwendet werden; ein Neustart wird nicht erzwungen.
+
 Benannte `operator_profile`-Sessions verwenden ausschließlich den kanonischen
 CDP-Pfad. Der startup-only WebDriver-BiDi-Fallback ist absichtlich nur für eine
 ephemere Primary-/Standby-Kombination zulässig; die Kombination aus
 `operator_profile` und `chromedriver_executable` wird vor Profilerstellung
 fail-closed abgewiesen.
+
+### Bedarfsgesteuerter Start und Wiederverwendung
+
+Bei benannten Operatorprofilen können `executable` und `port` gemeinsam
+weggelassen werden. Der Worker löst dann den genau einen ausdrücklich
+konfigurierten kanonischen Chrome-Stable aus der aktuellen
+`GRABOWSKI_BROWSER_EXECUTABLES`-Deklaration auf. Es gibt keinen PATH-Fallback
+und keine implizite Erweiterung der Allowlist.
+
+Beispiel für eine isolierte Web-App:
+
+```json
+{"operator_profile":"example-app","args":["--app=https://example.com/"]}
+```
+
+Der Start liefert zusätzlich `reused`. Ein vorhandener Worker wird nur
+wiederverwendet, wenn Startargumente, Runtime, Browseridentität, Profil und
+Port-Leases exakt übereinstimmen und ein eindeutiges CDP-Seitenziel erreichbar
+ist. Andernfalls wird ein nicht passender aktiver Worker nicht automatisch
+gestoppt oder übernommen. Bei fehlendem Lease wird vor dem Start der
+tatsächliche Zustand älterer aktiver Worker desselben Profils abgeglichen.
+Ein neuer Worker erhält einen vom Betriebssystem vorgeschlagenen Loopback-Port;
+die vorhandene atomare Lease-Admission bleibt maßgeblich. Eine konkurrierende
+Anforderung kann regulär abgewiesen werden. Die explizite bisherige
+`executable`/`port`-Startvariante bleibt unverändert.
+
+Der Aufruf behauptet weder erfolgreiche Provider-Anmeldung noch eine
+nachgewiesene fachliche Browseraktion. Die semantische Beobachtung bleibt der
+Nachweis für die tatsächlich erreichbare Oberfläche.
 
 ### Live-Policy-Aktivierung
 
@@ -367,3 +411,193 @@ Der Repository-PR selbst erzeugt keine Runtime-Wirkung. Die Slice ist erst nach 
 7. gesunden Runtime-/Contract-Readback ohne Änderung des Chrome/CDP-Defaults und ohne Firefox-Promotion.
 
 Deployment und Live-Abnahme laufen ausschließlich über die dafür vorgesehenen typisierten Grabowski-Operatorpfade. Die Slice autorisiert keinen automatischen Router, keinen Backendwechsel innerhalb eines Workers, keinen Retry nach `outcome_unknown`, keine Änderung des Desktop-Default-Browsers, keine Nutzung des menschlichen Standardprofils und keine Exposition von CDP/WebDriver/BiDi über Loopback hinaus.
+
+### Bounded selection on large CDP pages
+
+The semantic MCP operation accepts an optional `observation_filter` object
+with `role` and/or `name_contains`. This is a selection of the existing
+bounded, public semantic names, not a CSS selector, DOM query, JavaScript
+expression or protocol method. For example, observe with
+`{"role":"textbox","name_contains":"Quellen"}` or
+`{"role":"link","name_contains":"Titan"}`. The output is still at most 80
+elements. The adapter checks at most 8192 eligible candidates in a selected
+observation; a scan-limit or transport failure is not an authoritative empty
+result. Native CDP AX `searchbox` maps to the existing `textbox` role, with
+unchanged DOM input type and effect checks.
+
+The selected slice, normalized filter and navigation identity are bound by
+the same worker-private snapshot MAC. Pass the same filter when acting on
+the returned snapshot/element handles. Both the gateway and the adapter
+freshly revalidate the selected observation, followed by immediate exact
+element revalidation. A scoped observation is not a statement about all
+other page elements. Default observations and their handle bindings remain
+unchanged apart from recognition of native search inputs. No field value,
+raw selector or filter text is added to the public result or audit. A
+selected WebDriver-BiDi observation is explicitly unsupported until that
+adapter has an equivalent independently tested implementation; there is
+no silent fallback to a different or unfiltered scope.
+
+For explicitly requested visible page text, use **observe only** with
+`{"role":"text","expected_origin":"https://example.com"}` and optionally
+`name_contains`. This is a bounded CDP projection of rendered text nodes
+from the exact top-level origin, using the existing visibility and
+value-bearing/contenteditable subtree checks. It does not expose AX names
+or values, hidden text, embedded documents, raw DOM, selectors, cookies or
+browser storage. Ordinary observations do not include these text nodes.
+One DOM/layout snapshot supplies both text identity and text evidence.
+The snapshot document must match the browser's main-frame identity and
+exact requested origin; only that frame's designMode is checked before
+and after capture. Other frames and the accessibility tree are not needed
+for this text-only projection. The adapter returns at most 80 labels of at
+most 160 characters and checks at most 512 candidate text layout nodes.
+Every returned label retains the visibility, geometry, paint and sensitive
+ancestor proofs. Unprovable individual candidates are omitted, not exposed. Snapshot proof decodes only visibility/value-bearing attributes and their
+values. Chromium uses -1 for an empty attribute value; presence still blocks
+empty hidden, inert and editable attributes. Invalid names or required values
+remain unverified. Unrelated attribute values cannot invalidate an ancestor.
+Repeated layout rows for a DOM node are ambiguous:
+only text candidates depending on that node are omitted. Invalid row indices
+or inconsistent layout arrays still fail the observation.
+The public text-only observation includes
+`text_coverage: {inspected, unverified, truncated}`. A nonzero
+`unverified` or true `truncated` explicitly means partial coverage, including
+when zero labels were returned. Neither those omissions nor an empty
+filtered result establish absence of matching content. Origin/navigation
+drift and unavailable snapshot, root or layout structure still fail the
+whole observation; the latter three report content-free result categories.
+The existing opaque element/snapshot identifiers cannot authorize an
+action with a text filter. Use a separate ordinary observation for any
+explicitly authorized interaction. Browser audit remains content-free.
+This projection is not a full conversation export or a completeness claim;
+application pagination, virtualization and the observation bounds still
+apply.
+
+An action can change an element outside the selected slice without changing
+that slice's snapshot. For example, `press_enter` on a textbox can produce
+search results while the textbox-only projection remains identical. Such an
+uncorrelated outcome stays `outcome_unknown`, not a successful dispatch ACK.
+Perform a fresh read-only observation with the appropriate result filter
+(e.g. `{"role":"link","name_contains":"Titan"}`) before forming a new
+explicit intent. Do not repeat Enter merely because the previous action is
+uncorrelated; the new observation does not grant retry authority or
+retroactively certify the earlier action. The Node and gateway regression
+tests cover this distinction, including the exactly-once dispatch and
+independent result snapshot.
+
+
+## Native Formularzustände (Issue #1966)
+
+Die kanonische CDP-Implementierung ergänzt `set_native_value` und
+`verify_native_value`. Beide nutzen den bestehenden semantischen Gateway;
+es gibt keinen zweiten Browser-Stack, keine frei übermittelten DOM-Selektoren
+und keine neue Session-Datenbank. Der Origin-gebundene Filter muss genau
+`role`, `name_contains` und `expected_origin` enthalten; bei diesen Aktionen
+muss genau ein Element mit exakt diesem normalisierten Namen existieren.
+Snapshot und Elementhandle dürfen gemeinsam entfallen: Der Gateway löst sie
+serverseitig auf und prüft sie vor der Ausführung erneut. Beispiel:
+
+    operation: act
+    action_kind: set_native_value
+    observation_filter:
+      expected_origin: https://example.com
+      role: combobox
+      name_contains: Visibility
+    text_value: Private
+
+Ein nachfolgendes `verify_native_value` mit denselben Parametern prüft die
+tatsächliche Gleichheit, nicht den CDP-Dispatch. Die Sollwerte werden nicht
+im öffentlichen Browser-Readback ausgegeben. Ein bereits korrekter Zustand
+erzeugt keine zusätzlichen Events. Unterstützt sind native Einzel-Selects
+mit eindeutigem Optionslabel, Text/textarea, native Datum-/Zeitvarianten,
+number/range, Checkboxen (true/false) und Radio-Auswahl. Deaktivierte,
+schreibgeschützte, sensible, mehrdeutige oder nicht unterstützte Felder
+werden abgewiesen. Native Constraints werden vor Text-/Zahlen-/Datumssetzung
+an einem isolierten Probe-Element und danach am Feld geprüft. Ein
+ausgetauschtes Element, ein unerwarteter Wert oder eine veränderte
+Formular-, Typ-, Label- oder Optionsbindung nach Events ist kein Erfolg.
+Ein in der isolierten CDP-Welt gebundener Readback prüft dieselben lokalen
+Objektidentitäten bis zum Ergebnis; es wird kein zweites Event auf eine
+veränderte Bindung ausgelöst. Es gibt keine automatische Wiederholung.
+
+Die neue Effektklasse `form_field_mutation` verlangt die vorhandene
+Operator-Mutationsberechtigung: input/change können etwa Autosave auslösen.
+`verify_native_value` ist lesend. Eine Feldaktion autorisiert kein Submit
+und bestätigt keinen fachlichen serverseitigen Geschäftszustand. BiDi bleibt
+auf seine bisher qualifizierte Abdeckung beschränkt; diese neue
+Formularfunktion ist dort nicht implementiert. Mehrfach-Select,
+Custom Widgets, allgemeine Submit-Autorisierung und produktiver
+End-to-End-Nachweis sind getrennte offene Abnahmepunkte. Der Test
+`NativeFormChromiumTests` läuft mit echtem Chrome und Node bei
+`GRABOWSKI_REAL_BROWSER_TEST=1` auf einer isolierten Loopback-Testseite.
+
+## Native Audio-Downloads (Issue #1949)
+
+Die CDP-Slice stellt `download_audio` im bestehenden semantischen Gateway bereit.
+Ein Aufruf benötigt den expliziten, frischen Snapshot und Elementhandle sowie
+denselben Filter mit `expected_origin`, `role` (`button` oder `menuitem`)
+und `name_contains`. Nur genau ein Element mit exakt diesem Namen ist zulässig;
+mehrdeutige oder veraltete Ziele werden nicht automatisch gewählt. Es gibt
+keine freie URL-, Pfad-, CDP- oder Selektor-Eingabe für diese Aktion. Native
+Formular-Submit-/Reset-Elemente werden nicht als Download betätigt.
+
+Alle mutierenden semantischen Aktionen und der bestehende Stored-Form-Pfad
+verwenden dieselbe workergebundene `component:browser-action:<worker-id>`-
+Reservierung. Der Download nutzt die vorhandene Page-CDP-Verbindung, aktiviert
+`allowAndName` nur für den gewählten Transfer und akzeptiert genau einen
+Downloadbeginn aus dem gebundenen Top-Level-Frame und derselben Origin
+(einschließlich origin-gebundener Blob-URLs). Das Element und die
+Navigationsidentität werden nach dem Aktivieren unmittelbar erneut geprüft.
+Browser-Ereignisse werden nicht samt URLs oder Dateinamen ausgegeben.
+Mehrdeutige, abgebrochene und übergroße Transfers werden nicht als Artefakt
+freigegeben. Die Download-Erlaubnis wird nach dem Transfer deaktiviert;
+ein realer Chrome-Test hat zudem bestätigt, dass die ausdrückliche
+Download-Override beim Trennen der CDP-Verbindung entfällt.
+
+Pro Worker gibt es genau einen privaten Audio-Slot im bestehenden
+Worker-Instanzverzeichnis, keinen zweiten Medien-State. Nur eine reguläre,
+eigene, nicht verlinkte Datei mit GUID-Namen, privatem Modus, maximal 32 MiB,
+passender Ereignisgröße und Ogg-Opus-Identifikationsheader wird nach
+Größen- und Identitätsreadback samt SHA-256 als lokales Artefakt zurückgegeben.
+Die Headerprüfung ersetzt keinen Decoder. Das Limit ist eine
+Fortschritts-/Artefaktgrenze, **keine harte Dateisystemquota**.
+Der Caller verwendet das exakte Artefakt lokal (z. B. kanonisches
+`audio.transcribe`), prüft dessen Digest und beendet danach den Worker.
+Der Slot wird beim bestätigten Workerabschluss entfernt; persistente
+Browserprofile bleiben erhalten. Ein unbekannter Effekt löst keine
+Wiederholung aus, sondern die reguläre Beendigung des eigenen Workers.
+Bei unbestätigter Beendigung bleibt die Aktionsreservierung bis zu ihrer
+regulären Ablaufgrenze erhalten.
+
+Diese erste Slice unterstützt nur Ogg-Opus und eindeutig ausgewählte sichtbare
+Bedienelemente. Sie behauptet weder allgemeine Dateiformatunterstützung noch
+eine vollständige kontextuelle Auswahl gleichnamiger Nachrichten oder einen
+produktiven privaten WhatsApp-Medienabruf. Kein Cloud-ASR, keine
+Kontohistorien-/Credential-Extraktion und keine zusätzliche Browserinstanz.
+
+## Sichtbarer Kontext für gleichnamige Bedienelemente (Issue #1949)
+
+Der vorhandene CDP-Filter kann zusätzlich `context_scope_role` und
+`context_text_exact` gemeinsam annehmen. Beide sind nur mit exakter Origin,
+Rolle `button` oder `menuitem` und benanntem Ziel zulässig. Unterstützte
+Scopes sind `group`, `row`, `listitem` und `article` (explizite Rolle oder
+entsprechende native Semantik). Es wird keine beliebige DOM-Struktur erraten.
+Ein Ziel und genau ein unabhängig sichtbarer Text-Leaf müssen im selben
+nächstgelegenen unterstützten Scope des Top-Level-Dokuments liegen. Ein
+verschachtelter Scope darf nicht als Kontext eines äußeren Controls dienen,
+auch wenn seine Rolle anders ist. Kein Kontext aus editierbaren, versteckten
+oder nicht belegbaren Texten; keine Caller-Selektoren oder Backend-IDs.
+Der Anker muss kürzer als das 160-Zeichen-Ausgabelimit sein, damit ein
+abgeschnittener längerer Text nicht als exakter Treffer gilt. Auch das
+Zielcontrol muss im Layout sichtbar und nicht durch Vorfahren abgeschnitten sein.
+
+Die Scope- und Textnode-Identität bleiben privat und sind Teil des bestehenden
+Snapshot-HMAC. Vor `click_button` oder `download_audio` wird der exakt gleiche
+Filter mit Snapshot und Elementhandle erneut gebunden; genau ein Ziel mit
+exaktem Namen ist erforderlich. Unmittelbar vor Dispatch wird der Kontext
+nochmals gelesen. Kontextgebundenes Klicken darf keine nativen Formular-
+Submit-/Reset-Controls betätigen. Es erweitert keine sonstige Aktionsautorität.
+Ein unklares Ergebnis ist keine Wiederholungsfreigabe. BiDi bleibt unverändert
+und unterstützt diesen Filter nicht. Weder der Kontexttext noch private
+Node-Identitäten werden in die Audit-Ausgabe oder öffentliche Beobachtung
+übernommen. Die Anwendung kann beliebige Custom-Controls implementieren;
+ein eindeutig identifiziertes Menü ist keine allgemeine externe Schreibfreigabe.

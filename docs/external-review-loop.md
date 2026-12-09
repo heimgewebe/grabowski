@@ -2,42 +2,27 @@
 
 Status: active
 
-## Best-effort Claude subscription review (2026-11-11)
+## External review is explicit (2026-12-05)
 
-When a managed PR starts its signed first-party five-axis review session,
-Grabowski also attempts one **decision-bound, read-only** Claude Opus 5.5
-review of that exact repository/PR/base/head/diff.  The attempt uses the
-existing canonical reviewer role and private durable-job registry, not GitHub
-review-body text, an API key, a secondary writer, or a paid credit route.
-A per-revision lock and registry readback prevent repeated automatic requests
-for the same Claude slot.  The session-start response reports
-`claude_advisory.state` as `dispatched`, `already_attempted`,
-`unavailable`, `outcome_unknown`, or `not_applicable`.
+Starting a signed first-party review session does not launch a provider,
+create a decision-bound reviewer slot, acquire a provider lock, or scan the
+review job inventory. The compatibility response `claude_advisory` reports
+`not_applicable` with `external_review_requires_explicit_request`.
 
-This is a **review-attempt policy**, not
-`independent_review_required=true`: missing quota, revoked subscription,
-unavailable CLI, or a provider's verified pre-result limit cannot fabricate
-PASS or block the required five authenticated self-review axes.  Existing
-decision-bound rules still retain real material REJECTs and unresolved
-review findings; the operator must assess genuine findings before merge.
-A running review may temporarily delay a merge under the existing decision-job
-semantics; provider availability never authorizes bypassing CI, self-review,
-recovery, or unresolved findings.  No new Grok route is executable because the provider pool is
-owner-disabled; historical route identities stay for old signed receipts.  No API usage credits, additional pay-as-you-go,
-or automatic overage are authorized.
+The required exact-revision first-party review and CI remain unchanged.
+Use the existing explicit independent review job path only where the task
+actually requires an independent decision. Optional plain external review
+tools remain available for a deliberate second opinion; verify actual
+findings against source and tests. No additional quota or usage credits are
+authorized by session creation.
 
-An authenticated V2 role receipt containing the complete, digest-bound exact
-revoked-OAuth 401 envelope, with one wrapper turn, zero API/model/tool activity,
-no semantic result and an absent HTTP-origin field, can establish only
-result-free unavailability. It does not establish first-party HTTP origin or
-a review PASS. Explicit unknown, null or proxy origin, ambiguous output and
-material findings remain blocking. Mandatory independent review still requires
-a real PASS; original job and role receipts remain unchanged.
-
-The automatic trigger currently covers signed first-party PR reviews; an
-ordinary self-review without such a session is unchanged.  This is not a
-claim that all critical PRs are automatically routed through Claude until
-the full delivery and live-provider journey is exercised.
+The retired automatic dispatch previously made an ostensibly optional
+provider a mandatory merge dependency. Existing decision-bound job origins,
+role receipts, material rejections and GitHub finding debt retain their
+original meaning and are not erased, reclassified, or waived by this change.
+The historical prompt is retained only for role-schema compatibility.
+Explicitly requested decision-bound review continues through the existing
+job-start binding and reconciliation path documented below.
 
 ## Decision
 
@@ -61,7 +46,17 @@ The required controls remain independent:
 
 A review that is intentionally decision-bound must be declared **before launch** through `grabowski_job_start.decision_review_binding`. The binding names exactly one `repo`, `pr`, `head_sha`, `base_sha`, `diff_sha256` and stable reviewer `slot`. Grabowski normalizes it and places it inside the hash-bound durable job origin; the later merge caller does not supply the reviewer inventory. The started reviewer receives a result contract and must emit exactly one final line beginning with `GRABOWSKI_DECISION_REVIEW_V1=` followed by the bound JSON result. Valid semantic verdicts are `PASS_THIS_REVISION` with `material_findings=0` or `REJECT_THIS_REVISION` with a positive material finding count.
 
-For `high_critical`, the self-review audit carries `independent_review_required=false` by default; it may be `true` only under the separately explicit independent-review requirement. Captain preflight and the atomic merge guard reconcile the bounded durable-job registry for the exact repo/PR/head/base. **Only when such an independent review is explicitly required**, at least one PASS in an `independent-*` slot must additionally be backed by server-derived origin provenance showing that the job launched the canonical `grabowski_agent_role --role review` wrapper, that its inner command matches exactly one enabled catalog `review_only` route with `independent-review` capability, and that the create-only role receipt proves an unchanged frozen worktree in the read-only role sandbox. A caller-selected slot name or generic result marker alone contributes zero independent PASSes. For pre-deployment bootstrap, a job created by an older trusted Grabowski runtime may omit the explicit provenance object only when its stored argv is byte-for-byte hash-equivalent to the origin-bound launch argv; reconciliation then derives the same role/route provenance from that exact argv. Any redaction, hash mismatch or route ambiguity disables this compatibility path. Preflight may mark a non-request diff digest as `diff_identity_deferred` rather than claiming equivalence; the atomic merge guard alone proves accepted canonical, canonical-v1 or current-provider raw aliases from live diff bytes. The `independent-*` slot remains a grouping convention and does not by itself prove use of a different provider family. Captain scans the bounded durable-job registry for every matching PR/head immediately before final dispatch. Non-terminal jobs, invalid origin/finalization data, successful jobs without a valid result marker, base/diff drift and any material REJECT block. A terminal infrastructure failure without a semantic marker is retained as an infrastructure attempt and may be followed by a successful replacement in the same slot; it never counts as PASS itself. A later PASS does not erase a prior material REJECT. The same per-PR/head filesystem lock serializes decision-bound job registration with the final reconciliation and merge dispatch, so a cooperating reviewer cannot be registered in the gap after reconciliation.
+For `high_critical`, the self-review audit carries `independent_review_required=false` by default; it may be `true` only under the separately explicit independent-review requirement. Captain preflight and the atomic merge guard reconcile the bounded durable-job registry for the exact repo/PR/head/base. **Only when such an independent review is explicitly required**, at least one PASS in an `independent-*` slot must additionally be backed by server-derived origin provenance showing that the job launched the canonical `grabowski_agent_role --role review` wrapper, that its inner command matches exactly one enabled catalog `review_only` route with `independent-review` capability, and that the create-only role receipt proves an unchanged frozen worktree in the read-only role sandbox. A caller-selected slot name or generic result marker alone contributes zero independent PASSes. For pre-deployment bootstrap, a job created by an older trusted Grabowski runtime may omit the explicit provenance object only when its stored argv is byte-for-byte hash-equivalent to the origin-bound launch argv; reconciliation then derives the same role/route provenance from that exact argv. Any redaction, hash mismatch or route ambiguity disables this compatibility path. Preflight may mark a non-request diff digest as `diff_identity_deferred` rather than claiming equivalence; the atomic merge guard alone proves accepted canonical, canonical-v1 or current-provider raw aliases from live diff bytes. The `independent-*` slot remains a grouping convention and does not by itself prove use of a different provider family. Captain scans the bounded durable-job registry for every matching PR/head immediately before final dispatch. Non-terminal jobs, invalid origin/finalization data, successful jobs without a valid result marker, base/diff drift and any material REJECT block. A terminal infrastructure failure without a semantic marker is retained as an infrastructure attempt and may be followed by a successful replacement in the same slot; it never counts as PASS itself. A later generic PASS does not erase a prior material REJECT. The same per-PR/head filesystem lock serializes decision-bound job registration with the final reconciliation and merge dispatch, so a cooperating reviewer cannot be registered in the gap after reconciliation.
+
+### Finding-specific refutation
+
+When a concrete independent finding is disputed, use the same canonical decision-bound reviewer job, with `--refutes-job grabowski-job-<original-unit-id>` immediately before the role's `--output` argument. Keep the existing v1 `decision_review_binding` (same repo, PR, base, head and diff identity); select a canonical independent review route from a different provider family **and** independence group. Do not copy the finding or receipt hash into a free-form approval. The existing job launcher resolves the terminal original review and its immutable role receipt before admitting the targeted job. The registered V2 role provenance carries the selector; the role rechecks its origin, reads the actual original findings and derives the reviewer prompt, rather than trusting caller instructions.
+
+A correcting PASS must provide the ordinary verdict and findings plus explicit `refutations` for every original concrete finding digest. Each assessment has `finding_sha256`, a substantive source-based explanation `assessment`, and `evidence_refs` using exact `path:Lx-Ly` or `path:revision:Lx-Ly` anchors. Tool-less providers receive bounded source excerpts derived from the exact Git blobs and cannot claim references outside those excerpts. Source-aware reviewers retain the existing read-only sandbox. The correcting reviewer must also examine the full bound change before issuing a PR-wide PASS. Source identity and complete evidence do not prove semantic infallibility.
+
+Reconciliation retains the original REJECT and identifies its exact independently authenticated correction. A generic later PASS, incomplete refutation, wrong revision or receipt, same-family/group review, unresolved uncertainty, new material finding or invalid provenance cannot discharge the original debt. The actual independent PASS count is not inflated by reclassifying the original result. Other finding debt, required CI, source binding and merge authority remain unchanged. No separate registry, approval mechanism or receipt store is introduced.
+
+Older runtimes can continue inspecting unrelated v1 job bindings after a rollback. A verifier that predates targeted provenance may block the affected revision rather than recognize its correction; do not rewrite old receipts to accommodate it.
 
 This contract governs only reviews launched as decision-bound through the typed Grabowski job surface. Generic decision-bound jobs may still create blocking finding debt, but only the server-derived read-only reviewer-role provenance described above can satisfy an explicitly requested independent-review requirement. It does not turn arbitrary external LLM output into merge authority, prove review quality, prove a different provider family, prevent a non-cooperating external GitHub actor from merging, or claim complete detection of deliberately indirect same-UID execution.
 
@@ -93,17 +88,52 @@ green tests nor pending implies approval.
 
 ## Depth policy
 
-| Review tier | Minimum iterations | Trigger |
+The policy counts substantive evidence records, not independent model launches or repeated readings of the same bytes. The legacy v5 field names `review_iterations`, `minimum_review_iterations` and `actual_review_iterations` retain their existing wire semantics. A single coherent inspection may produce several distinct semantic records. Further inspection is useful when a specific risk, contradiction, missing source range or finding warrants it; repeating an already established observation merely to fill a counter is not useful.
+
+| Review tier | Minimum evidence records | Trigger |
 | --- | ---: | --- |
 | `documentation` | 1 | ordinary documentation-only diff up to 500 changed lines and 15 files |
 | `very_small` | 1 | small uncomplicated code diff |
-| `standard` | 2 | other non-trivial diff or large documentation-only diff |
+| `standard` | 1 clean substantive record; 2 for legacy multi-record evidence or material first-review findings | other non-trivial diff or large documentation-only diff |
 | `important_repo` | 3 | non-documentation diff in `heimgewebe/weltgewebe` |
 | `high_critical` | 5 | high-critical path, large diff, high uncertainty, or many first-pass findings |
 
-The high-critical minimum is always five distinct, ordered semantic axes; no technical PASS task substitutes for any of them. Further genuinely distinct phases may be added as needed, but open material findings block independently of the number of iterations.
+A clean standard review may use one record with the existing required focus areas, complete reviewed-file set, exact head/base/diff binding, zero first-review material findings, a substantive summary, and at least one concrete line reference to a changed source path. A first-review material finding requires an additional record; concentrate that follow-up on the finding and affected behavior. High uncertainty and other critical risk triggers still escalate independently. The single-record alternative uses the existing ordinary self-review trust boundary; a reference identifies source for inspection but is not a new signed source-read proof. Existing two-record and deeper v5 audits retain their recorded floor and wire format. An older gate with the previous two-record minimum may reject new single-record standard evidence; deploy the compatible gate before relying on that alternative.
 
-Each iteration must re-read the current diff from a distinct angle. Recommended order:
+The high-critical minimum remains five distinct, ordered and authenticated semantic axes. No technical PASS task substitutes for any of them, and a single coherent inspection must not omit a material perspective. A focused additional or independent review remains appropriate where justified by the risk or unresolved evidence. Open material findings block independently of the number of records.
+
+Use a common understanding of the exact diff and relevant source across the
+semantic perspectives. Do not prescribe separate review runs or mechanically
+re-read the same ranges. In an authenticated first-party session, an axis report may set
+`"reuse_session_reads": true` when the controller actually has the previously
+returned source content available for the new analysis. The server binds the
+exact pre-submission signed read IDs from that same session; no new read receipt
+is fabricated. Read new or missing source ranges as needed, and re-read when
+context is unavailable. This does not reduce required semantic axes, distinct
+observations, canonical diff coverage, or the obligation to resolve material
+findings. Without the explicit reuse field, axis-local read requirements remain
+unchanged. Existing signed receipts retain their original semantics.
+
+For Commonworld pull requests, the first PASS axis may combine
+`coverage_reuse_batch_id` and `generated_mirror_coverage: true`. The
+verifier first revalidates the earlier complete directly reviewed batch
+and then checks exact generated release copies against the resulting
+coverage. Neither proof substitutes for current semantic observations,
+and both proof digests are bound to the resulting audit when used.
+Recursive inherited coverage, changed source identities, incomplete
+coverage and unresolved material findings remain rejected.
+
+These optional report fields extend the signed state format. Old readers
+that reject either field or their combination cannot safely verify that
+new state, including subsequent same-revision reviews of affected PRs.
+Deploy and verify the compatible reader before using the new report
+selectors; retain a verified reader-compatible runtime for rollback once
+new-format evidence is published. An older incompatible runtime may
+still be used for emergency recovery, but cannot certify those affected
+reviews until a compatible reader is restored. Never delete or rewrite
+signed review history to make a downgrade pass.
+
+Recommended order:
 
 1. correctness and contract changes;
 2. regression paths and compatibility;
@@ -111,28 +141,47 @@ Each iteration must re-read the current diff from a distinct angle. Recommended 
 4. security, authority, data integrity, and integration boundaries;
 5. mandatory adversarial countercheck for all high-critical work.
 
-A repeated summary without new inspection is not an iteration; normalized duplicate summaries are rejected. `uncertainty` must be a finite value from 0 to 1, and `material_findings_after_first_review` must equal iteration 1. Any change to repository, PR number, head or diff invalidates the evidence and restarts the loop.
+A repeated summary without a new substantive assessment is not a distinct evidence record; normalized duplicate summaries are rejected. Shared authenticated source reads are not a substitute for distinct judgments, but do not require another reading when the actual returned source remains available. `uncertainty` must be a finite value from 0 to 1, and `material_findings_after_first_review` must equal iteration 1. Any change to repository, PR number, head or diff invalidates the evidence and restarts the loop.
 
 ## Workflow
 
-Create the self-review scaffold once for the current head and diff:
+Create the self-review scaffold once for the current head and diff using the
+managed preparation directory outside the reviewed checkout:
 
 ```bash
 python3 tools/pr_review_gate.py \
   --pr <PR_NUMBER> \
-  --write-self-review-template .review-audits/pr-<PR_NUMBER>-self-review.json \
+  --managed-artifacts --write-self-review-template self-review.json \
   --json
 ```
 
-Review the actual diff, fill the scaffold, then evaluate it:
+Review the actual diff and fill the file at the returned template path (keep
+mode 0600), then evaluate it using its managed artifact name:
 
 ```bash
 python3 tools/pr_review_gate.py \
   --pr <PR_NUMBER> \
-  --self-review .review-audits/pr-<PR_NUMBER>-self-review.json \
-  --write-self-review-audit .review-audits/pr-<PR_NUMBER>-self-review-audit.json \
+  --managed-artifacts --self-review self-review.json \
+  --write-self-review-audit self-review-audit.json \
   --json
 ```
+
+The gate derives the private directory under the existing self-review execution
+state from the live repository, PR, base, head and canonical diff digest.
+Managed artifact names are single components, not arbitrary paths; a changed
+revision never reuses prior files. External packet creation can also use
+`--managed-artifacts --write-external-review-packet packet`. The legacy
+explicit in-checkout paths remain supported, but must not be used to prepare a
+clean-checkout first-party review. No source path is ignored or automatically
+cleaned.
+
+Exit 0 means an evaluated PASS, exit 2 an evaluated BLOCK, and exit 3 a
+technical input or execution error. JSON includes `execution_status`
+(`evaluated`, `input_error`, or `execution_error`). Every nonzero exit
+continues to block merge. In particular a newly written template can coexist
+with a normal evaluated BLOCK; that does not make the preparation a failed
+technical effect. Neither an existing template nor an error authorizes retrying
+an old non-replayable task.
 
 Both template and audit are create-only. Existing paths are never overwritten. The audit is compact evidence, not review prose. It records the exact head and diff hash, tier, required and actual iterations, finding counts, uncertainty, residual-risk state, gate verdict, and tuning signal.
 

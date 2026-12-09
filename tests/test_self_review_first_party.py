@@ -7,6 +7,7 @@ import secrets
 import json
 import os
 import copy
+import contextlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -100,6 +101,321 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
         )
         self.assertEqual(0, result.returncode, result.stderr)
         return result.stdout
+
+
+    def _generated_mirror_fixture(self) -> tuple[str, str]:
+        """Real commits, content-addressed snapshots and a synthetic trusted contract.
+
+        The contract constants are patched only for this small local test repo;
+        no fixture code runs as a generator in the verifier.
+        """
+        commonworld = self.root / "commonworld"
+        self.repo.rename(commonworld)
+        self.repo = commonworld
+        canonical = mock.patch.object(producer, "CANONICAL_REPO", self.repo)
+        canonical.start()
+        self.addCleanup(canonical.stop)
+        self._git("remote", "set-url", "origin", "https://github.com/heimgewebe/commonworld.git")
+
+        def write(path: str, data: bytes) -> None:
+            target = self.repo / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+
+        pins = {}
+        for path in review._COMMONWORLD_MIRROR_CONTRACT:
+            data = ("# fixed fixture contract " + path + "\n").encode()
+            write(path, data)
+            pins[path] = hashlib.sha256(data).hexdigest()
+        registry = {"en": {"status": "released", "surface_files": {
+            "index": "index.html", "method": "method.html", "proposal": "propose.html",
+        }, "release_evidence": {
+            "path": "docs/evidence/locale-releases/en.json", "sha256": "0"*64,
+        }}}
+        for name, value in (("_COMMONWORLD_MIRROR_CONTRACT", pins),
+                            ("_COMMONWORLD_MIRROR_REGISTRY", review._digest(registry))):
+            patch = mock.patch.object(review, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        write(review._COMMONWORLD_LOCALE_CONTRACT, review._canonical({"locale_registry": registry}) + b"\n")
+
+        def snapshot(value: str) -> str:
+            files = {
+                "index.css": b"body { color: black; }\n",
+                "LICENSE": b"fixture license\n",
+                "LICENSE-DATA.md": b"fixture data license\n",
+                "assets/value.txt": (value + "\n").encode(),
+                "assets/same.js": b"const same = true;\n",
+                "catalog/item.json": b'{"name":"fixture"}\n',
+                "contracts/commonworld/schema.json": b'{"type":"object"}\n',
+                ".well-known/example.txt": b"fixture\n",
+            }
+            builds = {}
+            for page in ("index.html", "method.html", "propose.html"):
+                markup = (
+                    f'<meta name="commonworld-page" content="{page}" />\n'
+                    f'<meta name="commonworld-page-build" content="{"0"*16}" />\n'
+                    f'<meta name="commonworld-release" content="{"0"*20}" />\n'
+                    f'<base href="/releases/{"0"*20}/" />\n<p>{page}</p>\n'
+                ).encode()
+                build = hashlib.sha256(markup).hexdigest()[:16]
+                files[page] = markup.replace(b'content="' + b"0"*16 + b'"',
+                                             b'content="' + build.encode() + b'"', 1)
+                builds[page] = build
+            digest = hashlib.sha256(b"commonworld.release_snapshot.v1\0")
+            for path, data in sorted(files.items()):
+                encoded = path.encode()
+                digest.update(len(encoded).to_bytes(4, "big") + encoded)
+                digest.update(len(data).to_bytes(8, "big") + data)
+            release = digest.hexdigest()[:20]
+            for page in builds:
+                files[page] = files[page].replace(b"0"*20, release.encode())
+            manifest = {"schema_version": 2, "kind": "commonworld.release_manifest",
+                        "release_id": release, "pages": builds}
+            files[review._COMMONWORLD_MANIFEST] = review._canonical(manifest) + b"\n"
+            for path, data in files.items():
+                write(path, data)
+                write("releases/" + release + "/" + path, data)
+            write("404.html", b"<!-- commonworld-release-manifest:" + review._canonical(manifest) + b" -->\n")
+            return release
+
+        snapshot("base")
+        self._git("add", ".")
+        self._git("commit", "-qm", "base copy contract and release")
+        self.base = self._git("rev-parse", "HEAD").strip()
+        historical = snapshot("historic")
+        write(self.source_path, ("\n".join(f"HISTORIC_{i} = {i}" for i in range(1, 31)) + "\n").encode())
+        self._git("add", ".")
+        self._git("commit", "-qm", "historic release")
+        current = snapshot("current")
+        write(self.source_path, ("\n".join(f"CURRENT_{i} = {i}" for i in range(1, 31)) + "\n").encode())
+        self._git("add", ".")
+        self._git("commit", "-qm", "current release")
+        self.head = self._git("rev-parse", "HEAD").strip()
+        return historical, current
+
+    def _generated_mirror_input(self) -> tuple[dict, bytes, list[tuple[int, int]]]:
+        binding = {"repo": "heimgewebe/commonworld", "review_purpose": "pull_request",
+                   "base_sha": self.base, "head_sha": self.head}
+        diff = review._first_party_diff(self.repo, binding)
+        session = {"binding": binding, "binding_sha256": review._digest(binding),
+                   "canonical_diff_sha256": hashlib.sha256(diff).hexdigest(),
+                   "changed_paths": review._first_party_changed_paths(self.repo, binding)}
+        tree = review._mirror_git_tree(self.repo, self.head)
+        ranges = []
+        for first, last, data in review._canonical_file_diff_blocks(diff):
+            header = data.split(b"\n", 1)[0].decode()
+            import re
+            match = re.fullmatch(r"diff --git a/(releases/[a-f0-9]{20}/(.+)) b/\1", header)
+            if not match or tree.get(match[1]) != tree.get(match[2]):
+                ranges.append((first, last))
+        return session, diff, ranges
+
+    def test_generated_mirror_real_trees_reject_incomplete_review_context(self) -> None:
+        historical, current = self._generated_mirror_fixture()
+        session, diff, ranges = self._generated_mirror_input()
+        proof = review._verified_generated_mirror_coverage(self.repo, session, diff, ranges)
+        self.assertEqual({historical, current}, {item["release"] for item in proof["releases"]})
+        self.assertTrue(review._first_party_ranges_complete(
+            ranges + [(a, b) for a, b, _ in proof["ranges"]], len(diff.decode().splitlines(keepends=True)),
+        ))
+        self.assertGreater(len(proof["ranges"]), 0)
+        blocks = review._canonical_file_diff_blocks(diff)
+        for path in ("assets/value.txt", "releases/" + historical + "/assets/value.txt",
+                     self.source_path):
+            header = ("diff --git a/" + path + " b/" + path).encode()
+            first, last, _ = next(item for item in blocks if item[2].split(b"\n", 1)[0] == header)
+            self.assertIn((first, last), ranges)
+            with self.subTest(path=path), self.assertRaises(review.ReviewExecutionRejected):
+                review._verified_generated_mirror_coverage(self.repo, session, diff,
+                                                          [item for item in ranges if item != (first, last)])
+        with self.assertRaises(review.ReviewExecutionRejected):
+            review._verified_generated_mirror_coverage(self.repo, {**session, "canonical_diff_sha256": "0"*64},
+                                                      diff, ranges)
+
+    def test_generated_mirror_rejects_untrusted_incomplete_or_modified_copies(self) -> None:
+        _old, current = self._generated_mirror_fixture()
+        baseline = self.head
+        path = self.repo / "releases" / current / "assets/value.txt"
+        contract = self.repo / "scripts/build_page_release_manifest.py"
+        selector = self.repo / review._COMMONWORLD_LOCALE_CONTRACT
+        for variant in ("missing", "extra", "mode", "symlink", "bytes", "contract", "selector"):
+            with self.subTest(variant=variant):
+                self._git("reset", "--hard", baseline)
+                if variant == "missing":
+                    path.unlink()
+                elif variant == "extra":
+                    path.with_name("unexpected.txt").write_text("extra\n")
+                elif variant == "mode":
+                    path.chmod(0o755)
+                elif variant == "symlink":
+                    path.unlink()
+                    path.symlink_to("same.js")
+                elif variant == "bytes":
+                    path.write_text("not copied\n")
+                elif variant == "contract":
+                    contract.write_text("changed generator\n")
+                else:
+                    selector.write_text('{"locale_registry":{}}\n')
+                self._git("add", "-A")
+                self._git("commit", "-qm", variant)
+                self.head = self._git("rev-parse", "HEAD").strip()
+                session, diff, ranges = self._generated_mirror_input()
+                with self.assertRaises(review.ReviewExecutionRejected):
+                    review._verified_generated_mirror_coverage(self.repo, session, diff, ranges)
+
+    def test_generated_mirror_allows_evidence_digest_rotation_only(self) -> None:
+        self._generated_mirror_fixture()
+        baseline = self.head
+        selector = self.repo / review._COMMONWORLD_LOCALE_CONTRACT
+        original = json.loads(selector.read_text())
+
+        def change(variant: str) -> None:
+            self._git("reset", "--hard", baseline)
+            value = json.loads(json.dumps(original))
+            locale = value["locale_registry"]["en"]
+            evidence = locale["release_evidence"]
+            evidence["sha256"] = "a"*64
+            if variant == "path":
+                evidence["path"] = "docs/evidence/other.json"
+            elif variant == "malformed":
+                evidence["sha256"] = "not-a-digest"
+            elif variant == "wrong-type":
+                evidence["sha256"] = 123
+            elif variant == "missing":
+                del evidence["sha256"]
+            elif variant == "extra":
+                evidence["other"] = True
+            elif variant == "status":
+                locale["status"] = "candidate"
+            elif variant == "surface":
+                locale["surface_files"]["index"] = "other.html"
+            elif variant == "locale-field":
+                locale["other"] = True
+            selector.write_bytes(review._canonical(value) + b"\n")
+            self._git("add", review._COMMONWORLD_LOCALE_CONTRACT)
+            self._git("commit", "-qm", variant)
+            self.head = self._git("rev-parse", "HEAD").strip()
+
+        change("digest-only")
+        session, diff, ranges = self._generated_mirror_input()
+        proof = review._verified_generated_mirror_coverage(self.repo, session, diff, ranges)
+        self.assertNotEqual(proof["base_contract"][review._COMMONWORLD_LOCALE_CONTRACT],
+                            proof["head_contract"][review._COMMONWORLD_LOCALE_CONTRACT])
+        header = ("diff --git a/" + review._COMMONWORLD_LOCALE_CONTRACT
+                  + " b/" + review._COMMONWORLD_LOCALE_CONTRACT).encode()
+        first, last, _ = next(item for item in review._canonical_file_diff_blocks(diff)
+                              if item[2].split(b"\n", 1)[0] == header)
+        self.assertIn((first, last), ranges)
+        with self.assertRaises(review.ReviewExecutionRejected):
+            review._verified_generated_mirror_coverage(
+                self.repo, session, diff, [item for item in ranges if item != (first, last)],
+            )
+        for variant in ("path", "malformed", "wrong-type", "missing", "extra",
+                        "status", "surface", "locale-field"):
+            with self.subTest(variant=variant):
+                change(variant)
+                session, diff, ranges = self._generated_mirror_input()
+                with self.assertRaises(review.ReviewExecutionRejected):
+                    review._verified_generated_mirror_coverage(self.repo, session, diff, ranges)
+
+    def test_prior_and_generated_mirror_coverage_can_be_combined(self) -> None:
+        self._generated_mirror_fixture()
+        current_head = self.head
+        self.head = self._git("rev-parse", "HEAD^").strip()
+        self._git("checkout", "--detach", self.head)
+        prior = self._first_party_plan()
+        prior_diff = review._first_party_diff(self.repo, prior["binding"])
+        started = self._start_plan(prior)
+        for number, axis in enumerate(review.REQUIRED_AXES, 1):
+            self._submit_axis(started, axis, number)
+        prior_audit, _ = self._seal_direct(prior)
+        self.assertEqual("PASS", prior_audit["gate_verdict"])
+
+        self.now += 2
+        self.head = current_head
+        self._git("checkout", "--detach", current_head)
+        session, diff, required_ranges = self._generated_mirror_input()
+        inherited = [(first, last) for first, last, _ in
+                     review._identical_file_diff_ranges(diff, prior_diff)]
+        direct = [item for item in required_ranges if item not in inherited]
+        self.assertTrue(direct)
+        self.assertTrue(set(required_ranges) & set(inherited))
+        # Neither prior coverage nor the mirror proof alone can fill this gap.
+        self.assertFalse(review._first_party_ranges_complete(
+            direct + inherited, len(diff.decode().splitlines(keepends=True)),
+        ))
+        with self.assertRaises(review.ReviewExecutionRejected):
+            review._verified_generated_mirror_coverage(self.repo, session, diff, direct)
+        combined_mirror = review._verified_generated_mirror_coverage(
+            self.repo, session, diff, direct + inherited,
+        )
+        self.assertTrue(combined_mirror["ranges"])
+
+        plan = self._first_party_plan()
+        started = self._start_plan(plan)
+        prior_id = prior["binding"]["review_batch_id"]
+        for number, axis in enumerate(review.REQUIRED_AXES, 1):
+            for first, last in (direct if number == 1 else [(1, 1)]):
+                self._read(started, axis, "diff", "", "head", first, last)
+            first = self._read(started, axis, "source", self.source_path, "head", 1, 8)
+            second = self._read(started, axis, "source", self.source_path, "head", 9, 16)
+            report = self._report(axis, number, [first["source_ref"], second["source_ref"]])
+            if number == 1:
+                report["coverage_reuse_batch_id"] = prior_id
+                with self.assertRaisesRegex(review.ReviewExecutionRejected, "mirror selector invalid"):
+                    self._submit(started, {**report, "generated_mirror_coverage": False})
+                report["generated_mirror_coverage"] = True
+            self._submit(started, report)
+        audit, receipts = self._seal_direct(plan)
+        self.assertEqual("PASS", audit["gate_verdict"])
+        self.assertEqual([], self._receipt_errors(audit, receipts, mirror_fixture=True))
+        for item in audit["review_pass_receipts"]:
+            self.assertEqual(prior_id, item["coverage_reuse_batch_id"])
+            for field in ("coverage_reuse_sha256", "generated_mirror_coverage_sha256"):
+                self.assertRegex(item[field], r"^[a-f0-9]{64}$")
+        # A routing-test mock must not turn either forged proof into a PASS.
+        with mock.patch.object(review, "review_receipt_errors", return_value=[]):
+            for field in ("coverage_reuse_sha256", "generated_mirror_coverage_sha256"):
+                forged = copy.deepcopy(audit)
+                forged["review_pass_receipts"][0][field] = "0" * 64
+                self.assertTrue(self._receipt_errors(forged, receipts, mirror_fixture=True), field)
+
+    def test_generated_mirror_opt_in_is_signed_and_recomputed_at_seal(self) -> None:
+        self._generated_mirror_fixture()
+        _, diff, ranges = self._generated_mirror_input()
+        plan = self._first_party_plan()
+        self.assertEqual("heimgewebe/commonworld", plan["binding"]["repo"])
+        started = self._start_plan(plan)
+        for number, axis in enumerate(review.REQUIRED_AXES, 1):
+            for first, last in (ranges if number == 1 else [(1, 1)]):
+                self._read(started, axis, "diff", "", "head", first, last)
+            first = self._read(started, axis, "source", self.source_path, "head", 1, 8)
+            second = self._read(started, axis, "source", self.source_path, "head", 9, 16)
+            report = self._report(axis, number, [first["source_ref"], second["source_ref"]])
+            if number == 1:
+                for invalid in (False, {"ranges": [[1, len(diff)]]}):
+                    with self.assertRaisesRegex(review.ReviewExecutionRejected, "mirror selector invalid"):
+                        self._submit(started, {**report, "generated_mirror_coverage": invalid})
+                report["generated_mirror_coverage"] = True
+            self._submit(started, report)
+        accepted = review.verified_first_party_semantic_review_passes(
+            plan["binding"], repository=self.repo, root=self.state, signers=self.signers,
+            root_owned_signers=False, now_unix=self.now,
+        )
+        proof_sha = accepted[review.REQUIRED_AXES[0]]["provenance"]["generated_mirror_coverage_sha256"]
+        self.assertRegex(proof_sha, r"^[a-f0-9]{64}$")
+        audit, receipts = self._seal_direct(plan)
+        self.assertEqual([], review.review_receipt_errors(
+            audit, _receipts=receipts, _signers=self.signers, _first_party_root=self.state,
+            _root_owned_signers=False, _now_unix=self.now,
+        ))
+        # A previous review is not allowed to recursively inherit this proof.
+        with self.assertRaisesRegex(review.ReviewExecutionRejected, "canonical diff coverage incomplete"):
+            review.verified_first_party_semantic_review_passes(
+                plan["binding"], repository=self.repo, root=self.state, signers=self.signers,
+                root_owned_signers=False, now_unix=self.now, allow_coverage_reuse=False,
+            )
 
     def test_first_party_accepts_astro_bracket_routes_without_traversal(self) -> None:
         route_name = "src/pages/produkte/[slug].astro"
@@ -833,7 +1149,8 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
         )
         return audit, receipts
 
-    def _receipt_errors(self, audit: dict, receipts: Path) -> list[str]:
+    def _receipt_errors(self, audit: dict, receipts: Path, *,
+                        mirror_fixture: bool = False) -> list[str]:
         # Other suites explicitly mock the module-level public verifier for
         # unrelated routing tests. A security-negative test must execute the
         # actual source verifier even after a leaked test mock.
@@ -845,11 +1162,19 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
             raise AssertionError("real source verifier could not be loaded")
         actual = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(actual)
-        return actual.review_receipt_errors(
-            audit, _receipts=receipts, _signers=self.signers,
-            _first_party_root=self.state, _repository=self.repo,
-            _root_owned_signers=False, _now_unix=self.now,
-        )
+        # The generated-mirror fixture has its own synthetic pinned contract
+        # and registry. Propagate only those test constants, never a mocked
+        # verification function, to the independently loaded source module.
+        pins = {
+            "_COMMONWORLD_MIRROR_CONTRACT": review._COMMONWORLD_MIRROR_CONTRACT,
+            "_COMMONWORLD_MIRROR_REGISTRY": review._COMMONWORLD_MIRROR_REGISTRY,
+        } if mirror_fixture else {}
+        with mock.patch.multiple(actual, **pins) if pins else contextlib.nullcontext():
+            return actual.review_receipt_errors(
+                audit, _receipts=receipts, _signers=self.signers,
+                _first_party_root=self.state,
+                _root_owned_signers=False, _now_unix=self.now,
+            )
 
     def _read(self, started: dict, axis: str, read_kind: str, path: str,
               revision: str, first: int, last: int,
@@ -2108,6 +2433,71 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
             for item in accepted.values()
         ))
 
+    def test_shared_session_reads_preserve_five_distinct_signed_axes(self) -> None:
+        plan = self._first_party_plan()
+        started = self._start_plan(plan)
+        self._submit_axis(started, review.REQUIRED_AXES[0], 1)
+        refs = [f"{self.source_path}:L1-L8", f"{self.source_path}:L9-L16"]
+        for number, axis in enumerate(review.REQUIRED_AXES[1:], start=2):
+            report = self._report(axis, number, refs)
+            report["reuse_session_reads"] = True
+            self.assertEqual("axis_accepted", self._submit(started, report)["status"])
+        session_root = self.state / "sessions" / started["review_session_id"]
+        self.assertEqual(3, len(list((session_root / "reads").glob("*.json"))))
+        audit, receipts = self._seal_direct(plan)
+        self.assertEqual([], self._receipt_errors(audit, receipts))
+        self.assertEqual(5, len(audit["review_pass_receipts"]))
+        self.assertEqual(1, len({
+            item["source_reads_sha256"] for item in audit["review_pass_receipts"]
+        }))
+        self._read(started, review.REQUIRED_AXES[0], "source", self.source_path,
+                   "head", 1, 7, now_unix=self.now)
+        self.assertEqual([], self._receipt_errors(audit, receipts))
+
+    def test_shared_session_reads_require_observed_evidence_and_explicit_reuse(self) -> None:
+        _, started = self._start()
+        axis = review.REQUIRED_AXES[1]
+        refs = [f"{self.source_path}:L1-L8", f"{self.source_path}:L9-L16"]
+        report = self._report(axis, 2, refs)
+        with self.assertRaisesRegex(review.ReviewExecutionRejected, "observed source"):
+            self._submit(started, {**report, "reuse_session_reads": True})
+        self._submit_axis(started, review.REQUIRED_AXES[0], 1)
+        with self.assertRaisesRegex(review.ReviewExecutionRejected, "observed source"):
+            self._submit(started, report)
+        with self.assertRaisesRegex(review.ReviewExecutionRejected, "observed source"):
+            self._submit(started, {
+                **self._report(axis, 2, [refs[0], f"{self.source_path}:L17-L18"]),
+                "reuse_session_reads": True,
+            })
+        with self.assertRaisesRegex(review.ReviewExecutionRejected, "reuse selector"):
+            self._submit(started, {**report, "reuse_session_reads": 1})
+        self.assertEqual("axis_accepted", self._submit(
+            started, {**report, "reuse_session_reads": True},
+            reason="Submit a fresh signed request after authenticated source reads.",
+        )["status"])
+
+    def test_exact_pr_seal_replay_preserves_existing_audit(self) -> None:
+        plan = self._first_party_plan()
+        started = self._start_plan(plan)
+        for number, axis in enumerate(review.REQUIRED_AXES, start=1):
+            self._submit_axis(started, axis, number)
+        audit, receipts = self._seal_direct(plan)
+        replay, replay_receipts = self._seal_direct(plan)
+        self.assertEqual(receipts, replay_receipts)
+        self.assertEqual(audit, replay)
+        self.assertEqual([], self._receipt_errors(replay, receipts))
+
+        audit_path = receipts / "batches" / f"{audit['review_batch_id']}.json"
+        original = audit_path.read_bytes()
+        for field, value in (("finding_count", False), ("gate_verdict", "BLOCK")):
+            altered = {**audit, field: value}
+            raw = review._canonical(altered)
+            audit_path.write_bytes(raw)
+            with self.assertRaisesRegex(review.ReviewExecutionRejected, "existing PR audit differs"):
+                self._seal_direct(plan)
+            self.assertEqual(raw, audit_path.read_bytes())
+        audit_path.write_bytes(original)
+
     def test_first_party_direct_audit_passes_public_receipt_verifier(self) -> None:
         plan = self._first_party_plan()
         started = self._start_plan(plan)
@@ -2133,6 +2523,48 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
             self.state / "sessions" / audit["review_pass_receipts"][0]["session_id"] / "reads"
         ).glob("*.data"))
         persisted_read.write_bytes(b"tampered source bytes")
+        self.assertTrue(self._receipt_errors(audit, receipts))
+
+    def test_sealed_pr_receipts_survive_review_worktree_retirement(self) -> None:
+        # Keep issuance and sealing on a real, clean, registered checkout.
+        # Only the later immutable PR verifier must survive worktree retirement.
+        pool = self.root / ".grabowski-worktrees"
+        pool.mkdir()
+        worktree = pool / "retained-review"
+        self._git("worktree", "add", "--detach", str(worktree), self.head)
+        plan = producer.plan_first_party_review(
+            repo=worktree, pr=1649, base_sha=self.base, head_sha=self.head,
+            diff_sha256=hashlib.sha256(review._first_party_diff(
+                worktree, {"base_sha": self.base, "head_sha": self.head},
+            )).hexdigest(),
+        )
+        started = self._start_plan(plan)
+        for number, axis in enumerate(review.REQUIRED_AXES, 1):
+            self._submit_axis(started, axis, number)
+        receipts = self.root / "retired-review-audits"
+        sealed = producer._seal_first_party_review(
+            plan, signers=self.signers, receipts=receipts,
+            first_party_root=self.state, repository=worktree,
+            root_owned_signers=False, now_unix=self.now,
+        )
+        audit = json.loads(Path(sealed["audit_path"]).read_text())
+        self._git("worktree", "remove", str(worktree))
+        self.assertFalse(worktree.exists())
+        # New live reads still require the original, admitted source.
+        with self.assertRaises((review.ReviewExecutionRejected, OSError)):
+            self._read(started, review.REQUIRED_AXES[0], "source",
+                       self.source_path, "head", 1, 2)
+        # Exact signed Git objects, not a mutable live lane, are the proof.
+        self.assertEqual([], self._receipt_errors(audit, receipts))
+        changed = copy.deepcopy(audit)
+        changed["head_sha"] = self.base
+        self.assertTrue(self._receipt_errors(changed, receipts))
+        self._git("remote", "set-url", "origin", "git@github.com:heimgewebe/nixer.git")
+        self.assertTrue(self._receipt_errors(audit, receipts))
+        self._git("remote", "set-url", "origin", "git@github.com:heimgewebe/grabowski.git")
+        persisted = next((self.state / "sessions" /
+                          started["review_session_id"] / "reads").glob("*.data"))
+        persisted.write_bytes(b"tampered bytes")
         self.assertTrue(self._receipt_errors(audit, receipts))
 
     def test_late_signed_read_cannot_rewrite_sealed_axis_provenance(self) -> None:
@@ -2390,6 +2822,55 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
         self.assertEqual("e" * 64, audit["diff_sha256"])
         self.assertEqual([], self._receipt_errors(audit, receipts))
 
+    def test_replayable_pr_plan_uses_committed_objects_without_live_checkout_claim(self) -> None:
+        canonical = self.repo
+        pool = self.root / ".bureau-worktrees"
+        pool.mkdir()
+        linked = pool / "BUR-RUN-20261206T204946Z-4cac947fa4"
+        self._git("worktree", "add", "--detach", str(linked), self.head)
+        self._git("reset", "--hard", self.base)
+        (canonical / self.source_path).write_text("UNCOMMITTED = True\n", encoding="utf-8")
+        (linked / self.source_path).write_text("UNCOMMITTED_LINKED = True\n", encoding="utf-8")
+        args = {
+            "repo": linked, "pr": 1649, "base_sha": self.base, "head_sha": self.head,
+            "diff_sha256": hashlib.sha256(
+                review._first_party_diff(canonical, {"base_sha": self.base, "head_sha": self.head})
+            ).hexdigest(),
+            "request_id": "a" * 32,
+        }
+        with (
+            mock.patch.object(producer, "_registered_lane_checkout",
+                              side_effect=AssertionError("committed review consulted lifecycle")),
+            mock.patch.object(producer, "_active_bureau_review_checkout",
+                              side_effect=AssertionError("committed review consulted lease")),
+        ):
+            plan = producer.plan_first_party_review(**args)
+            self.assertEqual(str(canonical), plan["worktree"])
+            self.assertEqual(plan, producer.plan_first_party_review(**args))
+            self.assertEqual(self.base, self._git("rev-parse", "HEAD").strip())
+            self.assertNotEqual(b"UNCOMMITTED = True\n", review._first_party_source_blob(
+                canonical, plan["binding"], self.source_path, "head"
+            ))
+            started = self._start_plan(plan)
+            for number, axis in enumerate(review.REQUIRED_AXES, start=1):
+                self._submit_axis(started, axis, number)
+            audit, receipts = self._seal_direct(plan)
+            self.assertEqual([], self._receipt_errors(audit, receipts))
+        # The same physical checkout remains unsuitable for technical tasks
+        # and a missing committed object never becomes reviewable.
+        with self.assertRaisesRegex(review.ReviewExecutionRejected, "head changed"):
+            producer.plan_review(
+                repo=canonical, pr=1649, base_sha=self.base, head_sha=self.head,
+                diff_sha256=args["diff_sha256"],
+                bwrap="/nix/store/" + "a" * 32 + "-bubblewrap-0.12.0/bin/bwrap",
+                python="/nix/store/" + "b" * 32 + "-grabowski-operator-test/bin/python3",
+            )
+        with self.assertRaises(review.ReviewExecutionRejected):
+            producer.plan_first_party_review(**{**args, "head_sha": "f" * 40})
+        self._git("remote", "set-url", "origin", "git@github.com:heimgewebe/heim-pc.git")
+        with self.assertRaisesRegex(review.ReviewExecutionRejected, "origin"):
+            producer.plan_first_party_review(**args)
+
     def test_https_origin_is_admitted_as_the_same_github_repository(self) -> None:
         self._git("remote", "set-url", "origin",
                   "https://github.com/heimgewebe/grabowski.git")
@@ -2397,6 +2878,46 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
             self.repo, expected_repo="heimgewebe/grabowski",
         )
         self.assertEqual("heimgewebe/grabowski", slug)
+
+    def test_org_ssh_origin_is_admitted_without_changing_repo_identity(self) -> None:
+        for remote in (
+            "org-123456789@github.com:heimgewebe/grabowski.git",
+            "ssh://org-123456789@github.com/heimgewebe/grabowski.git",
+            "git@github.com:heimgewebe/grabowski.git",
+            "ssh://git@github.com/heimgewebe/grabowski.git",
+        ):
+            with self.subTest(remote=remote):
+                self._git("remote", "set-url", "origin", remote)
+                _worktree, slug = producer._managed_repository_identity(
+                    self.repo, expected_repo="heimgewebe/grabowski",
+                )
+                self.assertEqual("heimgewebe/grabowski", slug)
+        self._git("remote", "set-url", "origin",
+                  "org-123456789@github.com:heimgewebe/grabowski.git")
+        plan = self._first_party_plan()
+        self.assertEqual("heimgewebe/grabowski", plan["binding"]["repo"])
+
+    def test_origin_does_not_admit_other_logins_hosts_or_repository_paths(self) -> None:
+        for remote in (
+            "org-0@github.com:heimgewebe/grabowski.git",
+            "org-01@github.com:heimgewebe/grabowski.git",
+            "org-12345678901234567@github.com:heimgewebe/grabowski.git",
+            "other@github.com:heimgewebe/grabowski.git",
+            "org-123456789@github.com:heimgewebe/heim-pc.git",
+            "org-123456789@github.com:other/grabowski.git",
+            "ssh://org-123456789@github.com.evil.invalid/heimgewebe/grabowski.git",
+            "ssh://org-123456789@github.com:22/heimgewebe/grabowski.git",
+            "https://org-123456789@github.com/heimgewebe/grabowski.git",
+            "https://github.com/heimgewebe/grabowski",
+            "https://github.com/heimgewebe/grabowski.git?ignored=true",
+            "ssh://org-123456789@github.com/heimgewebe/grabowski.git/extra",
+        ):
+            with self.subTest(remote=remote):
+                self._git("remote", "set-url", "origin", remote)
+                with self.assertRaisesRegex(review.ReviewExecutionRejected, "origin"):
+                    producer._managed_repository_identity(
+                        self.repo, expected_repo="heimgewebe/grabowski",
+                    )
 
     def test_completed_review_remains_valid_after_session_write_deadline(self) -> None:
         # The deadline limits NEW source reads and report submissions. A fully
@@ -2717,7 +3238,7 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
                 root_owned_signers=False, now_unix=self.now,
             )
 
-    def test_duplicate_cross_session_and_revision_drift_are_rejected(self) -> None:
+    def test_duplicate_cross_session_and_origin_drift_are_rejected(self) -> None:
         _plan, started = self._start()
         axis = review.REQUIRED_AXES[0]
         self._submit_axis(started, axis, 1)
@@ -2743,7 +3264,15 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
                 review.REQUIRED_AXES[1], "diff", "", "head", 1, 1,
             )
         self._git("commit", "--allow-empty", "-qm", "drift")
-        with self.assertRaisesRegex(review.ReviewExecutionRejected, "drift|head changed"):
+        with self.assertRaisesRegex(review.ReviewExecutionRejected, "head changed"):
+            producer._current_source(self.repo, _plan["binding"])
+        observed = self._read(
+            started, review.REQUIRED_AXES[1], "source", "src/reviewed.py", "head", 1, 1,
+        )
+        expected = self._git("show", self.head + ":src/reviewed.py").splitlines()[0] + "\n"
+        self.assertEqual(expected, observed["content"])
+        self._git("remote", "set-url", "origin", "https://github.com/other/untrusted.git")
+        with self.assertRaises(review.ReviewExecutionRejected):
             self._read(
                 started, review.REQUIRED_AXES[1], "diff", "", "head", 1, 1,
             )

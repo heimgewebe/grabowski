@@ -964,10 +964,56 @@ def _grabowski_git_server_verified_read(arguments: Any) -> bool:
     )
 
 
+def _task_list_server_verified_read(arguments: Any) -> bool:
+    # The public task list has mixed modes. Its ordinary consumer projections
+    # select the readonly task snapshot and no-create decision-store guard.
+    # Schema inventory and managed-cargo evidence have distinct effectful
+    # implementations and must retain mutation admission.
+    if not isinstance(arguments, dict) or set(arguments) - {
+        "limit", "state", "view", "cursor", "fields", "schema_only",
+    }:
+        return False
+    if arguments.get("schema_only", False) is not False:
+        return False
+    try:
+        consumer_surface.normalize_view(arguments.get("view", "minimal"))
+    except ValueError:
+        return False
+    return True
+
+
+def _resource_list_server_verified_read(arguments: Any) -> bool:
+    # Ordinary lease observation uses the coherent readonly snapshot. Keep
+    # native WAL/SHM admission in that domain and schema inventory gated.
+    if not isinstance(arguments, dict) or set(arguments) - {
+        "owner_id", "include_expired", "limit", "schema_only",
+    }:
+        return False
+    if arguments.get("schema_only", False) is not False:
+        return False
+    owner = arguments.get("owner_id")
+    limit = arguments.get("limit", 200)
+    return (
+        (owner is None or isinstance(owner, str))
+        and type(arguments.get("include_expired", False)) is bool
+        and type(limit) is int
+        and 1 <= limit <= 1000
+    )
+
+
 def _operator_gate_read_only(tool_name: Any, arguments: Any, tool: Any) -> bool:
-    if _tool_read_only_hint(tool) is True:
+    hint = _tool_read_only_hint(tool)
+    if hint is True:
         return True
-    return tool_name == "grabowski_git" and _grabowski_git_server_verified_read(arguments)
+    if tool_name == "grabowski_git":
+        return _grabowski_git_server_verified_read(arguments)
+    if hint is not False:
+        return False
+    if tool_name == "grabowski_task_list":
+        return _task_list_server_verified_read(arguments)
+    if tool_name == "grabowski_resource_list":
+        return _resource_list_server_verified_read(arguments)
+    return False
 
 
 def _operator_policy_arguments(
@@ -2107,7 +2153,7 @@ def _require_transport_roundtrip_for_tool(
     if _transport_roundtrip_exempt_call(tool_name, arguments):
         return
     read_only_hint = _tool_read_only_hint(tool)
-    if read_only_hint is True:
+    if _operator_gate_read_only(tool_name, arguments, tool):
         return
     if read_only_hint is None:
         raise RuntimeError(
@@ -2142,6 +2188,7 @@ def _require_transport_roundtrip_for_tool(
                     tool_name=tool_name_text,
                     arguments_sha256=transport_arguments_sha256,
                     runtime_binding=runtime_binding,
+                    arguments=public_arguments if public_arguments is not None else {},
                 )
             except grabowski_transport_assertion.TransportAssertionReplay as replay_exc:
                 # Never turn a generic signed replay into retry authority.  Only
@@ -8278,6 +8325,7 @@ def _start_job(
     notify_on_done: dict[str, Any] | None = None,
     *,
     decision_review_binding: dict[str, Any] | None = None,
+    registration_input_sha256: str | None = None,
     finalization_expected_head: str | None = None,
     reserved_unit: str | None = None,
     allow_reserved_runtime_deploy: bool = False,
@@ -8405,6 +8453,9 @@ def _start_job(
         )
         if review_provenance is not None:
             scope["decision_review_provenance"] = review_provenance
+            if (registration_input_sha256 is not None
+                and review_provenance["review_route"]["provider_family"] in {"anthropic", "xai"}):
+                scope["decision_review_input_sha256"] = registration_input_sha256
     # The origin record must name the tool that actually authorized the job, so
     # a reserved deploy started by the provenance repair lane is not attributed
     # to the ordinary self-deploy scheduler.  The value is constrained to the
@@ -8798,8 +8849,12 @@ def grabowski_job_start(
         path=str(working_directory),
         opaque_command=True,
     )
+    registration_evidence: dict[str, str] = {}
     normalized_binding = (
-        decision_reviews.normalize_binding(decision_review_binding)
+        decision_reviews.resolve_registration_binding(
+            argv, decision_review_binding, cwd=working_directory,
+            input_evidence=registration_evidence,
+        )
         if decision_review_binding is not None
         else None
     )
@@ -8817,6 +8872,7 @@ def grabowski_job_start(
             runtime_seconds=runtime_seconds,
             notify_on_done=notify_on_done,
             decision_review_binding=normalized_binding,
+            registration_input_sha256=registration_evidence.get("raw_sha256"),
         )
     result["decision_review_contract"] = decision_reviews.result_contract(
         normalized_binding

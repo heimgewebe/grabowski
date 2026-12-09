@@ -626,6 +626,14 @@ def _validate_catalog(catalog: dict[str, Any]) -> dict[str, Any]:
                 raise CodingAgentRouterError(
                     f"{identifier}: {role_flag} must be a boolean"
                 )
+        if "requires_live_model_inventory" in route and (
+            route["requires_live_model_inventory"] is not True
+            or route.get("harness") != "codex"
+            or route.get("paid_only") is True
+        ):
+            raise CodingAgentRouterError(
+                f"{identifier}: live model inventory requires a subscription Codex route"
+            )
         _validate_codex_review_launch_contract(route)
         if route.get("model") in PAID_ONLY_MODEL_IDS:
             if route.get("paid_only") is not True:
@@ -1564,13 +1572,29 @@ def _route_available(
         "models", []
     ):
         return False, "Codex model is absent"
+    if harness == "codex" and route.get("requires_live_model_inventory") is True:
+        inventory = providers.get("codex", {}).get("review_model_inventory")
+        if (
+            not isinstance(inventory, dict)
+            or inventory.get("status") != "observed"
+            or inventory.get("remote_usage_authenticated") is not True
+        ):
+            return False, "Codex route requires authenticated live model inventory"
+        observed = inventory.get("models")
+        efforts = observed.get(model_id) if isinstance(observed, dict) else None
+        if (
+            model_arg != model_id
+            or not isinstance(efforts, list)
+            or route.get("effort") not in efforts
+        ):
+            return False, "Codex model or effort is absent from authenticated inventory"
     if harness == "codex" and route.get("review_only") is True:
         inventory = providers.get("codex", {}).get("review_model_inventory")
         if isinstance(inventory, dict) and inventory.get("status") == "unavailable":
             if inventory.get("reason") in {
                 "chatgpt_auth_unavailable", "provider_auth_mismatch",
                 "workspace_identity_unavailable", "credential_workspace_mismatch",
-                "remote_usage_unavailable",
+                "remote_usage_unavailable", "remote_usage_denied", "remote_quota_exhausted",
             } or inventory.get("rpc_error_kind") in {
                 "credential_rejected", "provider_auth_rejected", "provider_rate_limited",
             }:

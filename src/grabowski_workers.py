@@ -51,6 +51,9 @@ BROWSER_SEMANTIC_TEMP_NAME = re.compile(
     r"\.browser-semantic-[0-9a-f]{32}\.(?:json|mjs)\Z"
 )
 BROWSER_SEMANTIC_TEMP_CLEANUP_LIMIT = 256
+BROWSER_AUDIO_DOWNLOAD_NAME = ".audio-download"
+BROWSER_AUDIO_DOWNLOAD_MAX_BYTES = 32 * 1024 * 1024
+BROWSER_DOWNLOAD_GUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
 BROWSER_BIDI_SESSION_NAME = ".webdriver-bidi-session.json"
 BROWSER_BIDI_ADAPTER_ID = "chrome-webdriver-bidi"
 BROWSER_OPERATOR_PROFILE_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
@@ -233,6 +236,29 @@ def _executable(
             f"worker executable is not in {environment_name} or the built-in allowlist"
         )
     return resolved
+
+
+def _configured_canonical_chrome() -> Path | None:
+    """Resolve the unique explicitly declared stable operator browser."""
+    candidates = [
+        item for item in os.environ.get("GRABOWSKI_BROWSER_EXECUTABLES", "").split(os.pathsep)
+        if item
+    ]
+    if len(candidates) != 1:
+        return None
+    try:
+        executable = _executable(
+            candidates[0], environment_name="GRABOWSKI_BROWSER_EXECUTABLES", defaults=()
+        )
+    except (OSError, RuntimeError, ValueError):
+        return None
+    adapter = _browser_adapter_policy(executable, require_supported=False)
+    if (
+        adapter.get("family") != "chrome-stable"
+        or adapter.get("selection_role") != "canonical-operator"
+    ):
+        return None
+    return executable
 
 
 def _reject_browser_profile_symlink_components(
@@ -552,6 +578,7 @@ def _browser_adapter_launch_preflight(
     forbidden = (
         "--remote-debugging-address",
         "--remote-debugging-port",
+        "--remote-debugging-pipe",
         "--user-data-dir",
     )
     if any(
@@ -569,6 +596,7 @@ def _browser_adapter_launch_argv(
     port: int,
     profile: Path,
     args: list[str],
+    native_close: bool = False,
 ) -> list[str]:
     if adapter.get("adapter_id") not in _BROWSER_CDP_ADAPTER_IDS:
         raise ValueError("browser adapter launch is not implemented")
@@ -578,8 +606,30 @@ def _browser_adapter_launch_argv(
         f"--remote-debugging-port={port}",
         f"--user-data-dir={profile}",
         "--no-first-run",
+        *(["--remote-debugging-pipe"] if native_close else []),
         *args,
     ]
+
+
+def _browser_native_close(record: dict[str, Any]) -> bool:
+    return (
+        record.get("kind") == "browser"
+        and "--remote-debugging-pipe" in json.loads(record.get("argv_json") or "[]")
+    )
+
+
+def _browser_native_listener_closed(record: dict[str, Any]) -> bool:
+    port = record.get("port")
+    if type(port) is not int or not 1 <= port <= 65535:
+        return False
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=1.0):
+            return False
+    except ConnectionRefusedError:
+        return True
+    except OSError:
+        # An unknown endpoint outcome is not evidence that the lease is free.
+        return False
 
 
 def _browser_profile_mode(record: dict[str, Any]) -> str:
@@ -615,6 +665,9 @@ def _browser_profile_scope_kind(record: dict[str, Any]) -> str:
 
 
 def _browser_control_recovery(record: dict[str, Any], control_state: str) -> dict[str, Any]:
+    if control_state == "process_stopping":
+        return {"required": False, "supported": True, "action": "none",
+                "profile_reusable": False}
     if control_state != "target_unavailable":
         return {
             "required": False,
@@ -635,7 +688,9 @@ def _browser_control_recovery(record: dict[str, Any], control_state: str) -> dic
     }
 
 
-def _browser_cdp_target_health(record: dict[str, Any]) -> dict[str, Any]:
+def _browser_cdp_target_health(
+    record: dict[str, Any], *, require_single: bool = False
+) -> dict[str, Any]:
     adapter = _browser_record_adapter(record)
     if adapter.get("protocol") != "cdp":
         return {"state": "not_applicable"}
@@ -669,7 +724,8 @@ def _browser_cdp_target_health(record: dict[str, Any]) -> dict[str, Any]:
                 and endpoint.port == port
             ):
                 matches += 1
-        return {"state": "ready" if matches >= 1 else "target_unavailable"}
+        ready = matches == 1 if require_single else matches >= 1
+        return {"state": "ready" if ready else "target_unavailable"}
     except (OSError, ValueError, json.JSONDecodeError, UnicodeDecodeError):
         return {"state": "target_unavailable"}
     finally:
@@ -849,7 +905,9 @@ def _write_browser_semantic_handle_key(directory: Path) -> None:
 
 
 def _launch_argv(record: dict[str, Any], writable_paths: list[Path]) -> list[str]:
-    argv_hash = operator._argv_hash(json.loads(record["argv_json"]))
+    worker_argv = json.loads(record["argv_json"])
+    argv_hash = operator._argv_hash(worker_argv)
+    native_close = _browser_native_close(record)
     argv = [
         "systemd-run",
         "--user",
@@ -858,7 +916,7 @@ def _launch_argv(record: dict[str, Any], writable_paths: list[Path]) -> list[str
         record["unit"],
         "--slice=grabowski-workers.slice",
         "--property=Type=exec",
-        "--property=KillMode=control-group",
+        "--property=KillMode=mixed" if native_close else "--property=KillMode=control-group",
         "--property=TimeoutStopSec=10s",
         WORKER_LIMIT_CORE_PROPERTY,
         "--property=NoNewPrivileges=yes",
@@ -1118,6 +1176,93 @@ def _cleanup_browser_bidi_session_file(directory: Path) -> dict[str, Any]:
     }
 
 
+def _browser_audio_directory(record: dict[str, Any]) -> Path:
+    directory = WORKER_STATE / "instances" / _validate_worker_id(record["worker_id"])
+    if Path(record["config_path"]).parent != directory or directory.resolve() != directory:
+        raise PermissionError("browser audio directory binding invalid")
+    metadata = directory.stat()
+    if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
+        raise PermissionError("browser audio directory is not private")
+    return directory / BROWSER_AUDIO_DOWNLOAD_NAME
+
+
+def _browser_audio_artifact(directory: Path, guid: Any, received_bytes: Any) -> dict[str, Any]:
+    if not isinstance(guid, str) or BROWSER_DOWNLOAD_GUID.fullmatch(guid) is None:
+        raise _BrowserSemanticError("protocol")
+    if type(received_bytes) is not int or not 0 < received_bytes <= BROWSER_AUDIO_DOWNLOAD_MAX_BYTES:
+        raise _BrowserSemanticError("protocol")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+    directory_fd = os.open(directory, flags)
+    try:
+        metadata = os.fstat(directory_fd)
+        if metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
+            raise PermissionError("browser audio directory is not private")
+        if os.listdir(directory_fd) != [guid]:
+            raise _BrowserSemanticError("protocol")
+        fd = os.open(guid, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+        try:
+            before = os.fstat(fd)
+            if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.geteuid()
+                    or before.st_nlink != 1 or before.st_mode & 0o077
+                    or before.st_size != received_bytes):
+                raise _BrowserSemanticError("protocol")
+            digest = hashlib.sha256()
+            header = os.read(fd, min(512, received_bytes))
+            # The first slice deliberately supports the common voice-message
+            # container only. A suggested filename or MIME claim is not proof.
+            if (len(header) < 47 or header[:4] != b"OggS" or header[4] != 0
+                    or not header[5] & 2 or header[26] < 1 or header[27] < 19):
+                raise _BrowserSemanticError("element-contract")
+            packet_offset = 27 + header[26]
+            if (packet_offset + 19 > len(header)
+                    or header[packet_offset:packet_offset + 8] != b"OpusHead"):
+                raise _BrowserSemanticError("element-contract")
+            digest.update(header)
+            count = len(header)
+            while count < received_bytes:
+                block = os.read(fd, min(65536, received_bytes - count))
+                if not block:
+                    raise _BrowserSemanticError("protocol")
+                digest.update(block)
+                count += len(block)
+            if os.read(fd, 1):
+                raise _BrowserSemanticError("protocol")
+            after = os.fstat(fd)
+            rebound = os.stat(guid, dir_fd=directory_fd, follow_symlinks=False)
+            identity = lambda st: (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            if identity(before) != identity(after) or identity(after) != identity(rebound):
+                raise _BrowserSemanticError("protocol")
+            if os.listdir(directory_fd) != [guid]:
+                raise _BrowserSemanticError("protocol")
+        finally:
+            os.close(fd)
+    finally:
+        os.close(directory_fd)
+    return {"path": str(directory / guid), "bytes": count,
+            "sha256": digest.hexdigest(), "media_type": "audio/ogg; codecs=opus",
+            "lifetime": "until_worker_stop"}
+
+
+def _cleanup_browser_private_artifacts(record: dict[str, Any]) -> dict[str, Any]:
+    directory = WORKER_STATE / "instances" / record["worker_id"]
+    result = _cleanup_browser_bidi_session_file(directory)
+    try:
+        audio = _browser_audio_directory(record)
+        metadata = audio.lstat()
+        if (not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.geteuid()
+                or metadata.st_mode & 0o077 or not shutil.rmtree.avoids_symlink_attacks):
+            raise PermissionError("browser audio cleanup binding invalid")
+        shutil.rmtree(audio)
+        result["removed"].append(str(audio))
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as exc:
+        result["errors"].append({"path": str(directory / BROWSER_AUDIO_DOWNLOAD_NAME),
+                                 "error": str(exc)})
+        result["status"] = "partial"
+    return result
+
+
 def _cleanup(record: dict[str, Any]) -> dict[str, Any]:
     removed: list[str] = []
     absent: list[str] = []
@@ -1139,10 +1284,10 @@ def _cleanup(record: dict[str, Any]) -> dict[str, Any]:
             absent.append(str(handle_key))
         except OSError as exc:
             errors.append({"path": str(handle_key), "error": str(exc)})
-        bidi_cleanup = _cleanup_browser_bidi_session_file(evidence_directory)
-        removed.extend(bidi_cleanup["removed"])
-        absent.extend(bidi_cleanup["already_absent"])
-        errors.extend(bidi_cleanup["errors"])
+        private_cleanup = _cleanup_browser_private_artifacts(record)
+        removed.extend(private_cleanup["removed"])
+        absent.extend(private_cleanup["already_absent"])
+        errors.extend(private_cleanup["errors"])
     for raw in json.loads(record["ephemeral_paths_json"]):
         path = Path(raw)
         if path == evidence_directory:
@@ -1435,7 +1580,9 @@ def _observe(record: dict[str, Any]) -> dict[str, Any]:
             state = "failed"
         else:
             state = "interrupted"
-    elif active in {"active", "activating", "reloading"}:
+    elif active in {"active", "activating", "reloading", "deactivating"}:
+        # ExecStop and cgroup shutdown are still in progress. Never release
+        # the profile or its listener lease while a stop job is deactivating.
         state = "running"
     elif planned_runtime_limit:
         state = "completed"
@@ -1445,10 +1592,29 @@ def _observe(record: dict[str, Any]) -> dict[str, Any]:
         or exec_main_status not in {None, "", "0"}
     ):
         state = "failed"
-    elif active in {"inactive", "deactivating"}:
+    elif active == "inactive":
         state = "completed" if unit_result in {None, "", "success"} else "failed"
     else:
         state = "interrupted"
+    native_close = _browser_native_close(record)
+    # A refused TCP connection alone cannot prove that the profile-owning
+    # child has stopped writing. Unavailable or incomplete native status
+    # must keep the existing owner and reject new browser actions.
+    native_status_unknown = native_close and (
+        result["returncode"] != 0
+        or result.get("timed_out") is True
+        or result.get("stdout_truncated") is True
+        or load not in {"loaded", "not-found"}
+        or active not in {"active", "activating", "reloading", "deactivating", "inactive", "failed"}
+    )
+    stopping = record.get("kind") == "browser" and (
+        active == "deactivating"
+        or native_status_unknown
+        or (state not in WORKER_ACTIVE_STATES and native_close
+            and not _browser_native_listener_closed(record))
+    )
+    if stopping:
+        state = "running"
     observation = {
         "state": state,
         "properties": properties,
@@ -1457,8 +1623,8 @@ def _observe(record: dict[str, Any]) -> dict[str, Any]:
     }
     if record.get("kind") == "browser":
         observation["browser_control"] = (
-            _browser_cdp_target_health(record)
-            if state == "running"
+            {"state": "process_stopping"} if stopping
+            else _browser_cdp_target_health(record) if state == "running"
             else {"state": "process_not_running"}
         )
     return observation
@@ -2417,8 +2583,9 @@ def browser_stored_form_action(
     if confirmation != expected_confirmation:
         raise PermissionError("browser stored-form action confirmation mismatch")
     public = worker_status(identifier, expected_kind="browser")
-    if public["state"] != "running":
-        raise RuntimeError("browser worker is not running")
+    if (public["state"] != "running"
+            or public.get("control_plane", {}).get("outcome", {}).get("control_state") == "process_stopping"):
+        raise RuntimeError("browser worker is not running or is stopping")
     record = _row(identifier)
     if not isinstance(record.get("port"), int):
         raise RuntimeError("browser worker has no CDP port")
@@ -2630,6 +2797,15 @@ BROWSER_EFFECT_CONTRACTS: dict[str, dict[str, Any]] = {
             "readback_grants_retry_authority": False,
         },
     },
+    "form_field_mutation": {
+        "admission": "implemented",
+        "requires_operator_mutation": True,
+        "ambiguous_outcome": {
+            "retry_authorized": False,
+            "authoritative_readback_required": True,
+            "readback_grants_retry_authority": False,
+        },
+    },
     "network_navigation": {
         "admission": "implemented",
         "requires_operator_mutation": True,
@@ -2711,10 +2887,27 @@ BROWSER_ACTION_CATALOG: dict[str, dict[str, Any]] = {
         "required_element_role": "button",
         "required_adapter_family": "cdp",
     },
+    "download_audio": {
+        "effect_class": "network_navigation",
+        "requires_element": True,
+        "required_adapter_family": "cdp",
+    },
     "fill_text": {
         "effect_class": "local_ui",
         "requires_element": True,
         "required_element_role": "textbox",
+        "required_adapter_family": "cdp",
+        "requires_text_value": True,
+    },
+    "set_native_value": {
+        "effect_class": "form_field_mutation",
+        "requires_element": True,
+        "required_adapter_family": "cdp",
+        "requires_text_value": True,
+    },
+    "verify_native_value": {
+        "effect_class": "read",
+        "requires_element": True,
         "required_adapter_family": "cdp",
         "requires_text_value": True,
     },
@@ -2752,6 +2945,14 @@ BROWSER_ELEMENT_ID_PREFIX = "beid1_"
 BROWSER_MAX_ELEMENTS = 80
 BROWSER_ELEMENT_ROLE_MAX = 64
 BROWSER_ELEMENT_NAME_MAX = 160
+# The public slice remains bounded; selected observations may inspect more
+# existing AX candidates but never expose arbitrary page values or selectors.
+BROWSER_OBSERVATION_ROLES = frozenset({
+    "button", "link", "textbox", "checkbox", "radio", "combobox", "listbox",
+    "option", "slider", "spinbutton", "switch", "tab", "menuitem", "treeitem",
+    "heading", "date", "datetime", "time", "month", "week",
+})
+BROWSER_NATIVE_FORM_ACTIONS = frozenset({"set_native_value", "verify_native_value"})
 BROWSER_SEMANTIC_RESULT_CODES = {
     "ok",
     "transport",
@@ -2762,6 +2963,9 @@ BROWSER_SEMANTIC_RESULT_CODES = {
     "navigation-uncorrelated",
     "stale-snapshot",
     "unsupported-op",
+    "text-snapshot-unavailable",
+    "text-root-unavailable",
+    "text-layout-unavailable",
 }
 BROWSER_SEMANTIC_OUTCOME_CODES = {
     "ok",
@@ -2774,6 +2978,9 @@ BROWSER_SEMANTIC_OUTCOME_CODES = {
     "observation_failed",
     "outcome_unknown",
     "protocol",
+    "text_snapshot_unavailable",
+    "text_root_unavailable",
+    "text_layout_unavailable",
 }
 _BROWSER_NODE_RESULT_TO_OUTCOME = {
     "target-discovery": "target_unavailable",
@@ -2784,6 +2991,9 @@ _BROWSER_NODE_RESULT_TO_OUTCOME = {
     "navigation-error": "navigation_failed",
     "navigation-uncorrelated": "outcome_unknown",
     "stale-snapshot": "stale_snapshot",
+    "text-snapshot-unavailable": "text_snapshot_unavailable",
+    "text-root-unavailable": "text_root_unavailable",
+    "text-layout-unavailable": "text_layout_unavailable",
 }
 BROWSER_SEMANTIC_NODE_SOURCE = r"""
 import fs from 'node:fs';
@@ -2793,12 +3003,54 @@ const request = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 let ws = null;
 let nextId = 1;
 let receiptEmitted = false;
+const EXIT_FLUSH_TIMEOUT_MS = 1000;
 const pending = new Map();
 const sameDocumentNavigations = [];
+let audioDownload = null;
+const downloadGuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+function recordAudioDownloadEvent(message) {
+  if (!audioDownload) return;
+  const p = message.params || {};
+  if (message.method === 'Browser.downloadWillBegin') {
+    audioDownload.begins++;
+    if (typeof p.guid !== 'string' || !downloadGuidPattern.test(p.guid)) {
+      audioDownload.invalid = true;
+      return;
+    }
+    if (audioDownload.guids.size < 8) audioDownload.guids.add(p.guid);
+    let origin = null;
+    try {
+      const url = new URL(p.url);
+      if (['http:', 'https:', 'blob:'].includes(url.protocol)) origin = url.origin;
+    } catch {}
+    if (!audioDownload.dispatched || audioDownload.begins !== 1 ||
+        p.frameId !== audioDownload.frame || origin !== audioDownload.origin) {
+      audioDownload.invalid = true;
+      return;
+    }
+    audioDownload.guid = p.guid;
+  } else if (message.method === 'Browser.downloadProgress') {
+    if (p.guid !== audioDownload.guid || !Number.isSafeInteger(p.receivedBytes) ||
+        p.receivedBytes < 0 || p.receivedBytes > audioDownload.maxBytes ||
+        (Number.isFinite(p.totalBytes) && p.totalBytes > audioDownload.maxBytes)) {
+      audioDownload.invalid = true;
+      return;
+    }
+    if (p.state === 'canceled') audioDownload.invalid = true;
+    if (p.state === 'completed') {
+      if (p.receivedBytes <= 0 ||
+          (p.totalBytes > 0 && p.totalBytes !== p.receivedBytes)) {
+        audioDownload.invalid = true;
+      } else {
+        audioDownload.completed = p.receivedBytes;
+      }
+    }
+  }
+}
 const semanticRoles = new Set([
   'button', 'link', 'textbox', 'checkbox', 'radio', 'combobox', 'listbox',
   'option', 'slider', 'spinbutton', 'switch', 'tab', 'menuitem', 'treeitem',
-  'heading',
+  'heading', 'date', 'datetime', 'time', 'month', 'week',
 ]);
 
 function emit(payload, status = 0) {
@@ -2806,9 +3058,14 @@ function emit(payload, status = 0) {
   receiptEmitted = true;
   const line = JSON.stringify(payload) + '\n';
   process.exitCode = status;
-  process.stdout.write(line, () => {
+  const finish = () => {
     try { if (ws) ws.close(); } catch {}
     process.exit(status);
+  };
+  const forcedExit = setTimeout(finish, EXIT_FLUSH_TIMEOUT_MS);
+  process.stdout.write(line, () => {
+    clearTimeout(forcedExit);
+    finish();
   });
 }
 
@@ -2821,6 +3078,7 @@ async function connect(url) {
     ws.onmessage = (event) => {
       let message;
       try { message = JSON.parse(event.data); } catch { return; }
+      recordAudioDownloadEvent(message);
       if (message.method === 'Page.navigatedWithinDocument') {
         const params = message.params || {};
         if (typeof params.frameId === 'string' && params.frameId) {
@@ -2955,10 +3213,24 @@ function semanticSnapshotNode(document, strings, nodeIndex) {
     return null;
   }
   const decodedAttributes = [];
-  for (const stringIndex of encodedAttributes) {
-    const value = semanticSnapshotString(strings, stringIndex, 4096);
+  // The snapshot-node consumers prove visibility and editability; they do not
+  // consume class, data attributes, inline style or other attribute values.
+  // Chromium uses -1 for an empty attribute value (e.g. class="").
+  // Preserve presence for hidden/inert/contenteditable and never interpret
+  // that value sentinel as a valid attribute name or an arbitrary bad index.
+  const proofAttributes = new Set(['hidden', 'inert', 'aria-hidden', 'role', 'contenteditable']);
+  const seenProofAttributes = new Set();
+  for (let index = 0; index < encodedAttributes.length; index += 2) {
+    const rawName = semanticSnapshotString(strings, encodedAttributes[index], 4096);
+    if (rawName === null) return null;
+    const name = rawName.toLowerCase();
+    if (!proofAttributes.has(name)) continue;
+    if (seenProofAttributes.has(name)) return null;
+    seenProofAttributes.add(name);
+    const valueIndex = encodedAttributes[index + 1];
+    const value = valueIndex === -1 ? '' : semanticSnapshotString(strings, valueIndex, 4096);
     if (value === null) return null;
-    decodedAttributes.push(value);
+    decodedAttributes.push(name, value);
   }
   return {
     backendNodeId: backendNodeIds[nodeIndex],
@@ -3304,6 +3576,17 @@ function semanticLayoutBoundsWithinClipping(candidateBounds, clippingBounds, cli
   return {ok: true, visible: true};
 }
 
+// Chrome includes the document's layout root but gives it no computed CSS
+// styles. It is not a CSS element or text node. The document geometry is
+// checked separately; never waive missing styles for any styled descendant.
+function semanticSnapshotUnstyledDocumentRoot(document, strings, nodeIndex, layoutIndex) {
+  const styles = document.layout.styles[layoutIndex];
+  if (!Array.isArray(styles) || styles.length !== 0 ||
+      document.nodes.parentIndex[nodeIndex] !== -1) return false;
+  const node = semanticSnapshotNode(document, strings, nodeIndex);
+  return !!node && node.nodeType === 9 && node.localName === '#document';
+}
+
 function semanticSnapshotBoundsWithinClippingAncestors(
   document, strings, nodeIndex, layoutByNode, candidateBounds
 ) {
@@ -3326,6 +3609,9 @@ function semanticSnapshotBoundsWithinClippingAncestors(
       if (!Number.isInteger(layoutIndex) || layoutIndex < 0 ||
           layoutIndex >= layoutStyles.length) {
         return {ok: false, visible: false};
+      }
+      if (semanticSnapshotUnstyledDocumentRoot(document, strings, current, layoutIndex)) {
+        return {ok: true, visible: true};
       }
       const visibility = semanticLayoutVisibility(
         strings, layoutStyles[layoutIndex], current === nodeIndex
@@ -3368,6 +3654,9 @@ function semanticSnapshotTargetAncestorsLayoutVisible(
     if (layoutIndex !== undefined) {
       if (!Number.isInteger(layoutIndex) || layoutIndex < 0 || layoutIndex >= layoutStyles.length) {
         return {ok: false, visible: false};
+      }
+      if (semanticSnapshotUnstyledDocumentRoot(document, strings, current, layoutIndex)) {
+        return {ok: true, visible: true};
       }
       const visibility = semanticLayoutVisibility(
         strings, layoutStyles[layoutIndex], current === targetIndex
@@ -3442,7 +3731,7 @@ function semanticSnapshotContentDocumentOwners(documents) {
   return {ok: true, owners, rootDocumentIndex};
 }
 
-function semanticSnapshotLayoutIndexMap(document) {
+function semanticSnapshotLayoutIndexMap(document, allowAmbiguous = false) {
   const nodes = document && document.nodes ? document.nodes : null;
   const backendNodeIds = nodes && Array.isArray(nodes.backendNodeId) ? nodes.backendNodeId : null;
   const layout = document && document.layout ? document.layout : null;
@@ -3457,9 +3746,18 @@ function semanticSnapshotLayoutIndexMap(document) {
   const layoutByNode = new Map();
   for (let layoutIndex = 0; layoutIndex < layoutNodeIndexes.length; layoutIndex += 1) {
     const nodeIndex = layoutNodeIndexes[layoutIndex];
-    if (!Number.isInteger(nodeIndex) || nodeIndex < 0 || nodeIndex >= backendNodeIds.length ||
-        layoutByNode.has(nodeIndex)) {
+    if (!Number.isInteger(nodeIndex) || nodeIndex < 0 || nodeIndex >= backendNodeIds.length) {
       return {ok: false, layoutByNode: null, layoutStyles: null, layoutBounds: null};
+    }
+    if (layoutByNode.has(nodeIndex)) {
+      if (!allowAmbiguous) {
+        return {ok: false, layoutByNode: null, layoutStyles: null, layoutBounds: null};
+      }
+      // Chromium can emit multiple layout rows for a DOM node (e.g. ::before).
+      // Keep ambiguity explicit, never choose a fragment or pretend no layout
+      // exists. Existing ancestor and target validation rejects index -1.
+      layoutByNode.set(nodeIndex, -1);
+      continue;
     }
     layoutByNode.set(nodeIndex, layoutIndex);
   }
@@ -3558,10 +3856,17 @@ function semanticFrameIds(frameTree) {
   return frameIds.length > 0 ? {ok: true, frameIds} : {ok: false, frameIds: null};
 }
 
-async function readSemanticDesignModes() {
+async function readSemanticDesignModes(rootFrameId = null) {
   try {
     const frameTree = await call('Page.getFrameTree');
-    const frames = semanticFrameIds(frameTree && frameTree.frameTree);
+    const tree = frameTree && frameTree.frameTree;
+    // A root-only text observation does not read or trust any child document.
+    // In particular, an inaccessible cross-process iframe must not prevent
+    // proof of designMode for the root itself.
+    const frames = rootFrameId === null ? semanticFrameIds(tree) : {
+      ok: !!tree && !!tree.frame && tree.frame.id === rootFrameId,
+      frameIds: [rootFrameId],
+    };
     if (!frames.ok) return {ok: false, values: null};
     const values = [];
     for (const frameId of frames.frameIds) {
@@ -3605,9 +3910,9 @@ function semanticDesignModesAllOff(observation) {
   );
 }
 
-async function captureSemanticVisibleSnapshot() {
+async function captureSemanticVisibleSnapshot(rootFrameId = null) {
   try {
-    const designModesBefore = await readSemanticDesignModes();
+    const designModesBefore = await readSemanticDesignModes(rootFrameId);
     if (!semanticDesignModesAllOff(designModesBefore)) {
       return {ok: false, snapshot: null};
     }
@@ -3616,7 +3921,7 @@ async function captureSemanticVisibleSnapshot() {
       includePaintOrder: false,
       includeDOMRects: false,
     });
-    const designModesAfter = await readSemanticDesignModes();
+    const designModesAfter = await readSemanticDesignModes(rootFrameId);
     if (!semanticDesignModesAllOff(designModesAfter) ||
         JSON.stringify(designModesAfter.values) !== JSON.stringify(designModesBefore.values)) {
       return {ok: false, snapshot: null};
@@ -3627,34 +3932,55 @@ async function captureSemanticVisibleSnapshot() {
   }
 }
 
-function semanticVisibleTextFromSnapshot(snapshot, backendNodeId) {
+function semanticVisibleTextFromSnapshot(snapshot, backendNodeId, textContext = null) {
   const strings = snapshot && Array.isArray(snapshot.strings) ? snapshot.strings : null;
   const documents = snapshot && Array.isArray(snapshot.documents) ? snapshot.documents : null;
   if (!strings || !documents || documents.length < 1 || documents.length > 32) {
     return {ok: false, name: ''};
   }
-  let selected = null;
-  for (let documentIndex = 0; documentIndex < documents.length; documentIndex += 1) {
-    const document = documents[documentIndex];
-    const nodes = document && document.nodes ? document.nodes : null;
-    const backendNodeIds = nodes && Array.isArray(nodes.backendNodeId) ? nodes.backendNodeId : null;
-    if (!backendNodeIds || backendNodeIds.length > 50000) return {ok: false, name: ''};
-    const targetIndex = backendNodeIds.indexOf(backendNodeId);
-    if (targetIndex < 0) continue;
-    if (selected !== null) return {ok: false, name: ''};
-    selected = {document, documentIndex, targetIndex};
+  let selected = textContext === null ? null : textContext.selected;
+  if (textContext === null) {
+    for (let documentIndex = 0; documentIndex < documents.length; documentIndex += 1) {
+      const document = documents[documentIndex];
+      const nodes = document && document.nodes ? document.nodes : null;
+      const backendNodeIds = nodes && Array.isArray(nodes.backendNodeId) ? nodes.backendNodeId : null;
+      if (!backendNodeIds || backendNodeIds.length > 50000) return {ok: false, name: ''};
+      const targetIndex = backendNodeIds.indexOf(backendNodeId);
+      if (targetIndex < 0) continue;
+      if (selected !== null) return {ok: false, name: ''};
+      selected = {document, documentIndex, targetIndex};
+    }
+    if (selected === null) return {ok: false, name: ''};
+    const embeddingVisibility = semanticSnapshotEmbeddingChainVisible(
+      documents, strings, selected.documentIndex
+    );
+    if (!embeddingVisibility.ok) return {ok: false, name: ''};
+    if (!embeddingVisibility.visible) return {ok: true, name: ''};
   }
-  if (selected === null) return {ok: false, name: ''};
-  const embeddingVisibility = semanticSnapshotEmbeddingChainVisible(
-    documents, strings, selected.documentIndex
-  );
-  if (!embeddingVisibility.ok) return {ok: false, name: ''};
-  if (!embeddingVisibility.visible) return {ok: true, name: ''};
   const document = selected.document;
   const nodes = document.nodes;
   const nodeCount = nodes.backendNodeId.length;
   const targetNode = semanticSnapshotNode(document, strings, selected.targetIndex);
   if (!targetNode || targetNode.backendNodeId !== backendNodeId) return {ok: false, name: ''};
+  if (textContext !== null) {
+    if (targetNode.nodeType !== 3) return {ok: true, name: ''};
+    // A text-node target does not include enclosing SVG in its subtree.
+    // HTML paint properties cannot establish SVG fill/stroke visibility.
+    let index = selected.targetIndex;
+    const visited = new Set();
+    for (let depth = 0; index !== -1; depth += 1) {
+      if (depth >= 256 || visited.has(index) ||
+          !Number.isInteger(index) || index < 0 || index >= nodeCount ||
+          !Array.isArray(nodes.parentIndex) || nodes.parentIndex.length !== nodeCount) {
+        return {ok: false, name: ''};
+      }
+      visited.add(index);
+      const ancestor = semanticSnapshotNode(document, strings, index);
+      if (!ancestor) return {ok: false, name: ''};
+      if (ancestor.localName === 'svg') return {ok: true, name: ''};
+      index = nodes.parentIndex[index];
+    }
+  }
   if (semanticDomTextSubtreeBlocked(targetNode)) return {ok: true, name: ''};
   const hiddenAncestor = semanticSnapshotHasHiddenAncestor(
     document, strings, selected.targetIndex
@@ -3682,13 +4008,15 @@ function semanticVisibleTextFromSnapshot(snapshot, backendNodeId) {
       layoutBounds.length !== layoutNodeIndexes.length || layoutText.length !== layoutNodeIndexes.length) {
     return {ok: false, name: ''};
   }
-  const layoutByNode = new Map();
-  for (let index = 0; index < layoutNodeIndexes.length; index += 1) {
-    const nodeIndex = layoutNodeIndexes[index];
-    if (!Number.isInteger(nodeIndex) || nodeIndex < 0 || nodeIndex >= nodeCount || layoutByNode.has(nodeIndex)) {
-      return {ok: false, name: ''};
+  const layoutByNode = textContext === null ? new Map() : textContext.layoutByNode;
+  if (textContext === null) {
+    for (let index = 0; index < layoutNodeIndexes.length; index += 1) {
+      const nodeIndex = layoutNodeIndexes[index];
+      if (!Number.isInteger(nodeIndex) || nodeIndex < 0 || nodeIndex >= nodeCount || layoutByNode.has(nodeIndex)) {
+        return {ok: false, name: ''};
+      }
+      layoutByNode.set(nodeIndex, index);
     }
-    layoutByNode.set(nodeIndex, index);
   }
 
   const targetVisibility = semanticSnapshotTargetAncestorsLayoutVisible(
@@ -3699,7 +4027,12 @@ function semanticVisibleTextFromSnapshot(snapshot, backendNodeId) {
 
   const pieces = [];
   let visitedTextLayouts = 0;
-  for (let layoutIndex = 0; layoutIndex < layoutNodeIndexes.length; layoutIndex += 1) {
+  // A text observation selects a leaf layout row from the same snapshot.
+  // Legacy element-name fallback still checks its bounded subtree.
+  const firstLayoutIndex = textContext === null ? 0 : layoutByNode.get(selected.targetIndex);
+  const endLayoutIndex = textContext === null ? layoutNodeIndexes.length : firstLayoutIndex + 1;
+  if (!Number.isInteger(firstLayoutIndex)) return {ok: false, name: ''};
+  for (let layoutIndex = firstLayoutIndex; layoutIndex < endLayoutIndex; layoutIndex += 1) {
     const nodeIndex = layoutNodeIndexes[layoutIndex];
     const ancestry = semanticSnapshotPathToTarget(
       nodes.parentIndex, nodeIndex, selected.targetIndex, nodeCount
@@ -3891,30 +4224,227 @@ async function readButtonInteractionState(backendNodeId, properties) {
   return state;
 }
 
-async function readElements() {
+function semanticRole(node) {
+  const role = boundedText(node.role && node.role.value, 64);
+  // Native input[type=search] has the AX role searchbox. Treat it as the
+  // already supported text-input contract, including immediate revalidation.
+  const nativeRoles = {searchbox:'textbox', date:'date', datetime:'datetime',
+    inputtime:'time', time:'time', month:'month', week:'week'};
+  return nativeRoles[role.toLowerCase()] || role;
+}
+
+async function readTextElements(identity, selection) {
+  // One native DOM/layout snapshot owns text identity and text evidence.
+  // Do not join a changing accessibility tree with a later DOM snapshot.
+  const captured = await captureSemanticVisibleSnapshot(identity.main_frame_id);
+  if (!captured.ok) throw new Error('text-snapshot-unavailable');
+  const snapshot = captured.snapshot;
+  const strings = snapshot && Array.isArray(snapshot.strings) ? snapshot.strings : null;
+  const documents = snapshot && Array.isArray(snapshot.documents) ? snapshot.documents : null;
+  if (!strings || !documents || documents.length < 1 || documents.length > 32) {
+    throw new Error('text-root-unavailable');
+  }
+  const roots = documents.filter((document) => document &&
+    semanticSnapshotString(strings, document.frameId, 256) === identity.main_frame_id);
+  if (roots.length !== 1) throw new Error('text-root-unavailable');
+  const document = roots[0];
+  const documentUrl = semanticSnapshotString(strings, document.documentURL, 4096);
+  try {
+    if (!documentUrl || new URL(documentUrl).origin !== selection.expected_origin) {
+      throw new Error('text-root-unavailable');
+    }
+  } catch { throw new Error('text-root-unavailable'); }
+  const info = semanticSnapshotLayoutIndexMap(document, true);
+  const nodes = document.nodes;
+  const layout = document.layout;
+  if (!info.ok || !Array.isArray(nodes.nodeType) || !Array.isArray(nodes.parentIndex) ||
+      nodes.nodeType.length !== nodes.backendNodeId.length ||
+      nodes.parentIndex.length !== nodes.backendNodeId.length ||
+      !Array.isArray(layout.text) || layout.text.length !== layout.nodeIndex.length ||
+      new Set(nodes.backendNodeId).size !== nodes.backendNodeId.length) {
+    throw new Error('text-layout-unavailable');
+  }
+  const elements = [];
+  let inspected = 0;
+  let unverified = 0;
+  let truncated = false;
+  for (const [targetIndex] of info.layoutByNode) {
+    if (nodes.nodeType[targetIndex] !== 3) continue;
+    if (inspected >= 512 || elements.length >= 80) {
+      truncated = true;
+      break;
+    }
+    inspected += 1;
+    const backendNodeId = nodes.backendNodeId[targetIndex];
+    if (!Number.isSafeInteger(backendNodeId) || backendNodeId <= 0) {
+      unverified += 1;
+      continue;
+    }
+    const naming = semanticVisibleTextFromSnapshot(snapshot, backendNodeId, {
+      selected: {document, targetIndex},
+      layoutByNode: info.layoutByNode,
+    });
+    // No failed proof can publish text. An unrelated unverified candidate
+    // must not erase already proven text; make omissions explicit to callers.
+    if (!naming.ok) {
+      unverified += 1;
+      continue;
+    }
+    if (!naming.name || (selection.name_contains &&
+        !naming.name.toLowerCase().includes(selection.name_contains.toLowerCase()))) continue;
+    elements.push({backend_node_id: String(backendNodeId), role: 'text',
+      name: naming.name, navigation_target_sha256: null});
+  }
+  return {elements, text_coverage: {inspected, unverified, truncated}};
+}
+
+// Context is a bounded semantic group plus one exact, independently proven
+// rendered text leaf, never a selector or a caller-provided node identity.
+function contextBindingFromSnapshot(snapshot, target, selection, identity) {
+  const strings = snapshot && snapshot.strings;
+  const docs = snapshot && snapshot.documents;
+  const roles = new Set(['group', 'row', 'listitem', 'article']);
+  if (!roles.has(selection.context_scope_role) || !Array.isArray(strings) ||
+      !Array.isArray(docs) || docs.length < 1 || docs.length > 32) return {ok:false};
+  const roots = docs.filter(d => d &&
+    semanticSnapshotString(strings,d.frameId,256) === identity.main_frame_id);
+  if (roots.length !== 1) return {ok:false};
+  const document = roots[0], nodes = document.nodes;
+  try {
+    if (new URL(semanticSnapshotString(strings,document.documentURL,4096)).origin !==
+        selection.expected_origin) return {ok:false};
+  } catch { return {ok:false}; }
+  const ids = nodes && nodes.backendNodeId, parents = nodes && nodes.parentIndex;
+  if (!Array.isArray(ids) || ids.length > 50000 || !Array.isArray(parents) ||
+      parents.length !== ids.length || !Array.isArray(nodes.nodeType) ||
+      nodes.nodeType.length !== ids.length || new Set(ids).size !== ids.length) return {ok:false};
+  const targetIndex = ids.indexOf(target);
+  if (targetIndex < 0) return {ok:true,binding:null};
+  function nearestScope(targetIndex) {
+    let index = parents[targetIndex];
+    const visited = new Set();
+    for (let depth=0; index!==-1; depth++) {
+      if (depth>=256 || visited.has(index) || !Number.isInteger(index) ||
+          index<0 || index>=ids.length) return {ok:false};
+      visited.add(index);
+      const node = semanticSnapshotNode(document,strings,index);
+      if (!node) return {ok:false};
+      const rawRole = semanticDomRawAttribute(node,'role',512);
+      if (!rawRole.valid) return {ok:false};
+      const explicit = rawRole.found ? rawRole.value.toLowerCase().trim() : '';
+      const nativeRole = ({li:'listitem',article:'article',tr:'row',fieldset:'group'})[node.localName] || '';
+      const role = explicit || nativeRole;
+      // Do not jump across a nearer semantic scope, including a different role.
+      if (roles.has(role)) return {ok:true,scope:index,role};
+      if (explicit.split(/\s+/).some(token=>roles.has(token))) return {ok:false};
+      index = parents[index];
+    }
+    return {ok:true,scope:-1,role:null};
+  }
+  const nearest = nearestScope(targetIndex);
+  if (!nearest.ok) return {ok:false};
+  const scope = nearest.scope;
+  if (scope<0 || nearest.role!==selection.context_scope_role) return {ok:true,binding:null};
+  const info = semanticSnapshotLayoutIndexMap(document,true);
+  if (!info.ok) return {ok:false};
+  const hidden = semanticSnapshotHasHiddenAncestor(document,strings,targetIndex);
+  const targetNode = semanticSnapshotNode(document,strings,targetIndex);
+  if (!hidden.ok || !targetNode || targetNode.nodeType!==1) return {ok:false};
+  if (hidden.blocked || semanticDomVisibilitySubtreeBlocked(targetNode)) return {ok:true,binding:null};
+  const targetLayout = info.layoutByNode.get(targetIndex);
+  if (!Number.isInteger(targetLayout) || targetLayout<0) return {ok:false};
+  const targetVisibility = semanticSnapshotTargetAncestorsLayoutVisible(
+    document,strings,targetIndex,info.layoutByNode);
+  if (!targetVisibility.ok) return {ok:false};
+  if (!targetVisibility.visible) return {ok:true,binding:null};
+  const bounds = document.layout.bounds[targetLayout];
+  for (const proof of [semanticLayoutBoundsVisibility(bounds),
+    semanticLayoutBoundsWithinDocument(bounds,document),
+    semanticSnapshotBoundsWithinClippingAncestors(document,strings,targetIndex,info.layoutByNode,bounds)]) {
+    if (!proof.ok) return {ok:false};
+    if (!proof.visible) return {ok:true,binding:null};
+  }
+  const matches = [];
+  let inspected = 0;
+  for (const [textIndex] of info.layoutByNode) {
+    if (nodes.nodeType[textIndex]!==3) continue;
+    const ancestry = semanticSnapshotPathToTarget(parents,textIndex,scope,ids.length);
+    if (!ancestry.ok) return {ok:false};
+    if (!ancestry.path) continue;
+    const textScope = nearestScope(textIndex);
+    if (!textScope.ok) return {ok:false};
+    if (textScope.scope!==scope) continue;
+    if (++inspected>512) return {ok:false};
+    const own = semanticSnapshotPathToTarget(parents,textIndex,targetIndex,ids.length);
+    if (!own.ok) return {ok:false};
+    if (own.path) continue;
+    const name = semanticVisibleTextFromSnapshot(snapshot,ids[textIndex],{
+      selected:{document,targetIndex:textIndex},layoutByNode:info.layoutByNode,
+    });
+    if (!name.ok) return {ok:false};
+    if (name.name.length < 160 && name.name===selection.context_text_exact) matches.push(ids[textIndex]);
+  }
+  if (matches.length!==1) return {ok:true,binding:null};
+  if (![ids[scope],matches[0]].every(id=>Number.isSafeInteger(id)&&id>0)) return {ok:false};
+  return {ok:true,binding:{scope:String(ids[scope]),text:String(matches[0])}};
+}
+
+async function readElements(identity) {
   const tree = await call('Accessibility.getFullAXTree');
+  const selection = request.observation_filter || null;
+  let inspected = 0;
   const elements = [];
   const seen = new Set();
   let baseUrl = null;
   let cachedVisibleSnapshot = null;
+  let contextCandidates = 0;
   const observedSnapshotProvider = async () => {
-    if (cachedVisibleSnapshot === null) cachedVisibleSnapshot = await captureSemanticVisibleSnapshot();
+    if (cachedVisibleSnapshot === null) cachedVisibleSnapshot = await captureSemanticVisibleSnapshot(
+      selection && selection.context_scope_role ? identity.main_frame_id : null);
     return cachedVisibleSnapshot;
   };
   for (const node of Array.isArray(tree.nodes) ? tree.nodes : []) {
     if (elements.length >= 80) break;
     if (!node || node.ignored === true || !Number.isInteger(node.backendDOMNodeId)) continue;
     if (node.backendDOMNodeId <= 0 || seen.has(node.backendDOMNodeId)) continue;
-    const role = boundedText(node.role && node.role.value, 64);
+    const role = semanticRole(node);
     if (!semanticRoles.has(role)) continue;
     seen.add(node.backendDOMNodeId);
+    if (selection && selection.role && selection.role !== role) continue;
+    let naming = null;
+    if (selection) {
+      // Do not match raw DOM attributes, value fields or unbounded AX text.
+      // Use exactly the name that the ordinary semantic observation may emit.
+      // A limit failure is explicit, never a successful empty result.
+      if (++inspected > 8192) throw new Error('protocol');
+      naming = await readSemanticElementName(
+        node.backendDOMNodeId, role, node.name && node.name.value,
+        observedSnapshotProvider
+      );
+      if (selection.name_contains) {
+        // Failed inspection cannot certify that this candidate does not match.
+        if (!naming.ok) throw new Error('protocol');
+        if (selection.context_scope_role ? (naming.name.length >= 160 || naming.name !== selection.name_contains) :
+            !naming.name.toLowerCase().includes(selection.name_contains.toLowerCase())) continue;
+      }
+    }
+    let contextBinding = null;
+    if (selection && selection.context_scope_role) {
+      if (++contextCandidates > 64) throw new Error('protocol');
+      const cap = await observedSnapshotProvider();
+      if (!cap.ok) throw new Error('protocol');
+      const proof = contextBindingFromSnapshot(cap.snapshot,node.backendDOMNodeId,selection,identity);
+      if (!proof.ok) throw new Error('protocol');
+      if (!proof.binding) continue;
+      contextBinding = proof.binding;
+    }
     let navigationTargetSha256 = null;
     if (role === 'link') {
       if (baseUrl === null) baseUrl = await readDocumentBaseUrl();
       const binding = await readLinkNavigationBinding(node.backendDOMNodeId, baseUrl);
       navigationTargetSha256 = binding ? binding.sha256 : null;
     }
-    const naming = await readSemanticElementName(
+    if (naming === null) naming = await readSemanticElementName(
       node.backendDOMNodeId,
       role,
       node.name && node.name.value,
@@ -3926,6 +4456,7 @@ async function readElements() {
       ? await readButtonInteractionState(node.backendDOMNodeId, node.properties) : {};
     elements.push({
       backend_node_id: String(node.backendDOMNodeId),
+      ...(contextBinding ? {context_binding:contextBinding} : {}),
       role,
       name: naming.ok ? naming.name : '',
       navigation_target_sha256: navigationTargetSha256,
@@ -3973,6 +4504,15 @@ async function readState() {
   if (stateResponse.exceptionDetails) throw new Error('protocol');
   const state = stateResponse.result ? stateResponse.result.value : undefined;
   if (!state || typeof state.origin !== 'string') throw new Error('protocol');
+  const textOnly = request.observation_filter && request.observation_filter.role === 'text';
+  if (request.observation_filter && request.observation_filter.expected_origin &&
+      state.origin !== request.observation_filter.expected_origin) throw new Error('protocol');
+  const observation = textOnly
+    ? await readTextElements(identity, request.observation_filter)
+    : {elements: await readElements(identity)};
+  if ((textOnly || (request.observation_filter && request.observation_filter.context_scope_role)) && JSON.stringify(identity) !== JSON.stringify(await readNavigationIdentity())) {
+    throw new Error('protocol');
+  }
   return {
     origin: state.origin,
     ready_state: String(state.ready_state || ''),
@@ -3980,7 +4520,8 @@ async function readState() {
     main_frame_id: identity.main_frame_id,
     loader_id: identity.loader_id,
     navigation_entry_id: identity.navigation_entry_id,
-    elements: await readElements(),
+    ...observation,
+    ...(request.observation_filter ? {observation_filter: request.observation_filter} : {}),
   };
 }
 
@@ -3992,6 +4533,7 @@ function sameElements(left, right) {
       element.backend_node_id === expected.backend_node_id &&
       element.role === expected.role &&
       element.name === expected.name &&
+      JSON.stringify(element.context_binding || null) === JSON.stringify(expected.context_binding || null) &&
       element.navigation_target_sha256 === expected.navigation_target_sha256 &&
       JSON.stringify(element.interaction_state || null) ===
         JSON.stringify(expected.interaction_state || null);
@@ -4006,10 +4548,12 @@ function sameState(left, right) {
   ]) {
     if (left[key] !== right[key]) return false;
   }
-  return sameElements(left.elements, right.elements);
+  return JSON.stringify(left.observation_filter || null) ===
+    JSON.stringify(right.observation_filter || null) &&
+    sameElements(left.elements, right.elements);
 }
 
-async function verifyElementImmediately(expected) {
+async function verifyElementImmediately(expected, executionContextId = undefined) {
   if (!expected || !/^[1-9][0-9]{0,19}$/.test(String(expected.backend_node_id || ''))) {
     throw new Error('element-contract');
   }
@@ -4026,7 +4570,7 @@ async function verifyElementImmediately(expected) {
   const nodes = Array.isArray(partial.nodes) ? partial.nodes : [];
   const node = nodes.find((item) => item && item.backendDOMNodeId === backendNodeId);
   if (!node || node.ignored === true) throw new Error('stale-snapshot');
-  const role = boundedText(node.role && node.role.value, 64);
+  const role = semanticRole(node);
   const naming = await readSemanticElementName(
     backendNodeId,
     role,
@@ -4036,7 +4580,7 @@ async function verifyElementImmediately(expected) {
   if (role !== expected.role || naming.name !== expected.name) throw new Error('stale-snapshot');
   let resolved;
   try {
-    resolved = await call('DOM.resolveNode', {backendNodeId});
+    resolved = await call('DOM.resolveNode', {backendNodeId, ...(executionContextId === undefined ? {} : {executionContextId})});
   } catch {
     throw new Error('stale-snapshot');
   }
@@ -4207,6 +4751,72 @@ try {
     }
     const state = await readState();
     emit({schema_version: 1, ok: true, result_code: 'ok', state}, 0);
+  } else if (request.op === 'download_audio') {
+    const before = await readState();
+    const expected = request.expected_element;
+    const selection = request.observation_filter;
+    if (!sameState(before, request.expected_state)) throw new Error('stale-snapshot');
+    if (!selection || !['button', 'menuitem'].includes(selection.role) ||
+        selection.expected_origin !== before.origin ||
+        before.elements.length !== 1 || !expected ||
+        expected.name.length >= 160 || expected.name !== selection.name_contains || expected.role !== selection.role ||
+        !sameElements(before.elements, [expected]) ||
+        typeof request.download_directory !== 'string' ||
+        !Number.isSafeInteger(request.download_max_bytes) || request.download_max_bytes <= 0) {
+      throw new Error('element-contract');
+    }
+    let objectId = null;
+    audioDownload = {frame: before.main_frame_id, origin: before.origin,
+      maxBytes: request.download_max_bytes, begins: 0, guid: null,
+      guids: new Set(), completed: null, invalid: false, dispatched: false};
+    let disarmed = false;
+    try {
+      await call('Browser.setDownloadBehavior', {behavior: 'allowAndName',
+        downloadPath: request.download_directory, eventsEnabled: true});
+      const identity = await readNavigationIdentity();
+      if (identity.main_frame_id !== before.main_frame_id ||
+          identity.loader_id !== before.loader_id ||
+          identity.navigation_entry_id !== before.navigation_entry_id) throw new Error('stale-snapshot');
+      objectId = await verifyElementImmediately(expected);
+      if (selection.context_scope_role && !sameState(before,await readState())) throw new Error('stale-snapshot');
+      if (audioDownload.invalid || audioDownload.begins !== 0) throw new Error('protocol');
+      audioDownload.dispatched = true;
+      const clicked = await call('Runtime.callFunctionOn', {
+        objectId,
+        functionDeclaration: "function(role,origin) {if(!this||!this.isConnected||this.ownerDocument!==document||window!==window.top||location.origin!==origin||this.disabled||this.closest('[inert],[aria-disabled=true]'))return false;const tag=String(this.localName||'').toLowerCase();const type=String(this.type||'').toLowerCase();if((tag==='button'||tag==='input')&&this.form&&type!=='button')return false;const valid=role==='menuitem'?this.getAttribute('role')==='menuitem':tag==='button'||(tag==='input'&&type==='button')||this.getAttribute('role')==='button';if(!valid||!this.getClientRects().length)return false;this.click();return true;}",
+        arguments: [{value: expected.role}, {value: before.origin}],
+        returnByValue: true, awaitPromise: false, userGesture: true,
+      });
+      if (clicked.exceptionDetails || !clicked.result || clicked.result.value !== true) throw new Error('element-contract');
+      const deadline = Date.now() + Math.max(1000, request.timeout_ms - 2000);
+      while (!audioDownload.invalid && audioDownload.completed === null && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      if (audioDownload.invalid || audioDownload.completed === null ||
+          audioDownload.begins !== 1) throw new Error('protocol');
+    } finally {
+      if (audioDownload.invalid || audioDownload.completed === null) {
+        for (const guid of audioDownload.guids) {
+          try { await call('Browser.cancelDownload', {guid}); } catch {}
+        }
+      }
+      try {
+        await call('Browser.setDownloadBehavior', {behavior: 'deny', eventsEnabled: false});
+        disarmed = true;
+      } finally {
+        if (objectId !== null) {
+          try { await call('Runtime.releaseObject', {objectId}); } catch {}
+        }
+      }
+    }
+    if (!disarmed || audioDownload.invalid || audioDownload.begins !== 1 ||
+        audioDownload.completed === null) throw new Error('protocol');
+    const state = await readState();
+    if (state.origin !== before.origin || state.main_frame_id !== before.main_frame_id ||
+        state.loader_id !== before.loader_id || audioDownload.invalid ||
+        audioDownload.begins !== 1) throw new Error('protocol');
+    emit({schema_version: 1, ok: true, result_code: 'ok', state,
+      audio_download: {guid: audioDownload.guid, bytes: audioDownload.completed, disarmed: true}}, 0);
   } else if (['click_button', 'fill_text', 'press_enter'].includes(request.op)) {
     const before = await readState();
     if (!sameState(before, request.expected_state)) throw new Error('stale-snapshot');
@@ -4217,6 +4827,10 @@ try {
       element.role === expectedElement.role && element.name === expectedElement.name
     );
     if (!selected || expectedElement.role !== expectedRole) throw new Error('element-contract');
+    const contextual = request.observation_filter && request.observation_filter.context_scope_role;
+    if (contextual && (request.op !== 'click_button' || before.elements.length !== 1 ||
+        expectedElement.name !== request.observation_filter.name_contains ||
+        !sameElements(before.elements,[expectedElement]))) throw new Error('element-contract');
     const objectId = await verifyElementImmediately(expectedElement);
     try {
       const ready = await call('Runtime.callFunctionOn', {
@@ -4230,9 +4844,11 @@ try {
         throw new Error('element-contract');
       }
       if (request.op === 'click_button') {
+        if (contextual && !sameState(before,await readState())) throw new Error('stale-snapshot');
         const effect = await call('Runtime.callFunctionOn', {
           objectId,
-          functionDeclaration: "function () {if(!this || !this.isConnected || this.disabled)return false; this.click(); return true;}",
+          functionDeclaration: "function (origin) {if(!this || !this.isConnected || this.disabled)return false; if(origin!==null){if(this.ownerDocument!==document||window!==window.top||location.origin!==origin||this.closest('[inert],[hidden],[aria-hidden=true],[aria-disabled=true]')||!this.getClientRects().length||getComputedStyle(this).visibility!=='visible')return false;const tag=String(this.localName||'').toLowerCase();if((tag==='button'||tag==='input')&&this.form&&String(this.type||'').toLowerCase()!=='button')return false;} this.click(); return true;}",
+          arguments: [{value:contextual ? before.origin : null}],
           returnByValue: true,
           awaitPromise: false,
         });
@@ -4273,6 +4889,157 @@ try {
       if (sameState(before, state)) throw new Error('navigation-uncorrelated');
     }
     emit({schema_version:1,ok:true,result_code:'ok',state},0);
+  } else if (['set_native_value','verify_native_value'].includes(request.op)) {
+    const before = await readState();
+    if (!sameState(before, request.expected_state)) throw new Error('stale-snapshot');
+    const filter = request.observation_filter || {};
+    const expected = request.expected_element;
+    if (!filter.expected_origin || before.origin !== filter.expected_origin ||
+        !filter.role || !filter.name_contains || !expected ||
+        expected.role !== filter.role || expected.name !== filter.name_contains ||
+        before.elements.length !== 1 ||
+        before.elements[0].backend_node_id !== expected.backend_node_id ||
+        typeof request.text_value !== 'string' ||
+        Buffer.byteLength(request.text_value,'utf8') > 2048 ||
+        request.text_value.includes('\u0000')) throw new Error('element-contract');
+    const world = await call('Page.createIsolatedWorld', {
+      frameId: before.main_frame_id, worldName: 'grabowski-native-form'
+    });
+    if (!Number.isInteger(world.executionContextId)) throw new Error('protocol');
+    const objectId = await verifyElementImmediately(expected, world.executionContextId);
+    async function nativeFormOperation(desired, mutate, origin) {
+      const el = this;
+      const reject = () => ({status:'rejected',verify:()=>false});
+      const unknown = () => ({status:'unknown',verify:()=>false});
+      const eligible = () => el instanceof Element && el.isConnected &&
+          el.ownerDocument === document && window.top === window &&
+          el.getRootNode() === document && document.designMode !== 'on' &&
+          location.origin === origin && !el.matches(':disabled') && !el.readOnly &&
+          !el.closest('[inert],[hidden],[aria-hidden="true"],[aria-disabled="true"],[aria-readonly="true"]') &&
+          el.getClientRects().length > 0 &&
+          getComputedStyle(el).visibility === 'visible' &&
+          (typeof el.checkVisibility !== 'function' ||
+           el.checkVisibility({opacityProperty:true,visibilityProperty:true})) &&
+          !/\b(?:username|current-password|new-password|one-time-code|webauthn|cc-[\w-]+)\b/.test(
+            (el.getAttribute('autocomplete') || '').toLowerCase());
+      if (!eligible()) return reject();
+      const tag = el.localName;
+      const type = el.type;
+      const href = location.href;
+      const form = el.form;
+      const fieldAttrs = ['id','name','form','type','role','aria-label','aria-labelledby',
+        'title','placeholder','autocomplete','formaction','formmethod','formtarget','formenctype'];
+      const formAttrs = ['id','action','method','target','enctype'];
+      const attrs = (node, names) => names.map(name => node.getAttribute(name));
+      const fieldBinding = attrs(el,fieldAttrs);
+      const formBinding = form ? attrs(form,formAttrs) : null;
+      // Labels and form owners are local object identities, not selectors or
+      // serialized page data. The closure survives until final readback only.
+      function labelBinding() {
+        const ids = (el.getAttribute('aria-labelledby') || '').trim().split(/\s+/).filter(Boolean);
+        if (ids.length > 32 || (el.labels && el.labels.length > 32)) return null;
+        const labels = [...Array.from(el.labels || []), ...ids.map(id => document.getElementById(id))];
+        if (labels.some(label => !label || !label.isConnected ||
+          label.ownerDocument !== document || label.textContent.length > 4096)) return null;
+        return labels.map(label => ({node:label,text:label.textContent}));
+      }
+      const labels = labelBinding();
+      if (!labels) return reject();
+      const stable = () => {
+        if (!eligible() || location.href !== href || el.localName !== tag || el.type !== type ||
+            el.form !== form || JSON.stringify(attrs(el,fieldAttrs)) !== JSON.stringify(fieldBinding) ||
+            (form && (!form.isConnected ||
+              JSON.stringify(attrs(form,formAttrs)) !== JSON.stringify(formBinding)))) return false;
+        const current = labelBinding();
+        return !!current && current.length === labels.length &&
+          current.every((label,i)=>label.node === labels[i].node && label.text === labels[i].text);
+      };
+      let equal, set;
+      if (tag === 'select' && el instanceof HTMLSelectElement && !el.multiple) {
+        const normalize = value => String(value).trim().replace(/\s+/g,' ');
+        const matches = Array.from(el.options).filter(option => normalize(option.label) === desired);
+        if (matches.length !== 1) return reject();
+        const option = matches[0];
+        if (option.disabled || option.hidden || option.closest('optgroup[disabled],optgroup[hidden]') ||
+            (mutate && el.required && option.value === '')) return reject();
+        const optionValue = option.value;
+        equal = () => option.isConnected && el.options[el.selectedIndex] === option &&
+          option.value === optionValue && normalize(option.label) === desired &&
+          Array.from(el.options).filter(item=>normalize(item.label) === desired).length === 1 &&
+          !option.disabled && !option.hidden && !option.closest('optgroup[disabled],optgroup[hidden]');
+        set = () => Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'selectedIndex').set.call(el, option.index);
+      } else if (tag === 'input' && ['checkbox','radio'].includes(type)) {
+        if (!['true','false'].includes(desired)) return reject();
+        const value = desired === 'true';
+        if (mutate && !value && ((type === 'radio' && el.checked) ||
+            (type === 'checkbox' && el.required))) return reject();
+        equal = () => el.checked === value && (type !== 'checkbox' || !el.indeterminate);
+        set = () => {
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'checked').set.call(el,value);
+          if (type === 'checkbox') el.indeterminate = false;
+        };
+      } else if (tag === 'textarea' || (tag === 'input' &&
+                 ['text','search','email','url','tel','date','time','datetime-local','month','week','number','range'].includes(type))) {
+        const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto,'value').set;
+        const probe = document.createElement(tag);
+        if (tag === 'input') probe.type = type;
+        for (const attr of ['min','max','step','required','pattern','minlength','maxlength','multiple','value']) {
+          if (el.hasAttribute(attr)) probe.setAttribute(attr,el.getAttribute(attr));
+        }
+        setter.call(probe,desired);
+        if (probe.value !== desired || !probe.validity.valid ||
+            (el.maxLength >= 0 && desired.length > el.maxLength) ||
+            (el.minLength >= 0 && desired.length && desired.length < el.minLength)) return reject();
+        equal = () => el.value === desired;
+        set = () => setter.call(el,desired);
+      } else return reject();
+      const verified = () => stable() && equal() && (!mutate || el.validity.valid);
+      const success = () => ({status:'equal',verify:verified});
+      if (!mutate) return verified() ? success() : {status:'different',verify:()=>false};
+      if (equal()) return verified() ? success() : reject();
+      if (el.validity.customError || !stable()) return reject();
+      set();
+      if (!verified()) return unknown();
+      el.dispatchEvent(new Event('input',{bubbles:true,composed:true}));
+      if (!verified()) return unknown();
+      el.dispatchEvent(new Event('change',{bubbles:true}));
+      return verified() ? success() : unknown();
+    }
+    let outcomeObjectId = null;
+    const outcomeRead = async declaration => {
+      const result = await call('Runtime.callFunctionOn', {
+        objectId:outcomeObjectId,functionDeclaration:declaration,
+        returnByValue:true,awaitPromise:false,
+      });
+      if (result.exceptionDetails || !result.result) throw new Error('protocol');
+      return result.result.value;
+    };
+    try {
+      const result = await call('Runtime.callFunctionOn', {
+        objectId,functionDeclaration:nativeFormOperation.toString(),
+        arguments:[{value:request.text_value},{value:request.op === 'set_native_value'},{value:before.origin}],
+        returnByValue:false,awaitPromise:true,
+      });
+      if (result.exceptionDetails || !result.result || typeof result.result.objectId !== 'string')
+        throw new Error('protocol');
+      outcomeObjectId = result.result.objectId;
+      const status = await outcomeRead('function(){return this.status;}');
+      if (status === 'rejected' || status === 'different') throw new Error('element-contract');
+      if (status !== 'equal') throw new Error('protocol');
+      const state = await readState();
+      if (state.origin !== before.origin || state.main_frame_id !== before.main_frame_id ||
+          state.loader_id !== before.loader_id || state.navigation_entry_id !== before.navigation_entry_id ||
+          state.elements.length !== 1 || state.elements[0].backend_node_id !== expected.backend_node_id ||
+          state.elements[0].role !== expected.role || state.elements[0].name !== expected.name ||
+          await outcomeRead('function(){return this.verify();}') !== true) throw new Error('protocol');
+      emit({schema_version:1,ok:true,result_code:'ok',state},0);
+    } finally {
+      if (outcomeObjectId !== null) {
+        try {await call('Runtime.releaseObject',{objectId:outcomeObjectId});} catch {}
+      }
+      try {await call('Runtime.releaseObject',{objectId});} catch {}
+    }
   } else if (request.op === 'submit_maulwurfx_proposal_e2e') {
     const before = await readState();
     if (!sameState(before, request.expected_state)) throw new Error('stale-snapshot');
@@ -4371,7 +5138,7 @@ try {
     throw new Error('unsupported-op');
   }
 } catch (error) {
-  const code = ['transport', 'protocol', 'target-discovery', 'element-contract', 'navigation-error', 'navigation-uncorrelated', 'stale-snapshot'].includes(error.message)
+  const code = ['transport', 'protocol', 'target-discovery', 'element-contract', 'navigation-error', 'navigation-uncorrelated', 'stale-snapshot', 'text-snapshot-unavailable', 'text-root-unavailable', 'text-layout-unavailable'].includes(error.message)
     ? error.message : 'protocol';
   emit({schema_version: 1, ok: false, result_code: code, state: null}, 1);
 }
@@ -4587,6 +5354,15 @@ def _bounded_browser_elements(raw: Any) -> list[dict[str, Any]]:
                 value = raw_interaction.get(key)
                 if type(value) is bool or (key == "pressed" and value == "mixed"):
                     interaction_state[key] = value
+        context_binding = entry.get("context_binding")
+        if "context_binding" in entry and (
+            not isinstance(context_binding, dict)
+            or set(context_binding) != {"scope", "text"}
+            or any(not isinstance(value, str) or re.fullmatch(r"[1-9][0-9]{0,19}", value) is None
+                   for value in context_binding.values())
+            or len({backend_node_id, *context_binding.values()}) != 3
+        ):
+            raise _BrowserSemanticError("protocol")
         seen_backend_ids.add(backend_node_id)
         bounded.append(
             {
@@ -4597,13 +5373,99 @@ def _bounded_browser_elements(raw: Any) -> list[dict[str, Any]]:
                 ),
                 "navigation_target_sha256": navigation_target_sha256,
                 **({"interaction_state": interaction_state} if interaction_state else {}),
+                **({"context_binding": context_binding} if context_binding is not None else {}),
             }
         )
     return bounded
 
 
+BROWSER_EXACT_FILTER_KEYS = frozenset({"role", "name_contains", "expected_origin"})
+BROWSER_CONTEXT_FILTER_KEYS = frozenset({"context_scope_role", "context_text_exact"})
+BROWSER_CONTEXT_SCOPE_ROLES = frozenset({"group", "row", "listitem", "article"})
+
+
+def _require_exact_browser_control_name(selection: dict[str, str]) -> None:
+    # CDP names are bounded to 160 UTF-16 code units for public observation.
+    # A name at the boundary may be a prefix, not an exact identity.
+    name = selection.get("name_contains")
+    if not name or len(name.encode("utf-16-le")) // 2 >= BROWSER_ELEMENT_NAME_MAX:
+        raise ValueError("exact browser control name must be shorter than the observation limit")
+
+
+def _normalize_browser_observation_filter(
+    value: dict[str, str] | None,
+) -> dict[str, str] | None:
+    """Select bounded public labels or explicit origin-bound rendered text."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or not value or set(value) - (BROWSER_EXACT_FILTER_KEYS | BROWSER_CONTEXT_FILTER_KEYS):
+        raise ValueError("observation_filter requires role and/or name_contains")
+    result: dict[str, str] = {}
+    if "role" in value:
+        role = value["role"]
+        if not isinstance(role, str) or (role not in BROWSER_OBSERVATION_ROLES and role != "text"):
+            raise ValueError("observation_filter role is unsupported")
+        result["role"] = role
+    if "expected_origin" in value and result.get("role") != "text":
+        if result.get("role") not in {"textbox", "checkbox", "radio", "combobox", "listbox",
+                                       "slider", "spinbutton", "date", "datetime", "time", "month", "week",
+                                       "button", "menuitem"} or "name_contains" not in value:
+            raise ValueError("origin-bound observation requires a supported role and name")
+    if result.get("role") == "text" or "expected_origin" in value:
+        origin = _validate_browser_navigation_target(value.get("expected_origin"))
+        parsed = urlsplit(origin)
+        if origin != f"{parsed.scheme}://{parsed.netloc}":
+            raise ValueError("text observation requires an exact HTTP(S) origin")
+        result["expected_origin"] = origin
+    if "name_contains" in value:
+        name = value["name_contains"]
+        if (
+            not isinstance(name, str) or not name.strip()
+            or len(name.encode("utf-8")) > 640
+            or len(name) > BROWSER_ELEMENT_NAME_MAX
+            or any(ord(char) < 32 or ord(char) == 127 for char in name)
+        ):
+            raise ValueError("observation_filter name_contains is invalid")
+        result["name_contains"] = " ".join(name.split())
+    if BROWSER_CONTEXT_FILTER_KEYS & set(value):
+        if (set(value) != BROWSER_EXACT_FILTER_KEYS | BROWSER_CONTEXT_FILTER_KEYS
+                or result.get("role") not in {"button", "menuitem"}
+                or not isinstance(value.get("context_scope_role"), str)
+                or value.get("context_scope_role") not in BROWSER_CONTEXT_SCOPE_ROLES):
+            raise ValueError("context requires an exact origin, control role/name and semantic scope")
+        _require_exact_browser_control_name(result)
+        anchor = value["context_text_exact"]
+        if (not isinstance(anchor, str) or not anchor.strip()
+                or len(anchor.encode("utf-8")) > 640
+                or len(anchor.encode("utf-16-le")) // 2 >= BROWSER_ELEMENT_NAME_MAX
+                or any(ord(char) < 32 or ord(char) == 127 for char in anchor)):
+            raise ValueError("context text is invalid")
+        result["context_scope_role"] = value["context_scope_role"]
+        result["context_text_exact"] = " ".join(anchor.split())
+    return result
+
+
 def _bounded_browser_state(raw: dict[str, Any]) -> dict[str, Any]:
     """Trim CDP-sourced readback to the private bounded material we hash."""
+    selection = _normalize_browser_observation_filter(raw.get("observation_filter"))
+    coverage = raw.get("text_coverage")
+    if selection and selection.get("role") == "text":
+        if (
+            not isinstance(coverage, dict)
+            or set(coverage) != {"inspected", "unverified", "truncated"}
+            or type(coverage["inspected"]) is not int
+            or type(coverage["unverified"]) is not int
+            or not 0 <= coverage["unverified"] <= coverage["inspected"] <= 512
+            or type(coverage["truncated"]) is not bool
+        ):
+            raise _BrowserSemanticError("protocol")
+    elif coverage is not None:
+        raise _BrowserSemanticError("protocol")
+    elements = _bounded_browser_elements(raw.get("elements"))
+    contextual = bool(selection and "context_scope_role" in selection)
+    if (contextual and (not isinstance(raw.get("elements"), list) or len(elements) != len(raw["elements"]))
+            or any(("context_binding" in entry) != contextual for entry in elements)):
+        raise _BrowserSemanticError("protocol")
     return {
         "origin": str(raw.get("origin") or "")[:512],
         "ready_state": str(raw.get("ready_state") or "")[:32],
@@ -4611,7 +5473,9 @@ def _bounded_browser_state(raw: dict[str, Any]) -> dict[str, Any]:
         "main_frame_id": str(raw.get("main_frame_id") or "")[:128],
         "loader_id": str(raw.get("loader_id") or "")[:128],
         "navigation_entry_id": str(raw.get("navigation_entry_id") or "")[:128],
-        "elements": _bounded_browser_elements(raw.get("elements")),
+        "elements": elements,
+        **({"observation_filter": selection} if selection is not None else {}),
+        **({"text_coverage": coverage} if coverage is not None else {}),
     }
 
 
@@ -4786,9 +5650,13 @@ class CDPAdapter:
 class ChromeCDPAdapter(CDPAdapter):
     """Chrome-family CDP implementation of the private semantic adapter."""
 
-    def __init__(self, record: dict[str, Any], *, timeout_seconds: int) -> None:
+    def __init__(
+        self, record: dict[str, Any], *, timeout_seconds: int,
+        observation_filter: dict[str, str] | None = None,
+    ) -> None:
         self._record = record
         self._timeout_seconds = timeout_seconds
+        self._observation_filter = _normalize_browser_observation_filter(observation_filter)
 
     def _run(self, request: dict[str, Any]) -> dict[str, Any]:
         return _run_node_browser_semantic(
@@ -4797,6 +5665,8 @@ class ChromeCDPAdapter(CDPAdapter):
                 "schema_version": 1,
                 "port": self._record["port"],
                 "timeout_ms": self._timeout_seconds * 1000,
+                **({"observation_filter": self._observation_filter}
+                   if self._observation_filter is not None else {}),
                 **request,
             },
             timeout_seconds=self._timeout_seconds,
@@ -4806,7 +5676,25 @@ class ChromeCDPAdapter(CDPAdapter):
         payload = self._run({"op": "read_state"})
         if payload["ok"] is not True or not isinstance(payload.get("state"), dict):
             raise _BrowserSemanticError(payload.get("result_code") or "protocol")
-        return _bounded_browser_state(payload["state"])
+        return self._selected_state(payload["state"])
+
+    def _selected_state(self, raw: dict[str, Any]) -> dict[str, Any]:
+        state = _bounded_browser_state(raw)
+        if state.get("observation_filter") != self._observation_filter:
+            raise _BrowserSemanticError("protocol")
+        if self._observation_filter is not None:
+            role = self._observation_filter.get("role")
+            name = self._observation_filter.get("name_contains")
+            if "expected_origin" in self._observation_filter and state["origin"] != self._observation_filter["expected_origin"]:
+                raise _BrowserSemanticError("protocol")
+            if any(
+                (role is not None and row["role"] != role)
+                or (name is not None and (row["name"] != name
+                    if "context_scope_role" in self._observation_filter else name.lower() not in row["name"].lower()))
+                for row in state["elements"]
+            ):
+                raise _BrowserSemanticError("protocol")
+        return state
 
     def perform_local_ui_effect(
         self,
@@ -4828,7 +5716,32 @@ class ChromeCDPAdapter(CDPAdapter):
         )
         if payload["ok"] is not True or not isinstance(payload.get("state"), dict):
             raise _BrowserSemanticError(payload.get("result_code") or "protocol")
-        return _bounded_browser_state(payload["state"])
+        return self._selected_state(payload["state"])
+
+    def download_audio(
+        self, *, expected_state: dict[str, Any], expected_element: dict[str, Any]
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        directory = _browser_audio_directory(self._record)
+        # One private artifact slot per worker; no silent overwrite or
+        # indefinite private-media retention. Stop the worker after consumption.
+        directory.mkdir(mode=0o700, exist_ok=False)
+        if _row(self._record["worker_id"])["state"] not in WORKER_ACTIVE_STATES:
+            raise _BrowserSemanticError("protocol")
+        payload = self._run({
+            "op": "download_audio",
+            "expected_state": expected_state,
+            "expected_element": expected_element,
+            "download_directory": str(directory),
+            "download_max_bytes": BROWSER_AUDIO_DOWNLOAD_MAX_BYTES,
+        })
+        evidence = payload.get("audio_download")
+        if (payload["ok"] is not True or not isinstance(payload.get("state"), dict)
+                or not isinstance(evidence, dict) or set(evidence) != {"guid", "bytes", "disarmed"}
+                or evidence["disarmed"] is not True):
+            raise _BrowserSemanticError(payload.get("result_code") if payload["ok"] is not True else "protocol")
+        state = self._selected_state(payload["state"])
+        artifact = _browser_audio_artifact(directory, evidence["guid"], evidence["bytes"])
+        return state, artifact
 
     def navigate(
         self,
@@ -4850,7 +5763,7 @@ class ChromeCDPAdapter(CDPAdapter):
             "same-document",
         }:
             raise _BrowserSemanticError("navigation-uncorrelated")
-        state = _bounded_browser_state(payload["state"])
+        state = self._selected_state(payload["state"])
         if state == expected_state:
             raise _BrowserSemanticError("navigation-uncorrelated")
         return state
@@ -4875,7 +5788,7 @@ class ChromeCDPAdapter(CDPAdapter):
             "same-document",
         }:
             raise _BrowserSemanticError("navigation-uncorrelated")
-        state = _bounded_browser_state(payload["state"])
+        state = self._selected_state(payload["state"])
         if state == expected_state:
             raise _BrowserSemanticError("navigation-uncorrelated")
         return state
@@ -4899,7 +5812,7 @@ class ChromeCDPAdapter(CDPAdapter):
         )
         if payload["ok"] is not True or not isinstance(payload.get("state"), dict):
             raise _BrowserSemanticError(payload.get("result_code") or "protocol")
-        return _bounded_browser_state(payload["state"])
+        return self._selected_state(payload["state"])
 
 
 class ChromeWebDriverBidiAdapter(CDPAdapter):
@@ -5046,13 +5959,19 @@ class ChromeWebDriverBidiAdapter(CDPAdapter):
 
 
 def _browser_semantic_adapter(
-    record: dict[str, Any], *, timeout_seconds: int
+    record: dict[str, Any], *, timeout_seconds: int,
+    observation_filter: dict[str, str] | None = None,
 ) -> CDPAdapter:
     adapter = _browser_record_adapter(record)
     adapter_id = adapter.get("adapter_id")
     if adapter_id in _BROWSER_CDP_ADAPTER_IDS:
-        return ChromeCDPAdapter(record, timeout_seconds=timeout_seconds)
+        return ChromeCDPAdapter(
+            record, timeout_seconds=timeout_seconds,
+            **({"observation_filter": observation_filter} if observation_filter else {}),
+        )
     if adapter_id == BROWSER_BIDI_ADAPTER_ID:
+        if observation_filter is not None:
+            raise _BrowserSemanticError("unsupported-op")
         return ChromeWebDriverBidiAdapter(record, timeout_seconds=timeout_seconds)
     raise RuntimeError("browser worker has no implemented semantic adapter")
 
@@ -5126,6 +6045,9 @@ def _browser_snapshot_id(
         "loader_id": state["loader_id"],
         "navigation_entry_id": state["navigation_entry_id"],
         "elements": state["elements"],
+        **({"observation_filter": state["observation_filter"]}
+           if "observation_filter" in state else {}),
+        **({"text_coverage": state["text_coverage"]} if "text_coverage" in state else {}),
     }
     return _browser_mac(BROWSER_SNAPSHOT_ID_PREFIX, handle_key, payload)
 
@@ -5220,6 +6142,7 @@ def _browser_observation(
         "origin": state["origin"],
         "ready_state": state["ready_state"],
         "title": state["title"],
+        **({"text_coverage": state["text_coverage"]} if "text_coverage" in state else {}),
         "elements": [
             {
                 "element_id": _browser_element_id(
@@ -5265,7 +6188,7 @@ def _browser_intent(
         )
     if spec.get("requires_text_value") is True:
         if (
-            not isinstance(text_value, str) or not text_value
+            not isinstance(text_value, str) or (not text_value and action_kind not in BROWSER_NATIVE_FORM_ACTIONS)
             or len(text_value.encode("utf-8")) > 2048
             or "\x00" in text_value
         ):
@@ -5373,8 +6296,9 @@ def _browser_semantic_preflight(identifier: str) -> dict[str, Any]:
     if record["kind"] != "browser":
         raise ValueError("Worker is not a browser worker")
     observation = _observe(record)
-    if observation["state"] != "running":
-        raise RuntimeError("browser worker is not running")
+    if (observation["state"] != "running"
+            or observation.get("browser_control", {}).get("state") == "process_stopping"):
+        raise RuntimeError("browser worker is not running or is stopping")
     if not isinstance(record.get("port"), int):
         raise RuntimeError("browser worker has no CDP port")
     port_lease = resources.inspect_resource(f"port:{record['port']}", read_only=True)
@@ -5394,14 +6318,19 @@ def _validate_browser_semantic_timeout(timeout_seconds: int) -> int:
 
 
 def browser_semantic_observe(
-    worker_id: str, *, timeout_seconds: int = 10
+    worker_id: str, *, timeout_seconds: int = 10,
+    observation_filter: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Produce a fresh BrowserObservation with snapshot-bound opaque elements."""
     identifier = _validate_worker_id(worker_id)
     timeout_seconds = _validate_browser_semantic_timeout(timeout_seconds)
     record = _browser_semantic_preflight(identifier)
     handle_key = _browser_semantic_handle_key(record)
-    adapter = _browser_semantic_adapter(record, timeout_seconds=timeout_seconds)
+    selection = _normalize_browser_observation_filter(observation_filter)
+    adapter = _browser_semantic_adapter(
+        record, timeout_seconds=timeout_seconds,
+        **({"observation_filter": selection} if selection else {}),
+    )
     state = adapter.observe_state()
     return _browser_observation(identifier, state, handle_key)
 
@@ -5415,6 +6344,7 @@ def browser_semantic_act(
     navigation_target: str | None = None,
     text_value: str | None = None,
     timeout_seconds: int = 10,
+    observation_filter: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Execute a state-bound BrowserAction and return an authoritative outcome.
 
@@ -5437,10 +6367,21 @@ def browser_semantic_act(
     )
     record = _browser_semantic_preflight(identifier)
     handle_key = _browser_semantic_handle_key(record)
-    adapter = _browser_semantic_adapter(record, timeout_seconds=timeout_seconds)
+    selection = _normalize_browser_observation_filter(observation_filter)
+    if selection and selection.get("role") == "text":
+        raise ValueError("text observation is read-only and cannot authorize actions")
+    contextual = bool(selection and "context_scope_role" in selection)
+    if contextual and action_kind not in {"click_button", "download_audio"}:
+        raise ValueError("context-bound actions are limited to button activation and audio download")
+    if selection and (action_kind in BROWSER_NATIVE_FORM_ACTIONS or action_kind == "download_audio" or contextual):
+        _require_exact_browser_control_name(selection)
     action = _browser_action(identifier, snapshot_id, intent, handle_key)
 
     try:
+        adapter = _browser_semantic_adapter(
+            record, timeout_seconds=timeout_seconds,
+            **({"observation_filter": selection} if selection else {}),
+        )
         fresh_state = adapter.observe_state()
     except _BrowserSemanticError as exc:
         return _browser_outcome(
@@ -5462,6 +6403,20 @@ def browser_semantic_act(
             post_observation=None,
         )
 
+    if action_kind in BROWSER_NATIVE_FORM_ACTIONS or action_kind == "download_audio" or contextual:
+        required_keys = BROWSER_EXACT_FILTER_KEYS | (BROWSER_CONTEXT_FILTER_KEYS if contextual else frozenset())
+        if not selection or set(selection) != required_keys:
+            raise ValueError("action requires exact origin, role and name")
+        if ((action_kind in {"download_audio", "click_button"}) != (selection["role"] in {"button", "menuitem"})):
+            raise ValueError("action role does not match the origin-bound operation")
+        if (len(pre_observation["elements"]) != 1
+                or pre_observation["elements"][0]["name"] != selection["name_contains"]
+                or pre_observation["origin"] != selection["expected_origin"]):
+            return _browser_outcome(
+                action, ok=False, result_code="element_contract",
+                effect_state="not_started", pre_observation=pre_observation,
+                post_observation=None,
+            )
     expected_element: dict[str, Any] | None = None
     if intent["element_id"] is not None:
         expected_element = _browser_element_for_id(
@@ -5565,6 +6520,27 @@ def browser_semantic_act(
             effect_state="unknown", pre_observation=pre_observation,
             post_observation=None,
         )
+    if intent["action_kind"] == "download_audio":
+        if expected_element is None:
+            raise RuntimeError("audio download lost its selected element")
+        if _browser_audio_directory(record).exists():
+            return _browser_outcome(
+                action, ok=False, result_code="element_contract", effect_state="not_started",
+                pre_observation=pre_observation, post_observation=None,
+            )
+        # Any ambiguity once the native transfer is armed is handled by the
+        # public gateway: stop the owned worker rather than retry or expose bytes.
+        post_state, artifact = adapter.download_audio(
+            expected_state=fresh_state, expected_element=expected_element,
+        )
+        return {
+            **_browser_outcome(
+                action, ok=True, result_code="ok", effect_state="observed",
+                pre_observation=pre_observation,
+                post_observation=_browser_observation(identifier, post_state, handle_key),
+            ),
+            "artifact": artifact,
+        }
     if intent["action_kind"] == "read_state":
         post_state = fresh_state
         effect_state = "not_applicable"
@@ -5620,11 +6596,11 @@ def browser_semantic_act(
                 action,
                 ok=False,
                 result_code=_browser_outcome_code_from_node(exc.result_code),
-                effect_state="unknown",
+                effect_state="not_applicable" if action_kind == "verify_native_value" else "unknown",
                 pre_observation=pre_observation,
                 post_observation=None,
             )
-        effect_state = "observed"
+        effect_state = "not_applicable" if action_kind == "verify_native_value" else "observed"
     return _browser_outcome(
         action,
         ok=True,
@@ -5647,6 +6623,8 @@ def _browser_public_observation(
         "snapshot_id": observation["snapshot_id"],
         "observed_at_unix": observation["observed_at_unix"],
         "ready_state": observation["ready_state"],
+        **({"text_coverage": observation["text_coverage"]}
+           if "text_coverage" in observation else {}),
         "elements": [
             {
                 "element_id": element["element_id"],
@@ -5672,6 +6650,9 @@ def _browser_semantic_catalog() -> dict[str, Any]:
     return {
         "schema_version": 1,
         "operations": list(BROWSER_SEMANTIC_GATEWAY_OPERATIONS),
+        "context_selection": {"scope_roles": sorted(BROWSER_CONTEXT_SCOPE_ROLES),
+                              "actions": ["click_button", "download_audio"],
+                              "requires_exact_visible_text": True},
         "intents": {
             action_kind: {
                 "effect_class": spec["effect_class"],
@@ -5683,6 +6664,13 @@ def _browser_semantic_catalog() -> dict[str, Any]:
                     "requires_bound_navigation_target", False
                 ),
                 "requires_text_value": spec.get("requires_text_value", False),
+                **({"semantic_target_resolvable": True, "requires_exact_origin_role_name": True}
+                   if action_kind in BROWSER_NATIVE_FORM_ACTIONS else {}),
+                **({"requires_exact_origin_role_name": True,
+                    "artifact_lifetime": "until_worker_stop",
+                    "max_artifact_bytes": BROWSER_AUDIO_DOWNLOAD_MAX_BYTES,
+                    "media_type": "audio/ogg; codecs=opus"}
+                   if action_kind == "download_audio" else {}),
                 "fixed_server_payload_sha256": spec.get(
                     "fixed_server_payload_sha256"
                 ),
@@ -5871,6 +6859,7 @@ def browser_semantic_gateway(
     navigation_target: str | None = None,
     text_value: str | None = None,
     timeout_seconds: int = 10,
+    observation_filter: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Dispatch one bounded semantic operation with content-free audit records."""
     identifier = _validate_worker_id(worker_id)
@@ -5879,6 +6868,7 @@ def browser_semantic_gateway(
     timeout_seconds = _validate_browser_semantic_timeout(timeout_seconds)
     operator._require_operator_capability("browser_worker")
 
+    selection = _normalize_browser_observation_filter(observation_filter)
     if operation == "observe":
         if any(
             value is not None
@@ -5889,7 +6879,8 @@ def browser_semantic_gateway(
             )
         try:
             observation = browser_semantic_observe(
-                identifier, timeout_seconds=timeout_seconds
+                identifier, timeout_seconds=timeout_seconds,
+                **({"observation_filter": selection} if selection else {}),
             )
         except _BrowserSemanticFreshWorkerRequired:
             result = _browser_semantic_public_result(
@@ -5962,6 +6953,31 @@ def browser_semantic_gateway(
         }
         return result
 
+    if selection and selection.get("role") == "text":
+        raise ValueError("text observation is read-only and cannot authorize actions")
+    contextual = bool(selection and "context_scope_role" in selection)
+    if contextual and action_kind not in {"click_button", "download_audio"}:
+        raise ValueError("context-bound actions are limited to button activation and audio download")
+    if selection and (action_kind in BROWSER_NATIVE_FORM_ACTIONS or action_kind == "download_audio" or contextual):
+        _require_exact_browser_control_name(selection)
+    if action_kind == "download_audio" and (
+            not selection or set(selection) != BROWSER_EXACT_FILTER_KEYS | (BROWSER_CONTEXT_FILTER_KEYS if contextual else frozenset())
+            or selection["role"] not in {"button", "menuitem"}):
+        raise ValueError("audio download requires an exact origin-bound button or menuitem")
+    if action_kind in BROWSER_NATIVE_FORM_ACTIONS and selection and selection.get("role") in {"button", "menuitem"}:
+        raise ValueError("native form action requires a field role")
+    if action_kind in BROWSER_NATIVE_FORM_ACTIONS and snapshot_id is None and element_id is None:
+        if not selection or set(selection) != {"role", "name_contains", "expected_origin"}:
+            raise ValueError("native form action requires exact origin, role and field name")
+        fresh = browser_semantic_observe(
+            identifier, timeout_seconds=timeout_seconds, observation_filter=selection,
+        )
+        if (len(fresh["elements"]) != 1
+                or fresh["elements"][0]["name"] != selection["name_contains"]
+                or fresh["origin"] != selection["expected_origin"]):
+            raise ValueError("native form field is absent, ambiguous or not an exact match")
+        snapshot_id = fresh["snapshot_id"]
+        element_id = fresh["elements"][0]["element_id"]
     if snapshot_id is None or action_kind is None:
         raise ValueError("act requires snapshot_id and action_kind")
     if not _is_browser_snapshot_id(snapshot_id):
@@ -6053,6 +7069,31 @@ def browser_semantic_gateway(
             "record_sha256": None,
         }
 
+    action_owner = None
+    action_lease_key = f"component:browser-action:{identifier}"
+    if effect_contract["admission"] == "implemented" and effect_contract["requires_operator_mutation"]:
+        action_owner = f"browser-action:{uuid.uuid4().hex}"
+        try:
+            ttl = (int(_row(identifier)["runtime_seconds"]) + 300
+                   if action_kind == "download_audio" else 2 * timeout_seconds + 60)
+            resources.acquire_resources(
+                action_owner, [action_lease_key],
+                purpose="snapshot-bound browser semantic action",
+                ttl_seconds=min(resources.MAX_TTL_SECONDS, ttl),
+                metadata={"worker_id": identifier},
+            )
+        except Exception:
+            result = _browser_semantic_public_result(
+                semantic_operation="act", worker_id=identifier, intent=action_kind,
+                effect_class=effect_class, ok=False, result_code="action_unavailable",
+                effect_state="not_started", requested_snapshot_id=snapshot_id,
+                requested_element_id=element_id, pre_action_snapshot_id=None,
+                post_action_snapshot_id=None, observation=None,
+                target_hmac_sha256=target_hmac_sha256,
+            )
+            result["audit"] = {"intent": intent_audit,
+                               "outcome": _browser_semantic_append_audit(result, phase="outcome")}
+            return result
     try:
         outcome = browser_semantic_act(
             identifier,
@@ -6062,6 +7103,7 @@ def browser_semantic_gateway(
             navigation_target=navigation_target,
             text_value=text_value,
             timeout_seconds=timeout_seconds,
+            **({"observation_filter": selection} if selection else {}),
         )
     except _BrowserSemanticFreshWorkerRequired:
         result = _browser_semantic_public_result(
@@ -6115,6 +7157,25 @@ def browser_semantic_gateway(
             observation=outcome["observation"],
             target_hmac_sha256=outcome["target_hmac_sha256"],
         )
+        if action_kind == "download_audio" and outcome["ok"] is True:
+            result["artifact"] = outcome["artifact"]
+    release_action = True
+    if action_kind == "download_audio" and result["effect_state"] == "unknown":
+        # A dead runner may leave Browser.setDownloadBehavior armed. A normal
+        # worker stop is the existing authoritative fence, not a second retry.
+        release_action = False
+        try:
+            stopped = worker_stop(identifier, expected_kind="browser")["worker"]
+            release_action = stopped["state"] in WORKER_HISTORY_STATES
+        except Exception:
+            pass
+        result["download_cleanup"] = {"worker_terminal_confirmed": release_action}
+    if action_owner is not None and release_action:
+        try:
+            resources.release_resources(action_owner, [action_lease_key])
+        except Exception:
+            # The existing lease expires; never repeat the browser effect.
+            result["action_lease_release_confirmed"] = False
     result["audit"] = {
         "intent": intent_audit,
         "outcome": _browser_semantic_append_audit(result, phase="outcome"),
@@ -6147,6 +7208,7 @@ def _browser_start_cdp_worker(
         port=port,
         profile=profile,
         args=extra,
+        native_close=not ephemeral,
     )
     lease_keys = [f"port:{port}", f"browser-profile:{profile}"]
     config = {
@@ -6264,10 +7326,97 @@ def _browser_start_bidi_worker(
     return result
 
 
-def browser_start(
-    executable: str,
+def _managed_browser_ensure(
     *,
-    port: int,
+    binary: Path,
+    adapter: dict[str, Any],
+    extra: list[str],
+    persistent_profile: str,
+    runtime: int,
+) -> dict[str, Any]:
+    # Validate launch arguments before creating or reopening the profile.
+    _browser_adapter_launch_preflight(adapter, port=1024, args=extra)
+    profile, _ = _browser_profile(
+        "managed", persistent_profile, allow_managed_operator_profile=True
+    )
+    profile_key = f"browser-profile:{profile}"
+    lease = resources.inspect_resource(profile_key)
+    if lease is not None:
+        owner = str(lease.get("owner_id", ""))
+        if not owner.startswith("worker:"):
+            raise PermissionError("managed browser profile has a different lease owner")
+        worker_id = owner.removeprefix("worker:")
+        record = _row(worker_id)
+        if record["kind"] != "browser" or record["profile_path"] != str(profile):
+            raise PermissionError("managed browser profile lease does not match worker")
+        public = worker_status(worker_id, expected_kind="browser")
+        if public["state"] in WORKER_HISTORY_STATES:
+            if resources.inspect_resource(profile_key, read_only=True) is not None:
+                raise RuntimeError("terminal managed browser profile lease remains held")
+        else:
+            port = record["port"]
+            _browser_adapter_launch_preflight(adapter, port=port, args=extra)
+            actual_argv = json.loads(record["argv_json"])
+            # Preserve exact healthy legacy workers until their normal stop.
+            expected_argv = _browser_adapter_launch_argv(
+                adapter, executable=binary, port=port, profile=profile, args=extra,
+                native_close="--remote-debugging-pipe" in actual_argv,
+            )
+            if (
+                public["state"] != "running"
+                or public.get("control_plane", {}).get("outcome", {}).get("control_state") != "ready"
+                or actual_argv != expected_argv
+                or record["runtime_seconds"] != runtime
+                or _browser_cdp_target_health(record, require_single=True)["state"] != "ready"
+            ):
+                raise RuntimeError("managed browser worker is not ready or launch identity differs")
+            for key in (profile_key, f"port:{port}"):
+                current = resources.inspect_resource(key, read_only=True)
+                if current is None or current.get("owner_id") != owner:
+                    raise RuntimeError("managed browser worker lease changed")
+            return {"worker": public, "launcher": public["launcher"], "reused": True}
+
+    # A missing/expired lease is not proof that its former process stopped.
+    # Check only active records of this exact profile, never a bounded global list.
+    connection = _read_database()
+    if connection is not None:
+        try:
+            states = tuple(sorted(WORKER_ACTIVE_STATES))
+            placeholders = ",".join("?" for _ in states)
+            active = connection.execute(
+                f"SELECT worker_id FROM workers WHERE kind=? AND profile_path=? "
+                f"AND state IN ({placeholders})",
+                ("browser", str(profile), *states),
+            ).fetchall()
+        finally:
+            connection.close()
+        for row in active:
+            current = worker_status(row["worker_id"], expected_kind="browser")
+            if current["state"] not in WORKER_HISTORY_STATES:
+                raise RuntimeError("active managed browser worker lacks a live profile lease")
+
+    # Ask the OS for a loopback port candidate. Native worker admission still
+    # acquires the exclusive profile/port leases; a concurrent launch must
+    # fail closed rather than silently take over the profile.
+    for _ in range(8):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as candidate:
+            candidate.bind(("127.0.0.1", 0))
+            port = candidate.getsockname()[1]
+            if resources.inspect_resource(f"port:{port}", read_only=True) is None:
+                break
+    else:
+        raise RuntimeError("no unleased loopback port candidate available")
+    result = _browser_start_cdp_worker(
+        binary=binary, adapter=adapter, port=port, extra=extra,
+        persistent_profile=str(profile), managed_operator_profile=True, runtime=runtime,
+    )
+    return {**result, "reused": False}
+
+
+def browser_start(
+    executable: str | None = None,
+    *,
+    port: int | None = None,
     args: list[str] | None = None,
     persistent_profile: str | None = None,
     operator_profile: str | None = None,
@@ -6284,6 +7433,9 @@ def browser_start(
             "use an ephemeral primary and standby"
         )
     managed_operator_profile = operator_profile is not None
+    on_demand = executable is None and port is None and managed_operator_profile
+    if not on_demand and (executable is None or port is None):
+        raise ValueError("executable and port are required unless ensuring a named operator profile")
     if operator_profile is not None:
         persistent_profile = str(_operator_browser_profile_path(operator_profile))
     if runtime_seconds is None:
@@ -6293,6 +7445,18 @@ def browser_start(
             else 3600
         )
     runtime = operator._job_runtime(runtime_seconds)
+    if on_demand:
+        binary = _configured_canonical_chrome()
+        if binary is None:
+            raise PermissionError("no unique explicitly configured canonical Chrome executable")
+        assert persistent_profile is not None
+        return _managed_browser_ensure(
+            binary=binary,
+            adapter=_browser_adapter_policy(binary),
+            extra=_validate_args(args),
+            persistent_profile=persistent_profile,
+            runtime=runtime,
+        )
     binary = _executable(
         executable,
         environment_name="GRABOWSKI_BROWSER_EXECUTABLES",
@@ -6473,19 +7637,16 @@ def _prior_observation_summary(record: dict[str, Any]) -> dict[str, Any] | None:
 def _browser_private_cleanup_pending(record: dict[str, Any]) -> bool:
     if record.get("kind") != "browser":
         return False
-    target = (
-        WORKER_STATE
-        / "instances"
-        / str(record["worker_id"])
-        / BROWSER_BIDI_SESSION_NAME
-    )
-    try:
-        os.lstat(target)
-    except FileNotFoundError:
-        return False
-    except OSError:
+    directory = WORKER_STATE / "instances" / str(record["worker_id"])
+    for name in (BROWSER_BIDI_SESSION_NAME, BROWSER_AUDIO_DOWNLOAD_NAME):
+        try:
+            os.lstat(directory / name)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
         return True
-    return True
+    return False
 
 
 def _reconcile_stopped_record(
@@ -6499,14 +7660,27 @@ def _reconcile_stopped_record(
     terminalization = observation.get("terminalization")
     if isinstance(terminalization, dict):
         unit_reset = terminalization.get("unit_reset")
-        if isinstance(unit_reset, dict) and _terminalization_settled(observation):
+        # A legacy "not-required" without a native probe did not establish
+        # that a successful stop also cleared the unit's failed marker.
+        reset_unobserved = (
+            isinstance(unit_reset, dict)
+            and unit_reset.get("status") == "not-required"
+            and not any(
+                isinstance(unit_reset.get(key), dict)
+                and unit_reset[key].get("status") == "not-failed"
+                for key in ("probe", "readback")
+            )
+        )
+        if (
+            isinstance(unit_reset, dict)
+            and _terminalization_settled(observation)
+            and not reset_unobserved
+        ):
             if not _browser_private_cleanup_pending(record):
                 return record, observation
             terminalization = dict(terminalization)
             terminalization["private_session_cleanup"] = (
-                _cleanup_browser_bidi_session_file(
-                    WORKER_STATE / "instances" / str(record["worker_id"])
-                )
+                _cleanup_browser_private_artifacts(record)
             )
             observation = {
                 **observation,
@@ -6523,7 +7697,7 @@ def _reconcile_stopped_record(
             terminalization["unit_reset"] = _reset_failed_unit(
                 record,
                 observation,
-                probe_current=not isinstance(unit_reset, dict),
+                probe_current=True,
             )
             stored = _update(
                 record["worker_id"], "stopped", observation=observation
@@ -6562,9 +7736,7 @@ def worker_status(worker_id: str, *, expected_kind: str | None = None) -> dict[s
             if _browser_private_cleanup_pending(record):
                 terminalization = dict(terminalization)
                 terminalization["private_session_cleanup"] = (
-                    _cleanup_browser_bidi_session_file(
-                        WORKER_STATE / "instances" / str(record["worker_id"])
-                    )
+                    _cleanup_browser_private_artifacts(record)
                 )
                 observation = {
                     **observation,
@@ -6602,12 +7774,14 @@ def worker_stop(worker_id: str, *, expected_kind: str | None = None) -> dict[str
         mutation_timeout_seconds=60,
         max_output_bytes=operator.DEFAULT_OUTPUT_BYTES,
     )
+    stop_succeeded = result.get("outcome_unknown") is not True and result["returncode"] == 0
+    readback = _observe(record) if stop_succeeded and _browser_native_close(record) else {}
     state = (
-        record["state"]
-        if result.get("outcome_unknown")
-        else ("stopped" if result["returncode"] == 0 else record["state"])
+        readback["state"] if readback.get("state") in WORKER_ACTIVE_STATES
+        else "stopped" if stop_succeeded else record["state"]
     )
     observation: dict[str, Any] = {
+        **readback,
         "state": state,
         "stop": result,
         "observed_at_unix": _now(),
@@ -6616,7 +7790,7 @@ def worker_stop(worker_id: str, *, expected_kind: str | None = None) -> dict[str
     if prior_observation is not None:
         observation["prior_observation"] = prior_observation
     stored = _update(worker_id, state, observation=observation)
-    if result.get("outcome_unknown") is not True and result["returncode"] == 0:
+    if stop_succeeded and state == "stopped":
         terminalization = {
             "release": _release(stored),
             "cleanup": _cleanup(stored),
@@ -6624,7 +7798,7 @@ def worker_stop(worker_id: str, *, expected_kind: str | None = None) -> dict[str
         observation["terminalization"] = terminalization
         if _terminalization_core_complete(terminalization):
             terminalization["unit_reset"] = _reset_failed_unit(
-                stored, observation
+                stored, observation, probe_current=True
             )
         stored = _update(worker_id, state, observation=observation)
     return {"worker": _public(stored), "result": result}
@@ -6916,8 +8090,8 @@ def _audit(operation: str, result: dict[str, Any]) -> None:
 
 @mcp.tool(name="grabowski_browser_worker_start", annotations=MUTATING)
 def grabowski_browser_worker_start(
-    executable: str,
-    port: int,
+    executable: str | None = None,
+    port: int | None = None,
     args: list[str] | None = None,
     persistent_profile: str | None = None,
     operator_profile: str | None = None,
@@ -6928,7 +8102,10 @@ def grabowski_browser_worker_start(
 
     operator_profile resolves only below the dedicated managed profile root and is
     mutually exclusive with a raw persistent_profile. Named operator profiles use
-    a bounded six-hour default runtime when runtime_seconds is omitted.
+    a bounded six-hour default runtime when runtime_seconds is omitted. Omit both
+    executable and port to ensure a named operator profile on demand: resolve the
+    unique declared stable Chrome, reuse an exact healthy leased worker or start
+    with a loopback port candidate. Explicit executable/port calls remain starts.
 
     Supplying ``chromedriver_executable`` does not select BiDi directly. Grabowski first
     starts the canonical Chrome/CDP worker and returns it when the CDP endpoint becomes
@@ -6993,6 +8170,7 @@ def grabowski_browser_worker_semantic(
     navigation_target: str | None = None,
     text_value: str | None = None,
     timeout_seconds: int = 10,
+    observation_filter: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Observe or act through semantic snapshot and element handles only.
 
@@ -7002,6 +8180,12 @@ def grabowski_browser_worker_semantic(
     into the outcome or audit. Origins, titles, selectors, browser backend
     identifiers and protocol method names stay private. Effect class and
     retry/readback authority come from the server-owned semantic catalog.
+    Optional CDP observation_filter selects by role and/or bounded name_contains;
+    pass the same filter on act to revalidate the scoped snapshot. It never
+    accepts raw selectors, DOM values or protocol requests. Explicit observe
+    with role=text and expected_origin returns bounded rendered text from one
+    top-level document snapshot, with text_coverage counts and truncation.
+    Unverified text is omitted, and the snapshot cannot authorize actions.
     """
     operator._require_operator_capability("browser_worker")
     return browser_semantic_gateway(
@@ -7013,6 +8197,7 @@ def grabowski_browser_worker_semantic(
         navigation_target=navigation_target,
         text_value=text_value,
         timeout_seconds=timeout_seconds,
+        observation_filter=observation_filter,
     )
 
 

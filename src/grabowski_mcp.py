@@ -5940,6 +5940,7 @@ def _transport_signed_one_call_evidence(
     tool_name: str,
     arguments_sha256: str,
     runtime_binding: dict[str, str],
+    arguments: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     # Atomic transport execution already owns one server-created, exact-target
     # capability.  Do not consume the outer signed carrier a second time inside
@@ -5995,6 +5996,7 @@ def _transport_signed_one_call_evidence(
             body_sha256=str(body_sha256),
             mac_sha256=str(mac_sha256),
             session_id=session_id,
+            arguments=arguments,
         )
     except grabowski_transport_assertion.TransportAssertionReplay:
         # A durable replay is materially different from a malformed or invalid
@@ -15392,6 +15394,32 @@ def _grip_run_core(
                 raw_parameters,
                 "server runtime actor identity is unavailable",
             )
+        if "prepare_pr_settlement" in dispatch_parameters:
+            if not allow_mutation:
+                return grabowski_grips._blocked_surface_receipt(
+                    name, raw_parameters, "settlement execution requires allow_mutation",
+                )
+            # Resolve the existing read-only selector inside the authorized
+            # Captain ingress. The ordinary intent audit, actor/lease binding
+            # and atomic execution guard below see the exact derived request,
+            # never a caller-relayed evidence blob.
+            preparation = grabowski_grips.grip_run(
+                "captain-settlement-prepare", dispatch_parameters,
+                profile=profile, allow_mutation=False,
+            )
+            if preparation.get("status") != "passed":
+                return preparation
+            output = preparation.get("output")
+            prepared = output.get("prepared_parameters") if isinstance(output, dict) else None
+            if (
+                not isinstance(prepared, dict)
+                or output.get("decision") != "prepared"
+                or "prepare_pr_settlement" in prepared
+            ):
+                return grabowski_grips._blocked_surface_receipt(
+                    name, raw_parameters, "settlement preparation returned invalid request",
+                )
+            dispatch_parameters = dict(prepared)
         session_profile = decision.get("session_profile")
         actor_profile = (
             session_profile.get("profile")

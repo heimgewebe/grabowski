@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 import sys
+import tempfile
 import types
 import unittest
 from unittest.mock import Mock, patch
@@ -2283,6 +2284,12 @@ class CaptainPositiveActionOriginTests(unittest.TestCase):
             return {"receipt_status": "passed"}
 
         mcp_server = real_deploy.base
+        import grabowski_self_review_execution as first_party
+
+        # This synthetic release has no first-party review history. Keep the
+        # real history guard, but do not consult the host's production registry.
+        review_root = tempfile.TemporaryDirectory()
+        self.addCleanup(review_root.cleanup)
 
         def run_from_mcp(name, admitted_params, **kwargs):
             self.assertEqual(name, "captain-run")
@@ -2304,6 +2311,7 @@ class CaptainPositiveActionOriginTests(unittest.TestCase):
             patch.object(mcp_server, "_captain_audit_completion", return_value={
                 "audit_chain_valid": True, "audit_record_sha256": "d" * 64,
             }),
+            patch.object(first_party, "FIRST_PARTY_REVIEW_ROOT", Path(review_root.name)),
             patch.object(real_deploy.base, "_deployment_metadata", return_value={
                 "completion_status": "complete",
                 "runtime_binding_valid": True,
@@ -2477,6 +2485,104 @@ class CaptainMcpIngressRegressionTests(unittest.TestCase):
         self.assertEqual(len(observed), 1)
         self.assertFalse(grips._server_captain_dispatch_admitted(params))
         self.assertIsNone(grips._SERVER_CAPTAIN_INGRESS.get())
+
+    def test_mcp_settlement_selector_prepares_then_dispatches_exact_audited_request(self) -> None:
+        mcp_server = real_deploy.base
+        params = {
+            "actions": [{"action": "pr-merge", "high_impact": True}],
+            "allow_execution": True,
+            "prepare_pr_settlement": {"actor_id": "operator", "purpose": "merge"},
+        }
+        prepared = {
+            "actions": params["actions"], "allow_execution": True,
+            "expected_head": "a" * 40,
+            "execution_intent": {"context": {}},
+        }
+        calls = []
+
+        def dispatch(name, actual, **kwargs):
+            calls.append(name)
+            if name == "captain-settlement-prepare":
+                self.assertFalse(kwargs["allow_mutation"])
+                self.assertEqual(actual, params)
+                self.assertFalse(grips._server_captain_dispatch_admitted(actual))
+                return {"status": "passed", "output": {
+                    "decision": "prepared", "prepared_parameters": prepared,
+                }}
+            self.assertEqual(name, "captain-run")
+            self.assertTrue(kwargs["allow_mutation"])
+            self.assertTrue(grips._server_captain_dispatch_admitted(actual))
+            self.assertEqual({k: v for k, v in actual.items()
+                              if k != "_server_runtime_actor_identity"}, prepared)
+            return {"status": "passed", "output": {"decision": "scheduled"}}
+
+        with (
+            patch.object(mcp_server, "_require_mutations_enabled"),
+            patch.object(mcp_server, "_session_grip_policy_decision", return_value={
+                "allowed": True, "session_profile": {"profile": "trusted-owner"},
+            }),
+            patch.object(mcp_server, "_captain_audit_intent", return_value={
+                "audit_chain_valid": True, "audit_record_sha256": "a" * 64,
+            }) as audit,
+            patch.object(mcp_server, "_captain_audit_completion", return_value={
+                "audit_chain_valid": True, "audit_record_sha256": "b" * 64,
+            }),
+            patch.object(grips, "grip_run", side_effect=dispatch),
+        ):
+            result = mcp_server._grip_run_core(
+                "captain-run", params, profile="captain", allow_mutation=True,
+                ctx=types.SimpleNamespace(session=object()),
+            )
+        self.assertEqual(calls, ["captain-settlement-prepare", "captain-run"])
+        self.assertEqual(result["output"]["decision"], "scheduled")
+        self.assertEqual(audit.call_count, 1)
+        self.assertEqual(audit.call_args.args[0]["expected_head"], prepared["expected_head"])
+        self.assertNotIn("prepare_pr_settlement", audit.call_args.args[0])
+        self.assertFalse(grips._CAPTAIN_MCP_INGRESS_TICKETS)
+        self.assertIsNone(grips._SERVER_CAPTAIN_INGRESS.get())
+
+    def test_mcp_settlement_selector_refusals_never_admit_effect(self) -> None:
+        mcp_server = real_deploy.base
+        params = {
+            "actions": [{"action": "pr-merge", "high_impact": True}],
+            "allow_execution": True,
+            "prepare_pr_settlement": {"actor_id": "operator", "purpose": "merge"},
+        }
+        ctx = types.SimpleNamespace(session=object())
+        cases = [
+            (False, ctx, True, params, None, 0),
+            (True, None, True, params, None, 0),
+            (True, ctx, False, params, None, 0),
+            (True, ctx, True, {**params, "_server_runtime_actor_identity": {}}, None, 0),
+            (True, ctx, True, params, {"status": "blocked"}, 1),
+            (True, ctx, True, params, {"status": "passed", "output": {}}, 1),
+            (True, ctx, True, params, {"status": "passed", "output": {
+                "decision": "prepared", "prepared_parameters": params,
+            }}, 1),
+        ]
+        for mutate, session, allowed, request, preparation, call_count in cases:
+            with self.subTest(mutate=mutate, session=session is not None,
+                              allowed=allowed, request=request, preparation=preparation):
+                with (
+                    patch.object(mcp_server, "_require_mutations_enabled"),
+                    patch.object(mcp_server, "_require_capability"),
+                    patch.object(mcp_server, "_session_grip_policy_decision", return_value={
+                        "allowed": allowed, "session_profile": {"profile": "trusted-owner"},
+                    }),
+                    patch.object(mcp_server, "_captain_audit_intent") as audit,
+                    patch.object(grips, "grip_run", return_value=preparation) as run,
+                ):
+                    result = mcp_server._grip_run_core(
+                        "captain-run", request, profile="captain", allow_mutation=mutate,
+                        ctx=session,
+                    )
+                self.assertEqual(result["status"], "blocked")
+                self.assertEqual(run.call_count, call_count)
+                if call_count:
+                    self.assertEqual(run.call_args.args[0], "captain-settlement-prepare")
+                    self.assertFalse(run.call_args.kwargs["allow_mutation"])
+                audit.assert_not_called()
+                self.assertFalse(grips._CAPTAIN_MCP_INGRESS_TICKETS)
 
     def test_cloned_authenticated_mcp_ingress_cannot_mint_second_captain_origin(self) -> None:
         """One accepted frontdoor action issues at most one runtime origin."""

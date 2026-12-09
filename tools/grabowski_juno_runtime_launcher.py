@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Launch Juno against the current canonical Grabowski runtime, not an old Pop!_OS venv."""
+"""Launch Juno and router CLI against the current canonical Grabowski runtime."""
 
 from __future__ import annotations
 
@@ -60,17 +60,33 @@ def _runtime_from_legacy() -> tuple[Path, Path]:
     return python, site
 
 
-def _command(mode: str, *, python: Path, site: Path) -> tuple[list[str], dict[str, str]]:
-    if mode not in {"serve", "probe"}:
-        raise ValueError("supported modes are serve and probe")
+def _command(
+    mode: str, *, python: Path, site: Path, route_args: tuple[str, ...] = ()
+) -> tuple[list[str], dict[str, str]]:
+    if mode not in {"serve", "probe", "route"} or (mode != "route" and route_args):
+        raise ValueError("supported modes are serve, probe and route")
     home = Path.home()
     environment = os.environ.copy()
-    environment["PYTHONPATH"] = str(site)
-    environment["PATH"] = os.pathsep.join(
-        [str(home / ".nix-profile/bin"), str(home / ".local/bin"),
-         "/run/current-system/sw/bin", "/usr/local/bin", "/usr/bin", "/bin"]
-    )
-    if mode == "probe":
+    # Gateway and timer retain their existing environment. Route's own
+    # imports use the explicit isolated site, so child harnesses retain
+    # the caller's complete environment, as with the previous wrapper.
+    if mode != "route":
+        environment["PYTHONPATH"] = str(site)
+        environment["PATH"] = os.pathsep.join(
+            [str(home / ".nix-profile/bin"), str(home / ".local/bin"),
+             "/run/current-system/sw/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+        )
+    if mode == "route":
+        # Import only from the resolved runtime, never the caller's cwd or
+        # PYTHONPATH. Explicitly include site for both native and legacy
+        # interpreters, independently of their own site-packages layout.
+        bootstrap = (
+            'import runpy,sys;sys.path.insert(0,sys.argv.pop(1));'
+            'runpy.run_module("grabowski_coding_agent_router_cli",'
+            'run_name="__main__",alter_sys=True)'
+        )
+        argv = [str(python), "-I", "-B", "-c", bootstrap, str(site), *route_args]
+    elif mode == "probe":
         argv = [str(python), "-m", "grabowski_coding_agent_router_cli", "probe"]
     else:
         gateway = home / ".local/libexec/grabowski" / SERVICE_SCRIPT
@@ -82,17 +98,22 @@ def _command(mode: str, *, python: Path, site: Path) -> tuple[list[str], dict[st
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    if len(args) != 1 or args[0] not in {"serve", "probe"}:
-        raise SystemExit("usage: grabowski_juno_runtime_launcher.py {serve|probe}")
+    if not args or args[0] not in {"serve", "probe", "route"} or (
+        args[0] != "route" and len(args) != 1
+    ):
+        raise SystemExit("usage: grabowski_juno_runtime_launcher.py {serve|probe|route [args...]}")
     try:
         if NIXOS_PYTHON.is_file():
             python, site = _runtime_from_nixos()
         else:
             python, site = _runtime_from_legacy()
-        command, environment = _command(args[0], python=python, site=site)
+        command, environment = _command(
+            args[0], python=python, site=site, route_args=tuple(args[1:])
+        )
         os.execve(command[0], command, environment)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-        raise SystemExit(f"Juno runtime unavailable: {type(error).__name__}: {error}") from error
+        component = "agent-route" if args[0] == "route" else "Juno"
+        raise SystemExit(f"{component} runtime unavailable: {type(error).__name__}: {error}") from error
 
 
 if __name__ == "__main__":

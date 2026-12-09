@@ -477,6 +477,272 @@ def normalize_binding(value: Any) -> dict[str, Any]:
     }
 
 
+def _review_role_options(argv: list[str]) -> dict[str, str] | None:
+    """Parse the single canonical decision-bound role grammar."""
+    if (
+        not isinstance(argv, list)
+        or any(not isinstance(item, str) for item in argv)
+        or len(argv) < 20
+        or tuple(argv[:4]) != REVIEW_ROLE_LAUNCHER_PREFIX
+        or argv.count("--") != 1
+    ):
+        return None
+    options = argv[4:argv.index("--")]
+    required = [
+        "--role", "--repository", "--expected-head", "--expected-base-head",
+        "--expected-diff-sha256", "--expected-dirty", "--output",
+    ]
+    if options[::2] == required[:-1] + ["--refutes-job", "--output"]:
+        required.insert(-1, "--refutes-job")
+    if len(options) != len(required) * 2 or options[::2] != required:
+        return None
+    values = dict(zip(options[::2], options[1::2], strict=True))
+    target = values.get("--refutes-job")
+    if values["--role"] != "review" or (
+        target is not None and _UNIT_RE.fullmatch(target) is None
+    ):
+        return None
+    return values
+
+
+def _registration_fallback_paths(
+    cwd: Path, normalized: dict[str, Any], view: dict[str, Any], github_runner: Any,
+) -> None:
+    """Use Captain's exact local path and provider-file primitives for a 406."""
+    from grabowski_merge_guard import (
+        _MERGE_GUARD_GITHUB_PR_FILES_API_LIMIT, _MERGE_GUARD_MAX_CHANGED_PATHS,
+        _merge_guard_exact_large_pr_paths, _merge_guard_github_file_records,
+        _merge_guard_local_changed_paths,
+    )
+
+    count, records = view.get("changedFiles"), view.get("files")
+    if type(count) is not int or not 1 <= count <= _MERGE_GUARD_MAX_CHANGED_PATHS:
+        raise ValueError("provider changed-file count unavailable")
+    base, head = normalized["base_sha"], normalized["head_sha"]
+    local, _, errors = _merge_guard_local_changed_paths(
+        cwd, base_sha=base, head_sha=head,
+    )
+    if errors or not local:
+        raise ValueError("local changed paths unavailable")
+    if count > _MERGE_GUARD_GITHUB_PR_FILES_API_LIMIT:
+        base_branch = view.get("baseRefName")
+        if not isinstance(base_branch, str) or not base_branch:
+            raise ValueError("provider base branch unavailable")
+        paths, _, errors = _merge_guard_exact_large_pr_paths(
+            cwd, changed_files=count, view_files=records, base_branch=base_branch,
+            pr_number=normalized["pr"], base_sha=base, head_sha=head,
+        )
+        if errors or paths != local:
+            raise ValueError("large PR changed-path proof unavailable")
+        return
+    if not isinstance(records, list):
+        raise ValueError("provider changed-file records unavailable")
+    if count > 100 or any(isinstance(item, dict) and item.get("changeType") in {
+        "RENAMED", "COPIED",
+    } for item in records):
+        records, _, errors = _merge_guard_github_file_records(
+            cwd, github_runner, repo_slug=normalized["repo"], pr_number=normalized["pr"],
+        )
+        if errors:
+            raise ValueError("provider changed-file pagination unavailable")
+    if len(records) != count:
+        raise ValueError("provider changed-file records incomplete")
+    paths: list[str] = []
+    for item in records:
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+            raise ValueError("provider changed-file record invalid")
+        path, change = item["path"], item.get("changeType")
+        if change in {"RENAMED", "COPIED"}:
+            previous = item.get("previousPath")
+            if not isinstance(previous, str) or previous == path or not previous:
+                raise ValueError("provider previous path unavailable")
+            if change == "RENAMED":
+                paths.append(previous)
+        elif change not in {"ADDED", "MODIFIED", "DELETED"}:
+            raise ValueError("provider change type invalid")
+        paths.append(path)
+    if sorted(paths) != local:
+        raise ValueError("provider and local changed paths differ")
+
+
+def resolve_registration_binding(
+    argv: list[str], binding: dict[str, Any], *, cwd: Path,
+    github_runner: Any = None, input_evidence: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Resolve canonical reviewer identity before the attempt can be registered.
+
+    Exact role input, PR patch identity and release tree identity are distinct.
+    A caller may omit the patch digest for a new PR review; a whole-release
+    review still explicitly selects its exact tree delta. A targeted refutation
+    retains the original revision identity and must not silently rebind it.
+    This resolves evidence only, never grants review or merge authority.
+    """
+    canonical_role = tuple(argv[:4]) == REVIEW_ROLE_LAUNCHER_PREFIX
+    options = _review_role_options(argv) if canonical_role else None
+    if canonical_role and options is None:
+        raise ValueError("decision-bound role launcher is not a valid read-only reviewer")
+    refutation = options is not None and "--refutes-job" in options
+    omitted = isinstance(binding, dict) and "diff_sha256" not in binding
+    if omitted and canonical_role and not refutation:
+        normalized = normalize_binding({**binding, "diff_sha256": "0" * 64})
+    else:
+        normalized = normalize_binding(binding)
+    if not canonical_role:
+        return normalized
+
+    from grabowski_agent_role import committed_diff
+    from grabowski_merge_guard import (
+        _merge_guard_diff_contains_binary_metadata, _merge_guard_github_diff_too_large,
+        _merge_guard_local_diff_bytes, _merge_guard_local_git_bytes,
+        _merge_guard_unique_merge_base,
+    )
+    from grabowski_pr_diff import (
+        LOCAL_PR_DIFF_MAX_BYTES, bound_local_pr_git_diff,
+        github_pr_diff_identity_sha256, github_pr_diff_identity_sha256_v1,
+    )
+
+    base, head = normalized["base_sha"], normalized["head_sha"]
+    requested = normalized["diff_sha256"]
+
+    def identities(diff: bytes) -> set[str]:
+        return {
+            github_pr_diff_identity_sha256(diff),
+            github_pr_diff_identity_sha256_v1(diff),
+            hashlib.sha256(diff).hexdigest(),
+        }
+
+    pinned: bytes | None = None
+
+    def pinned_summary() -> bytes:
+        nonlocal pinned
+        if pinned is not None:
+            return pinned
+        # The same isolated, HEAD-attribute-bound Git renderer used by Captain.
+        summary, _, errors = _merge_guard_local_diff_bytes(cwd, base_sha=base, head_sha=head)
+        if errors or not summary:
+            raise ValueError("revision-bound local patch unavailable")
+        # A summary alone cannot authenticate the actual binary patch passed
+        # to a reviewer. Reproduce the complete payload from the same Git
+        # objects and pinned attributes before admitting the summary identity.
+        if _merge_guard_diff_contains_binary_metadata(raw) or (
+            _merge_guard_diff_contains_binary_metadata(summary)
+        ):
+            complete = bound_local_pr_git_diff(
+                cwd, merge_base=merge_base, head=head, binary=True,
+            )
+        else:
+            complete = summary
+        if github_pr_diff_identity_sha256(complete) != canonical:
+            raise ValueError("review input differs from revision-bound tree patch")
+        pinned = summary
+        return pinned
+
+    try:
+        merge_base, errors = _merge_guard_unique_merge_base(
+            cwd, base_sha=base, head_sha=head,
+        )
+        if errors or merge_base is None:
+            raise ValueError("review requires a unique merge base")
+        raw = committed_diff(cwd, base, head)
+        if not raw or len(raw) > LOCAL_PR_DIFF_MAX_BYTES:
+            raise ValueError("review input is empty or exceeds byte budget")
+        canonical = github_pr_diff_identity_sha256(raw)
+        raw_sha256 = hashlib.sha256(raw).hexdigest()
+        if input_evidence is not None:
+            input_evidence["raw_sha256"] = raw_sha256
+        local_identities = identities(raw)
+        if not omitted and requested not in local_identities and merge_base == base:
+            # Release admission uses the complete BASE..HEAD Git object delta,
+            # never a PR patch hash. Only an ancestor base covers that delta.
+            release = _merge_guard_local_git_bytes(
+                cwd, ["-c", "advice.graftFileDeprecated=false",
+                      "diff", "--no-ext-diff", "--no-textconv",
+                      "--no-renames", "--ignore-submodules=none",
+                      "--raw", "--abbrev=40", "-z", base, head, "--"],
+            )
+            release_diff = release["stdout_bytes"]
+            if (
+                release["returncode"] == 0 and not release["stderr_bytes"]
+                and 0 < len(release_diff) <= 262_144
+                and hashlib.sha256(release_diff).hexdigest() == requested
+            ):
+                pinned_summary()
+                return normalized
+        if refutation:
+            # No current-provider lookup is necessary for an authenticated
+            # historical target whose exact identity is locally reproducible.
+            # bind_job_review_role_argv independently authenticates its receipt.
+            if requested in local_identities:
+                return normalized
+            if _merge_guard_diff_contains_binary_metadata(raw) and requested in identities(pinned_summary()):
+                return normalized
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        raise ValueError("decision-bound review source diff unavailable") from exc
+
+    if github_runner is None:
+        from grabowski_grips import _default_github_runner as github_runner
+
+    selector = ["--repo", normalized["repo"]]
+    number = str(normalized["pr"])
+
+    def checked_bytes(result: dict[str, Any]) -> bytes:
+        if (
+            result.get("returncode") != 0
+            or result.get("stderr_bytes") != b""
+            or not isinstance(result.get("stdout_bytes"), bytes)
+            or not result["stdout_bytes"]
+            or len(result["stdout_bytes"]) > LOCAL_PR_DIFF_MAX_BYTES
+        ):
+            raise ValueError("provider diff identity unavailable")
+        return result["stdout_bytes"]
+
+    def check_revision() -> dict[str, Any]:
+        pr = json.loads(checked_bytes(github_runner(cwd, [
+            "pr", "view", number, *selector,
+            "--json", "headRefOid,baseRefOid,baseRefName,changedFiles,files",
+        ])))
+        if not isinstance(pr, dict) or (pr.get("headRefOid"), pr.get("baseRefOid")) != (head, base):
+            raise ValueError("provider review revision drift")
+        return pr
+
+    try:
+        view = check_revision()
+        result = github_runner(cwd, ["pr", "diff", number, *selector])
+        if not isinstance(result, dict):
+            raise ValueError("provider diff response invalid")
+        stdout, stderr = result.get("stdout_bytes"), result.get("stderr_bytes")
+        if not isinstance(stdout, bytes) or not isinstance(stderr, bytes):
+            raise ValueError("provider diff response lacks exact bytes")
+        if _merge_guard_github_diff_too_large(
+            {
+                "returncode": result.get("returncode"),
+                "stdout": stdout.decode("utf-8", "replace"),
+                "stderr": stderr.decode("utf-8", "replace"),
+            },
+            changed_files=view.get("changedFiles"),
+        ):
+            _registration_fallback_paths(cwd, normalized, view, github_runner)
+            provider = pinned_summary()
+        else:
+            provider = checked_bytes(result)
+        check_revision()
+        provider_canonical = github_pr_diff_identity_sha256(provider)
+        provider_identities = identities(provider)
+        if provider_canonical != canonical:
+            # GitHub summarizes binary changes. Only accept that renderer if
+            # the exact revision-bound summary and full binary input both match.
+            if (
+                not _merge_guard_diff_contains_binary_metadata(raw)
+                or provider_canonical != github_pr_diff_identity_sha256(pinned_summary())
+            ):
+                raise ValueError("provider review diff not equivalent")
+        if not omitted and requested not in local_identities | provider_identities:
+            raise ValueError("provider review diff not equivalent")
+    except (OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError) as exc:
+        raise ValueError("decision-bound review diff identity mismatch") from exc
+    return normalized if refutation else {**normalized, "diff_sha256": provider_canonical}
+
+
 def result_contract(binding: dict[str, Any]) -> dict[str, Any]:
     normalized = normalize_binding(binding)
     return {
@@ -1033,6 +1299,10 @@ def _validated_origin_binding(
                     provenance = _historical_review_role_provenance(
                         exact_argv, binding, cwd=Path(origin_cwd)
                     )
+    if provenance is not None and provenance.get("refutes_job") is not None and (
+        attempt_epoch != 2 or provenance.get("schema_version") != 2
+    ):
+        raise ValueError("refutation requires job-owned V2 role provenance")
     return metadata, binding, provenance
 
 
@@ -1066,6 +1336,32 @@ def _validated_finalization(
     if receipt.get("contract_sha256") != contract.get("contract_sha256"):
         raise ValueError("job finalization contract hash mismatch")
     return receipt
+
+
+def _finalized_without_published_review(
+    directory: Path, finalization: dict[str, Any], stdout_text: str, *, parent_fd: int,
+) -> bool:
+    """A failed, result-free job is not a semantic review decision.
+
+    Only the complete native finalizer-only transcript is admissible here.
+    Missing/invalid evidence, extra output and successful jobs remain unresolved.
+    This establishes absence of a *published* review, not provider non-execution.
+    """
+    if finalization.get("final_status") != "failed":
+        return False
+    try:
+        log = json.loads(stdout_text)
+        stderr = _read_private_bytes(directory / "stderr.log", 1, parent_fd=parent_fd)
+    except (ValueError, OSError):
+        return False
+    return (
+        not stderr
+        and log == {
+            "created": False,
+            "reason": "notification_not_requested",
+            "finalization": {"created": True, "receipt": finalization},
+        }
+    )
 
 
 def _parse_result_marker(stdout_text: str, binding: dict[str, Any]) -> dict[str, Any] | None:
@@ -1183,30 +1479,11 @@ def review_role_provenance(
 ) -> dict[str, Any] | None:
     """Derive server-owned reviewer provenance from the pre-redaction launch argv."""
     normalized = normalize_binding(binding)
-    if not isinstance(argv, list) or any(not isinstance(item, str) for item in argv):
-        return None
-    if (
-        len(argv) < 20
-        or tuple(argv[:4]) != REVIEW_ROLE_LAUNCHER_PREFIX
-        or argv.count("--") != 1
-    ):
+    values = _review_role_options(argv)
+    if values is None:
         return None
     separator = argv.index("--")
-    options = argv[4:separator]
-    required_order = [
-        "--role",
-        "--repository",
-        "--expected-head",
-        "--expected-base-head",
-        "--expected-diff-sha256",
-        "--expected-dirty",
-        "--output",
-    ]
-    if len(options) != len(required_order) * 2 or options[::2] != required_order:
-        return None
-    values = dict(zip(options[::2], options[1::2], strict=True))
-    if values["--role"] != "review":
-        return None
+    target_unit = values.get("--refutes-job")
     if values["--expected-head"].lower() != normalized["head_sha"]:
         return None
     if values["--expected-base-head"].lower() != normalized["base_sha"]:
@@ -1262,6 +1539,7 @@ def review_role_provenance(
         **({"attempt_unit": attempt_directory.name} if attempt_directory is not None else {}),
         "reviewer_command_sha256": _agent_role_command_sha256(reviewer_command),
         "review_route": review_route,
+        **({"refutes_job": target_unit} if target_unit is not None else {}),
         "binding_sha256": sha256_json(normalized),
     }
     return {**material, "provenance_sha256": sha256_json(material)}
@@ -1272,8 +1550,11 @@ def bind_job_review_role_argv(
     cwd: Path, attempt_directory: Path,
 ) -> list[str]:
     """Bind one canonical independent reviewer to a unique job-owned receipt."""
+    normalized = normalize_binding(binding)
     if tuple(argv[:4]) != REVIEW_ROLE_LAUNCHER_PREFIX:
-        if _named_slot_provider_family(normalize_binding(binding)["slot"]) is not None:
+        if "--refutes-job" in argv:
+            raise ValueError("targeted review requires a canonical independent reviewer")
+        if _named_slot_provider_family(normalized["slot"]) is not None:
             raise ValueError("named provider slot requires a canonical independent reviewer")
         # Accept generic, origin-bound review jobs, but never admit a role
         # launcher under a release-python alias or other wrapper as V1.
@@ -1287,6 +1568,11 @@ def bind_job_review_role_argv(
     provenance = review_role_provenance(argv, binding, cwd=cwd)
     if provenance is None:
         raise ValueError("decision-bound role launcher is not a valid read-only reviewer")
+    if provenance.get("refutes_job") is not None:
+        load_refutation_target(
+            normalized, provenance["review_route"],
+            target_unit=provenance["refutes_job"], jobs_root=attempt_directory.parent,
+        )
     # The role's --expected-diff-sha256 is a *workspace fingerprint*, not
     # the separately signed GitHub PR diff. Reject mistaken hashes BEFORE
     # reserving a decision-bound attempt. This cannot clear old ambiguous jobs
@@ -1401,6 +1687,7 @@ _NIX_REVIEW_PACKAGE = re.compile(
 _NIX_REVIEW_PROFILES_ROOT = Path("/nix/var/nix/profiles")
 _NIX_REVIEW_NIX_STORE_BIN = Path("/run/current-system/sw/bin/nix-store")
 _NIX_SYSTEM_PROFILE_NAME = re.compile(r"system-[1-9][0-9]*-link\Z")
+_NIX_APP_PROFILE_NAME = re.compile(r"grabowski-operator-[1-9][0-9]*-link\Z")
 _NIX_SYSTEM_PACKAGE_NAME = re.compile(
     r"[0-9a-df-np-sv-z]{32}-nixos-system-[A-Za-z0-9._-]+\Z"
 )
@@ -1439,12 +1726,13 @@ def _nix_installed_generation_requisites(
 
 
 def _historical_nix_deployed_generation_contains(package: Path) -> bool:
-    """Require root-authorized system-generation closure, not merely a store name.
+    """Require root-authorized native app or system generation, not a store name.
 
-    On multi-user Nix, any allowed builder can produce a root-owned store
-    output. Only a generation installed under the root-controlled system
-    profiles is evidence that the output was authorized for this host.
-    The query is read-only; it never creates or changes GC roots.
+    A multi-user Nix builder can realize a root-owned store output without
+    installing it. A retained root-managed grabowski-operator generation
+    directly naming the exact immutable package is native installation
+    authority, independent of system generations. Otherwise prove membership
+    in a root-installed NixOS system closure. Neither path changes GC roots.
     """
     profiles = _NIX_REVIEW_PROFILES_ROOT
     store = _NIX_REVIEW_STORE_ROOT
@@ -1457,7 +1745,33 @@ def _historical_nix_deployed_generation_contains(package: Path) -> bool:
             or stat.S_IMODE(profile_stat.st_mode) & 0o022
         ):
             return False
-        entries = profiles.iterdir()
+        if profiles.resolve(strict=True) != profiles:
+            return False
+        entries = list(profiles.iterdir())
+        # Native application updates are intentionally independent of system
+        # rollouts. The root-owned Nix profile's retained generation links
+        # already authorize exact package identities, without a new receipt
+        # store or an expensive system closure query. Do not follow aliases
+        # to an arbitrary store output, user profile, or indirect link.
+        if package.parent == store and _NIX_REVIEW_PACKAGE.fullmatch(package.name):
+            for link in entries:
+                if not _NIX_APP_PROFILE_NAME.fullmatch(link.name):
+                    continue
+                link_stat = link.lstat()
+                if (
+                    not stat.S_ISLNK(link_stat.st_mode)
+                    or link_stat.st_uid != _NIX_REVIEW_OWNER_UID
+                    or os.readlink(link) != str(package)
+                ):
+                    continue
+                package_stat = package.lstat()
+                if (
+                    stat.S_ISDIR(package_stat.st_mode)
+                    and package_stat.st_uid == _NIX_REVIEW_OWNER_UID
+                    and not stat.S_IMODE(package_stat.st_mode) & 0o022
+                    and package.resolve(strict=True) == package
+                ):
+                    return True
         generations: list[tuple[str, str]] = []
         for link in entries:
             if not _NIX_SYSTEM_PROFILE_NAME.fullmatch(link.name):
@@ -1623,6 +1937,10 @@ def _normalize_review_role_provenance(
     schema = value.get("schema_version")
     if schema == 2:
         required.add("attempt_unit")
+        if "refutes_job" in value:
+            if not isinstance(value["refutes_job"], str) or _UNIT_RE.fullmatch(value["refutes_job"]) is None:
+                raise ValueError("refutation provenance target is invalid")
+            required.add("refutes_job")
     elif schema != 1:
         raise ValueError("decision review provenance schema is invalid")
     if set(value) != required:
@@ -2301,6 +2619,18 @@ def _validated_review_role_evidence(
     for key, expected_value in expected_fields.items():
         if receipt.get(key) != expected_value:
             raise ValueError(f"decision review role receipt {key} mismatch")
+    # The origin already authenticates scope. For newly registered stdin
+    # reviewers, require the exact committed bytes proven at registration,
+    # not just the separately computed workspace fingerprint. Old receipts
+    # lack this optional field and retain their original semantics.
+    registered_input = metadata["scope"].get("decision_review_input_sha256")
+    if registered_input is not None and (
+        not isinstance(registered_input, str)
+        or _SHA256_RE.fullmatch(registered_input) is None
+        or receipt.get("review_input_source") != "committed_diff"
+        or receipt.get("review_input_sha256") != registered_input
+    ):
+        raise ValueError("decision review role receipt registered input mismatch")
     verdict = receipt.get("verdict")
     findings = receipt.get("findings")
     failure_classification = receipt.get("failure_classification")
@@ -2314,6 +2644,25 @@ def _validated_review_role_evidence(
         and failure_classification == "review_verdict"
     ):
         result = {**normalize_binding(binding), "verdict": "REJECT_THIS_REVISION", "material_findings": len(findings)}
+    refutation = None
+    if "refutes_job" in provenance and result is not None:
+        refutation = receipt.get("review_refutation")
+        # A new material REJECT remains a real blocker even without an
+        # admissible correction. Only a targeted PASS requires complete proof.
+        if refutation is not None or result["verdict"] == "PASS_THIS_REVISION":
+            if (
+                not isinstance(refutation, dict)
+                or set(refutation) != {"target", "assessments"}
+                or not _valid_refutation_target(refutation["target"], provenance["refutes_job"])
+            ):
+                raise ValueError("targeted review lacks exact refutation receipt")
+            validate_refutation_assessments(
+                refutation["assessments"], refutation["target"],
+                complete=result["verdict"] == "PASS_THIS_REVISION",
+                head=binding["head_sha"], base=binding["base_sha"],
+            )
+    elif "review_refutation" in receipt and "refutes_job" not in provenance:
+        raise ValueError("ordinary review cannot carry a refutation receipt")
     return {
         "role_verified": True,
         "route_verified": True,
@@ -2321,6 +2670,8 @@ def _validated_review_role_evidence(
         "role_receipt_sha256": expected_receipt_sha256,
         "review_route": provenance["review_route"],
         "result": result,
+        "findings": findings,
+        "refutation": refutation,
         "pre_result_quota_failure_verified": (
             result is None
             and (
@@ -2341,6 +2692,174 @@ def _validated_review_role_evidence(
             and _proven_claude_unattributed_failure_before_review(receipt, provenance)
         ),
     }
+
+
+def _finding_digests(findings: Any) -> list[str] | None:
+    # Historical generic receipts remain readable, but only concrete typed
+    # findings can be targets of a new authenticated refutation.
+    keys = {"severity", "path", "line", "evidence", "impact", "minimal_fix"}
+    if not isinstance(findings, list) or not 1 <= len(findings) <= 32:
+        return None
+    for item in findings:
+        if (
+            not isinstance(item, dict) or set(item) != keys
+            or item["severity"] not in ("P1", "P2", "P3")
+            or type(item["line"]) is not int or item["line"] < 1
+            or any(not isinstance(item[k], str) or not item[k].strip()
+                   or len(item[k]) > 4096 for k in keys - {"line", "severity"})
+        ):
+            return None
+    digests = sorted(sha256_json(item) for item in findings)
+    return digests if len(set(digests)) == len(digests) else None
+
+
+def _valid_refutation_target(target: Any, target_unit: str) -> bool:
+    if (
+        not isinstance(target, dict)
+        or set(target) != {"unit", "origin_sha256", "receipt_sha256", "finding_sha256s"}
+        or target["unit"] != target_unit
+        or any(not isinstance(target[k], str) or _SHA256_RE.fullmatch(target[k]) is None
+               for k in ("origin_sha256", "receipt_sha256"))
+    ):
+        return False
+    digests = target["finding_sha256s"]
+    return (
+        isinstance(digests, list) and 1 <= len(digests) <= 32
+        and all(isinstance(d, str) and _SHA256_RE.fullmatch(d) for d in digests)
+        and digests == sorted(set(digests))
+    )
+
+
+def validate_refutation_assessments(
+    assessments: Any, target: dict[str, Any], *, complete: bool, head: str, base: str,
+) -> None:
+    from grabowski_self_review_execution import REF
+
+    def valid_ref(ref: Any) -> bool:
+        match = REF.fullmatch(ref) if isinstance(ref, str) and len(ref) <= 512 else None
+        return (
+            match is not None
+            and match["source_revision"] in (None, head, base)
+            and int(match["start"]) <= int(match["end"] or match["start"])
+            and not match["path"].startswith("/")
+            and ".." not in Path(match["path"]).parts
+        )
+
+    if not isinstance(assessments, list) or len(assessments) > 32:
+        raise ValueError("refutation assessments must be a bounded list")
+    observed: set[str] = set()
+    for item in assessments:
+        if (
+            not isinstance(item, dict)
+            or set(item) != {"finding_sha256", "assessment", "evidence_refs"}
+            or not isinstance(item["finding_sha256"], str)
+            or item["finding_sha256"] not in target["finding_sha256s"]
+            or item["finding_sha256"] in observed
+            or not isinstance(item["assessment"], str)
+            or not 80 <= len(" ".join(item["assessment"].split())) <= 4000
+            or not isinstance(item["evidence_refs"], list)
+            or not 1 <= len(item["evidence_refs"]) <= 8
+            or any(not valid_ref(ref) for ref in item["evidence_refs"])
+        ):
+            raise ValueError("refutation assessment is not exact, substantive and source-bound")
+        observed.add(item["finding_sha256"])
+    if complete and observed != set(target["finding_sha256s"]):
+        raise ValueError("refutation PASS does not address every original finding")
+
+
+def _same_revision(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    return all(left.get(k) == right.get(k)
+               for k in ("repo", "pr", "base_sha", "head_sha", "diff_sha256"))
+
+
+def _different_independent_route(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    return all(
+        isinstance(left.get(k), str) and left[k]
+        and isinstance(right.get(k), str) and right[k] and left[k] != right[k]
+        for k in ("provider_family", "independence_group")
+    )
+
+
+def load_refutation_target(
+    binding: dict[str, Any], route: dict[str, Any], *, target_unit: str, jobs_root: Path,
+) -> dict[str, Any]:
+    """Resolve the original immutable job, never caller-supplied finding text."""
+    binding = normalize_binding(binding)
+    if not isinstance(target_unit, str) or _UNIT_RE.fullmatch(target_unit) is None:
+        raise ValueError("refutation target is invalid")
+    directory = jobs_root / target_unit
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        metadata, old_binding, provenance = _validated_origin_binding(directory, parent_fd=fd)
+        if (
+            old_binding is None or not _same_revision(binding, old_binding)
+            or provenance is None
+            or not _different_independent_route(route, provenance["review_route"])
+            or _validated_finalization(directory, metadata, parent_fd=fd) is None
+        ):
+            raise ValueError("refutation target is not an exact terminal independent review")
+        evidence = _validated_review_role_evidence(
+            metadata, old_binding, provenance, directory=directory, parent_fd=fd,
+        )
+        if (
+            evidence is None or evidence.get("independence_verified") is not True
+            or not isinstance(evidence.get("result"), dict)
+            or evidence["result"].get("verdict") != "REJECT_THIS_REVISION"
+        ):
+            raise ValueError("refutation target has no authenticated material REJECT")
+        findings = evidence["findings"]
+        digests = _finding_digests(findings)
+        if digests is None:
+            raise ValueError("refutation target has no unique concrete finding identities")
+        if _review_stat_parent_identity(os.fstat(fd)) != _review_stat_parent_identity(
+            os.stat(directory, follow_symlinks=False)
+        ):
+            raise ValueError("refutation target directory changed")
+        target = {
+            "unit": target_unit, "origin_sha256": metadata["origin_sha256"],
+            "receipt_sha256": evidence["role_receipt_sha256"], "finding_sha256s": digests,
+        }
+        return {"target": target, "findings": [
+            {"finding_sha256": sha256_json(item), "finding": item} for item in findings
+        ]}
+    finally:
+        os.close(fd)
+
+
+def _apply_refutations(attempts: list[dict[str, Any]], errors: list[str]) -> None:
+    """Reconcile only a later, exact, fully authenticated finding refutation."""
+    by_unit = {item["unit"]: item for item in attempts}
+    for correction in attempts:
+        proof = correction.get("_refutation")
+        if correction["classification"] != "pass" or proof is None:
+            continue
+        target = proof["target"]
+        original = by_unit.get(target["unit"])
+        if (
+            original is None
+            or original["classification"] not in {"material_reject", "refuted_material_reject"}
+            or correction.get("independence_verified") is not True
+            or original.get("independence_verified") is not True
+            or correction.get("diff_identity_deferred") is not False
+            or original.get("diff_identity_deferred") is not False
+            or not _same_revision(correction["_binding"], original["_binding"])
+            or not _different_independent_route(correction["_route"], original["_route"])
+            or not _attempt_started_after(correction, original)
+            or target["origin_sha256"] != original["origin_sha256"]
+            or target["receipt_sha256"] != original["review_role_receipt_sha256"]
+            or target["finding_sha256s"] != original.get("_finding_digests")
+        ):
+            correction["classification"] = "refutation_invalid"
+            errors.append(f"decision_review_refutation_invalid:{correction['unit']}")
+            continue
+        original["classification"] = "refuted_material_reject"
+        original.setdefault("refuted_by", []).append({
+            "unit": correction["unit"],
+            "receipt_sha256": correction["review_role_receipt_sha256"],
+        })
+        error = f"decision_review_material_reject:{original['slot']}:{original['unit']}"
+        if error in errors:
+            errors.remove(error)
 
 
 def _binding_matches_pr_head(
@@ -3225,6 +3744,7 @@ def _reconcile_once(
                 "pre_result_auth_failure_verified": False,
                 "pre_result_unattributed_failure_verified": False,
                 "diff_identity_deferred": False,
+                "_binding": binding,
             }
             if binding["base_sha"] != expected["base_sha"]:
                 errors.append(f"decision_review_base_sha_drift:{directory.name}")
@@ -3284,6 +3804,18 @@ def _reconcile_once(
                     attempt["classification"] = "binding_drift"
                     attempts.append(attempt)
                     continue
+                if (
+                    provenance is not None
+                    and provenance.get("schema_version") == 2
+                    and _finalized_without_published_review(
+                        directory, finalization, stdout_text, parent_fd=directory_fd,
+                    )
+                ):
+                    # The optional policy may ignore absence of a published
+                    # decision, never a material REJECT or malformed receipt.
+                    attempt["classification"] = "finalized_without_published_review"
+                    attempts.append(attempt)
+                    continue
                 # A non-success terminal provenance-bound reviewer whose role
                 # receipt was never created has no semantic review result. Treat
                 # only the known pre-result termination states like the existing
@@ -3319,6 +3851,9 @@ def _reconcile_once(
                 attempt["independence_verified"] = role_evidence["independence_verified"]
                 attempt["review_role_receipt_sha256"] = role_evidence["role_receipt_sha256"]
                 review_route = role_evidence.get("review_route")
+                attempt["_route"] = review_route
+                attempt["_finding_digests"] = _finding_digests(role_evidence.get("findings"))
+                attempt["_refutation"] = role_evidence.get("refutation")
                 if isinstance(review_route, dict):
                     attempt["review_route_id"] = review_route.get("route_id")
                     attempt["review_provider_family"] = review_route.get("provider_family")
@@ -3402,10 +3937,12 @@ def _reconcile_once(
     if not _external_v1_role_receipts_unchanged(external_v1_snapshots):
         errors.append("decision_review_external_role_receipt_changed")
 
+    _apply_refutations(attempts, errors)
+
     # A verified pre-review CLI failure is not a reviewer decision. A later
     # real independent PASS in the same provider family may supersede it even
-    # when the operator used a newer, separately named reviewer slot. Every
-    # material REJECT and any ambiguous/unknown result remains blocking.
+    # when the operator used a newer, separately named reviewer slot. Unrefuted
+    # material REJECTs and ambiguous/unknown results remain blocking.
     global_independent_passes = [
         item for item in attempts
         if item["classification"] == "pass"
@@ -3421,16 +3958,19 @@ def _reconcile_once(
         rejects = [
             item for item in slot_attempts if item["classification"] == "material_reject"
         ]
+        resolved_rejects = [
+            item for item in slot_attempts if item["classification"] == "refuted_material_reject"
+        ]
         unresolved = [
             item
             for item in slot_attempts
             if item["classification"]
-            not in {"pass", "material_reject", "infrastructure_error"}
+            not in {"pass", "material_reject", "refuted_material_reject", "infrastructure_error", "finalized_without_published_review"}
         ]
         infrastructure = [
             item
             for item in slot_attempts
-            if item["classification"] == "infrastructure_error"
+            if item["classification"] in {"infrastructure_error", "finalized_without_published_review"}
         ]
         unsuperseded_infrastructure = []
         for infrastructure_attempt in infrastructure:
@@ -3465,7 +4005,7 @@ def _reconcile_once(
                 for item in infrastructure
             )
         )
-        if not passes and not rejects and not pre_result_replaced:
+        if not passes and not rejects and not resolved_rejects and not pre_result_replaced:
             errors.append(f"decision_review_slot_without_pass:{slot}")
         named_family = _named_slot_provider_family(slot)
         if named_family is not None and not any(
@@ -3473,6 +4013,8 @@ def _reconcile_once(
             and attempt.get("independence_verified") is True
             and attempt.get("review_provider_family") == named_family
             for attempt in slot_attempts
+        ) and not (
+            resolved_rejects and not rejects and not unresolved and not infrastructure
         ) and not (
             pre_result_replaced
             and any(
@@ -3498,6 +4040,7 @@ def _reconcile_once(
                 "pass_count": len(passes),
                 "independent_pass_count": len(independent_passes),
                 "material_reject_count": len(rejects),
+                **({"refuted_material_reject_count": len(resolved_rejects)} if resolved_rejects else {}),
                 "infrastructure_error_count": len(infrastructure),
                 "unresolved_count": len(unresolved),
                 "units_sha256": sha256_json(sorted(item["unit"] for item in slot_attempts)),
@@ -3508,8 +4051,7 @@ def _reconcile_once(
     status = "not_applicable" if not attempts and not errors else "blocked" if errors else "settled"
     attempts_projection = [
         {
-            key: item[key]
-            for key in (
+            **({key: item[key] for key in (
                 "unit",
                 "slot",
                 "origin_sha256",
@@ -3533,7 +4075,13 @@ def _reconcile_once(
                 "pre_result_auth_failure_verified",
                 "pre_result_unattributed_failure_verified",
                 "diff_identity_deferred",
-            )
+            )}),
+            **({"refuted_by": sorted(item["refuted_by"], key=lambda x: x["unit"])}
+               if item.get("refuted_by") else {}),
+            **({"refutation": {
+                "target": item["_refutation"]["target"],
+                "assessments_sha256": sha256_json(item["_refutation"]["assessments"]),
+            }} if item.get("_refutation") is not None else {}),
         }
         for item in sorted(attempts, key=lambda item: (str(item["slot"]), str(item["unit"])))
     ]
@@ -3579,8 +4127,9 @@ def reconcile(
     """Bounded fresh full rescans for monotonic concurrent job registrations.
 
     Only missing slots and documented pre-result infrastructure debt may be
-    superseded by a complete new snapshot. Never discard a material REJECT,
-    malformed provenance or changed/remapped prior directory. Three racing
+    superseded by a complete new snapshot. A material REJECT is retained and
+    may be resolved only by an exact independently authenticated refutation.
+    Never discard malformed provenance or changed/remapped prior directories. Three racing
     scans without stability remain a hard block, never a presumed PASS.
     """
     # Release admission may already hold the exclusive Retention/deploy lock.

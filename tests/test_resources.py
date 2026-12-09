@@ -984,6 +984,25 @@ class ResourceTests(unittest.TestCase):
                 )
         self.assertEqual(0, resources.count_resources())
 
+    def test_public_resource_acquire_rejects_forged_refresh_executor_metadata(self):
+        # The existing executor_unit is the server-owned reserved-operation
+        # attestation consumed by Bureau. Neither it nor the acquisition
+        # journal marker can be supplied through the generic lease API.
+        for field, value in (
+            ("executor_unit", "grabowski-task-" + "a" * 24 + "-a1.service"),
+            ("runtime_refresh_executor_prelaunch_acquisition_v1", {"task_id": "a" * 24}),
+        ):
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(ValueError, "server-owned authority surface"):
+                    resources.grabowski_resource_acquire(
+                        "runtime-refresh:" + "b" * 16,
+                        [f"path:{self.root / 'refresh'}"],
+                        "forged reserved executor metadata",
+                        60,
+                        {"intent_sha256": "b" * 64, field: value},
+                    )
+                self.assertEqual(0, resources.count_resources())
+
     def test_public_resource_acquire_rejects_spoofed_bureau_publication_authority_metadata(
         self,
     ) -> None:
@@ -4143,6 +4162,8 @@ class ResourceTests(unittest.TestCase):
                 resources.count_resources(read_only=True)
             with self.assertRaisesRegex(RuntimeError, "explicit initialization"):
                 resources.list_resources(read_only=True)
+            with self.assertRaisesRegex(RuntimeError, "explicit initialization"):
+                resources.grabowski_resource_list()
         gate.assert_not_called()
         self.assertFalse(self.database.exists())
         self.assertFalse(self.database.parent.exists())
@@ -4160,25 +4181,79 @@ class ResourceTests(unittest.TestCase):
                 resources.count_resources(read_only=True)
             with self.assertRaisesRegex(RuntimeError, "explicit schema migration"):
                 resources.list_resources(read_only=True)
+            with self.assertRaisesRegex(RuntimeError, "explicit schema migration"):
+                resources.grabowski_resource_list()
         gate.assert_not_called()
         self.assertEqual(before, self.database.read_bytes())
         self.assertEqual(before_stat.st_mtime_ns, self.database.stat().st_mtime_ns)
         self.assertEqual(before_files, sorted(p.name for p in self.database.parent.iterdir()))
 
-    def test_resource_list_denied_mutation_cannot_open_or_migrate_store(self) -> None:
+    def test_public_resource_list_quiescent_snapshot_never_migrates_or_writes(self) -> None:
+        owner = "operator:resource-list-quiescent"
+        key = "component:resource-list-quiescent"
+        acquired = resources.acquire_resources(owner, [key], purpose="list fixture")
+        before = self.database.read_bytes()
+        before_names = sorted(item.name for item in self.database.parent.iterdir())
         with (
             patch.object(
-                resources.operator,
-                "_require_operator_mutation",
-                side_effect=PermissionError("test mutation denied"),
+                resources.operator, "_require_operator_mutation",
+                side_effect=AssertionError("quiescent read reached mutation gate"),
             ) as gate,
-            patch.object(resources, "list_resources") as listing,
+            patch.object(
+                resources, "_database",
+                side_effect=AssertionError("observation opened mutable database"),
+            ) as mutable_open,
         ):
-            with self.assertRaisesRegex(PermissionError, "test mutation denied"):
-                resources.grabowski_resource_list()
-        gate.assert_called_once_with("resource_lease")
-        listing.assert_not_called()
-        self.assertFalse(self.database.exists())
+            for _ in range(2):
+                result = resources.grabowski_resource_list(owner_id=owner)
+                self.assertEqual(1, result["count"])
+                self.assertEqual(acquired["leases"], result["leases"])
+        gate.assert_not_called()
+        mutable_open.assert_not_called()
+        self.assertEqual(before, self.database.read_bytes())
+        self.assertEqual(before_names, sorted(item.name for item in self.database.parent.iterdir()))
+
+    def test_public_resource_list_retains_native_wal_admission(self) -> None:
+        resources._database().close()
+        keeper = sqlite3.connect(self.database)
+        try:
+            self.assertEqual("wal", keeper.execute("PRAGMA journal_mode=WAL").fetchone()[0])
+            keeper.execute("PRAGMA wal_autocheckpoint=0")
+            owner = "operator:resource-list-wal"
+            key = "component:resource-list-wal"
+            acquired = resources.acquire_resources(owner, [key], purpose="WAL fixture")
+            wal = Path(str(self.database) + "-wal")
+            shm = Path(str(self.database) + "-shm")
+            self.assertTrue(wal.is_file())
+            self.assertTrue(shm.is_file())
+            before = self.database.read_bytes()
+            before_wal = wal.read_bytes()
+            with (
+                patch.object(
+                    resources.operator, "_require_operator_mutation",
+                    side_effect=PermissionError("test WAL admission denied"),
+                ) as gate,
+                patch.object(
+                    resources.sqlite_store, "inventory_native_wal_readonly_sqlite",
+                    side_effect=AssertionError("denied reader opened native WAL"),
+                ) as reader,
+            ):
+                with self.assertRaisesRegex(PermissionError, "test WAL admission denied"):
+                    resources.grabowski_resource_list(owner_id=owner)
+                gate.assert_called_once_with("resource_lease")
+                reader.assert_not_called()
+            with patch.object(
+                resources, "_database",
+                side_effect=AssertionError("observation opened mutable database"),
+            ) as mutable_open:
+                for _ in range(2):
+                    result = resources.grabowski_resource_list(owner_id=owner)
+                    self.assertEqual(acquired["leases"], result["leases"])
+                mutable_open.assert_not_called()
+            self.assertEqual(before, self.database.read_bytes())
+            self.assertEqual(before_wal, wal.read_bytes())
+        finally:
+            keeper.close()
 
     def test_resource_schema_only_inventory_reports_migration_without_mutation(self) -> None:
         self._create_resource_schema_v1()
@@ -6471,6 +6546,7 @@ class ResourceTests(unittest.TestCase):
         persist_observation: bool = True,
         source_precondition: bool = False,
         source_precondition_drift: bool = False,
+        scheduler_target_state: str | None = None,
     ) -> dict[str, object]:
         state_root = self.root / "runtime-refresh"
         attempts_root = state_root / "attempts"
@@ -6602,6 +6678,9 @@ class ResourceTests(unittest.TestCase):
                 "lag_commits",
             )
         }
+        if scheduler_target_state is not None:
+            observation["scheduler_target_state"] = scheduler_target_state
+            target_payload["scheduler_target_state"] = scheduler_target_state
         target_sha256 = hashlib.sha256(
             (
                 json.dumps(
@@ -7053,6 +7132,404 @@ class ResourceTests(unittest.TestCase):
         self.assertEqual(
             "already_current", result["terminal_evidence"]["status"]
         )
+
+    def _native_no_effect_fixture(self, *, routine=False, status="already_current", scheduler_target_state=None):
+        fixture = self._runtime_refresh_fixture(
+            status=status, effect_started=status == "deployed",
+            scheduler_target_state=scheduler_target_state,
+        )
+        root = fixture["state_root"]
+        old_path = fixture["result_path"]
+        result = json.loads(old_path.read_text())
+        old_intent_path = root / "intents" / (result["intent_sha256"] + ".json")
+        intent = json.loads(old_intent_path.read_text())
+        binding = result["lease_binding"]
+        if routine:
+            intent["authority_mode"] = "reserved_executor"
+        else:
+            intent["approval_task_id"] = binding["task_id"]
+        intent["intent_sha256"] = resources._runtime_refresh_payload_digest(intent, "intent_sha256")
+        intent_path = root / "intents" / (intent["intent_sha256"] + ".json")
+        old_intent_path.unlink()
+        intent_path.write_text(json.dumps(intent))
+        intent_path.chmod(0o600)
+        owner = "runtime-refresh:" + intent["intent_sha256"][:16]
+        executor_id = "6" * 24
+        unit = f"grabowski-task-{executor_id}-a1.service"
+        resources.release_resources(
+            fixture["owner"], fixture["resource_keys"], expected_leases=fixture["snapshots"],
+        )
+        with patch.object(resources, "_now", return_value=binding["observed_at_unix"]):
+            resources.acquire_resources(
+                owner, fixture["resource_keys"], purpose="native no-effect fixture", ttl_seconds=360,
+                metadata={**({} if routine else {"approval_task_id": binding["task_id"]}),
+                          "intent_sha256": intent["intent_sha256"]},
+            )
+            plan = resources.prepare_runtime_refresh_executor_lease_binding(
+                owner, fixture["resource_keys"], unit,
+                minimum_remaining_seconds=30,
+                expected_approval_task_id=None if routine else binding["task_id"],
+                expected_intent_sha256=intent["intent_sha256"],
+            )
+            bound = resources.bind_runtime_refresh_executor_leases(
+                owner, fixture["resource_keys"], unit, minimum_remaining_seconds=30,
+                prepared_binding=plan,
+            )
+        snapshots = [
+            {field: resources.inspect_resource(key)[field] for field in resources.LEASE_SNAPSHOT_KEYS}
+            for key in fixture["resource_keys"]
+        ]
+        self.assertEqual(plan["bound_leases"], bound["bound_leases"])
+        self.assertEqual(
+            [{field: row[field] for field in resources.LEASE_SNAPSHOT_KEYS}
+             for row in bound["bound_leases"]], snapshots,
+        )
+        required_metadata = {"executor_unit": unit}
+        if routine:
+            required_metadata["intent_sha256"] = intent["intent_sha256"]
+        binding.update(
+            owner_id=owner, lease_snapshots=snapshots,
+            task_id=executor_id if routine else binding["task_id"],
+            min_expires_at_unix=min(row["expires_at_unix"] for row in snapshots),
+            required_metadata_sha256=resources._metadata(required_metadata)[1],
+        )
+        binding["lease_binding_sha256"] = resources._runtime_refresh_payload_digest(binding, "lease_binding_sha256")
+        result.update(
+            intent_sha256=intent["intent_sha256"], target_sha256=intent["target_sha256"],
+            execution_context_preflight={"systemd_unit": unit},
+            scheduler={"kind": "bureau_runtime_scheduler_readback",
+                       "source_commit": intent["main_commit"], "authoritative": True},
+            manifest_sha256="7" * 64,
+            authority_task_spec={"task_id": binding["task_id"], "target_binding_receipt": {
+                "task_id": binding["task_id"], "intent_sha256": intent["intent_sha256"],
+                "target_sha256": intent["target_sha256"],
+            }},
+        )
+        if routine:
+            result.pop("authority_task_spec")
+            context = result["execution_context_preflight"]
+            context["execution_context_sha256"] = resources._runtime_refresh_payload_digest(
+                context, "execution_context_sha256",
+            )
+        result["result_sha256"] = resources._runtime_refresh_payload_digest(result, "result_sha256")
+        started_path = old_path.parent / "started.json"
+        if status == "already_current":
+            old_path.unlink()
+            started_path.unlink()
+            no_effect_root = root / "no-effect-results"
+            no_effect_root.mkdir(mode=0o700)
+            path = no_effect_root / (intent["intent_sha256"] + ".json")
+        else:
+            started = json.loads(started_path.read_text())
+            started.update(intent_sha256=intent["intent_sha256"], lease_binding=binding,
+                           execution_context_preflight=result["execution_context_preflight"])
+            started["start_sha256"] = resources._runtime_refresh_payload_digest(started, "start_sha256")
+            started_path.write_text(json.dumps(started))
+            path = old_path
+        path.write_text(json.dumps(result))
+        path.chmod(0o600)
+        record = {
+            "task_id": executor_id, "unit": unit, "authoritative_unit": unit,
+            "state": "failed" if status == "failed" else "completed",
+            "attempt": 1, "resume_policy": "never",
+            "argv_json": json.dumps([
+                sys.executable, "-m", "grabowski_bureau_runtime_refresh_executor",
+                "--intent", str(intent_path), "--expected-intent-sha256", intent["intent_sha256"],
+                "--lease-owner", owner,
+                *([] if routine else ["--lease-task-id", binding["task_id"]]),
+            ]),
+        }
+        if routine:
+            import grabowski_tasks as tasks
+            launch_binding = {
+                "schema_version": 1,
+                "kind": "grabowski_bureau_runtime_refresh_prelaunch_lease_binding",
+                "intent_sha256": intent["intent_sha256"],
+                "executor_unit": unit,
+                "resource_count": len(fixture["resource_keys"]),
+                "resource_keys_sha256": tasks._sha256_json(fixture["resource_keys"]),
+                "bound_leases": snapshots,
+            }
+            launch_binding["evidence_sha256"] = tasks._sha256_json(launch_binding)
+            record.update(host="heim-pc", cwd=str(tasks.operator.HOME),
+                          execution_backend="systemd-user", systemd_scope="user",
+                          argv_sha256=tasks._sha256_json(json.loads(record["argv_json"])),
+                          launcher_json=json.dumps({"runtime_refresh_executor_lease_binding": launch_binding}))
+        fixture.update(owner=owner, snapshots=snapshots, result_path=path,
+                       result_sha256=result["result_sha256"], intent_sha256=intent["intent_sha256"],
+                       record=record, attempt_dir=old_path.parent)
+        return fixture
+
+    def _native_no_effect_context(self, fixture):
+        from contextlib import ExitStack
+        import grabowski_tasks as tasks
+        import grabowski_task_attention as attention
+        import grabowski_bureau_runtime_refresh_executor as executor
+        stack = ExitStack()
+        stack.enter_context(patch.object(resources, "BUREAU_RUNTIME_REFRESH_STATE_ROOT", fixture["state_root"]))
+        stack.enter_context(patch.object(executor, "CANONICAL_INTENTS_ROOT", fixture["state_root"] / "intents"))
+        stack.enter_context(patch.object(tasks, "_row_raw", return_value=fixture["record"]))
+        stack.enter_context(patch.object(attention, "terminal_closeout_plan", return_value={
+            "terminal": True, "lifecycle_evidence_valid": True,
+        }))
+        return stack
+
+    def _release_native_no_effect(self, fixture):
+        return resources.release_runtime_refresh_terminal_leases(
+            target_sha256=fixture["target_sha256"], result_sha256=fixture["result_sha256"],
+            intent_sha256=fixture["intent_sha256"],
+        )
+
+    def test_runtime_refresh_native_no_effect_release_and_replay(self):
+        fixture = self._native_no_effect_fixture()
+        with self._native_no_effect_context(fixture):
+            released = self._release_native_no_effect(fixture)
+            self.assertEqual("complete", released["state"])
+            self.assertEqual("already_current", released["terminal_evidence"]["status"])
+            self.assertIsNone(released["terminal_evidence"]["started_at_unix"])
+            replay = self._release_native_no_effect(fixture)
+            self.assertEqual("no_change", replay["state"])
+        self.assertTrue(all(resources.inspect_resource(key) is None for key in fixture["resource_keys"]))
+
+    def test_runtime_refresh_routine_no_effect_releases_native_binding(self):
+        fixture = self._native_no_effect_fixture(routine=True)
+        with self._native_no_effect_context(fixture):
+            released = self._release_native_no_effect(fixture)
+            self.assertEqual("complete", released["state"])
+            self.assertEqual(fixture["record"]["task_id"], released["terminal_evidence"]["task_id"])
+            self.assertEqual("no_change", self._release_native_no_effect(fixture)["state"])
+
+    def test_runtime_refresh_routine_deployed_releases_native_binding(self):
+        fixture = self._native_no_effect_fixture(routine=True, status="deployed")
+        with self._native_no_effect_context(fixture):
+            released = resources.release_runtime_refresh_terminal_leases(
+                target_sha256=fixture["target_sha256"], result_sha256=fixture["result_sha256"],
+            )
+            self.assertEqual("complete", released["state"])
+            self.assertEqual("deployed", released["terminal_evidence"]["status"])
+            self.assertEqual(fixture["record"]["task_id"], released["terminal_evidence"]["task_id"])
+
+    def test_runtime_refresh_routine_scheduler_bound_deployed_releases(self):
+        fixture = self._native_no_effect_fixture(
+            routine=True, status="deployed", scheduler_target_state="source-not-current",
+        )
+        with self._native_no_effect_context(fixture):
+            released = resources.release_runtime_refresh_terminal_leases(
+                target_sha256=fixture["target_sha256"], result_sha256=fixture["result_sha256"],
+            )
+            self.assertEqual("complete", released["state"])
+            self.assertEqual("deployed", released["terminal_evidence"]["status"])
+            replay = resources.release_runtime_refresh_terminal_leases(
+                target_sha256=fixture["target_sha256"], result_sha256=fixture["result_sha256"],
+            )
+            self.assertEqual("no_change", replay["state"])
+
+    def test_runtime_refresh_routine_failed_receipt_releases_native_binding(self):
+        fixture = self._native_no_effect_fixture(routine=True, status="failed")
+        with self._native_no_effect_context(fixture):
+            released = resources.release_runtime_refresh_terminal_leases(
+                target_sha256=fixture["target_sha256"], result_sha256=fixture["result_sha256"],
+            )
+            self.assertEqual("complete", released["state"])
+            self.assertEqual("failed", released["terminal_evidence"]["status"])
+
+    def test_runtime_refresh_routine_interrupted_after_valid_result_can_release(self):
+        fixture = self._native_no_effect_fixture(routine=True, status="deployed")
+        fixture["record"]["state"] = "timed_out"
+        with self._native_no_effect_context(fixture):
+            released = resources.release_runtime_refresh_terminal_leases(
+                target_sha256=fixture["target_sha256"], result_sha256=fixture["result_sha256"],
+            )
+            self.assertEqual("complete", released["state"])
+
+    def test_runtime_refresh_routine_failed_receipt_refuses_completed_executor(self):
+        fixture = self._native_no_effect_fixture(routine=True, status="failed")
+        fixture["record"]["state"] = "completed"
+        with self._native_no_effect_context(fixture):
+            with self.assertRaisesRegex(resources.nonconflict.NonConflictDenied, "not proven successfully terminal"):
+                resources.release_runtime_refresh_terminal_leases(
+                    target_sha256=fixture["target_sha256"], result_sha256=fixture["result_sha256"],
+                )
+        self.assertTrue(all(resources.inspect_resource(key) is not None for key in fixture["resource_keys"]))
+
+    def test_runtime_refresh_routine_malformed_launcher_denies_structurally(self):
+        fixture = self._native_no_effect_fixture(routine=True)
+        for value in (None, "not-json", "[]"):
+            with self.subTest(value=value):
+                fixture["record"]["launcher_json"] = value
+                with self._native_no_effect_context(fixture):
+                    with self.assertRaisesRegex(resources.nonconflict.NonConflictDenied, "lifecycle is unavailable"):
+                        self._release_native_no_effect(fixture)
+                self.assertTrue(all(resources.inspect_resource(key) is not None for key in fixture["resource_keys"]))
+        fixture["record"].pop("launcher_json")
+        with self._native_no_effect_context(fixture):
+            with self.assertRaisesRegex(resources.nonconflict.NonConflictDenied, "lifecycle is unavailable"):
+                self._release_native_no_effect(fixture)
+
+    def test_runtime_refresh_routine_refuses_unbound_launch(self):
+        fixture = self._native_no_effect_fixture(routine=True)
+        fixture["record"]["launcher_json"] = "{}"
+        with self._native_no_effect_context(fixture):
+            with self.assertRaisesRegex(resources.nonconflict.NonConflictDenied, "lease evidence differs"):
+                self._release_native_no_effect(fixture)
+        self.assertTrue(all(resources.inspect_resource(key) is not None for key in fixture["resource_keys"]))
+
+    def test_runtime_refresh_native_no_effect_refuses_conflicting_start(self):
+        fixture = self._native_no_effect_fixture()
+        (fixture["attempt_dir"] / "started.json").write_text("{}")
+        with self._native_no_effect_context(fixture):
+            with self.assertRaisesRegex(resources.nonconflict.NonConflictDenied, "conflicts with effect attempt"):
+                self._release_native_no_effect(fixture)
+        self.assertTrue(all(resources.inspect_resource(key) is not None for key in fixture["resource_keys"]))
+
+    def test_runtime_refresh_native_no_effect_refuses_wrong_executor(self):
+        fixture = self._native_no_effect_fixture()
+        fixture["record"]["state"] = "running"
+        with self._native_no_effect_context(fixture):
+            with self.assertRaisesRegex(resources.nonconflict.NonConflictDenied, "not proven successfully terminal"):
+                self._release_native_no_effect(fixture)
+        self.assertTrue(all(resources.inspect_resource(key) is not None for key in fixture["resource_keys"]))
+
+    def test_runtime_refresh_native_no_effect_refuses_result_digest_drift(self):
+        fixture = self._native_no_effect_fixture()
+        fixture["result_sha256"] = "9" * 64
+        with self._native_no_effect_context(fixture):
+            with self.assertRaisesRegex(resources.nonconflict.NonConflictDenied, "identity changed"):
+                self._release_native_no_effect(fixture)
+        self.assertTrue(all(resources.inspect_resource(key) is not None for key in fixture["resource_keys"]))
+
+    def _terminal_pre_effect_fixture(self, *, main_drift=False):
+        import grabowski_tasks as tasks
+        import grabowski_bureau_runtime_refresh_executor as executor
+        fixture = self._native_no_effect_fixture()
+        fixture["result_path"].unlink()
+        record = fixture["record"]
+        argv = json.loads(record["argv_json"])
+        binding = {
+            "schema_version": 1,
+            "kind": "grabowski_bureau_runtime_refresh_prelaunch_lease_binding",
+            "intent_sha256": fixture["intent_sha256"],
+            "executor_unit": record["unit"],
+            "resource_count": len(fixture["resource_keys"]),
+            "resource_keys_sha256": tasks._sha256_json(fixture["resource_keys"]),
+            "bound_leases": fixture["snapshots"],
+        }
+        binding["evidence_sha256"] = tasks._sha256_json(binding)
+        record.update(state="failed", host="heim-pc", cwd=str(tasks.operator.HOME),
+                      execution_backend="systemd-user", systemd_scope="user",
+                      argv_sha256=tasks._sha256_json(argv),
+                      launcher_json=json.dumps({"runtime_refresh_executor_lease_binding": binding}))
+        outcome = {"schema_version": 2, "observed_at_unix": int(time.time()),
+                   "observation": {"properties": {"ActiveState": "failed", "Result": "exit-code",
+                                                   "ExecMainCode": "1", "ExecMainStatus": "2"}}}
+        authority = {"revision": 7, "spec_sha256": "a" * 64, "execution_contract_sha256": "b" * 64}
+        if main_drift:
+            identity = {"schema_version": 1, "task_id": record["task_id"],
+                        "systemd_unit": record["unit"], "execution_backend": "systemd-user"}
+            identity["task_identity_sha256"] = executor._sha256_json(identity)
+            intent = json.loads((fixture["state_root"] / "intents" / (fixture["intent_sha256"] + ".json")).read_text())
+            preflight = {"schema_version": 1, "kind": "grabowski_bureau_runtime_refresh_execution_context_preflight",
+                         "intent_sha256": fixture["intent_sha256"], "target_sha256": fixture["target_sha256"],
+                         "approval_task_id": intent["approval_task_id"], "writable": True,
+                         "authority_revision": authority["revision"], "authority_spec_sha256": authority["spec_sha256"],
+                         "execution_contract_sha256": authority["execution_contract_sha256"], "task_identity": identity}
+            preflight["execution_context_sha256"] = executor._sha256_json(preflight)
+            lines = [preflight, {"schema_version": 1, "kind": "bureau_runtime_refresh_error", "status": "blocked",
+                                "error": {"code": "main-drift", "message": "GitHub main changed after intent creation",
+                                          "details": {}}}]
+        else:
+            lines = [{"schema_version": 1, "kind": "grabowski_bureau_runtime_refresh_executor_failure",
+                      "status": "blocked_before_apply", "error": "mutation root is not writable"}]
+        output = {"output_reader": "local-descriptor-v1", "stdout_truncated": False, "stderr_truncated": False,
+                  "stdout": "\n".join(json.dumps(line) for line in lines), "stderr": ""}
+        fixture.update(outcome=outcome, outcome_sha="e" * 64, output=output, authority=authority)
+        return fixture
+
+    def _terminal_pre_effect_context(self, fixture):
+        import grabowski_tasks as tasks
+        import grabowski_task_attention as attention
+        import grabowski_bureau_runtime_refresh_executor as executor
+        stack = self._native_no_effect_context(fixture)
+        stack.enter_context(patch.object(executor, "CANONICAL_STATE_ROOT", fixture["state_root"]))
+        stack.enter_context(patch.object(attention, "_read_valid_outcome", return_value=(
+            fixture["outcome"], fixture["outcome_sha"], "d" * 64)))
+        stack.enter_context(patch.object(tasks, "_read_local_task_output_files", return_value=fixture["output"]))
+        stack.enter_context(patch.object(executor, "validate_authority_execution_contract", return_value=fixture["authority"]))
+        return stack
+
+    def _release_terminal_pre_effect(self, fixture):
+        return resources.release_runtime_refresh_terminal_leases(
+            target_sha256=fixture["target_sha256"], intent_sha256=fixture["intent_sha256"],
+            executor_task_id=fixture["record"]["task_id"], outcome_receipt_sha256=fixture["outcome_sha"],
+        )
+
+    def test_runtime_refresh_terminal_pre_effect_releases_exact_bound_snapshots(self):
+        fixture = self._terminal_pre_effect_fixture()
+        with self._terminal_pre_effect_context(fixture):
+            receipt = self._release_terminal_pre_effect(fixture)
+            self.assertEqual("complete", receipt["state"])
+            self.assertEqual("blocked_before_apply", receipt["terminal_evidence"]["reason_code"])
+            self.assertEqual("no_change", self._release_terminal_pre_effect(fixture)["state"])
+        self.assertFalse(fixture["result_path"].exists())
+        self.assertFalse((fixture["attempt_dir"] / "started.json").exists())
+        self.assertTrue(all(resources.inspect_resource(key) is None for key in fixture["resource_keys"]))
+
+    def test_runtime_refresh_terminal_main_drift_releases_only_with_original_authority(self):
+        fixture = self._terminal_pre_effect_fixture(main_drift=True)
+        with self._terminal_pre_effect_context(fixture):
+            receipt = self._release_terminal_pre_effect(fixture)
+        self.assertEqual("complete", receipt["state"])
+        self.assertEqual("main-drift", receipt["terminal_evidence"]["reason_code"])
+
+    def test_runtime_refresh_terminal_main_drift_rejects_authority_drift(self):
+        fixture = self._terminal_pre_effect_fixture(main_drift=True)
+        fixture["authority"]["revision"] += 1
+        with self._terminal_pre_effect_context(fixture):
+            with self.assertRaisesRegex(resources.nonconflict.NonConflictDenied, "does not prove"):
+                self._release_terminal_pre_effect(fixture)
+        self.assertTrue(all(resources.inspect_resource(key) is not None for key in fixture["resource_keys"]))
+
+    def test_runtime_refresh_terminal_pre_effect_rejects_missing_or_generic_output(self):
+        fixture = self._terminal_pre_effect_fixture()
+        for value in ("", '{"status":"failed"}'):
+            fixture["output"]["stdout"] = value
+            with self._terminal_pre_effect_context(fixture):
+                with self.assertRaisesRegex(resources.nonconflict.NonConflictDenied, "does not prove"):
+                    self._release_terminal_pre_effect(fixture)
+        self.assertTrue(all(resources.inspect_resource(key) is not None for key in fixture["resource_keys"]))
+
+    def test_runtime_refresh_terminal_pre_effect_rejects_native_attempt(self):
+        fixture = self._terminal_pre_effect_fixture()
+        (fixture["attempt_dir"] / "started.json").write_text("{}")
+        with self._terminal_pre_effect_context(fixture):
+            with self.assertRaisesRegex(resources.nonconflict.NonConflictDenied, "conflicts with attempt ledger"):
+                self._release_terminal_pre_effect(fixture)
+        self.assertTrue(all(resources.inspect_resource(key) is not None for key in fixture["resource_keys"]))
+
+    def test_runtime_refresh_terminal_pre_effect_rejects_missing_bound_snapshot(self):
+        fixture = self._terminal_pre_effect_fixture()
+        import grabowski_tasks as tasks
+        launcher = json.loads(fixture["record"]["launcher_json"])
+        binding = launcher["runtime_refresh_executor_lease_binding"]
+        binding.pop("bound_leases")
+        binding.pop("evidence_sha256")
+        binding["evidence_sha256"] = tasks._sha256_json(binding)
+        fixture["record"]["launcher_json"] = json.dumps(launcher)
+        with self._terminal_pre_effect_context(fixture):
+            with self.assertRaisesRegex(ValueError, "one snapshot per resource"):
+                self._release_terminal_pre_effect(fixture)
+        self.assertTrue(all(resources.inspect_resource(key) is not None for key in fixture["resource_keys"]))
+
+    def test_runtime_refresh_terminal_pre_effect_preserves_foreign_lease(self):
+        fixture = self._terminal_pre_effect_fixture()
+        key = fixture["resource_keys"][0]
+        resources.release_resources(fixture["owner"], [key], expected_leases=[fixture["snapshots"][0]])
+        resources.acquire_resources("operator:foreign", [key], purpose="foreign work", ttl_seconds=360)
+        with self._terminal_pre_effect_context(fixture):
+            receipt = self._release_terminal_pre_effect(fixture)
+        self.assertEqual("partial", receipt["state"])
+        self.assertEqual("operator:foreign", resources.inspect_resource(key)["owner_id"])
+        self.assertTrue(any(row["reason"] == "owner_changed" for row in receipt["retained"]))
 
     def test_runtime_refresh_terminal_release_accepts_pre_effect_failure(self) -> None:
         fixture = self._runtime_refresh_fixture(status="failed", effect_started=False)

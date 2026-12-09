@@ -42,6 +42,202 @@ def binding(slot: str, *, diff_sha256: str = DIFF) -> dict:
     }
 
 
+class RegistrationBindingTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.repo = Path(self.temp.name)
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-C", str(self.repo), *args], stderr=subprocess.STDOUT,
+            ).decode().strip()
+        self.git = git
+        git("init", "-q")
+        git("config", "user.name", "Review Test")
+        git("config", "user.email", "review-test@example.invalid")
+        git("config", "commit.gpgsign", "false")
+        (self.repo / "source.py").write_text("def f():\\n    return 1\\n".replace("\\n", "\n"))
+        git("add", "source.py")
+        git("commit", "-qm", "base")
+        self.base = git("rev-parse", "HEAD")
+        (self.repo / "source.py").write_text("def f():\\n    return 2\\n".replace("\\n", "\n"))
+        git("add", "source.py")
+        git("commit", "-qm", "head")
+        self.head = git("rev-parse", "HEAD")
+        self.raw = agent_role.committed_diff(self.repo, self.base, self.head)
+        from grabowski_pr_diff import github_pr_diff_identity_sha256
+        self.canonical = github_pr_diff_identity_sha256(self.raw)
+        self.raw_sha = hashlib.sha256(self.raw).hexdigest()
+        self.launcher = [
+            *reviews.REVIEW_ROLE_LAUNCHER_PREFIX,
+            "--role", "review", "--repository", str(self.repo),
+            "--expected-head", self.head, "--expected-base-head", self.base,
+            "--expected-diff-sha256", "e" * 64, "--expected-dirty", "false",
+            "--output", str(self.repo / "unused.json"),
+            "--", "claude", "Review the exact revision",
+        ]
+        self.binding = {
+            **binding("independent-claude"),
+            "base_sha": self.base, "head_sha": self.head,
+            "diff_sha256": self.raw_sha,
+        }
+
+    def resolve(self, material, *, launcher=None, runner=None):
+        return reviews.resolve_registration_binding(
+            self.launcher if launcher is None else launcher, material,
+            cwd=self.repo, github_runner=runner,
+        )
+
+    def test_registration_resolves_local_raw_canonical_and_omitted_digest(self):
+        for material in (
+            self.binding,
+            {**self.binding, "diff_sha256": self.canonical},
+            {k: v for k, v in self.binding.items() if k != "diff_sha256"},
+        ):
+            runner = self.provider(self.raw)
+            result = self.resolve(material, runner=runner)
+            self.assertEqual(result["diff_sha256"], self.canonical)
+            self.assertEqual(runner.call_count, 3)
+        self.assertEqual(self.binding["diff_sha256"], self.raw_sha)
+
+    def test_registration_retains_distinct_release_tree_identity(self):
+        tree = agent_role.git(
+            self.repo, "diff", "--no-ext-diff", "--no-textconv", "--no-renames",
+            "--ignore-submodules=none", "--raw", "--abbrev=40", "-z",
+            self.base, self.head, "--",
+        )
+        digest = hashlib.sha256(tree).hexdigest()
+        result = self.resolve({**self.binding, "diff_sha256": digest},
+                              runner=mock.Mock(side_effect=AssertionError("unexpected provider call")))
+        self.assertEqual(result["diff_sha256"], digest)
+
+    def test_registration_preserves_exact_targeted_refutation_binding(self):
+        options = list(self.launcher)
+        position = options.index("--output")
+        options[position:position] = ["--refutes-job", "grabowski-job-123456789abc"]
+        result = self.resolve(self.binding, launcher=options,
+                              runner=mock.Mock(side_effect=AssertionError("unexpected provider call")))
+        self.assertEqual(result, self.binding)
+        for malformed in (options[:4] + ["--unknown-flag"] + options[4:],
+                          options[:position] + ["--output", "--refutes-job"] + options[position:]):
+            with self.assertRaisesRegex(ValueError, "valid read-only reviewer"):
+                self.resolve(self.binding, launcher=malformed,
+                             runner=mock.Mock(side_effect=AssertionError("unexpected provider call")))
+
+    def provider(self, patch, *, drift_after=False):
+        revision = {"headRefOid": self.head, "baseRefOid": self.base}
+        final = {**revision, "headRefOid": "f" * 40} if drift_after else revision
+        def value(raw):
+            return {"returncode": 0, "stdout_bytes": raw, "stderr_bytes": b""}
+        return mock.Mock(side_effect=[
+            value(json.dumps(revision).encode()), value(patch),
+            value(json.dumps(final).encode()),
+        ])
+
+    def test_registration_proves_provider_alias_before_normalization(self):
+        import re
+        # The provider renderer changes only the optional hunk label.
+        provider = re.sub(rb"(?m)^(@@ .*? @@).*$", rb"\1 provider label", self.raw)
+        self.assertNotEqual(provider, self.raw)
+        digest = hashlib.sha256(provider).hexdigest()
+        runner = self.provider(provider)
+        result = self.resolve({**self.binding, "diff_sha256": digest}, runner=runner)
+        self.assertEqual(result["diff_sha256"], self.canonical)
+        self.assertEqual(runner.call_count, 3)
+
+    def test_registration_refuses_false_digest_provider_change_and_revision_drift(self):
+        for requested, patch, drift in (
+            ("f" * 64, self.raw, False),
+            (hashlib.sha256(self.raw.replace(b"return 2", b"return 9")).hexdigest(),
+             self.raw.replace(b"return 2", b"return 9"), False),
+        ):
+            with self.subTest(digest=requested):
+                with self.assertRaisesRegex(ValueError, "diff identity mismatch"):
+                    self.resolve({**self.binding, "diff_sha256": requested},
+                                 runner=self.provider(patch, drift_after=drift))
+        import re
+        provider = re.sub(rb"(?m)^(@@ .*? @@).*$", rb"\1 provider label", self.raw)
+        with self.assertRaisesRegex(ValueError, "diff identity mismatch"):
+            self.resolve({**self.binding, "diff_sha256": hashlib.sha256(provider).hexdigest()},
+                         runner=self.provider(provider, drift_after=True))
+
+    def test_registration_rejects_local_digest_for_different_live_patch(self):
+        changed = self.raw.replace(b"return 2", b"return 9")
+        for material in (self.binding,
+                         {k: v for k, v in self.binding.items() if k != "diff_sha256"}):
+            with self.assertRaisesRegex(ValueError, "diff identity mismatch"):
+                self.resolve(material, runner=self.provider(changed))
+
+    def test_registration_rejects_ambiguous_merge_base_before_provider(self):
+        with mock.patch("grabowski_merge_guard._merge_guard_unique_merge_base",
+                        return_value=(None, ["ambiguous"])):
+            with self.assertRaisesRegex(ValueError, "source diff unavailable"):
+                self.resolve(self.binding, runner=mock.Mock(
+                    side_effect=AssertionError("unexpected provider call")))
+
+    def test_registration_binary_summary_requires_pinned_full_input(self):
+        (self.repo / "binary").write_bytes(b"\x00\x01\x02")
+        self.git("add", "binary")
+        self.git("commit", "-qm", "binary change")
+        self.head = self.git("rev-parse", "HEAD")
+        self.launcher[self.launcher.index("--expected-head") + 1] = self.head
+        raw = agent_role.committed_diff(self.repo, self.base, self.head)
+        self.assertIn(b"GIT binary patch", raw)
+        summary = agent_role.git(self.repo, "diff", self.base, self.head)
+        material = {**self.binding, "head_sha": self.head,
+                    "diff_sha256": hashlib.sha256(raw).hexdigest()}
+        from grabowski_pr_diff import github_pr_diff_identity_sha256
+        expected = github_pr_diff_identity_sha256(summary)
+        self.assertEqual(self.resolve(material, runner=self.provider(summary))["diff_sha256"],
+                         expected)
+        self.assertEqual(self.resolve(
+            {k: v for k, v in material.items() if k != "diff_sha256"},
+            runner=self.provider(summary))["diff_sha256"], expected)
+        changed = summary.replace(b"return 2", b"return 9")
+        with self.assertRaisesRegex(ValueError, "diff identity mismatch"):
+            self.resolve(material, runner=self.provider(changed))
+        with mock.patch.object(agent_role, "committed_diff", return_value=raw.replace(
+            b"return 2", b"return 9")):
+            with self.assertRaisesRegex(ValueError, "diff identity mismatch"):
+                self.resolve(material, runner=self.provider(summary))
+
+    def test_registration_recognized_406_uses_exact_pinned_paths(self):
+        view = {"headRefOid": self.head, "baseRefOid": self.base, "baseRefName": "main",
+                "changedFiles": 1, "files": [{"path": "source.py", "changeType": "MODIFIED"}]}
+        def runner(error, view_override=None, after=None):
+            def ok(v):
+                return {"returncode": 0, "stdout_bytes": json.dumps(v).encode(), "stderr_bytes": b""}
+            return mock.Mock(side_effect=[
+                ok(view_override or view),
+                {"returncode": 1, "stdout_bytes": b"", "stderr_bytes": error},
+                ok(after or view),
+            ])
+        limit = b"HTTP 406: the diff exceeded the maximum number of lines (20000)"
+        material = {k: v for k, v in self.binding.items() if k != "diff_sha256"}
+        self.assertEqual(self.resolve(material, runner=runner(limit))["diff_sha256"],
+                         self.canonical)
+        self.assertEqual(self.resolve(self.binding, runner=runner(limit))["diff_sha256"],
+                         self.canonical)
+        for error, observed, after in (
+            (b"HTTP 406: generic unavailable", view, view),
+            (b"HTTP 401", view, view),
+            (limit, {**view, "files": [{"path": "other.py", "changeType": "MODIFIED"}]}, view),
+            (limit, {**view, "changedFiles": 2}, view),
+            (limit, view, {**view, "headRefOid": "f" * 40}),
+        ):
+            with self.subTest(error=error, observed=observed, after=after):
+                with self.assertRaisesRegex(ValueError, "diff identity mismatch"):
+                    self.resolve(material, runner=runner(error, observed, after))
+        with self.assertRaisesRegex(ValueError, "diff identity mismatch"):
+            self.resolve({**material, "diff_sha256": "f" * 64}, runner=runner(limit))
+
+    def test_registration_generic_marker_contract_not_rewritten(self):
+        generic = binding("A")
+        result = self.resolve(generic, launcher=["python3", "-c", "print('marker')"])
+        self.assertEqual(result, reviews.normalize_binding(generic))
+
+
+
 def result(slot: str, verdict: str, findings: int, *, diff_sha256: str = DIFF) -> dict:
     return {
         "schema_version": 1,
@@ -165,14 +361,13 @@ def make_job(
     created_at_unix: int = 1_787_000_000,
     started_at_unix_ns: int | None = None,
     role_command_override: list[str] | None = None,
+    refutes_job: str | None = None,
 ) -> Path:
     unit = f"grabowski-job-{suffix}"
     directory = jobs / unit
     directory.mkdir(parents=True)
     os.chmod(directory, 0o700)
-    normalized_binding = reviews.normalize_binding(
-        binding(slot, diff_sha256=diff_sha256)
-    )
+    normalized_binding = reviews.normalize_binding(binding(slot, diff_sha256=diff_sha256))
     role_command = [
         "claude",
         "--model",
@@ -208,6 +403,7 @@ def make_job(
             "e" * 64,
             "--expected-dirty",
             "false",
+            *(["--refutes-job", refutes_job] if refutes_job is not None else []),
             "--output",
             str(role_receipt_path),
             "--",
@@ -446,6 +642,345 @@ def stamp_claude_oauth_expired(directory: Path, *, envelope_updates: dict | None
      'uuid': '00000000-0000-4000-8000-000000000002'}
     updates.update(envelope_updates or {})
     stamp_claude_quota_429(directory, envelope_updates=updates, receipt_updates=receipt_updates)
+
+
+class TargetedRefutationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.jobs = Path(self.temp.name) / "jobs"
+        self.jobs.mkdir(mode=0o700)
+        self.original = make_job(
+            self.jobs, suffix="a11111111111", slot="independent-claude",
+            terminal_status="failed", review_result=None, review_role=True,
+            attempt_bound=True, attempt_epoch=2,
+        )
+        self.findings = [{
+            "severity": "P2", "path": "tools/generator.py", "line": 42,
+            "evidence": "The semantic digest is not the hash of the raw document bytes.",
+            "impact": "The reviewer claims that generated output is incorrectly rejected.",
+            "minimal_fix": "Replace the semantic digest with the raw document hash.",
+        }]
+        self._stamp(self.original, verdict="NEEDS_CHANGE", findings=self.findings,
+                    returncode=1, failure_classification="review_verdict")
+        self.before = (self.original / reviews.REVIEW_ROLE_ATTEMPT_RECEIPT_NAME).read_bytes()
+
+    @staticmethod
+    def _stamp(directory, **fields):
+        path = directory / reviews.REVIEW_ROLE_ATTEMPT_RECEIPT_NAME
+        receipt = json.loads(path.read_text())
+        receipt.update(fields)
+        receipt["receipt_sha256"] = reviews._agent_role_receipt_sha256(receipt)
+        write_private(path, json.dumps(receipt))
+        return receipt
+
+    def _route(self, provider="grok"):
+        command = (
+            ["grok", "--model", "grok-4.6", "-p", "Frozen review"]
+            if provider == "grok" else
+            ["claude", "--model", "claude-opus-5-5", "--effort", "high",
+             "--permission-mode", "plan", "Frozen review"]
+        )
+        route = reviews._review_route_evidence(command)
+        self.assertIsNotNone(route)
+        return command, route
+
+    def _target(self):
+        _, route = self._route()
+        return reviews.load_refutation_target(
+            binding("independent-grok"), route,
+            target_unit=self.original.name, jobs_root=self.jobs,
+        )
+
+    def _correction(self, *, provider="grok", **kwargs):
+        command, _ = self._route(provider)
+        return make_job(
+            self.jobs, suffix="b22222222222", slot=f"independent-{provider}",
+            terminal_status=kwargs.pop("terminal_status", "succeeded"),
+            review_result=None, review_role=True, attempt_bound=True, attempt_epoch=2,
+            refutes_job=self.original.name, role_command_override=command,
+            created_at_unix=kwargs.pop("created_at_unix", 1_787_000_200), **kwargs,
+        )
+
+    def _proof(self):
+        target = self._target()["target"]
+        return {"target": target, "assessments": [{
+            "finding_sha256": target["finding_sha256s"][0],
+            "assessment": (
+                "The cited contract hashes a normalized semantic object rather than file "
+                "bytes. The actual generated artifact follows that documented contract, "
+                "so the claimed mismatch is not a defect on this exact revision."
+            ),
+            "evidence_refs": ["tools/generator.py:L30-L45"],
+        }]}
+
+    def _check(self):
+        return reviews.reconcile(repo=REPO, pr=PR, head_sha=HEAD, base_sha=BASE,
+                                 diff_sha256=DIFF, jobs_root=self.jobs)
+
+    def test_explicit_independent_refutation_settles_without_rewriting_original(self):
+        correction = self._correction()
+        self._stamp(correction, review_refutation=self._proof())
+        result = self._check()
+        self.assertEqual("settled", result["status"], result["errors"])
+        self.assertEqual([], result["errors"])
+        rows = {r["unit"]: r for r in result["attempts"]}
+        original = rows[self.original.name]
+        self.assertEqual("REJECT_THIS_REVISION", original["verdict"])
+        self.assertEqual("refuted_material_reject", original["classification"])
+        self.assertEqual(1, original["material_findings"])
+        self.assertEqual(correction.name, original["refuted_by"][0]["unit"])
+        self.assertEqual("pass", rows[correction.name]["classification"])
+        self.assertEqual(self.before, (self.original / reviews.REVIEW_ROLE_ATTEMPT_RECEIPT_NAME).read_bytes())
+        import grabowski_merge_guard as guard
+        self.assertEqual(1, guard.independent_review_reconciliation_summary(result)["pass_count"])
+        self.assertEqual([], guard.decision_review_blocking_errors(
+            result, independent_required=True)["errors"])
+
+    def test_partial_missing_stale_and_fabricated_refutation_remain_blocking(self):
+        correction = self._correction()
+        cases = {
+            "missing": None,
+            "empty": {**self._proof(), "assessments": []},
+            "receipt-drift": self._proof(),
+            "origin-drift": self._proof(),
+            "wrong-digest": self._proof(),
+            "duplicate": self._proof(),
+            "vague": self._proof(),
+            "source-missing": self._proof(),
+        }
+        cases["receipt-drift"]["target"]["receipt_sha256"] = "0" * 64
+        cases["origin-drift"]["target"]["origin_sha256"] = "0" * 64
+        cases["wrong-digest"]["assessments"][0]["finding_sha256"] = "0" * 64
+        cases["duplicate"]["assessments"] *= 2
+        cases["vague"]["assessments"][0]["assessment"] = "not a bug"
+        cases["source-missing"]["assessments"][0]["evidence_refs"] = []
+        for label, proof in cases.items():
+            with self.subTest(label=label):
+                self._stamp(correction, review_refutation=proof)
+                checked = self._check()
+                self.assertEqual("blocked", checked["status"])
+                self.assertIn(f"decision_review_material_reject:independent-claude:{self.original.name}",
+                              checked["errors"])
+
+    def test_same_provider_cannot_refute_its_own_review(self):
+        correction = self._correction(provider="claude")
+        self._stamp(correction, review_refutation=self._proof())
+        self.assertEqual("blocked", self._check()["status"])
+        with self.assertRaisesRegex(ValueError, "exact terminal independent review"):
+            reviews.load_refutation_target(
+                binding("independent-claude"), self._route("claude")[1],
+                target_unit=self.original.name, jobs_root=self.jobs,
+            )
+
+    def test_later_unrelated_reject_is_not_removed(self):
+        correction = self._correction()
+        self._stamp(correction, review_refutation=self._proof())
+        later = make_job(
+            self.jobs, suffix="c33333333333", slot="independent-claude",
+            terminal_status="failed", review_result=None, review_role=True,
+            attempt_bound=True, attempt_epoch=2, created_at_unix=1_787_000_400,
+        )
+        self._stamp(later, verdict="NEEDS_CHANGE", findings=self.findings,
+                    returncode=1, failure_classification="review_verdict")
+        checked = self._check()
+        self.assertEqual("blocked", checked["status"])
+        self.assertIn(f"decision_review_material_reject:independent-claude:{later.name}",
+                      checked["errors"])
+
+    def test_wrong_diff_and_failed_refutation_cannot_clear_reject(self):
+        correction = self._correction(diff_sha256=ALIAS_DIFF, terminal_status="failed")
+        self._stamp(correction, review_refutation=self._proof())
+        checked = reviews.reconcile(
+            repo=REPO, pr=PR, head_sha=HEAD, base_sha=BASE, diff_sha256=DIFF,
+            equivalent_diff_sha256s=[ALIAS_DIFF], jobs_root=self.jobs,
+        )
+        self.assertEqual("blocked", checked["status"])
+        self.assertIn(f"decision_review_material_reject:independent-claude:{self.original.name}",
+                      checked["errors"])
+
+    def test_targeted_launch_uses_typed_origin_and_rejects_generic_marker(self):
+        request = binding("independent-grok")
+        with self.assertRaisesRegex(ValueError, "canonical independent reviewer"):
+            reviews.bind_job_review_role_argv(
+                ["python3", "--refutes-job", self.original.name, "-c", "print('PASS')"], request,
+                cwd=Path("/tmp/review"), attempt_directory=self.jobs / "grabowski-job-b22222222222",
+            )
+        command, _ = self._route()
+        argv = [*reviews.REVIEW_ROLE_LAUNCHER_PREFIX, "--role", "review",
+                "--repository", "/tmp/review", "--expected-head", HEAD,
+                "--expected-base-head", BASE, "--expected-diff-sha256", "e" * 64,
+                "--expected-dirty", "false", "--refutes-job", self.original.name,
+                "--output", "/tmp/review.json", "--", *command]
+        target = self.jobs / "grabowski-job-b22222222222"
+        with mock.patch.object(agent_role, "current_binding", return_value=(HEAD, "e" * 64, False)):
+            bound = reviews.bind_job_review_role_argv(
+                argv, request, cwd=Path("/tmp/review"), attempt_directory=target,
+            )
+            self.assertEqual(self.original.name, bound[bound.index("--refutes-job")+1])
+            self.assertEqual(bound, reviews.bind_job_review_role_argv(
+                bound, request, cwd=Path("/tmp/review"), attempt_directory=target,
+            ))
+        self.assertIsNotNone(reviews.review_role_provenance(
+            bound, request, cwd=Path("/tmp/review"), attempt_directory=target,
+        ))
+        self.assertEqual(self.original.name, reviews.review_role_provenance(
+            bound, request, cwd=Path("/tmp/review"), attempt_directory=target,
+        )["refutes_job"])
+        self.assertEqual(1, request["schema_version"])
+
+    def test_targeted_role_resolves_original_from_registered_origin(self):
+        correction = self._correction()
+        metadata = json.loads((correction / "metadata.json").read_text())
+        context = agent_role._bound_refutation_context(
+            job_directory=correction, origin_sha256=metadata["origin_sha256"],
+            target_unit=self.original.name, repo=Path("/tmp/review"),
+            head=HEAD, base=BASE, workspace_diff="e" * 64, command=self._route()[0],
+        )
+        self.assertEqual(self._target(), context)
+        with self.assertRaisesRegex(RuntimeError, "exact registered job origin"):
+            agent_role._bound_refutation_context(
+                job_directory=correction, origin_sha256="0" * 64,
+                target_unit=self.original.name, repo=Path("/tmp/review"),
+                head=HEAD, base=BASE, workspace_diff="e" * 64, command=self._route()[0],
+            )
+
+    def test_new_reject_from_targeted_reviewer_is_not_erased(self):
+        correction = self._correction(terminal_status="failed")
+        self._stamp(correction, verdict="NEEDS_CHANGE", findings=self.findings,
+                    returncode=1, failure_classification="review_verdict")
+        checked = self._check()
+        self.assertEqual("blocked", checked["status"])
+        self.assertIn(f"decision_review_material_reject:independent-claude:{self.original.name}",
+                      checked["errors"])
+        self.assertIn(f"decision_review_material_reject:independent-grok:{correction.name}",
+                      checked["errors"])
+
+    def test_foreign_revision_does_not_parse_new_role_provenance(self):
+        correction = self._correction()
+        self._stamp(correction, review_refutation=self._proof())
+        foreign = dict(binding("inventory"), head_sha="f" * 40)
+        metadata, raw_binding, provenance = reviews._validated_origin_binding(
+            correction, expected=foreign,
+        )
+        self.assertEqual(set(binding("inventory")), set(raw_binding))
+        self.assertEqual(1, raw_binding["schema_version"])
+        self.assertIsNone(provenance)
+        outcome = reviews.reconcile(repo=REPO, pr=PR, head_sha="f" * 40, base_sha=BASE,
+                                    diff_sha256=DIFF, jobs_root=self.jobs)
+        self.assertEqual("not_applicable", outcome["status"], outcome["errors"])
+
+    def test_role_main_emits_correction_only_for_complete_explicit_assessment(self):
+        from types import SimpleNamespace
+        repo = Path(self.temp.name) / "role-source"
+        repo.mkdir()
+        def run(*argv):
+            return subprocess.check_output(["git", "-C", str(repo), *argv], text=True,
+                                           stderr=subprocess.DEVNULL).strip()
+        run("init")
+        run("config", "user.email", "test@example.invalid")
+        run("config", "user.name", "Refutation Fixture")
+        (repo / "source.py").write_text("first\nsecond\nthird\n")
+        run("add", "source.py")
+        run("commit", "-m", "source")
+        base = run("rev-parse", "HEAD")
+        (repo / "source.py").write_text("first\nchanged\nthird\n")
+        run("add", "source.py")
+        run("commit", "-m", "change")
+        head, diff, dirty = agent_role.current_binding(repo, base)
+        self.assertFalse(dirty)
+        context = self._target()
+        assessment = self._proof()["assessments"][0]
+        assessment["evidence_refs"] = ["source.py:L1-L3"]
+        for index, (document, expected) in enumerate((
+            ({"verdict": "PASS", "findings": [], "refutations": [assessment]}, "PASS"),
+            ({"verdict": "PASS", "findings": []}, "INVALID"),
+            ({"verdict": "PASS", "findings": [], "refutations": [
+                {**assessment, "evidence_refs": ["source.py:L999"]}]}, "INVALID"),
+            ({"verdict": "NEEDS_CHANGE", "findings": self.findings}, "NEEDS_CHANGE"),
+        )):
+            with self.subTest(expected=expected, index=index):
+                unit = f"grabowski-job-{index:012x}"
+                directory = Path(self.temp.name) / unit
+                directory.mkdir(mode=0o700)
+                output = directory / agent_role.REVIEW_ATTEMPT_RECEIPT_NAME
+                raw = json.dumps(document).encode()
+                completed = SimpleNamespace(
+                    returncode=0, stdout_sha256=hashlib.sha256(raw).hexdigest(),
+                    stderr_sha256=hashlib.sha256(b"").hexdigest(),
+                    stdout_bytes=len(raw), stderr_bytes=0, stdout_tail=raw.decode(),
+                    stderr_tail="", output_limit_exceeded=False, stdout_content_exceeded=False,
+                    stdout_content=raw,
+                )
+                environment = {
+                    "GRABOWSKI_REVIEW_ATTEMPT_UNIT": unit, "GRABOWSKI_JOB_UNIT": unit,
+                    "GRABOWSKI_JOB_ID": unit.removeprefix("grabowski-job-"),
+                    "GRABOWSKI_JOB_ORIGIN_SHA256": "d" * 64,
+                    "GRABOWSKI_JOB_DIRECTORY": str(directory),
+                }
+                with (
+                    mock.patch.dict(os.environ, environment),
+                    mock.patch.object(agent_role, "_bound_refutation_context", return_value=context),
+                    mock.patch.object(agent_role, "_review_sandbox_argv",
+                                      return_value=(["sandbox"], None, None)) as sandbox,
+                    mock.patch.object(agent_role, "runtime_sandbox_argv", return_value=["runtime"]),
+                    mock.patch.object(agent_role, "run_bounded_capture", return_value=completed),
+                    mock.patch.object(agent_role, "toolchain_probe", return_value={"passed": True}),
+                ):
+                    agent_role.main([
+                        "--role", "review", "--repository", str(repo),
+                        "--expected-head", head, "--expected-base-head", base,
+                        "--expected-diff-sha256", diff, "--expected-dirty", "false",
+                        "--refutes-job", self.original.name, "--output", str(output),
+                        "--", "codex", "exec", "Caller prompt must not control correction",
+                    ])
+                actual_prompt = sandbox.call_args.args[1][-1]
+                self.assertIn(head, actual_prompt)
+                self.assertIn(base, actual_prompt)
+                self.assertNotIn("Caller prompt must not control correction", actual_prompt)
+                receipt = json.loads(output.read_text())
+                self.assertEqual(expected, receipt["verdict"])
+                if expected == "PASS":
+                    self.assertEqual(context["target"], receipt["review_refutation"]["target"])
+                else:
+                    self.assertNotIn("review_refutation", receipt)
+                if expected == "NEEDS_CHANGE":
+                    self.assertEqual(self.findings, receipt["findings"])
+
+    def test_source_reference_validation_is_exact_git_not_worktree_text(self):
+        repo = Path(self.temp.name) / "source"
+        repo.mkdir()
+        def run(*argv):
+            return subprocess.check_output(["git", "-C", str(repo), *argv], text=True,
+                                           stderr=subprocess.DEVNULL).strip()
+        run("init")
+        run("config", "user.email", "test@example.invalid")
+        run("config", "user.name", "Refutation Fixture")
+        (repo / "source.py").write_text("first\nsecond\nthird\n")
+        run("add", "source.py")
+        run("commit", "-m", "source")
+        head = run("rev-parse", "HEAD")
+        (repo / "source.py").write_text("working copy only\n")
+        agent_role._validate_refutation_source_refs(
+            repo, head, head, [{"evidence_refs": ["source.py:L2-L3"]}],
+        )
+        excerpts = agent_role._refutation_source_excerpts(
+            repo, head, head, {"findings": [{"finding": {"path": "source.py", "line": 2}}]},
+        )
+        self.assertEqual(["first", "second", "third"], excerpts[0]["lines"])
+        agent_role._validate_refutation_source_refs(
+            repo, head, head, [{"evidence_refs": ["source.py:L2-L3"]}], excerpts,
+        )
+        with self.assertRaisesRegex(ValueError, "not supplied"):
+            agent_role._validate_refutation_source_refs(
+                repo, head, head, [{"evidence_refs": ["source.py:L2-L3"]}], [],
+            )
+        for ref in ("source.py:L4", "missing.py:L1", "../source.py:L1",
+                    "source.py:" + "f" * 40 + ":L1", "source.py:L3-L2"):
+            with self.subTest(ref=ref), self.assertRaises((ValueError, subprocess.SubprocessError)):
+                agent_role._validate_refutation_source_refs(
+                    repo, head, head, [{"evidence_refs": [ref]}],
+                )
 
 
 class DecisionReviewReconciliationTests(unittest.TestCase):
@@ -1359,6 +1894,66 @@ class DecisionReviewReconciliationTests(unittest.TestCase):
                     "decision_review_result_invalid:grabowski-job-a88888888888:InvalidReviewDocument",
                     outcome["errors"],
                 )
+
+    def test_optional_failed_finalizer_only_job_has_no_published_review(self) -> None:
+        import grabowski_merge_guard as merge_guard
+        for mode in ("exact", "extra_output", "stderr", "wrong_receipt", "succeeded", "malformed_role"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
+                jobs = Path(temporary) / "jobs"
+                jobs.mkdir(mode=0o700)
+                failed = make_job(
+                    jobs, suffix="a88888888888", slot="independent-claude",
+                    terminal_status="succeeded" if mode == "succeeded" else "failed",
+                    review_result=None, review_role=True, attempt_bound=True, attempt_epoch=2,
+                )
+                role = failed / reviews.REVIEW_ROLE_ATTEMPT_RECEIPT_NAME
+                if mode == "malformed_role":
+                    write_private(role, "{")
+                else:
+                    role.unlink()
+                final = json.loads((failed / "finalization.json").read_text())
+                if mode == "wrong_receipt":
+                    final["final_status"] = "succeeded"
+                transcript = json.dumps({
+                    "created": False, "reason": "notification_not_requested",
+                    "finalization": {"created": True, "receipt": final},
+                }) + "\n"
+                if mode == "extra_output":
+                    transcript += reviews.RESULT_PREFIX + json.dumps(
+                        result("independent-claude", "REJECT_THIS_REVISION", 1)
+                    ) + "\n"
+                write_private(failed / "stdout.log", transcript)
+                if mode == "stderr":
+                    write_private(failed / "stderr.log", "unresolved review output")
+                outcome = self.reconcile(jobs)
+                optional = merge_guard.decision_review_blocking_errors(
+                    outcome, independent_required=False,
+                )
+                required = merge_guard.decision_review_blocking_errors(
+                    outcome, independent_required=True,
+                )
+                self.assertTrue(required["errors"])
+                if mode == "exact":
+                    self.assertEqual(outcome["attempts"][0]["classification"],
+                                     "finalized_without_published_review")
+                    self.assertEqual(optional["errors"], [])
+                    self.assertEqual(optional["status"], "optional_unavailable")
+                    self.assertEqual(merge_guard.independent_review_reconciliation_summary(
+                        outcome
+                    )["pass_count"], 0)
+                    make_job(
+                        jobs, suffix="b99999999999", slot="independent-other",
+                        terminal_status="succeeded",
+                        review_result=result("independent-other", "REJECT_THIS_REVISION", 1),
+                    )
+                    rejected = merge_guard.decision_review_blocking_errors(
+                        self.reconcile(jobs), independent_required=False,
+                    )
+                    self.assertTrue(any("material_reject" in err for err in rejected["errors"]))
+                else:
+                    self.assertTrue(optional["errors"])
+                    self.assertNotEqual(outcome["attempts"][0]["classification"],
+                                        "finalized_without_published_review")
 
     def test_v2_oauth_401_never_overrides_historical_material_reject(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -2286,6 +2881,33 @@ class DecisionReviewReconciliationTests(unittest.TestCase):
                 self.assertTrue(any(error.startswith(
                     "decision_review_result_invalid:grabowski-job-a00000000216:"
                 ) for error in outcome["errors"]))
+
+    def test_registered_input_mismatch_cannot_be_accepted_as_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            jobs = Path(temporary) / "jobs"
+            jobs.mkdir(mode=0o700)
+            directory = make_job(
+                jobs, suffix="a00000000217", slot="independent-reviewer",
+                terminal_status="succeeded", review_result=None, review_role=True,
+                attempt_bound=True,
+            )
+            metadata = json.loads((directory / "metadata.json").read_text())
+            provenance = metadata["scope"]["decision_review_provenance"]
+            bound = reviews.normalize_binding(binding("independent-reviewer"))
+            path = directory / reviews.REVIEW_ROLE_ATTEMPT_RECEIPT_NAME
+            receipt = json.loads(path.read_text())
+            metadata["scope"]["decision_review_input_sha256"] = "1" * 64
+            for value in (None, "2" * 64, "1" * 64):
+                receipt["review_input_source"] = "committed_diff"
+                receipt["review_input_sha256"] = value
+                receipt["receipt_sha256"] = reviews._agent_role_receipt_sha256(receipt)
+                write_private(path, json.dumps(receipt))
+                if value != "1" * 64:
+                    with self.assertRaisesRegex(ValueError, "registered input mismatch"):
+                        reviews._validated_review_role_evidence(metadata, bound, provenance)
+                else:
+                    outcome = reviews._validated_review_role_evidence(metadata, bound, provenance)
+                    self.assertEqual(outcome["result"]["verdict"], "PASS_THIS_REVISION")
 
     def test_v2_role_receipt_still_requires_private_parent(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

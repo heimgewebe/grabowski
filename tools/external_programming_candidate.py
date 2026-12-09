@@ -1329,6 +1329,20 @@ def _kill_process_group(process: subprocess.Popen[bytes]) -> None:
             raise CandidateError("provider process group did not terminate") from exc
 
 
+class ProviderProcessFailure(CandidateError):
+    """Bounded process evidence, never interpolated into a public exception."""
+
+    def __init__(self, message: str, returncode: int, stdout: bytes,
+                 stderr: bytes, runtime_seconds: float):
+        super().__init__(message)
+        self.reason = ("provider_timeout" if message == "provider timed out"
+                       else "provider_output_limit")
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+        self.runtime_seconds = runtime_seconds
+
+
 def run_bounded_process(
     argv: list[str],
     *,
@@ -1415,8 +1429,9 @@ def run_bounded_process(
                     failure = f"provider {name} exceeds byte limit"
                     _kill_process_group(process)
         try:
-            returncode = process.wait(timeout=5)
+            returncode = process.wait(timeout=max(0.0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
+            failure = failure or "provider timed out"
             _kill_process_group(process)
             returncode = process.wait(timeout=5)
     finally:
@@ -1424,9 +1439,12 @@ def run_bounded_process(
         _kill_process_group(process)
         if process.poll() is None:
             process.wait(timeout=5)
+    runtime_seconds = time.monotonic() - started
     if failure is not None:
-        raise CandidateError(failure)
-    return returncode, bytes(buffers["stdout"]), bytes(buffers["stderr"]), time.monotonic() - started
+        raise ProviderProcessFailure(
+            failure, returncode, bytes(buffers["stdout"]), bytes(buffers["stderr"]), runtime_seconds
+        )
+    return returncode, bytes(buffers["stdout"]), bytes(buffers["stderr"]), runtime_seconds
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1575,42 +1593,110 @@ def main(argv: list[str] | None = None) -> int:
             prompt_path=prompt_path,
         )
         environment = provider_environment()
-        executable = resolve_provider_executable(
-            command,
-            packet=packet,
-            environment=environment,
-        )
-        version_command = [executable, "--version"]
-        version_returncode, version_stdout, version_stderr, _ = run_bounded_process(
-            version_command,
-            executable=executable,
-            cwd=provider_workspace,
-            stdin_path=None,
-            timeout_seconds=60,
-            stdout_limit=64 * 1024,
-            stderr_limit=64 * 1024,
-            environment=environment,
-        )
+        def provider_failure(
+            phase: str, reason: str, returncode: int | None,
+            stdout: bytes = b"", stderr: bytes = b"", runtime_seconds: float = 0.0,
+        ) -> int:
+            # Reuse the one candidate receipt and its private diagnostic files.
+            # Failure evidence has no candidate, patch or application authority.
+            verify_provider_workspace(provider_workspace, prompt_path, prompt_bytes)
+            after = repo_snapshot(repo, packet["expected_head"], packet["context"])
+            atomic_bytes(raw_output_path, stdout, create_only=True)
+            atomic_bytes(stderr_output_path, stderr, create_only=True)
+            receipt = {
+                **{field: packet[field] for field in (
+                    "schema_version", "competition_id", "request_id", "request_fingerprint",
+                    "provider", "mode", "repository", "expected_head", "task_sha256",
+                    "packet_sha256", "runner_sha256",
+                )},
+                "kind": "external_programming_candidate_failure_receipt",
+                "prompt_sha256": sha256_bytes(prompt_bytes),
+                "phase": phase,
+                "reason": reason,
+                "returncode": returncode,
+                "timed_out": reason == "provider_timeout",
+                "runtime_seconds": round(runtime_seconds, 6),
+                "stdout_sha256": sha256_bytes(stdout),
+                "stderr_sha256": sha256_bytes(stderr),
+                "stdout_bytes": len(stdout),
+                "stderr_bytes": len(stderr),
+                "before": before,
+                "after": after,
+                "authority": "advisory_only",
+                "automatic_apply": False,
+                "automatic_commit": False,
+                "automatic_merge": False,
+                "automatic_deploy": False,
+            }
+            if packet["schema_version"] >= 2:
+                receipt["budget_contract"] = budget_contract
+            if packet["schema_version"] == 3:
+                receipt["route_contract"] = packet["route_contract"]
+            receipt["receipt_sha256"] = sha256_json(receipt)
+            atomic_json(output_path, receipt, create_only=True)
+            print(json.dumps({
+                "ok": False, "phase": phase, "error": reason,
+                "returncode": returncode, "timed_out": receipt["timed_out"],
+                "receipt_sha256": receipt["receipt_sha256"],
+            }, sort_keys=True), file=sys.stderr)
+            return 2
+
+        phase = "provider_version_preflight"
+        try:
+            executable = resolve_provider_executable(
+                command, packet=packet, environment=environment
+            )
+        except (CandidateError, OSError):
+            return provider_failure(phase, "provider_executable_unavailable", None)
+        try:
+            version_returncode, version_stdout, version_stderr, version_runtime = run_bounded_process(
+                [executable, "--version"],
+                executable=executable,
+                cwd=provider_workspace,
+                stdin_path=None,
+                timeout_seconds=60,
+                stdout_limit=64 * 1024,
+                stderr_limit=64 * 1024,
+                environment=environment,
+            )
+        except ProviderProcessFailure as exc:
+            return provider_failure(
+                phase, exc.reason, exc.returncode, exc.stdout, exc.stderr, exc.runtime_seconds
+            )
+        except OSError:
+            return provider_failure(phase, "provider_process_error", None)
         version_output = (version_stdout or version_stderr).decode("utf-8", errors="replace").strip()
         if version_returncode != 0 or not version_output:
-            raise CandidateError("provider version preflight failed")
+            return provider_failure(
+                phase, "provider_version_preflight_failed", version_returncode,
+                version_stdout, version_stderr, version_runtime,
+            )
         verify_provider_workspace(provider_workspace, prompt_path, prompt_bytes)
         version_text = version_output.splitlines()[0]
-        returncode, stdout, stderr, runtime_seconds = run_bounded_process(
-            command,
-            executable=executable,
-            cwd=provider_cwd,
-            stdin_path=stdin_path,
-            timeout_seconds=args.timeout_seconds + 30,
-            stdout_limit=MAX_RAW_OUTPUT_BYTES,
-            stderr_limit=MAX_RAW_OUTPUT_BYTES,
-            environment=environment,
-        )
+        phase = "provider_execution"
+        try:
+            returncode, stdout, stderr, runtime_seconds = run_bounded_process(
+                command,
+                executable=executable,
+                cwd=provider_cwd,
+                stdin_path=stdin_path,
+                timeout_seconds=args.timeout_seconds + 30,
+                stdout_limit=MAX_RAW_OUTPUT_BYTES,
+                stderr_limit=MAX_RAW_OUTPUT_BYTES,
+                environment=environment,
+            )
+        except ProviderProcessFailure as exc:
+            return provider_failure(
+                phase, exc.reason, exc.returncode, exc.stdout, exc.stderr, exc.runtime_seconds
+            )
+        except OSError:
+            return provider_failure(phase, "provider_process_error", None)
         verify_provider_workspace(provider_workspace, prompt_path, prompt_bytes)
+        if returncode != 0:
+            return provider_failure(phase, "provider_exit_nonzero", returncode,
+                                    stdout, stderr, runtime_seconds)
         atomic_bytes(raw_output_path, stdout, create_only=True)
         atomic_bytes(stderr_output_path, stderr, create_only=True)
-        if returncode != 0:
-            raise CandidateError(f"provider exited with {returncode}; stderr_sha256={sha256_bytes(stderr)}")
         text = stdout.decode("utf-8", errors="strict")
         envelope: dict[str, Any] = {}
         output_wrapper = {

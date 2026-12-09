@@ -295,6 +295,11 @@ class BackupNtfsOperationTests(unittest.TestCase):
                         operations.PLATFORM_CONNECTOR_CAPTURE_OPERATION,
                         operations.BLOCKADE_AUTHORITY_HARDEN_OPERATION,
                         operations.NATIVE_BUILD_RECEIPT_OPERATION,
+                        operations.NATIVE_DAY2_PREFLIGHT_OPERATION,
+                        operations.NATIVE_DAY2_STAGE_OPERATION,
+                        operations.NATIVE_DAY2_OBSERVE_OPERATION,
+                        operations.NATIVE_DAY2_PROMOTE_OPERATION,
+                        operations.NATIVE_APP_RELEASE_OPERATION,
                     },
                     set(missing["operations"]),
                 )
