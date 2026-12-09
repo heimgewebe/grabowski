@@ -8023,7 +8023,11 @@ document.querySelector('select').addEventListener('change',()=>{
 <div role=gridcell aria-label="Duplicate Day" onclick="fetch('/wrong')">7</div>
 <div role=gridcell id=old aria-label="Stale Day" onclick="fetch('/wrong')">8</div>
 <form action="/wrong"><button role=gridcell aria-label="Submit Day">9</button></form>
+<label role=gridcell aria-label="Label Day" for=label-submit>12</label>
+<label for=label-submit><span role=gridcell aria-label="Wrapped Day">13</span></label>
 </div></div>
+<form action="/wrong" onsubmit="event.preventDefault();document.getElementById('label-effect').hidden=false;fetch('/wrong')"><button id=label-submit>Associated Submit</button></form>
+<h2 id=label-effect hidden>Label Submit Triggered</h2>
 <button type=button onclick="const n=document.getElementById('old');n.replaceWith(n.cloneNode(true));this.textContent='Changed'">Change cell</button>
 <div role=group><p>Fixture A</p><button type=button aria-expanded=false onmouseenter="this.setAttribute('aria-expanded','true');document.getElementById('a').hidden=false" onclick="fetch('/wrong')">Voice control</button>
 <button role=menuitem id=a hidden>Menu A</button></div>
@@ -8119,11 +8123,13 @@ document.querySelector('select').addEventListener('change',()=>{
                 self.assertTrue(hidden["ok"], hidden)
                 self.assertEqual(hidden["state"]["elements"], [])
                 for name, count in (("Disabled Day", 1), ("Duplicate Day", 2), ("Stale Da", 1),
-                                    ("Submit Day", 1)):
+                                    ("Submit Day", 1), ("Label Day", 1),
+                                    ("Wrapped Day", 1)):
                     selection = filter_for("gridcell", name)
                     blocked = act("click_gridcell", selection, observe(selection, count))
                     self.assertFalse(blocked["ok"], blocked)
                     self.assertEqual(blocked["result_code"], "element-contract")
+                observe(filter_for("heading", "Label Submit Triggered"), 0)
                 selection = filter_for("gridcell", "Stale Day")
                 stale = observe(selection, 1)
                 change = filter_for("button", "Change cell")

@@ -4881,6 +4881,11 @@ try {
           !el.contains(document.elementFromPoint(x,y))) return null;
       if (action === 'click_gridcell') {
         if (el.getAttribute('role') !== 'gridcell' || !el.closest('[role=grid],[role=treegrid]')) return null;
+        // A label's native default action can forward a click to an
+        // associated control outside this cell, including a submit button.
+        // Grid activation does not authorize either direct or delegated
+        // native form activation; reject label targets and descendants.
+        if (el.closest('label')) return null;
         const native = el.closest('a[href],button,input,textarea,select');
         if (native && (native !== el || el.localName !== 'button' || (el.form && el.type !== 'button'))) return null;
         // Exact object activation avoids a coordinate click racing onto a
