@@ -8016,6 +8016,8 @@ document.querySelector('select').addEventListener('change',()=>{
 <div role=grid><div role=row>
 <div role=gridcell aria-label="Day Four" aria-selected=false onclick="this.setAttribute('aria-selected','true')">4</div>
 <div role=gridcell aria-label="Day Close" onclick="this.remove()">5</div>
+<div role=gridcell aria-label="Day Rename" aria-selected=false onclick="this.setAttribute('aria-label','Different calendar label')">10</div>
+<div role=gridcell aria-label="Day Hidden" onclick="this.hidden=true;this.style.display='none'">11</div>
 <div role=gridcell aria-label="Disabled Day" aria-disabled=true onclick="fetch('/wrong')">6</div>
 <div role=gridcell aria-label="Duplicate Day" onclick="fetch('/wrong')">7</div>
 <div role=gridcell aria-label="Duplicate Day" onclick="fetch('/wrong')">7</div>
@@ -8107,6 +8109,15 @@ document.querySelector('select').addEventListener('change',()=>{
                 closed = act("click_gridcell", selection, observe(selection, 1))
                 self.assertTrue(closed["ok"], closed)
                 self.assertEqual(closed["state"]["elements"], [])
+                selection = filter_for("gridcell", "Day Rename")
+                renamed = act("click_gridcell", selection, observe(selection, 1))
+                self.assertFalse(renamed["ok"], renamed)
+                self.assertEqual(renamed["result_code"], "navigation-uncorrelated")
+                observe(filter_for("gridcell", "Different calendar label"), 1)
+                selection = filter_for("gridcell", "Day Hidden")
+                hidden = act("click_gridcell", selection, observe(selection, 1))
+                self.assertTrue(hidden["ok"], hidden)
+                self.assertEqual(hidden["state"]["elements"], [])
                 for name, count in (("Disabled Day", 1), ("Duplicate Day", 2), ("Stale Da", 1),
                                     ("Submit Day", 1)):
                     selection = filter_for("gridcell", name)

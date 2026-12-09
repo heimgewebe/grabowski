@@ -4858,6 +4858,18 @@ try {
     // Inspect only the resolved exact node, never a caller-provided selector.
     function pointerTarget(origin, action) {
       const el = this;
+      // The exact object remains bound even if its accessible name changes.
+      // An empty filtered AX readback alone cannot establish dismissal.
+      if (action === 'verify_dismissed') {
+        if (!(el instanceof HTMLElement) || el.ownerDocument !== document ||
+            window.top !== window || location.origin !== origin) return null;
+        if (!el.isConnected) return {dismissed:true};
+        const visibility = getComputedStyle(el).visibility;
+        return {dismissed:el.getClientRects().length === 0 ||
+          visibility === 'hidden' || visibility === 'collapse' ||
+          (typeof el.checkVisibility === 'function' &&
+           !el.checkVisibility({opacityProperty:true,visibilityProperty:true}))};
+      }
       if (!(el instanceof HTMLElement) || !el.isConnected || el.ownerDocument !== document ||
           window.top !== window || location.origin !== origin || el.getRootNode() !== document ||
           el.matches(':disabled') || el.closest('[inert],[hidden],[aria-hidden=true],[aria-disabled=true]') ||
@@ -4896,7 +4908,9 @@ try {
           const state = await readState();
           if (state.origin !== before.origin || state.main_frame_id !== before.main_frame_id ||
               state.loader_id !== before.loader_id) throw new Error('navigation-uncorrelated');
-          if (state.elements.length === 0 || (state.elements.length === 1 &&
+          const dismissed = state.elements.length === 0 &&
+            (await invoke('verify_dismissed'))?.dismissed === true;
+          if (dismissed || (state.elements.length === 1 &&
               state.elements[0].backend_node_id === expected.backend_node_id &&
               state.elements[0].name === expected.name && state.elements[0].role === role &&
               expected.interaction_state?.selected !== true &&
