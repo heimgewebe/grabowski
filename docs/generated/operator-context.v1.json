@@ -3933,7 +3933,7 @@
       "src/grabowski_native_receipt.py": "1487c42c1ad0d1e2ac01d00b812925b7b8ce2d1d946242ab4b8422b7dff3a200",
       "src/grabowski_nonconflict.py": "ea52f020e073a6417bc699edf031db40fb201faee217803e1502529ddc4f0bf2",
       "src/grabowski_ntfy_dispatch.py": "baf5c167603f442fb2672dd108611aa448d9414c59a8a97fad27ab3bc4aea363",
-      "src/grabowski_operations.py": "dbefeb9b7623d5ef8e42025b9b9afe604e0c2378fcbb7dcde45eb30ef3fff232",
+      "src/grabowski_operations.py": "c812dc992980408177758395e4efd758ea69b03b2ea40929b45def36cd758b2a",
       "src/grabowski_operator.py": "06a361c2bcc2ccf825fd44218ebd4bc9534fc771586ee38246bb0bead8ff102f",
       "src/grabowski_operator_fence.py": "3aa93fd4bb690642526e5b263ffcb21d92f28b4d826ee3a5737df13b9b9976f5",
       "src/grabowski_operator_fence_enforcement.py": "515cdcf1e22cb4ea920b1712f2bb0512b57ed98d6f297ab8e1bd0b06a9049e3f",
