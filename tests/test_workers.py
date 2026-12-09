@@ -2348,12 +2348,17 @@ globalThis.fetch = async () => ({
         self.assertEqual(stored["properties"]["ActiveState"], "failed")
         self.assertTrue(workers._terminalization_core_complete(stored["terminalization"]))
         self.assertTrue(workers._terminalization_action_required(stored))
-        with patch.object(workers, "_observe", side_effect=AssertionError("failure proof must be reused")), patch.object(
-            workers, "_reset_failed_unit", return_value={"status": "reset"}
-        ):
-            status = workers.worker_status(identifier)
-        self.assertEqual(status["state"], "failed")
-        self.assertTrue(workers._terminalization_settled(status["last_observation"]))
+        with patch.object(workers.operator, "_run", return_value=self._periodic_unit_probe(worker)), patch.object(
+            workers, "_browser_native_listener_closed", return_value=True
+        ), patch.object(workers, "_release", side_effect=AssertionError("already released")), patch.object(
+            workers, "_cleanup", side_effect=AssertionError("already cleaned")
+        ), patch.object(workers, "_reset_failed_unit", side_effect=AssertionError("already absent")):
+            retried = workers.reconcile_running_workers()
+        self.assertEqual(retried["terminalized"], [{"worker_id": identifier, "state": "failed", "settled": True}])
+        stored = json.loads(workers._row(identifier)["last_observation_json"])
+        self.assertEqual(stored["prior_observation"]["properties"]["ActiveState"], "failed")
+        self.assertTrue(workers._terminalization_settled(stored))
+        self.assertEqual(workers.reconcile_running_workers()["examined"], 0)
 
     def test_manual_worker_ambiguous_probe_cannot_release_profile(self):
         worker = self._running_browser(port=9466)
@@ -2393,14 +2398,69 @@ globalThis.fetch = async () => ({
             with self.assertRaises(BlockingIOError):
                 workers.worker_stop(identifier)
         workers._update(identifier, "launching")
-        with patch.object(workers, "_observe", side_effect=AssertionError("launching must not be probed")), patch.object(
-            workers.operator, "_run_mutating_user_systemd_unit", side_effect=AssertionError("launching must not be stopped")
-        ):
-            self.assertEqual(workers.reconcile_running_workers()["examined"], 0)
+        with patch.object(workers.operator, "_run", return_value=self._periodic_unit_probe(worker)), patch.object(
+            workers, "_browser_native_listener_closed", return_value=True
+        ), patch.object(workers.operator, "_run_mutating_user_systemd_unit", side_effect=AssertionError("unconfirmed launch must not be stopped")):
+            observed = workers.reconcile_running_workers()
+            self.assertEqual(observed["deferred"], [{"worker_id": identifier, "reason": "launch-unconfirmed"}])
             self.assertEqual(workers.worker_status(identifier)["state"], "launching")
             with self.assertRaisesRegex(RuntimeError, "launch is not settled"):
                 workers.worker_stop(identifier)
         self.assertTrue(Path(worker["profile_path"]).is_dir())
+
+    def test_periodic_worker_orphaned_launch_recovers_positive_native_unit(self):
+        worker = self._running_browser(port=9482)
+        identifier = worker["worker_id"]
+        workers._update(identifier, "launching")
+        active = self._periodic_unit_probe(
+            worker, LoadState="loaded", ActiveState="active", SubState="running", MainPID="123",
+        )
+        with patch.object(workers.operator, "_run", return_value=active), patch.object(
+            workers, "_browser_cdp_target_health", side_effect=AssertionError("periodic path must not use browser")
+        ):
+            recovered = workers.reconcile_running_workers()
+        self.assertEqual(recovered["deferred"], [{"worker_id": identifier, "reason": "launch-recovered"}])
+        self.assertEqual(workers._row(identifier)["state"], "running")
+        self.assertTrue(Path(worker["profile_path"]).is_dir())
+        with patch.object(workers.operator, "_run", return_value=self._periodic_unit_probe(worker)), patch.object(
+            workers, "_browser_native_listener_closed", return_value=True
+        ):
+            self.assertEqual(workers.reconcile_running_workers()["terminalized"],
+                             [{"worker_id": identifier, "state": "completed", "settled": True}])
+
+    def test_orphaned_launch_can_be_stopped_under_existing_lifecycle_lock(self):
+        worker = self._running_browser(port=9483)
+        identifier = worker["worker_id"]
+        workers._update(identifier, "launching")
+        active = self._periodic_unit_probe(
+            worker, LoadState="loaded", ActiveState="active", SubState="running", MainPID="123",
+        )
+        absent = self._periodic_unit_probe(worker)
+        with patch.object(workers.operator, "_run", side_effect=[active, absent, absent]), patch.object(
+            workers, "_browser_native_listener_closed", return_value=True
+        ), patch.object(workers.operator, "_run_mutating_user_systemd_unit", return_value=result()) as stop:
+            stopped = workers.worker_stop(identifier)
+        self.assertEqual(stopped["worker"]["state"], "stopped")
+        self.assertEqual(stop.call_args.args, (worker["unit"], "stop"))
+        self.assertFalse(Path(worker["profile_path"]).exists())
+
+    def test_periodic_worker_retries_partial_terminal_receipt(self):
+        worker = self._running_browser(port=9484)
+        identifier = worker["worker_id"]
+        probe = self._periodic_unit_probe(worker)
+        with patch.object(workers.operator, "_run", return_value=probe), patch.object(
+            workers, "_browser_native_listener_closed", return_value=True
+        ), patch.object(workers, "_cleanup", return_value={"status": "partial"}):
+            first = workers.reconcile_running_workers()
+        self.assertEqual(first["terminalized"], [{"worker_id": identifier, "state": "completed", "settled": False}])
+        self.assertTrue(Path(worker["profile_path"]).exists())
+        with patch.object(workers.operator, "_run", return_value=probe), patch.object(
+            workers, "_browser_native_listener_closed", return_value=True
+        ):
+            second = workers.reconcile_running_workers()
+        self.assertEqual(second["terminalized"], [{"worker_id": identifier, "state": "completed", "settled": True}])
+        self.assertFalse(Path(worker["profile_path"]).exists())
+        self.assertEqual(workers.reconcile_running_workers()["examined"], 0)
 
     def test_worker_lifecycle_independent_instances_and_missing_inode_exclusion(self):
         first = self._running_browser(port=9467)

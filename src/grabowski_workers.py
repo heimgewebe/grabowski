@@ -1513,11 +1513,9 @@ def _terminalization_action_required(observation: dict[str, Any]) -> bool:
     )
 
 
-def _terminal_observation_confirmed(
-    record: dict[str, Any], observation: dict[str, Any], *, periodic: bool = False
+def _native_observation_complete(
+    record: dict[str, Any], observation: dict[str, Any], *, extended: bool
 ) -> bool:
-    if observation.get("state") not in WORKER_HISTORY_STATES:
-        return False
     probe = observation.get("probe")
     properties = observation.get("properties")
     if not isinstance(probe, dict) or not isinstance(properties, dict):
@@ -1527,7 +1525,7 @@ def _terminal_observation_confirmed(
             or probe.get("stderr_truncated") is not False):
         return False
     required = ("LoadState", "ActiveState", "SubState")
-    if periodic:
+    if extended:
         required += ("Id", "MainPID", "ControlPID", "ControlGroup", "TasksCurrent", "Job")
     raw = probe.get("stdout")
     if not isinstance(raw, str):
@@ -1536,6 +1534,17 @@ def _terminal_observation_confirmed(
         values = [line.split("=", 1)[1] for line in raw.splitlines() if line.startswith(key + "=")]
         if len(values) != 1 or values[0] != properties.get(key):
             return False
+    return not extended or properties["Id"] == record["unit"]
+
+
+def _terminal_observation_confirmed(
+    record: dict[str, Any], observation: dict[str, Any], *, periodic: bool = False
+) -> bool:
+    if observation.get("state") not in WORKER_HISTORY_STATES:
+        return False
+    if not _native_observation_complete(record, observation, extended=periodic):
+        return False
+    properties = observation["properties"]
     if tuple(properties[key] for key in ("LoadState", "ActiveState", "SubState")) not in {
         ("not-found", "inactive", "dead"),
         ("loaded", "inactive", "dead"),
@@ -1543,8 +1552,6 @@ def _terminal_observation_confirmed(
     }:
         return False
     if periodic:
-        if record.get("state") != "running" or properties["Id"] != record["unit"]:
-            return False
         if properties["MainPID"] != "0" or properties["ControlPID"] != "0":
             return False
         if properties["Job"] not in {"", "0"}:
@@ -1560,17 +1567,32 @@ def _reconcile_record(
     record: dict[str, Any], *, observation: dict[str, Any] | None = None,
     periodic: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    if record["state"] == "launching":
-        return record, {"state": "launching"}
+    launching = record["state"] == "launching"
     if observation is None:
-        observation = _observe(record)
+        observation = _observe(record, periodic=True) if launching else _observe(record)
     state = observation["state"]
+    if launching:
+        # Lifecycle exclusion rules out a cooperating launcher. A released
+        # lock alone does not prove that an orphaned systemd-run submitted its
+        # job. Recover a positively identified loaded unit; preserve ambiguity
+        # if no native unit was observed.
+        if not _native_observation_complete(record, observation, extended=True):
+            return record, observation
+        properties = observation["properties"]
+        if properties["LoadState"] != "loaded":
+            return record, observation
+        if state == "running":
+            if properties["ActiveState"] not in {"active", "activating", "reloading", "deactivating"}:
+                return record, observation
+            if not periodic and record["kind"] == "browser" and observation.get("browser_control", {}).get("state") == "not-probed":
+                observation = {**observation, "browser_control": _browser_cdp_target_health(record)}
+            return _update(record["worker_id"], "running", observation=observation), observation
     if state in WORKER_ACTIVE_STATES:
         if periodic or record["state"] in WORKER_HISTORY_STATES:
             return record, observation
         return _update(record["worker_id"], state, observation=observation), observation
-    if not _terminal_observation_confirmed(record, observation, periodic=periodic):
-        if periodic or record["state"] in WORKER_HISTORY_STATES:
+    if not _terminal_observation_confirmed(record, observation, periodic=periodic or launching):
+        if periodic or launching or record["state"] in WORKER_HISTORY_STATES:
             return record, observation
         # An explicit status request must not present stale readiness after
         # an ambiguous probe. Preserve ownership and expose the uncertainty.
@@ -1582,12 +1604,22 @@ def _reconcile_record(
     # before any owner-specific effects; never re-probe with weaker evidence.
     if _row(record["worker_id"]) != record:
         raise RuntimeError("Worker lifecycle state changed before terminalization")
+    previous = None
     if record["state"] in WORKER_HISTORY_STATES:
         state = record["state"]
-    terminalization = {
-        "release": _release(record),
-        "cleanup": _cleanup(record),
-    }
+        previous = json.loads(record["last_observation_json"] or "{}")
+        prior = _prior_observation_summary(record)
+        if prior is not None:
+            observation = {**observation, "prior_observation": prior}
+    retained = previous.get("terminalization") if previous else None
+    if periodic and isinstance(retained, dict) and _terminalization_core_complete(retained):
+        # A reset-only retry must not repeat already settled core effects.
+        terminalization = dict(retained)
+    else:
+        terminalization = {
+            "release": _release(record),
+            "cleanup": _cleanup(record),
+        }
     observation = {**observation, "state": state, "terminalization": terminalization}
     if _terminalization_core_complete(terminalization):
         if _failed_unit_evidence(observation):
@@ -1595,11 +1627,36 @@ def _reconcile_record(
             # terminal proof first; an interrupted reset is recovered by the
             # existing incomplete-terminalization path without losing it.
             record = _update(record["worker_id"], state, observation=observation)
-        terminalization["unit_reset"] = _reset_failed_unit(record, observation)
+        if periodic and observation["properties"]["ActiveState"] != "failed":
+            # The accepted exact native probe already proves that there is no
+            # failed marker to reset. Retain the previous failure attribution.
+            terminalization["unit_reset"] = {
+                "status": "not-required",
+                "probe": {"status": "not-failed", "properties": observation["properties"],
+                          "result": observation["probe"]},
+            }
+        else:
+            terminalization["unit_reset"] = _reset_failed_unit(record, observation)
     # A crash during core effects leaves the running row eligible for a fresh
     # terminal observation; the existing owner-bound effects are retryable.
     stored = _update(record["worker_id"], state, observation=observation)
     return stored, observation
+
+
+def _pending_terminalization_json(raw: str | None) -> bool:
+    """Derive retry eligibility from the existing receipt, not a second state."""
+    try:
+        observation = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return False
+    return isinstance(observation, dict) and _terminalization_action_required(observation)
+
+
+def _periodic_worker_eligible(record: dict[str, Any]) -> bool:
+    return record["state"] in WORKER_ACTIVE_STATES or (
+        record["state"] in WORKER_HISTORY_STATES
+        and _pending_terminalization_json(record["last_observation_json"])
+    )
 
 
 def reconcile_running_workers(*, batch_size: int = PERIODIC_WORKER_BATCH_LIMIT) -> dict[str, Any]:
@@ -1611,23 +1668,28 @@ def reconcile_running_workers(*, batch_size: int = PERIODIC_WORKER_BATCH_LIMIT) 
     if connection is None:
         return result
     try:
-        # A stateless rotation avoids repeatedly probing the same live rows.
-        # Only stored running identities are selected, never launching/history.
+        # Keep unfinished terminal receipts in the same rotating budget.
+        # Use the existing predicate for SQL selection and fresh locked
+        # readback, without a second persistent retry flag or queue.
+        connection.create_function("terminalization_pending", 1, _pending_terminalization_json, deterministic=True)
+        eligible = ("state IN ('launching','running') OR "
+                    "(state IN ('completed','failed','stopped','interrupted') "
+                    "AND terminalization_pending(last_observation_json))")
         connection.execute("BEGIN")
         count = connection.execute(
-            "SELECT count(*) FROM workers WHERE state='running'"
+            f"SELECT count(*) FROM workers WHERE {eligible}"
         ).fetchone()[0]
         if not count:
             return result
         offset = ((_now() // 300) * batch_size) % count
         rows = connection.execute(
-            "SELECT worker_id FROM workers WHERE state='running' ORDER BY worker_id LIMIT ? OFFSET ?",
+            f"SELECT worker_id FROM workers WHERE {eligible} ORDER BY worker_id LIMIT ? OFFSET ?",
             (batch_size, offset),
         ).fetchall()
         remaining = min(count, batch_size) - len(rows)
         if remaining:
             rows += connection.execute(
-                "SELECT worker_id FROM workers WHERE state='running' ORDER BY worker_id LIMIT ?",
+                f"SELECT worker_id FROM workers WHERE {eligible} ORDER BY worker_id LIMIT ?",
                 (remaining,),
             ).fetchall()
         identifiers = [row["worker_id"] for row in rows]
@@ -1638,16 +1700,23 @@ def reconcile_running_workers(*, batch_size: int = PERIODIC_WORKER_BATCH_LIMIT) 
         try:
             with _worker_lifecycle(identifier):
                 record = _row(identifier)
-                if record["state"] != "running":
+                if not _periodic_worker_eligible(record):
                     result["deferred"].append({"worker_id": identifier, "reason": "state-changed"})
                     continue
                 if record["kind"] not in {"browser", "gui"} or record["unit"] != f"grabowski-{record['kind']}-worker-{identifier}.service":
                     raise RuntimeError("Worker unit identity differs")
                 observation = _observe(record, periodic=True)
-                if not _terminal_observation_confirmed(record, observation, periodic=True):
-                    result["deferred"].append({"worker_id": identifier, "reason": "not-confirmed-terminal"})
-                    continue
-                stored, observation = _reconcile_record(record, observation=observation, periodic=True)
+                if record["state"] == "launching":
+                    stored, observation = _reconcile_record(record, observation=observation, periodic=True)
+                    if stored["state"] in WORKER_ACTIVE_STATES:
+                        reason = "launch-recovered" if stored["state"] == "running" else "launch-unconfirmed"
+                        result["deferred"].append({"worker_id": identifier, "reason": reason})
+                        continue
+                else:
+                    if not _terminal_observation_confirmed(record, observation, periodic=True):
+                        result["deferred"].append({"worker_id": identifier, "reason": "not-confirmed-terminal"})
+                        continue
+                    stored, observation = _reconcile_record(record, observation=observation, periodic=True)
                 result["terminalized"].append({
                     "worker_id": identifier, "state": stored["state"],
                     "settled": _terminalization_settled(observation),
@@ -8068,7 +8137,8 @@ def _worker_status_locked(worker_id: str, *, expected_kind: str | None = None) -
     if expected_kind is not None and record["kind"] != expected_kind:
         raise ValueError(f"Worker is not a {expected_kind} worker")
     if record["state"] == "launching":
-        return _public(record)
+        stored, _observation = _reconcile_record(record)
+        return _public(stored)
     if record["state"] == "stopped":
         stored, _observation = _reconcile_stopped_record(record)
     elif record["state"] in WORKER_HISTORY_STATES and record[
@@ -8118,7 +8188,15 @@ def _worker_stop_locked(worker_id: str, *, expected_kind: str | None = None) -> 
     if expected_kind is not None and record["kind"] != expected_kind:
         raise ValueError(f"Worker is not a {expected_kind} worker")
     if record["state"] == "launching":
-        raise RuntimeError("Worker launch is not settled")
+        observation = _observe(record, periodic=True)
+        properties = observation["properties"]
+        if not (
+            _native_observation_complete(record, observation, extended=True)
+            and properties["LoadState"] == "loaded"
+        ):
+            raise RuntimeError("Worker launch is not settled")
+        # A positively identified native unit can be explicitly stopped even
+        # if the launcher's final database update was interrupted.
     result = operator._run_mutating_user_systemd_unit(
         record["unit"],
         "stop",
