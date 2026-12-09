@@ -510,7 +510,9 @@ print(json.dumps(runtime.resolve_host_capability({intent!r}), sort_keys=True))
         self.assertEqual(result["authority"], "commonserver_native_diagnostics")
         self.assertEqual(result["authority_kind"], "capability_locator_only")
         self.assertEqual(result["resolved_locator"]["entryArgvPrefix"],
-                         ["/usr/bin/iostat", "-o", "JSON", "-dx", "1", "1"])
+                         ["/usr/bin/iostat", "-y", "-o", "JSON", "-dx", "1", "1"])
+        self.assertEqual(result["resolved_locator"]["diagnosticArgv"]["diskIo"],
+                         result["resolved_locator"]["entryArgvPrefix"])
         self.assertEqual(result["resolved_locator"]["diagnosticArgv"]["memory"], ["/usr/bin/free", "-b"])
         self.assertEqual(result["contract_identity"]["canonical"]["source"],
                          "native_release_source_snapshot")

@@ -34,6 +34,7 @@
       "entryKind": "argv",
       "entryArgvPrefix": [
         "/usr/bin/iostat",
+        "-y",
         "-o",
         "JSON",
         "-dx",
@@ -43,6 +44,7 @@
       "diagnosticArgv": {
         "diskIo": [
           "/usr/bin/iostat",
+          "-y",
           "-o",
           "JSON",
           "-dx",
