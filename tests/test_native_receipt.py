@@ -2071,6 +2071,9 @@ class NativePostBootObservationTests(unittest.TestCase):
         admit = Mock(return_value=admission)
         if failure == "foreign":
             admit.return_value = dict(admission, connector_id="secondary")
+        if failure == "legacy":
+            admit.return_value = dict(admission, policy_mode="legacy-unrestricted",
+                                      policy_enforced=False)
         if failure == "revoked":
             admit.side_effect = [admission, admission, PermissionError("revoked")]
         if failure == "unverified":
@@ -2137,10 +2140,10 @@ class NativePostBootObservationTests(unittest.TestCase):
             result = native.promote(self.op, self.priv,
                 {"confirmation": native._PROMOTE_CONFIRMATION}, admit_new_promotion=admit)
             self.priv._run_power_command.assert_not_called()
-            if failure in ("foreign", "unverified"):
+            if failure in ("foreign", "legacy", "unverified"):
                 observe.assert_not_called()
                 accepted.assert_not_called()
-            if failure in ("foreign", "unverified", "functional"):
+            if failure in ("foreign", "legacy", "unverified", "functional"):
                 issue.assert_not_called()
                 execute.assert_not_called()
             else:
@@ -2158,6 +2161,7 @@ class NativePostBootObservationTests(unittest.TestCase):
 
     def test_authenticated_admission_denies_foreign_or_unverified_inputs(self):
         for failure, status in (("foreign", "promotion_blocked"),
+                                ("legacy", "promotion_blocked"),
                                 ("unverified", "promotion_evidence_unconfirmed"),
                                 ("functional", "promotion_blocked")):
             with self.subTest(failure=failure):

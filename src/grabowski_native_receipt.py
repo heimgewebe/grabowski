@@ -2141,9 +2141,12 @@ def _promote_authenticated_testboot(
     own digest. The root-owned broker and executor keep their existing checks.
     """
     admission = admit()
-    if (admission.get("connector_id") != "primary"
-            or admission.get("read_only_only") is not False):
-        raise PermissionError("authenticated primary promotion admission required")
+    if (not isinstance(admission, dict)
+            or admission.get("connector_id") != "primary"
+            or admission.get("read_only_only") is not False
+            or admission.get("policy_enforced") is not True
+            or admission.get("policy_mode") not in {"unrestricted", "allowlist"}):
+        raise PermissionError("authenticated primary promotion admission with enforced policy required")
     require_lease()
     if (live["current"] != live["booted"] or live["profile"] != live["booted"]
             or live["approved"] == live["booted"]):

@@ -1859,8 +1859,10 @@ def _require_native_promotion_admission(ctx: base.Context | None) -> dict[str, A
          "parameters": {"confirmation": "accept-and-promote-current-testboot"}})
     if (not isinstance(authorization, dict)
             or authorization.get("connector_id") != "primary"
-            or authorization.get("read_only_only") is not False):
-        raise PermissionError("promotion requires authenticated primary operator")
+            or authorization.get("read_only_only") is not False
+            or authorization.get("policy_enforced") is not True
+            or authorization.get("policy_mode") not in {"unrestricted", "allowlist"}):
+        raise PermissionError("promotion requires authenticated primary operator with enforced policy")
     if operator._trusted_owner_mode() is not True:
         raise PermissionError("trusted-owner promotion admission required")
     operator._require_operator_mutation("power_execute", host="heim-pc")
