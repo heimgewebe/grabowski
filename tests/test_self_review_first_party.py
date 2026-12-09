@@ -441,10 +441,19 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
             self.assertNotIn("generated_mirror_coverage_sha256", item)
 
     def test_large_shared_axis_receipt_roundtrips_with_exact_read_ids(self) -> None:
-        axes = self.root / "large-axes"
+        historical = self.root / "large-history"
+        historical.mkdir(mode=0o700)
+        axes = historical / "axes"
         axes.mkdir(mode=0o700)
-        path = axes / (review.REQUIRED_AXES[0] + ".json")
-        record = {"sealed_read_ids": [f"{number:032x}" for number in range(500)]}
+        axis = review.REQUIRED_AXES[0]
+        path = axes / (axis + ".json")
+        old = {"session_id": "a" * 32, "binding_sha256": "b" * 64,
+               "expires_at_unix": self.now + 1}
+        record = {
+            "session_id": old["session_id"], "binding_sha256": old["binding_sha256"],
+            "axis": axis, "submitted_at_unix": self.now, "report": {"findings": []},
+            "sealed_read_ids": [f"{number:032x}" for number in range(500)],
+        }
         self.assertGreater(len(review._canonical(record)), review.MAX_RECEIPT)
         review._write_signed_record(
             path, record, key=self.key, signers=self.signers,
@@ -456,6 +465,10 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
         ))
         with self.assertRaisesRegex(review.ReviewExecutionRejected, "receipt over budget"):
             review._read_signed_record(path, signers=self.signers, root_owned_signers=False)
+        self.assertEqual({}, review._reuse_intervening_material_axes(
+            old, historical, since_unix=self.now, signers=self.signers,
+            root_owned_signers=False,
+        ))
         envelope = json.loads(path.read_text())
         envelope["record"]["sealed_read_ids"][0] = "f" * 32
         path.write_bytes(review._canonical(envelope))
@@ -463,6 +476,11 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
             review._read_signed_record(
                 path, signers=self.signers, root_owned_signers=False,
                 max_bytes=review.FIRST_PARTY_MAX_AXIS_BYTES,
+            )
+        with self.assertRaises(review.ReviewExecutionRejected):
+            review._reuse_intervening_material_axes(
+                old, historical, since_unix=self.now, signers=self.signers,
+                root_owned_signers=False,
             )
 
     def test_generated_mirror_opt_in_is_signed_and_recomputed_at_seal(self) -> None:

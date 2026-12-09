@@ -80,7 +80,7 @@ FIRST_PARTY_REVIEW_ROOT = (
 FIRST_PARTY_SESSION_TTL_SECONDS = 24 * 60 * 60
 FIRST_PARTY_MAX_DIFF_BYTES = 36 * 1024 * 1024
 FIRST_PARTY_MAX_CHANGED_PATHS = 4608
-# Only signed session inventories may exceed the standard per-record cap.
+# Signed session inventories and exact axis read sets use bounded larger records.
 FIRST_PARTY_MAX_SESSION_BYTES = 512 * 1024
 # Axes bind the exact authenticated read-ID snapshot. Large reviews need a
 # bounded record budget distinct from ordinary receipts; the format is unchanged.
@@ -2364,7 +2364,7 @@ def _reuse_intervening_material_axes(
             raise ReviewExecutionRejected("first-party coverage historical axis invalid")
         record = _read_signed_record(
             historical_root / "axes" / name, signers=signers,
-            root_owned_signers=root_owned_signers,
+            root_owned_signers=root_owned_signers, max_bytes=FIRST_PARTY_MAX_AXIS_BYTES,
         )
         if (
             record.get("session_id") != old["session_id"]
