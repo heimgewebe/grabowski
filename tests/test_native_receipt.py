@@ -2055,6 +2055,136 @@ class NativePostBootObservationTests(unittest.TestCase):
         self.assertFalse(result["final_activation_receipt_established"])
         self.assertFalse(hasattr(native, "_issue_promotion_authority"))
 
+    def run_authenticated_promotion(self, failure=None):
+        """The new path uses the real evidence validator but no real root effect."""
+        from datetime import datetime, timezone
+        import grabowski_mcp as base
+        self.op._trusted_owner_mode.return_value = True
+        build, receipt_raw, staging, observation, binding, _, _, _ = self.promotion_fixture()
+        self.path.unlink()
+        self.build_path.unlink()
+        staging_path = self.store(staging)
+        build_path = self.store_build(build, data=receipt_raw)
+        binding["receipt_path"] = str(build_path)
+        admission = {"connector_id": "primary", "read_only_only": False,
+                     "policy_mode": "unrestricted", "policy_enforced": True}
+        admit = Mock(return_value=admission)
+        if failure == "foreign":
+            admit.return_value = dict(admission, connector_id="secondary")
+        if failure == "legacy":
+            admit.return_value = dict(admission, policy_mode="legacy-unrestricted",
+                                      policy_enforced=False)
+        if failure == "revoked":
+            admit.side_effect = [admission, admission, PermissionError("revoked")]
+        if failure == "unverified":
+            binding["provenance_verified"] = False
+        acceptance = {"boot_id": self.boot_id, "system_closure": self.current,
+                      "release_id": "release", "repo_head": REV,
+                      "process_started_at_unix": 123, "tool_count": 209,
+                      "recovery_checks": ["broker"]}
+        lease_map = {}
+
+        def acquire(owner, keys, **_):
+            lease_map.update({key: {"resource_key": key, "owner_id": owner,
+                                    "expires_at_unix": int(datetime.now(timezone.utc).timestamp()) + 600}
+                              for key in keys})
+            return {"leases": list(lease_map.values())}
+
+        def dispatch(operator, privileged, repo, receipts, live, bp, sp,
+                     observed, authority, digest, owner, snapshots, verify_admission,
+                     *, verified_binding):
+            self.assertEqual(self.live, live)
+            self.assertEqual(build_path, bp)
+            self.assertEqual(staging_path, sp)
+            self.assertEqual(binding, verified_binding)
+            self.assertEqual(observation, observed)
+            self.assertEqual("host:heim-pc", authority["target"])
+            self.assertEqual(self.current, authority["system_closure"])
+            self.assertEqual(self.approved, authority["prior_closure"])
+            self.assertEqual("retain-approved-and-recovery", authority["recovery_path"])
+            self.assertEqual(native._canonical_digest(authority), digest)
+            self.assertEqual(native._canonical_digest(build), authority["build_receipt_sha256"])
+            self.assertEqual(observation["persistent_state_sha256"],
+                             authority["prior_persistent_state_sha256"])
+            # This callback is the actual new admission recheck, not a mocked
+            # approval supplied by the test caller.
+            verify_admission(live, binding, observed, authority, digest)
+            if failure == "binding_drift":
+                verify_admission(live, dict(binding, source_revision=OTHER), observed,
+                                 authority, digest)
+            if failure == "lost_dispatch":
+                native._promotion_locator_path(receipts, self.boot_id).write_bytes(b"retained")
+                raise RuntimeError("unexpected failure after dispatch locator")
+            return {"status": "promotion_not_started", "success": False,
+                    "effect_started": False}
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(native, "_live_boot_identity", return_value=self.live))
+            stack.enter_context(patch.object(native.resources, "acquire_resources", side_effect=acquire))
+            stack.enter_context(patch.object(native.resources, "inspect_resources",
+                                           side_effect=lambda keys: {key: lease_map[key] for key in keys}))
+            stack.enter_context(patch.object(native, "_release_stage_leases"))
+            stack.enter_context(patch.object(native, "_verified_promotion_build_binding",
+                                             return_value=binding))
+            observe = stack.enter_context(patch.object(native, "_observe_staged_boot_under_lease",
+                                                        return_value=observation))
+            accepted = stack.enter_context(patch.object(native, "_functional_promotion_acceptance",
+                                                         return_value=acceptance))
+            if failure == "functional":
+                accepted.side_effect = RuntimeError("functional readiness missing")
+            if failure == "process_drift":
+                accepted.side_effect = [acceptance, dict(acceptance, release_id="different")]
+            issue = stack.enter_context(patch.object(base, "_append_audit"))
+            execute = stack.enter_context(patch.object(native, "_dispatch_bound_promotion",
+                                                        side_effect=dispatch))
+            result = native.promote(self.op, self.priv,
+                {"confirmation": native._PROMOTE_CONFIRMATION}, admit_new_promotion=admit)
+            self.priv._run_power_command.assert_not_called()
+            if failure in ("foreign", "legacy", "unverified"):
+                observe.assert_not_called()
+                accepted.assert_not_called()
+            if failure in ("foreign", "legacy", "unverified", "functional"):
+                issue.assert_not_called()
+                execute.assert_not_called()
+            else:
+                issue.assert_called_once()
+                execute.assert_called_once()
+            if failure is None:
+                self.assertEqual(acceptance, result["pre_promotion_functional_acceptance"])
+                self.assertEqual("promotion_not_started", result["status"])
+            return result
+
+    def test_authenticated_admission_reaches_only_exact_existing_dispatch(self):
+        result = self.run_authenticated_promotion()
+        self.assertFalse(result["effect_started"])
+        self.assertTrue(result["lease_release_verified"])
+
+    def test_authenticated_admission_denies_foreign_or_unverified_inputs(self):
+        for failure, status in (("foreign", "promotion_blocked"),
+                                ("legacy", "promotion_blocked"),
+                                ("unverified", "promotion_evidence_unconfirmed"),
+                                ("functional", "promotion_blocked")):
+            with self.subTest(failure=failure):
+                # Each run gets its own receipts, including no prior locator.
+                self.setUp()
+                result = self.run_authenticated_promotion(failure)
+                self.assertEqual(status, result["status"])
+                self.assertFalse(result["effect_started"])
+
+    def test_authenticated_admission_rechecks_policy_and_functional_identity(self):
+        for failure in ("revoked", "process_drift", "binding_drift"):
+            with self.subTest(failure=failure):
+                self.setUp()
+                result = self.run_authenticated_promotion(failure)
+                self.assertEqual("promotion_blocked", result["status"])
+                self.assertFalse(result["effect_started"])
+
+    def test_new_promotion_exception_with_retained_locator_is_unknown_not_retryable(self):
+        result = self.run_authenticated_promotion("lost_dispatch")
+        self.assertEqual("promotion_unconfirmed", result["status"])
+        self.assertIsNone(result["effect_started"])
+        self.assertTrue(result["reconciliation_required"])
+
     def test_canonical_operation_readback_without_locator_never_dispatches(self):
         result = self.run_canonical_promotion(confirmation=native._RECONCILE_CONFIRMATION)
         self.assertEqual("promotion_locator_required", result["status"])

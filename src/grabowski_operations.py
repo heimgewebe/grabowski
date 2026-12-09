@@ -1845,9 +1845,34 @@ def grabowski_operation_plan(operation: str,
     return _render(operation, parameters)
 
 
+def _require_native_promotion_admission(ctx: base.Context | None) -> dict[str, Any]:
+    """Permanent, named-operation owner policy for the enrolled primary connector.
+
+    The caller cannot select a principal, grant, authority object, target,
+    executor or proof. The actual enrolled connector and current server
+    policy authorize only this existing Heim-PC promotion operation.
+    Legacy unrestricted tool visibility alone is not an admission.
+    """
+    authorization = base._transport_authorize_connector_tool(
+        ctx, "grabowski_operation_run",
+        {"operation": NATIVE_DAY2_PROMOTE_OPERATION,
+         "parameters": {"confirmation": "accept-and-promote-current-testboot"}})
+    if (not isinstance(authorization, dict)
+            or authorization.get("connector_id") != "primary"
+            or authorization.get("read_only_only") is not False
+            or authorization.get("policy_enforced") is not True
+            or authorization.get("policy_mode") not in {"unrestricted", "allowlist"}):
+        raise PermissionError("promotion requires authenticated primary operator with enforced policy")
+    if operator._trusted_owner_mode() is not True:
+        raise PermissionError("trusted-owner promotion admission required")
+    operator._require_operator_mutation("power_execute", host="heim-pc")
+    return authorization
+
+
 @mcp.tool(name="grabowski_operation_run", annotations=MUTATING)
 def grabowski_operation_run(operation: str,
-                             parameters: dict[str, str] | None = None) -> dict[str, Any]:
+                             parameters: dict[str, str] | None = None,
+                             ctx: base.Context | None = None) -> dict[str, Any]:
     """Run preflight, action and postflight, then rollback after a failure."""
     if operation == NATIVE_BUILD_RECEIPT_OPERATION:
         import grabowski_native_receipt as native_receipt
@@ -1863,6 +1888,12 @@ def grabowski_operation_run(operation: str,
         return native_receipt.observe(operator, privileged, parameters)
     if operation == NATIVE_DAY2_PROMOTE_OPERATION:
         import grabowski_native_receipt as native_receipt
+        # The private admission callback comes from the actual MCP context,
+        # not from a caller argument. Historical reconciliation is unchanged.
+        if parameters == {"confirmation": native_receipt._PROMOTE_CONFIRMATION}:
+            return native_receipt.promote(
+                operator, privileged, parameters,
+                admit_new_promotion=lambda: _require_native_promotion_admission(ctx))
         return native_receipt.promote(operator, privileged, parameters)
     if operation == NATIVE_APP_RELEASE_OPERATION:
         import grabowski_native_receipt as native_receipt
