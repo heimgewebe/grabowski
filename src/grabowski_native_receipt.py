@@ -2216,11 +2216,11 @@ _APP_PROFILE = Path("/nix/var/nix/profiles/grabowski-operator")
 
 
 def _app_retry_reason(parameters: dict[str, str] | None) -> str:
-    if parameters in (None, {}):
+    if parameters in (None, {}, {"automatic": "true"}):
         return ""
     if (not isinstance(parameters, dict) or set(parameters) != {"retry_reason"}
             or not isinstance(parameters["retry_reason"], str)):
-        raise ValueError("native app release accepts only an explicit retry_reason")
+        raise ValueError("native app release accepts automatic=true or an explicit retry_reason, never both")
     reason = " ".join(parameters["retry_reason"].split())
     if not reason or len(reason) > 512:
         raise ValueError("native app release retry_reason must explain changed conditions")
@@ -2232,7 +2232,8 @@ def app_release_plan(parameters: dict[str, str] | None) -> dict[str, Any]:
     return {
         "name": APP_RELEASE_OPERATION,
         "description": "Converge the native Grabowski application profile to protected main without a system rollout.",
-        "parameter_names": ["retry_reason (optional; explicit retry of a known failed task after changed conditions)"],
+        "parameter_names": ["automatic (optional; true for scheduled convergence; incompatible with retry_reason)",
+                            "retry_reason (optional; explicit retry of a known failed task after changed conditions)"],
         "effect": "application_release",
         "steps": ["observe native serving profile and protected main",
                   "reuse the existing exact managed operator build",
@@ -2364,9 +2365,37 @@ def _app_task(operator: Any, *, argv: list[str], cwd: Path, keys: list[str],
     return result["task"]
 
 
-def _app_release_manager(live: dict[str, str]) -> dict[str, str]:
+def _app_rollback_hold() -> dict[str, Any] | None:
+    # Observe Nix's own generation selection. Root's automatic executor
+    # independently enforces the hold under its existing activation lock.
+    # Only an explicit resume uses the changed native link identity for task
+    # deduplication; ordinary release task identity remains unchanged.
+    info = _APP_PROFILE.lstat()
+    selected = os.readlink(_APP_PROFILE)
+    match = re.fullmatch(r"grabowski-operator-([0-9]+)-link", selected)
+    if not stat.S_ISLNK(info.st_mode) or info.st_uid != 0 or match is None:
+        raise RuntimeError("native application generation selection invalid")
+    number = int(match.group(1))
+    forward = sorted(
+        int(m.group(1)) for path in _APP_PROFILE.parent.iterdir()
+        if (m := re.fullmatch(r"grabowski-operator-([0-9]+)-link", path.name))
+        and int(m.group(1)) > number
+    )
+    after = _APP_PROFILE.lstat()
+    if (info.st_ino, info.st_dev, info.st_mtime_ns) != (
+        after.st_ino, after.st_dev, after.st_mtime_ns
+    ) or os.readlink(_APP_PROFILE) != selected:
+        raise RuntimeError("native application generation selection changed")
+    if not forward:
+        return None
+    return {"selected": number, "forward": forward, "device": info.st_dev,
+            "inode": info.st_ino, "mtime_ns": info.st_mtime_ns}
+
+
+def _app_release_manager(live: dict[str, str], *, automatic: bool = False) -> dict[str, str]:
+    unit = "grabowski-operator-release@update-auto.service" if automatic else "grabowski-operator-release@update.service"
     command = [str(Path(live["booted"]) / "sw/bin/systemctl"), "show",
-               "grabowski-operator-release@update.service", "--no-pager",
+               unit, "--no-pager",
                "--property=LoadState,ActiveState,SubState,Result"]
     outcome = subprocess.run(command, cwd="/", capture_output=True, timeout=15, check=False)
     if outcome.returncode != 0:
@@ -2395,6 +2424,7 @@ def _app_staged_release_supported(live: dict[str, str]) -> bool:
 
 def app_release(operator: Any, parameters: dict[str, str] | None) -> dict[str, Any]:
     retry_reason = _app_retry_reason(parameters)
+    automatic = parameters == {"automatic": "true"}
     operator._require_operator_mutation("power_execute", host="heim-pc")
     if operator._trusted_owner_mode() is not True:
         raise PermissionError("native application update requires trusted owner")
@@ -2406,12 +2436,15 @@ def app_release(operator: Any, parameters: dict[str, str] | None) -> dict[str, A
                 "system_activation_requested": False, **fields}
     if any(live[key] != live["approved"] for key in ("current", "booted")):
         return result("approved_system_required")
-    manager = _app_release_manager(live)
+    manager = _app_release_manager(live, automatic=automatic)
     if manager["ActiveState"] in ("activating", "active", "deactivating", "reloading"):
         return result("release_pending", manager=manager)
     if manager["ActiveState"] not in ("inactive", "failed"):
         return result("release_reconciliation_required", manager=manager)
     profile = _APP_PROFILE.resolve(strict=True)
+    hold = _app_rollback_hold()
+    if automatic and hold is not None:
+        return result("rollback_held", effect_started=False)
     release = _app_package_release(profile)
     acceptance = _functional_promotion_acceptance(live)
     if (acceptance["repo_head"] != release["source_revision"]
@@ -2421,7 +2454,8 @@ def app_release(operator: Any, parameters: dict[str, str] | None) -> dict[str, A
         if manager["ActiveState"] != "inactive" or manager["Result"] != "success":
             return result("release_reconciliation_required", manager=manager)
         if (_protected_app_revision(operator) != target or _live_boot_identity() != live
-                or _APP_PROFILE.resolve(strict=True) != profile or _app_release_manager(live) != manager):
+                or _APP_PROFILE.resolve(strict=True) != profile or _app_rollback_hold() != hold
+                or _app_release_manager(live, automatic=automatic) != manager):
             return result("release_target_changed")
         return result("already_current", release_id=release["release_id"], package_path=str(profile),
                       functional_acceptance=acceptance, effect_started=False)
@@ -2469,14 +2503,19 @@ def app_release(operator: Any, parameters: dict[str, str] | None) -> dict[str, A
         # unrealized/invalid derivation, or rolls back failed release health.
         if (_protected_app_revision(operator) != target or _protected_revision(operator) != revision
                 or _live_boot_identity() != live or _APP_PROFILE.resolve(strict=True) != profile
-                or _app_release_manager(live) != manager):
+                or _app_rollback_hold() != hold or _app_release_manager(live, automatic=automatic) != manager):
             return result("release_target_changed")
         operator._require_operator_mutation("power_execute", host="heim-pc")
-        command = ["sudo", "-n", "/run/current-system/sw/bin/systemctl",
-                   "start", "grabowski-operator-release@update.service"]
+        unit = "grabowski-operator-release@update-auto.service" if automatic else "grabowski-operator-release@update.service"
+        command = ["sudo", "-n", "/run/current-system/sw/bin/systemctl", "start", unit]
+        identity = {"package": str(package), "system": live["booted"], "previous": str(profile)}
+        if hold is not None:
+            # The same package pair may have been successfully activated in
+            # the past, before a deliberate rollback. Bind the new explicit
+            # resume to the actual changed Nix selection, not that old task.
+            identity["rollback_selection"] = hold
         release_task = _app_task(operator, argv=command, cwd=home, keys=["host:heim-pc"],
-                                revision=target, fingerprint=_canonical_digest({
-                                    "package": str(package), "system": live["booted"], "previous": str(profile)}),
+                                revision=target, fingerprint=_canonical_digest(identity),
                                 purpose="native operator application release", runtime_seconds=600,
                                 retry_reason=retry_reason)
         if release_task["state"] in _ACTIVE:
