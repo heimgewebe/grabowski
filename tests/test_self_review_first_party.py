@@ -381,6 +381,108 @@ class FirstPartySemanticReviewTests(unittest.TestCase):
                 forged["review_pass_receipts"][0][field] = "0" * 64
                 self.assertTrue(self._receipt_errors(forged, receipts, mirror_fixture=True), field)
 
+    def test_combined_coverage_accepts_late_direct_reads_that_make_mirror_redundant(self) -> None:
+        self._generated_mirror_fixture()
+        current_head = self.head
+        self.head = self._git("rev-parse", "HEAD^").strip()
+        self._git("checkout", "--detach", self.head)
+        prior = self._first_party_plan()
+        prior_diff = review._first_party_diff(self.repo, prior["binding"])
+        started = self._start_plan(prior)
+        for number, axis in enumerate(review.REQUIRED_AXES, 1):
+            self._submit_axis(started, axis, number)
+        prior_audit, _ = self._seal_direct(prior)
+        self.assertEqual("PASS", prior_audit["gate_verdict"])
+
+        self.now += 2
+        self.head = current_head
+        self._git("checkout", "--detach", current_head)
+        session, diff, required_ranges = self._generated_mirror_input()
+        inherited = [(first, last) for first, last, _ in
+                     review._identical_file_diff_ranges(diff, prior_diff)]
+        direct = [item for item in required_ranges if item not in inherited]
+        self.assertTrue(direct)
+        self.assertTrue(set(required_ranges) & set(inherited))
+        # Neither prior coverage nor the mirror proof alone can fill this gap.
+        self.assertFalse(review._first_party_ranges_complete(
+            direct + inherited, len(diff.decode().splitlines(keepends=True)),
+        ))
+        with self.assertRaises(review.ReviewExecutionRejected):
+            review._verified_generated_mirror_coverage(self.repo, session, diff, direct)
+        combined_mirror = review._verified_generated_mirror_coverage(
+            self.repo, session, diff, direct + inherited,
+        )
+        self.assertTrue(combined_mirror["ranges"])
+
+        plan = self._first_party_plan()
+        started = self._start_plan(plan)
+        prior_id = prior["binding"]["review_batch_id"]
+        for number, axis in enumerate(review.REQUIRED_AXES, 1):
+            for first, last in (
+                direct if number == 1 else
+                [(a, b) for a, b, _ in combined_mirror["ranges"]] if number == 2
+                else [(1, 1)]
+            ):
+                self._read(started, axis, "diff", "", "head", first, last)
+            first = self._read(started, axis, "source", self.source_path, "head", 1, 8)
+            second = self._read(started, axis, "source", self.source_path, "head", 9, 16)
+            report = self._report(axis, number, [first["source_ref"], second["source_ref"]])
+            if number == 1:
+                report["coverage_reuse_batch_id"] = prior_id
+                with self.assertRaisesRegex(review.ReviewExecutionRejected, "mirror selector invalid"):
+                    self._submit(started, {**report, "generated_mirror_coverage": False})
+                report["generated_mirror_coverage"] = True
+            self._submit(started, report)
+        audit, receipts = self._seal_direct(plan)
+        self.assertEqual("PASS", audit["gate_verdict"])
+        self.assertEqual([], self._receipt_errors(audit, receipts, mirror_fixture=True))
+        for item in audit["review_pass_receipts"]:
+            self.assertEqual(prior_id, item["coverage_reuse_batch_id"])
+            self.assertNotIn("generated_mirror_coverage_sha256", item)
+
+    def test_large_shared_axis_receipt_roundtrips_with_exact_read_ids(self) -> None:
+        historical = self.root / "large-history"
+        historical.mkdir(mode=0o700)
+        axes = historical / "axes"
+        axes.mkdir(mode=0o700)
+        axis = review.REQUIRED_AXES[0]
+        path = axes / (axis + ".json")
+        old = {"session_id": "a" * 32, "binding_sha256": "b" * 64,
+               "expires_at_unix": self.now + 1}
+        record = {
+            "session_id": old["session_id"], "binding_sha256": old["binding_sha256"],
+            "axis": axis, "submitted_at_unix": self.now, "report": {"findings": []},
+            "sealed_read_ids": [f"{number:032x}" for number in range(500)],
+        }
+        self.assertGreater(len(review._canonical(record)), review.MAX_RECEIPT)
+        review._write_signed_record(
+            path, record, key=self.key, signers=self.signers,
+            max_bytes=review.FIRST_PARTY_MAX_AXIS_BYTES, atomic=True,
+        )
+        self.assertEqual(record, review._read_signed_record(
+            path, signers=self.signers, root_owned_signers=False,
+            max_bytes=review.FIRST_PARTY_MAX_AXIS_BYTES,
+        ))
+        with self.assertRaisesRegex(review.ReviewExecutionRejected, "receipt over budget"):
+            review._read_signed_record(path, signers=self.signers, root_owned_signers=False)
+        self.assertEqual({}, review._reuse_intervening_material_axes(
+            old, historical, since_unix=self.now, signers=self.signers,
+            root_owned_signers=False,
+        ))
+        envelope = json.loads(path.read_text())
+        envelope["record"]["sealed_read_ids"][0] = "f" * 32
+        path.write_bytes(review._canonical(envelope))
+        with self.assertRaises(review.ReviewExecutionRejected):
+            review._read_signed_record(
+                path, signers=self.signers, root_owned_signers=False,
+                max_bytes=review.FIRST_PARTY_MAX_AXIS_BYTES,
+            )
+        with self.assertRaises(review.ReviewExecutionRejected):
+            review._reuse_intervening_material_axes(
+                old, historical, since_unix=self.now, signers=self.signers,
+                root_owned_signers=False,
+            )
+
     def test_generated_mirror_opt_in_is_signed_and_recomputed_at_seal(self) -> None:
         self._generated_mirror_fixture()
         _, diff, ranges = self._generated_mirror_input()
