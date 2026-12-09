@@ -1789,6 +1789,92 @@ class OperatorSignedTransportTests(unittest.TestCase):
                     )
                 )
 
+    def test_exact_actions_observations_do_not_enter_mutation_replay(self) -> None:
+        safe = [
+            {"arguments": ["run", "view", "47919917778", "--repo",
+                           "heimgewebe/grabowski", "--json", "status,conclusion,jobs"]},
+            {"arguments": ["run", "watch", "47919917778", "--repo",
+                           "heimgewebe/grabowski", "--interval", "10", "--exit-status"],
+             "timeout_seconds": 120},
+            {"arguments": ["run", "watch", "47919917778",
+                           "--repo=heimgewebe/grabowski", "--interval=3"]},
+        ]
+        tool = SimpleNamespace(annotations=SimpleNamespace(readOnlyHint=False))
+        with mock.patch.object(
+            base, "_transport_signed_one_call_evidence",
+            side_effect=AssertionError("read-only Actions observation entered mutation replay"),
+        ):
+            for arguments in safe:
+                with self.subTest(arguments=arguments):
+                    self.assertEqual(
+                        "heimgewebe/grabowski",
+                        operator._github_observation_transport_repository(arguments),
+                    )
+                    self.assertFalse(operator._deployment_admission_drain_blocking(
+                        "grabowski_github", arguments, tool))
+                    # Same logical read can be repeated without permanent replay
+                    # state or an invented new transport intent.
+                    for _ in range(2):
+                        self.assertIsNone(operator._require_transport_roundtrip_for_tool(
+                            tool_name="grabowski_github", arguments=arguments,
+                            context=None, tool=tool))
+
+    def test_actions_unknown_or_effect_bearing_shapes_stay_gated(self) -> None:
+        prefix = ["run", "watch", "47919917778", "--repo", "heimgewebe/grabowski"]
+        unsafe = [
+            {"arguments": ["run", subcommand, "47919917778", "--repo", "heimgewebe/grabowski"]}
+            for subcommand in ("cancel", "rerun", "delete", "download", "view", "list")
+        ]
+        unsafe += [
+            {"arguments": prefix + extra}
+            for extra in (
+                ["--web"], ["--log"], ["--job", "123"], ["--interval", "0"],
+                ["--interval", "61"], ["--interval", "-1"], ["--interval", "x"],
+                ["--repo", "other/repo"], ["--exit-status", "--exit-status"],
+                ["--json", "status"], ["--future-mutate"], ["--", "x"],
+            )
+        ]
+        unsafe += [
+            {"arguments": ["run", "watch", "47919917778"]},
+            {"arguments": ["run", "watch", "https://github.com/x/y/actions/runs/1",
+                           "--repo", "heimgewebe/grabowski"]},
+            {"arguments": ["run", "watch", "47919917778", "--repo", "host/owner/repo"]},
+            {"arguments": prefix, "timeout_seconds": 121},
+            {"arguments": prefix, "timeout_seconds": True},
+            {"arguments": ["run", "view", "47919917778", "--repo", "heimgewebe/grabowski",
+                           "--json", "status,,jobs"]},
+        ]
+        for arguments in unsafe:
+            with self.subTest(arguments=arguments):
+                self.assertFalse(operator._transport_roundtrip_exempt_call(
+                    "grabowski_github", arguments))
+
+    def test_actions_observation_uses_existing_isolated_execution(self) -> None:
+        arguments = ["run", "watch", "47919917778", "--repo", "heimgewebe/grabowski",
+                     "--interval", "10", "--exit-status"]
+        with (
+            mock.patch.object(operator, "_require_operator_mutation") as capability,
+            mock.patch.object(operator, "_trusted_github_cli_path", return_value="/usr/bin/gh"),
+            mock.patch.object(operator, "_safe_environment", return_value={
+                "GH_HOST": "github.com", "GH_REPO": "evil.example/other/repo",
+                "GH_FORCE_TTY": "1", "BROWSER": "evil", "HTTPS_PROXY": "evil",
+            }),
+            mock.patch.object(operator, "_github_pr_view_auth_token",
+                              return_value="fixture-token") as token,
+            mock.patch.object(operator, "_run", return_value={"returncode": 0}) as run,
+        ):
+            operator.grabowski_github(arguments, cwd=str(ROOT), timeout_seconds=120)
+        capability.assert_called_once_with("github_cli", path=str(operator.HOME))
+        token.assert_called_once_with("/usr/bin/gh", mock.ANY, "github.com")
+        self.assertEqual(["/usr/bin/gh", *arguments], run.call_args.args[0])
+        self.assertEqual(operator.HOME, run.call_args.kwargs["cwd"])
+        environment = run.call_args.kwargs["environment"]
+        self.assertEqual("fixture-token", environment["GH_TOKEN"])
+        self.assertEqual("github.com", environment["GH_HOST"])
+        self.assertEqual("1", environment["GH_PROMPT_DISABLED"])
+        for key in ("GH_REPO", "GH_FORCE_TTY", "BROWSER", "HTTPS_PROXY"):
+            self.assertNotIn(key, environment)
+
     def test_other_github_or_ambiguous_shapes_stay_transport_gated(self) -> None:
         unsafe_calls = [
             {"arguments": ["pr", "merge", "734"]},
@@ -2407,7 +2493,7 @@ class OperatorSignedTransportTests(unittest.TestCase):
         )
         self.assertNotIn("GH_TOKEN", environment)
         self.assertFalse(
-            operator._github_pr_view_transport_read_only(
+            operator._github_observation_transport_repository(
                 {
                     "arguments": [
                         "pr",

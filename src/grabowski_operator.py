@@ -1372,101 +1372,121 @@ def _git_server_safe_status(
     }
 
 
-def _github_pr_view_transport_read_only(arguments: Any) -> bool:
+def _github_observation_transport_repository(arguments: Any) -> str | None:
+    """Return the exact repository for a provably read-only CLI observation.
+
+    Keep the public mixed-effect annotation conservative. Only the same
+    server-validated argv grammar used for isolated CLI execution can remove
+    the transport mutation replay prerequisite.
+    """
     if not isinstance(arguments, dict) or set(arguments) - {
-        "arguments",
-        "cwd",
-        "timeout_seconds",
+        "arguments", "cwd", "timeout_seconds",
     }:
-        return False
-    timeout_seconds = arguments.get("timeout_seconds", 60)
-    if (
-        isinstance(timeout_seconds, bool)
-        or not isinstance(timeout_seconds, int)
-        or not 1 <= timeout_seconds <= 60
-    ):
-        return False
+        return None
     argv = arguments.get("arguments")
     if (
         not isinstance(argv, list)
-        or len(argv) < 5
-        or len(argv) > 7
-        or argv[:2] != ["pr", "view"]
-        or not all(
-            isinstance(item, str) and item and len(item) <= 1024
-            for item in argv
-        )
+        or not 5 <= len(argv) <= 8
+        or not all(isinstance(item, str) and item and len(item) <= 1024 for item in argv)
     ):
-        return False
+        return None
+    mode = tuple(argv[:2])
+    if mode not in {("pr", "view"), ("run", "view"), ("run", "watch")}:
+        return None
+    watch = mode == ("run", "watch")
+    timeout_seconds = arguments.get("timeout_seconds", 60)
+    if (
+        type(timeout_seconds) is not int
+        or not 1 <= timeout_seconds <= (120 if watch else 60)
+    ):
+        return None
 
-    def valid_pr_selector(value: str) -> bool:
-        if len(value) > 10 or not value.isascii() or not value.isdecimal():
-            return False
-        number = int(value)
-        return 1 <= number <= 2_147_483_647
+    def valid_number(value: str, maximum: int) -> bool:
+        return (
+            len(value) <= len(str(maximum))
+            and value.isascii()
+            and value.isdecimal()
+            and 1 <= int(value) <= maximum
+        )
 
-    def valid_repo_selector(value: str) -> bool:
+    def valid_repo(value: str) -> bool:
         return (
             len(value) <= 200
-            and re.fullmatch(
-                r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", value
-            )
-            is not None
+            and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", value) is not None
+            and all(part not in {".", ".."} for part in value.split("/"))
         )
 
-    def valid_json_projection(value: str) -> bool:
-        return (
-            len(value) <= 1024
-            and re.fullmatch(
-                r"[A-Za-z][A-Za-z0-9]*(?:,[A-Za-z][A-Za-z0-9]*){0,63}",
-                value,
-            )
-            is not None
-        )
+    def valid_projection(value: str) -> bool:
+        return re.fullmatch(
+            r"[A-Za-z][A-Za-z0-9]*(?:,[A-Za-z][A-Za-z0-9]*){0,63}", value,
+        ) is not None
 
-    # Exempt only the concrete machine-readable form needed for repeated PR
-    # observation. Requiring a numeric PR, explicit owner/repo and JSON
-    # projection prevents local-repository inference, branch/URL selectors and
-    # caller-selected GitHub Enterprise hosts from entering the exemption.
+    # Numeric Actions database IDs exceed the PR number range. A numeric
+    # selector and explicit repository exclude interactive selection, local
+    # repository inference, URL targets and caller-chosen enterprise hosts.
+    maximum = 2_147_483_647 if mode[0] == "pr" else 9_223_372_036_854_775_807
     selector_seen = False
-    repo_seen = False
+    repository = None
     json_seen = False
+    interval_seen = False
+    exit_status_seen = False
     index = 2
     while index < len(argv):
         item = argv[index]
-        if item in {"--repo", "-R"}:
-            if repo_seen or index + 1 >= len(argv):
-                return False
-            if not valid_repo_selector(argv[index + 1]):
-                return False
-            repo_seen = True
-            index += 2
+        if item in {"--repo", "-R"} or item.startswith("--repo="):
+            if repository is not None:
+                return None
+            if item.startswith("--repo="):
+                value = item.removeprefix("--repo=")
+                index += 1
+            else:
+                if index + 1 >= len(argv):
+                    return None
+                value = argv[index + 1]
+                index += 2
+            if not valid_repo(value):
+                return None
+            repository = value
             continue
-        if item.startswith("--repo="):
-            if repo_seen or not valid_repo_selector(item.removeprefix("--repo=")):
-                return False
-            repo_seen = True
+        if not watch and (item == "--json" or item.startswith("--json=")):
+            if json_seen:
+                return None
+            if item.startswith("--json="):
+                value = item.removeprefix("--json=")
+                index += 1
+            else:
+                if index + 1 >= len(argv):
+                    return None
+                value = argv[index + 1]
+                index += 2
+            if not valid_projection(value):
+                return None
+            json_seen = True
+            continue
+        if watch and (item == "--interval" or item.startswith("--interval=")):
+            if interval_seen:
+                return None
+            if item.startswith("--interval="):
+                value = item.removeprefix("--interval=")
+                index += 1
+            else:
+                if index + 1 >= len(argv):
+                    return None
+                value = argv[index + 1]
+                index += 2
+            if not valid_number(value, 60):
+                return None
+            interval_seen = True
+            continue
+        if watch and item == "--exit-status" and not exit_status_seen:
+            exit_status_seen = True
             index += 1
             continue
-        if item == "--json":
-            if json_seen or index + 1 >= len(argv):
-                return False
-            if not valid_json_projection(argv[index + 1]):
-                return False
-            json_seen = True
-            index += 2
-            continue
-        if item.startswith("--json="):
-            if json_seen or not valid_json_projection(item.removeprefix("--json=")):
-                return False
-            json_seen = True
-            index += 1
-            continue
-        if item.startswith("-") or selector_seen or not valid_pr_selector(item):
-            return False
+        if selector_seen or not valid_number(item, maximum):
+            return None
         selector_seen = True
         index += 1
-    return selector_seen and repo_seen and json_seen
+    return repository if selector_seen and (watch or json_seen) else None
 
 
 def _deployment_admission_drain_blocking(
@@ -1484,7 +1504,7 @@ def _deployment_admission_drain_blocking(
         return False
     return not (
         tool_name == "grabowski_github"
-        and _github_pr_view_transport_read_only(arguments)
+        and _github_observation_transport_repository(arguments) is not None
     )
 
 
@@ -1500,7 +1520,7 @@ def _transport_roundtrip_exempt_call(
     if tool_name == "grabowski_git" and _grabowski_git_server_verified_read(arguments):
         return True
     if tool_name == "grabowski_github":
-        return _github_pr_view_transport_read_only(arguments)
+        return _github_observation_transport_repository(arguments) is not None
     if tool_name == "grabowski_browser_worker_semantic":
         # The public tool stays conservatively MUTATING. Only the exact read
         # operation may bypass the global mutation roundtrip; act, missing and
@@ -9523,13 +9543,14 @@ def grabowski_github(
             f"({bypass_reason}); use Captain pr-merge so live review, CI and "
             "decision-bound review reconciliation gates cannot be bypassed"
         )
-    transport_exempt = _github_pr_view_transport_read_only(
+    observation_repository = _github_observation_transport_repository(
         {
             "arguments": arguments,
             "cwd": cwd,
             "timeout_seconds": timeout_seconds,
         }
     )
+    transport_exempt = observation_repository is not None
     requested_directory = _resolve_cwd(cwd)
     working_directory = HOME if transport_exempt else requested_directory
     _require_operator_mutation("github_cli", path=str(working_directory))
@@ -9539,13 +9560,21 @@ def grabowski_github(
     )
     isolated_auth = transport_exempt or _github_pr_uses_isolated_auth(arguments)
     if isolated_auth:
-        explicit_repository, positional_host, help_requested = _github_pr_target_selectors(arguments)
+        if transport_exempt:
+            # The exact observation grammar already proved an explicit
+            # repository; do not infer a target from the caller's checkout.
+            explicit_repository, positional_host, help_requested = observation_repository, None, False
+        else:
+            explicit_repository, positional_host, help_requested = _github_pr_target_selectors(arguments)
         if help_requested:
             environment = _github_pr_help_environment()
         else:
             source_environment = _safe_environment()
-            github_host = _github_pr_target_host(
-                arguments, source_environment, working_directory=working_directory
+            github_host = (
+                _github_pr_view_host(source_environment)
+                if transport_exempt else _github_pr_target_host(
+                    arguments, source_environment, working_directory=working_directory
+                )
             )
             github_token = _github_pr_view_auth_token(
                 trusted_github_cli, source_environment, github_host
