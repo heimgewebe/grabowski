@@ -47,6 +47,14 @@ itself reconcile repetition safely.
   ordinary readers retain their native local WAL/SHM read-mark admission;
   effective read classification removes only the outer transport mutation
   replay step, not capability checks or the native local permission boundary.
+- Exact GitHub CLI observations use the existing server-validated, isolated
+  credential-bound execution path: numeric PR or Actions run ID, explicit
+  owner/repo, JSON projection for views, or a bounded run watch with only
+  interval/exit-status options. The same grammar determines transport and
+  deployment-drain classification and the isolated execution path. These
+  reads do not enter permanent mutation replay state. Cancel, rerun, delete,
+  download, URL selectors, arbitrary API requests and unknown flags retain
+  their existing admission. No new GitHub API or replay database is added.
 - grabowski_task_start validates connector capability, request MAC, freshness,
   runtime binding and the exact raw argument digest. The exact signed request id
   is consumed once in an exact, private, atomically replaced replay state,
