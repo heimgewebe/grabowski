@@ -52,6 +52,81 @@ class FakeSocket:
         return b""
 
 
+class NativePromotionAdmissionTests(unittest.TestCase):
+    def test_primary_admission_uses_actual_context_and_existing_policy(self):
+        ctx = object()
+        principal = {"connector_id": "primary", "read_only_only": False,
+                     "policy_mode": "legacy-unrestricted", "policy_enforced": False}
+        with (
+            patch.object(operations.base, "_transport_authorize_connector_tool",
+                         return_value=principal) as authorize,
+            patch.object(operations.operator, "_trusted_owner_mode", return_value=True),
+            patch.object(operations.operator, "_require_operator_mutation") as require,
+        ):
+            self.assertEqual(principal, operations._require_native_promotion_admission(ctx))
+            authorize.assert_called_once_with(ctx, "grabowski_operation_run",
+                {"operation": operations.NATIVE_DAY2_PROMOTE_OPERATION,
+                 "parameters": {"confirmation": "accept-and-promote-current-testboot"}})
+            require.assert_called_once_with("power_execute", host="heim-pc")
+
+    def test_no_primary_identity_or_read_only_principal_cannot_admit(self):
+        for principal in (None, {}, {"connector_id": "secondary", "read_only_only": False},
+                          {"connector_id": "primary", "read_only_only": True}):
+            with (
+                self.subTest(principal=principal),
+                patch.object(operations.base, "_transport_authorize_connector_tool",
+                             return_value=principal),
+                patch.object(operations.operator, "_require_operator_mutation") as require,
+            ):
+                with self.assertRaises(PermissionError):
+                    operations._require_native_promotion_admission(None)
+                require.assert_not_called()
+
+    def test_primary_still_requires_current_owner_and_power_policy(self):
+        principal = {"connector_id": "primary", "read_only_only": False}
+        with (
+            patch.object(operations.base, "_transport_authorize_connector_tool",
+                         return_value=principal),
+            patch.object(operations.operator, "_trusted_owner_mode", return_value=False) as owner,
+            patch.object(operations.operator, "_require_operator_mutation",
+                         side_effect=PermissionError("power disabled")) as require,
+        ):
+            with self.assertRaises(PermissionError):
+                operations._require_native_promotion_admission(object())
+            require.assert_not_called()
+            owner.return_value = True
+            with self.assertRaisesRegex(PermissionError, "power disabled"):
+                operations._require_native_promotion_admission(object())
+
+    def test_named_promotion_callback_is_internal_and_reconciliation_unchanged(self):
+        import grabowski_native_receipt as native
+        ctx = object()
+        principal = {"connector_id": "primary", "read_only_only": False}
+
+        def invoke(operator, privileged, parameters, *, admit_new_promotion):
+            self.assertIs(operator, operations.operator)
+            self.assertIs(privileged, operations.privileged)
+            self.assertEqual({"confirmation": native._PROMOTE_CONFIRMATION}, parameters)
+            return {"admission": admit_new_promotion()}
+
+        with (
+            patch.object(operations, "_require_native_promotion_admission",
+                         return_value=principal) as admission,
+            patch.object(native, "promote", side_effect=invoke) as promote,
+        ):
+            self.assertEqual({"admission": principal}, operations.grabowski_operation_run(
+                operations.NATIVE_DAY2_PROMOTE_OPERATION,
+                {"confirmation": native._PROMOTE_CONFIRMATION}, ctx=ctx))
+            admission.assert_called_once_with(ctx)
+            promote.side_effect = None
+            promote.return_value = {"status": "reconciled"}
+            params = {"confirmation": native._RECONCILE_CONFIRMATION}
+            self.assertEqual({"status": "reconciled"}, operations.grabowski_operation_run(
+                operations.NATIVE_DAY2_PROMOTE_OPERATION, params, ctx=ctx))
+            promote.assert_called_with(operations.operator, operations.privileged, params)
+            admission.assert_called_once()
+
+
 class MaulwurfRecoveryOperationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.detached_effects = patch.object(

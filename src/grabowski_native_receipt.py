@@ -1907,15 +1907,15 @@ def promotion_plan(parameters: dict[str, str] | None) -> dict[str, Any]:
         raise ValueError("native promotion requires exact action intent")
     return {
         "name": PROMOTE_OPERATION,
-        "description": "Reconcile the original Heim-PC promotion receipt; refuse a new promotion without independent authority.",
+        "description": "Promote an independently verified Heim-PC testboot through authenticated owner admission, or reconcile its original receipt.",
         "parameter_names": ["confirmation (accept-and-promote-current-testboot or reconcile-current-testboot)"],
         "effect": "boot_critical",
         "steps": ["require existing power capability and reserve exact host and receipt resources",
                   "reconcile an existing same-boot request without replay",
-                  "refuse new promotion until an independently issued, exact authority is available",
+                  "require authenticated primary-operator admission and independently verify the exact testboot, provenance and functional readiness",
                   "retain original execution receipt and separately observe Approved state"],
         "reboot": False,
-        "does_not_establish": ["independent promotion authority from trusted-owner policy or action intent",
+        "does_not_establish": ["promotion authority from trusted-owner policy or action intent alone",
                                "authority from plan output", "external platform publication",
                                "feature-specific functional acceptance"],
     }
@@ -2104,7 +2104,128 @@ def _observe_promoted_state(operator: Any, privileged: Any, repo: Path,
     return result
 
 
-def promote(operator: Any, privileged: Any, parameters: dict[str, str] | None) -> dict[str, Any]:
+def _observe_staged_boot_under_lease(
+    operator: Any, privileged: Any, repo: Path, live: dict[str, str],
+    path: Path, raw: bytes, staging: dict[str, Any],
+    require_lease: Callable[[], None],
+) -> dict[str, Any]:
+    """Reuse the existing immutable, non-promoting root observer."""
+    require_lease()
+    prepared = _prepare_observation(repo, live, raw, staging)
+    argv = _observation_argv(prepared, live, staging)
+    operator._require_operator_mutation("power_execute", host="heim-pc")
+    require_lease()
+    if _live_boot_identity() != live or _read(path) != raw:
+        raise RuntimeError("native post-boot identity changed before observation")
+    response = privileged._run_power_command(
+        argv=argv, cwd="/", timeout_seconds=60,
+        justification="Observe exact staged Heim-PC boot and preserved fallback; no promotion.")
+    observation = _validated_observation(response, staging, live)
+    require_lease()
+    if _live_boot_identity() != live or _read(path) != raw:
+        raise RuntimeError("native post-boot identity changed during observation")
+    return observation
+
+
+def _promote_authenticated_testboot(
+    operator: Any, privileged: Any, repo: Path, receipts: Path,
+    live: dict[str, str], owner: str, snapshots: list[dict[str, Any]],
+    require_lease: Callable[[], None],
+    admit: Callable[[], dict[str, Any]],
+) -> dict[str, Any]:
+    """Bind the owner-authorized named operation to independently observed facts.
+
+    Admission is supplied only by the authenticated server handler, never by
+    MCP arguments. The authority object is the existing executor protocol's
+    exact request binding, not a credential and not a grant derived from its
+    own digest. The root-owned broker and executor keep their existing checks.
+    """
+    admission = admit()
+    if (admission.get("connector_id") != "primary"
+            or admission.get("read_only_only") is not False):
+        raise PermissionError("authenticated primary promotion admission required")
+    require_lease()
+    if (live["current"] != live["booted"] or live["profile"] != live["booted"]
+            or live["approved"] == live["booted"]):
+        raise RuntimeError("promotion requires exact unapproved testboot")
+    selected = _staged_boot_receipt(receipts, live)
+    if selected is None:
+        return {"status": "staging_receipt_required", "success": False,
+                "effect_started": False, "promotion_authorized": False}
+    staging_path, staging_raw, staging = selected
+    binding = _verified_promotion_build_binding(repo, receipts, live, staging)
+    if binding.get("status") != "verified" or binding.get("provenance_verified") is not True:
+        return {"status": "promotion_evidence_unconfirmed", "success": False,
+                "effect_started": False, "promotion_authorized": False,
+                "promotion_build": binding}
+    build_path = Path(binding["receipt_path"])
+    build_raw = _read(build_path)
+    build = _json_bytes(build_raw)
+    # Verify the expensive build provenance first, then obtain a fresh boot
+    # observation and functional readiness immediately before binding authority.
+    observation = _observe_staged_boot_under_lease(
+        operator, privileged, repo, live, staging_path, staging_raw, staging,
+        require_lease)
+    acceptance = _functional_promotion_acceptance(live)
+    require_lease()
+    if admit() != admission or _live_boot_identity() != live:
+        raise PermissionError("promotion admission or tested boot changed")
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    authority = {
+        "schema_version": 2, "kind": "heim_pc.nixos_persistent_promotion_authority_v2",
+        "effect_class": "persistent-promotion", "target": "host:heim-pc",
+        "source_revision": build["source_revision"],
+        "source_artifact_sha256": binding["source_artifact_sha256"],
+        "system_closure": live["booted"], "prior_closure": live["approved"],
+        "prior_persistent_state_sha256": observation["persistent_state_sha256"],
+        "build_receipt_sha256": _canonical_digest(build),
+        "control_release_digest": build["control_release_set"]["digest"],
+        "recovery_path": "retain-approved-and-recovery",
+        "issued_at": now.isoformat().replace("+00:00", "Z"),
+        "expires_at": (now + timedelta(minutes=5)).isoformat().replace("+00:00", "Z"),
+    }
+    digest = _canonical_digest(authority)
+    _validate_promotion_inputs(live, build_raw, build, staging, observation,
+                               binding, authority, digest)
+    binding_digest = _canonical_digest(binding)
+    observation_digest = _canonical_digest(observation)
+    # Revalidate the actual policy and current functional identity at the
+    # existing pre-dispatch checks. A newly refreshed valid snapshot of the
+    # same serving process is fine; a different release or process is not.
+    identity_keys = ("boot_id", "system_closure", "release_id", "repo_head",
+                     "process_started_at_unix", "tool_count", "recovery_checks")
+
+    def verify_admission(candidate_live, candidate_binding, candidate_observation,
+                         candidate_authority, expected_digest):
+        require_lease()
+        if (admit() != admission or candidate_live != live
+                or _canonical_digest(candidate_binding) != binding_digest
+                or _canonical_digest(candidate_observation) != observation_digest
+                or expected_digest != digest
+                or _canonical_digest(candidate_authority) != digest):
+            raise PermissionError("promotion admission binding changed")
+        current = _functional_promotion_acceptance(live)
+        if any(current.get(key) != acceptance.get(key) for key in identity_keys):
+            raise RuntimeError("functional acceptance identity changed before promotion")
+
+    import grabowski_mcp as base
+    base._append_audit({
+        "timestamp_unix": int(now.timestamp()),
+        "operation": "native-day2-promotion-admission",
+        "connector_id": admission["connector_id"], "target": "host:heim-pc",
+        "boot_id": live["boot_id"], "authority_sha256": digest,
+        "functional_acceptance_sha256": _canonical_digest(acceptance),
+    })
+    result = _dispatch_bound_promotion(
+        operator, privileged, repo, receipts, live, build_path, staging_path,
+        observation, authority, digest, owner, snapshots, verify_admission,
+        verified_binding=binding)
+    result["pre_promotion_functional_acceptance"] = acceptance
+    return result
+
+
+def promote(operator: Any, privileged: Any, parameters: dict[str, str] | None,
+            *, admit_new_promotion: Callable[[], dict[str, Any]] | None = None) -> dict[str, Any]:
     promotion_plan(parameters)
     if not parameters or "confirmation" not in parameters:
         raise ValueError("explicit promotion or readback intent required")
@@ -2157,17 +2278,17 @@ def promote(operator: Any, privileged: Any, parameters: dict[str, str] | None) -
         elif confirmation == _RECONCILE_CONFIRMATION or live["booted"] == live["approved"]:
             result = {"status": "already_approved" if live["booted"] == live["approved"] else "promotion_locator_required",
                       "success": False, "effect_started": False}
-        else:
-            # A global trusted-owner policy and a semantic confirmation are
-            # necessary invocation controls, not independently issued authority
-            # for this exact boot/build/state. Never mint that authority here.
-            # The existing observe operation can establish evidence separately;
-            # only an independently authorized internal caller may use the
-            # immutable dispatch seam.
+        elif admit_new_promotion is None:
+            # A local/direct invocation and caller intent alone are not the
+            # authenticated, purpose-bound primary-operator admission.
             result = {"status": "independent_promotion_authority_required",
                       "success": False, "effect_started": False,
                       "promotion_authorized": False,
                       "reconciliation_required": False}
+        else:
+            result = _promote_authenticated_testboot(
+                operator, privileged, repo, receipts, live, owner, snapshots,
+                require_lease, admit_new_promotion)
         if result.get("success") is True and result.get("promotion_receipt"):
             try:
                 current = _live_boot_identity()
@@ -2188,12 +2309,13 @@ def promote(operator: Any, privileged: Any, parameters: dict[str, str] | None) -
     except (OSError, RuntimeError, ValueError, TypeError, KeyError, AttributeError,
             subprocess.SubprocessError) as exc:
         if result is None:
-            # A failed readback cannot establish that the historical request
-            # had no effect. This invocation cannot start a new promotion.
+            # A retained locator may name a dispatch whose result was lost.
+            # Never turn that uncertainty into authority to repeat promotion.
             locator_retained = locator_path is not None and os.path.lexists(locator_path)
-            result = {"status": "promotion_unconfirmed" if reconciling else "promotion_blocked",
-                      "success": False, "effect_started": None if reconciling else False,
-                      "reconciliation_required": reconciling or locator_retained,
+            uncertain = reconciling or locator_retained
+            result = {"status": "promotion_unconfirmed" if uncertain else "promotion_blocked",
+                      "success": False, "effect_started": None if uncertain else False,
+                      "reconciliation_required": uncertain,
                       "error_type": type(exc).__name__}
     finally:
         try:
@@ -2577,19 +2699,13 @@ def observe(operator: Any, privileged: Any, parameters: dict[str, str] | None) -
                 outcome = result("staging_receipt_required", system_closure=live["booted"])
             else:
                 path, raw, staging = selected
-                prepared = _prepare_observation(home / "repos/heim-pc", live, raw, staging)
-                argv = _observation_argv(prepared, live, staging)
-                operator._require_operator_mutation("power_execute", host="heim-pc")
-                if (_live_boot_identity() != live or _read(path) != raw
-                        or resources.inspect_resources(keys) != {
-                            item["resource_key"]: item for item in snapshots}):
-                    raise RuntimeError("native post-boot identity or lease changed before dispatch")
-                response = privileged._run_power_command(
-                    argv=argv, cwd="/", timeout_seconds=60,
-                    justification="Observe exact staged Heim-PC boot and preserved fallback; no promotion.")
-                observation = _validated_observation(response, staging, live)
-                if _live_boot_identity() != live or _read(path) != raw:
-                    raise RuntimeError("native post-boot identity changed during observation")
+                def require_lease() -> None:
+                    if resources.inspect_resources(keys) != {
+                            item["resource_key"]: item for item in snapshots}:
+                        raise RuntimeError("native post-boot lease changed")
+                observation = _observe_staged_boot_under_lease(
+                    operator, privileged, home / "repos/heim-pc", live, path,
+                    raw, staging, require_lease)
                 binding = (_verified_promotion_build_binding(home / "repos/heim-pc", receipts, live, staging)
                            if verify_promotion else _promotion_build_binding(receipts, staging))
                 if (_live_boot_identity() != live or _read(path) != raw
