@@ -375,8 +375,11 @@ def _host_commonserver_projection_identity(
     )
     metadata = base._deployment_metadata()
     destination = COMMONSERVER_ENTRY_ASSET.as_posix()
+    expected_hashes = metadata.get("runtime_asset_sha256s")
     if (
         source["sha256"] != installed["sha256"]
+        or not isinstance(expected_hashes, dict)
+        or expected_hashes.get(destination) != installed["sha256"]
         or metadata.get("artifact_integrity_valid") is not True
         or metadata.get("runtime_binding_valid") is not True
         or metadata.get("runtime_asset_identity_by_destination", {}).get(destination) is not True

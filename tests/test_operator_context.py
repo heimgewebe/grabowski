@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -291,6 +292,7 @@ Limit = Annotated[int, 5]
         bad_asset_integrity: bool = False,
         bad_snapshot_integrity: bool = False,
         bad_runtime_binding: bool = False,
+        bad_expected_asset_hash: bool = False,
         wrong_source: bool = False,
         unbound_release: bool = False,
         wrong_override: bool = False,
@@ -315,6 +317,9 @@ Limit = Annotated[int, 5]
             if wrong_source:
                 contract["host"]["canonicalEntryFile"] = "${HOME}/repos/other/config/entry.json"
             encoded = json.dumps(contract, ensure_ascii=False, indent=2) + "\n"
+            expected_asset_hash = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+            if bad_expected_asset_hash:
+                expected_asset_hash = "f" * 64
             installed.write_text(encoded, encoding="utf-8")
             canonical.write_text(encoded, encoding="utf-8")
             if git_main_blob:
@@ -392,6 +397,9 @@ if {commonserver!r}:
     runtime.base._deployment_metadata = lambda: {{
         "artifact_integrity_valid": True,
         "runtime_binding_valid": {not bad_runtime_binding!r},
+        "runtime_asset_sha256s": {{
+            "config/commonserver-operator-entry.v1.json": {expected_asset_hash!r},
+        }},
         "runtime_asset_identity_by_destination": {{
             "config/commonserver-operator-entry.v1.json": {not bad_asset_integrity!r},
         }},
@@ -520,6 +528,7 @@ print(json.dumps(runtime.resolve_host_capability({intent!r}), sort_keys=True))
             ({"bad_asset_integrity": True}, "installed_projection_drift"),
             ({"bad_snapshot_integrity": True}, "installed_projection_drift"),
             ({"bad_runtime_binding": True}, "installed_projection_drift"),
+            ({"bad_expected_asset_hash": True}, "installed_projection_drift"),
             ({"wrong_source": True}, "contract_invalid"),
             ({"wrong_override": True}, "contract_path_invalid"),
             ({"unbound_release": True}, "commonserver_release_unbound"),
