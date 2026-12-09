@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 from types import ModuleType
 import unittest
 from unittest.mock import patch
@@ -1163,38 +1164,104 @@ class JunoStorageGrantScriptTests(unittest.TestCase):
         )
         self.assertNotIn("raise SystemExit(main())", source)
 
-    def test_main_returns_after_presenting_picker_without_waiting(self) -> None:
+    def test_main_waits_for_delayed_selection_and_saves_before_return(self) -> None:
         module = self.load_script()
-        source = (ROOT / "tools" / "juno" / "juno_storage_grant.py").read_text(
-            encoding="utf-8"
-        )
-        self.assertNotIn("threading.Event", source)
-        self.assertNotIn(".wait(", source)
         module._RETAINED.clear()
-        with (
-            patch.object(module, "_present_picker", return_value="a" * 32),
-            patch.object(module, "_dismiss_retained_pickers") as dismiss,
-        ):
-            self.assertEqual(module.main(), 0)
-        dismiss.assert_not_called()
+        presented = threading.Event()
+        finished = threading.Event()
+        observed = {}
 
-    def test_presented_picker_remains_retained_until_callback(self) -> None:
-        module = self.load_script()
-        new_picker = object()
+        class Picker:
+            def setDelegate_(self, delegate):
+                observed["detached"] = delegate is None
 
-        def present() -> str:
-            module._RETAINED["new"] = {
-                "picker": new_picker,
+        picker = Picker()
+
+        def present():
+            module._RETAINED["test"] = {
+                "picker": picker,
                 "delegate": object(),
-                "created_at": "new",
+                "completion_event": threading.Event(),
             }
-            return "a" * 32
+            presented.set()
+            return "test"
+
+        def run():
+            observed["return"] = module.main()
+            finished.set()
+
+        with (
+            patch.object(module, "_running_on_native_main_thread", return_value=False),
+            patch.object(module, "_present_picker", side_effect=present),
+            patch.object(module, "_persist_grant", return_value={
+                "selected_name": "Testordner",
+                "grant_id": "synthetic",
+                "readable": True,
+                "writable": True,
+            }) as persist,
+            patch.object(module, "_first_url", return_value=object()),
+        ):
+            worker = threading.Thread(target=run, daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(presented.wait(2))
+                self.assertFalse(finished.is_set())
+                module.documentPicker_didPickDocumentsAtURLs_(object(), picker, object())
+                self.assertTrue(finished.wait(2))
+            finally:
+                if "test" in module._RETAINED:
+                    module._complete_picker(picker, "failed")
+                worker.join(2)
+            persist.assert_called_once()
+        self.assertEqual(observed["return"], 0)
+        self.assertTrue(observed["detached"])
+        self.assertEqual(module._RETAINED, {})
+
+    def test_main_refuses_to_wait_on_native_main_thread(self) -> None:
+        module = self.load_script()
+        with (
+            patch.object(module, "_running_on_native_main_thread", return_value=True),
+            patch.object(module, "_present_picker") as present,
+        ):
+            self.assertEqual(module.main(), 1)
+        present.assert_not_called()
+
+    def test_timeout_detaches_and_dismisses_picker_without_success(self) -> None:
+        module = self.load_script()
+        observed = []
+
+        class Picker:
+            def setDelegate_(self, delegate):
+                observed.append(("delegate", delegate))
+
+            def dismissViewControllerAnimated_completion_(self, animated, completion):
+                observed.append(("dismiss", animated))
 
         module._RETAINED.clear()
-        with patch.object(module, "_present_picker", side_effect=present):
-            self.assertEqual(module.main(), 0)
+        module._RETAINED["test"] = {
+            "picker": Picker(), "delegate": object(),
+            "completion_event": threading.Event(),
+        }
+        with patch.object(module, "PICKER_TIMEOUT_SECONDS", 0):
+            self.assertEqual(module._await_picker("test"), "timed_out")
+        self.assertEqual(observed, [("delegate", None), ("dismiss", False)])
+        self.assertEqual(module._RETAINED, {})
 
-        self.assertIs(module._RETAINED["new"]["picker"], new_picker)
+    def test_cancelled_and_failed_callbacks_signal_waiter(self) -> None:
+        module = self.load_script()
+        for status in ("cancelled", "failed"):
+            with self.subTest(status=status):
+                picker = object()
+                completion = threading.Event()
+                module._RETAINED.clear()
+                module._RETAINED["test"] = {
+                    "picker": picker, "delegate": object(),
+                    "completion_event": completion,
+                }
+                module._complete_picker(picker, status)
+                self.assertTrue(completion.is_set())
+                self.assertEqual(module._RETAINED["test"]["completion_status"], status)
+        module._RETAINED.clear()
 
     def test_delayed_old_picker_callback_marks_completion_without_releasing_delegate(self) -> None:
         module = self.load_script()
@@ -1245,7 +1312,11 @@ class JunoStorageGrantScriptTests(unittest.TestCase):
             observed["retained"] = dict(module._RETAINED)
             return "b" * 32
 
-        with patch.object(module, "_present_picker", side_effect=present):
+        with (
+            patch.object(module, "_running_on_native_main_thread", return_value=False),
+            patch.object(module, "_present_picker", side_effect=present),
+            patch.object(module, "_await_picker", return_value="granted"),
+        ):
             result = module.main()
 
         self.assertEqual(result, 0)
