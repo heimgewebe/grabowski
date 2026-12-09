@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import stat
+import socket
+import sys
 import subprocess
 import time
 from typing import Any
@@ -31,6 +33,7 @@ HOST_CAPABILITY_RESULT_KIND = "grabowski.host_capability_resolution"
 HOST_OPERATOR_ENTRY_ENV = "GRABOWSKI_HOST_OPERATOR_ENTRY"
 HOST_OPERATOR_ENTRY_DEFAULT = HOME / ".config" / "heimgewebe" / "operator-entry.v1.json"
 HOST_OPERATOR_ENTRY_MAX_BYTES = 512 * 1024
+COMMONSERVER_ENTRY_ASSET = Path("config/commonserver-operator-entry.v1.json")
 HOST_CAPABILITY_MAX_INTENT_CHARS = 160
 HOST_CAPABILITY_AUTHORITY_KIND = "capability_locator_only"
 HOST_CAPABILITY_DOES_NOT_ESTABLISH = (
@@ -53,8 +56,36 @@ class HostCapabilityResolutionError(RuntimeError):
         self.details = details or {}
 
 
+def _host_is_commonserver() -> bool:
+    return socket.gethostname() == "commonserver"
+
+
+def _host_commonserver_release_root() -> Path:
+    """Locate only the existing immutable native release, not arbitrary paths."""
+    prefix = Path(sys.prefix).resolve()
+    root = prefix.parent
+    if (
+        sys.prefix == sys.base_prefix
+        or not Path(__file__).resolve().is_relative_to(prefix)
+        or base.DEPLOYMENT_MANIFEST.resolve().parent != root
+    ):
+        raise HostCapabilityResolutionError(
+            "commonserver_release_unbound",
+            "Commonserver operator-entry requires the bound native runtime release",
+        )
+    return root
+
+
 def _host_contract_path() -> Path:
     raw = os.environ.get(HOST_OPERATOR_ENTRY_ENV)
+    if _host_is_commonserver():
+        path = _host_commonserver_release_root() / COMMONSERVER_ENTRY_ASSET
+        if raw is not None and Path(raw).expanduser() != path:
+            raise HostCapabilityResolutionError(
+                "contract_path_invalid",
+                "Commonserver operator-entry must be the release-bound asset",
+            )
+        return path
     path = Path(raw).expanduser() if raw is not None else HOST_OPERATOR_ENTRY_DEFAULT
     if not path.is_absolute():
         raise HostCapabilityResolutionError(
@@ -189,7 +220,8 @@ def _host_resolve_home(value: Any) -> Any:
 
 
 def _host_validate_locators(document: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    if document.get("schemaVersion") != 1 or document.get("kind") != "heim_pc_operator_entry":
+    expected_kind = "commonserver_operator_entry" if _host_is_commonserver() else "heim_pc_operator_entry"
+    if document.get("schemaVersion") != 1 or document.get("kind") != expected_kind:
         raise HostCapabilityResolutionError("contract_invalid", "unsupported host operator-entry contract")
     if document.get("authority") != "static_local_entry_contract":
         raise HostCapabilityResolutionError("contract_invalid", "unsupported host operator-entry authority")
@@ -318,10 +350,61 @@ def _host_origin_main_blob_matches(path: Path, installed: dict[str, Any]) -> boo
         return False
 
 
+def _host_commonserver_projection_identity(
+    document: dict[str, Any], installed: dict[str, Any],
+) -> dict[str, Any]:
+    host = document.get("host")
+    canonical = "${HOME}/repos/grabowski/" + COMMONSERVER_ENTRY_ASSET.as_posix()
+    if (
+        not isinstance(host, dict)
+        or host.get("id") != "commonserver"
+        or host.get("canonicalEntryFile") != canonical
+    ):
+        raise HostCapabilityResolutionError(
+            "contract_invalid", "Commonserver operator-entry host or source mismatch"
+        )
+    root = _host_commonserver_release_root()
+    if installed["path"] != str(root / COMMONSERVER_ENTRY_ASSET):
+        raise HostCapabilityResolutionError(
+            "installed_projection_drift", "Commonserver asset path mismatch"
+        )
+    _, source = _host_read_contract(
+        root / "inputs" / COMMONSERVER_ENTRY_ASSET,
+        missing_code="canonical_contract_missing",
+        invalid_code="canonical_contract_invalid",
+    )
+    metadata = base._deployment_metadata()
+    destination = COMMONSERVER_ENTRY_ASSET.as_posix()
+    expected_hashes = metadata.get("runtime_asset_sha256s")
+    if (
+        source["sha256"] != installed["sha256"]
+        or not isinstance(expected_hashes, dict)
+        or expected_hashes.get(destination) != installed["sha256"]
+        or metadata.get("artifact_integrity_valid") is not True
+        or metadata.get("runtime_binding_valid") is not True
+        or metadata.get("runtime_asset_identity_by_destination", {}).get(destination) is not True
+        or metadata.get("runtime_asset_snapshot_identity_by_destination", {}).get(destination) is not True
+    ):
+        raise HostCapabilityResolutionError(
+            "installed_projection_drift",
+            "Commonserver operator-entry does not match the bound release source",
+        )
+    return {
+        "required": True,
+        "matches": True,
+        "installed": installed,
+        "canonical": {**source, "source": "native_release_source_snapshot"},
+        "working_tree_drift": None,
+        "repo_head": metadata.get("repo_head"),
+    }
+
+
 def _host_projection_identity(
     document: dict[str, Any],
     installed: dict[str, Any],
 ) -> dict[str, Any]:
+    if _host_is_commonserver():
+        return _host_commonserver_projection_identity(document, installed)
     host = document.get("host")
     if not isinstance(host, dict):
         raise HostCapabilityResolutionError("contract_invalid", "host section is missing")

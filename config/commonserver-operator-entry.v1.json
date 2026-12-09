@@ -1,0 +1,100 @@
+{
+  "schemaVersion": 1,
+  "kind": "commonserver_operator_entry",
+  "authority": "static_local_entry_contract",
+  "operatorModel": {
+    "liveStateRequiresFreshRead": true
+  },
+  "host": {
+    "id": "commonserver",
+    "canonicalEntryFile": "${HOME}/repos/grabowski/config/commonserver-operator-entry.v1.json"
+  },
+  "projection": {
+    "byteIdenticalContractRequired": true
+  },
+  "pathResolution": {
+    "variables": {
+      "HOME": {
+        "source": "operator_process_home",
+        "required": true,
+        "mustResolveToAbsoluteDirectory": true
+      }
+    }
+  },
+  "capabilityLocators": {
+    "nativeDiagnostics": {
+      "schemaVersion": 1,
+      "intents": [
+        "host.diagnostics",
+        "host.native_diagnostics"
+      ],
+      "authority": "commonserver_native_diagnostics",
+      "authorityKind": "capability_locator_only",
+      "purpose": "Current bounded host-local resource and device observations using existing Debian tools. Commands are complete argv vectors; no implicit arguments or execution authority.",
+      "entryKind": "argv",
+      "entryArgvPrefix": [
+        "/usr/bin/iostat",
+        "-y",
+        "-o",
+        "JSON",
+        "-dx",
+        "1",
+        "1"
+      ],
+      "diagnosticArgv": {
+        "diskIo": [
+          "/usr/bin/iostat",
+          "-y",
+          "-o",
+          "JSON",
+          "-dx",
+          "1",
+          "1"
+        ],
+        "memory": [
+          "/usr/bin/free",
+          "-b"
+        ],
+        "cpuAndPressure": [
+          "/usr/bin/vmstat",
+          "-w",
+          "1",
+          "2"
+        ],
+        "processCpu": [
+          "/usr/bin/pidstat",
+          "-u",
+          "1",
+          "1"
+        ],
+        "socketSummary": [
+          "/usr/bin/ss",
+          "-s"
+        ],
+        "blockDevices": [
+          "/usr/bin/lsblk",
+          "-J",
+          "-b",
+          "-o",
+          "NAME,TYPE,SIZE"
+        ],
+        "load": [
+          "/usr/bin/uptime"
+        ]
+      },
+      "readinessArgv": [
+        "/usr/bin/iostat",
+        "-V"
+      ],
+      "policyResolution": "read_at_execution_time",
+      "cloudOrMeteredUseAuthorizedByLocator": false,
+      "doesNotEstablish": [
+        "current_tool_readiness",
+        "historical_metrics",
+        "full_device_visibility",
+        "execution_authority",
+        "automatic_remediation_authority"
+      ]
+    }
+  }
+}

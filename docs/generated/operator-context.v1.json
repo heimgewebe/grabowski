@@ -3842,7 +3842,7 @@
     },
     "runtime_contract": {
       "path": "config/runtime-entrypoint.json",
-      "sha256": "68f334e7af2d24fa0dd2f44cb12f7342219d0d12c567407f73adacb6cefc0115"
+      "sha256": "dadc962e1a1c578d085ed311ec714515a8eceea7bbed41902e018c0634390aac"
     },
     "runtime_source_digest_contract": "mcp-tool-surface-v1",
     "runtime_sources": {

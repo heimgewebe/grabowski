@@ -2887,6 +2887,18 @@ BROWSER_ACTION_CATALOG: dict[str, dict[str, Any]] = {
         "required_element_role": "button",
         "required_adapter_family": "cdp",
     },
+    "click_gridcell": {
+        "effect_class": "network_navigation",
+        "requires_element": True,
+        "required_element_role": "gridcell",
+        "required_adapter_family": "cdp",
+    },
+    "hover_button": {
+        "effect_class": "local_ui",
+        "requires_element": True,
+        "required_element_role": "button",
+        "required_adapter_family": "cdp",
+    },
     "download_audio": {
         "effect_class": "network_navigation",
         "requires_element": True,
@@ -2950,8 +2962,9 @@ BROWSER_ELEMENT_NAME_MAX = 160
 BROWSER_OBSERVATION_ROLES = frozenset({
     "button", "link", "textbox", "checkbox", "radio", "combobox", "listbox",
     "option", "slider", "spinbutton", "switch", "tab", "menuitem", "treeitem",
-    "heading", "date", "datetime", "time", "month", "week",
+    "heading", "date", "datetime", "time", "month", "week", "gridcell",
 })
+BROWSER_EXACT_POINTER_ACTIONS = frozenset({"click_gridcell", "hover_button"})
 BROWSER_NATIVE_FORM_ACTIONS = frozenset({"set_native_value", "verify_native_value"})
 BROWSER_SEMANTIC_RESULT_CODES = {
     "ok",
@@ -4408,7 +4421,9 @@ async function readElements(identity) {
     if (!node || node.ignored === true || !Number.isInteger(node.backendDOMNodeId)) continue;
     if (node.backendDOMNodeId <= 0 || seen.has(node.backendDOMNodeId)) continue;
     const role = semanticRole(node);
-    if (!semanticRoles.has(role)) continue;
+    // Grid cells are opt-in: a large calendar must not crowd ordinary
+    // controls out of the existing bounded observation.
+    if (!semanticRoles.has(role) && !(role === 'gridcell' && selection?.role === 'gridcell')) continue;
     seen.add(node.backendDOMNodeId);
     if (selection && selection.role && selection.role !== role) continue;
     let naming = null;
@@ -4454,6 +4469,10 @@ async function readElements(identity) {
     // They affect private snapshot identity but are not returned as raw state to callers.
     const interactionState = role === 'button'
       ? await readButtonInteractionState(node.backendDOMNodeId, node.properties) : {};
+    if (role === 'gridcell') {
+      const selected = (node.properties || []).find(property => property.name === 'selected')?.value?.value;
+      if (typeof selected === 'boolean') interactionState.selected = selected;
+    }
     elements.push({
       backend_node_id: String(node.backendDOMNodeId),
       ...(contextBinding ? {context_binding:contextBinding} : {}),
@@ -4817,6 +4836,118 @@ try {
         audioDownload.begins !== 1) throw new Error('protocol');
     emit({schema_version: 1, ok: true, result_code: 'ok', state,
       audio_download: {guid: audioDownload.guid, bytes: audioDownload.completed, disarmed: true}}, 0);
+  } else if (['click_gridcell','hover_button'].includes(request.op)) {
+    const before = await readState();
+    if (!sameState(before, request.expected_state)) throw new Error('stale-snapshot');
+    const filter = request.observation_filter || {};
+    const expected = request.expected_element;
+    const gridcell = request.op === 'click_gridcell';
+    const role = gridcell ? 'gridcell' : 'button';
+    if (!filter.expected_origin || before.origin !== filter.expected_origin ||
+        filter.role !== role || !expected || expected.role !== role ||
+        !filter.name_contains || expected.name.length >= 160 || expected.name !== filter.name_contains ||
+        (gridcell && filter.context_scope_role) || !sameElements(before.elements, [expected])) {
+      throw new Error('element-contract');
+    }
+    const world = await call('Page.createIsolatedWorld', {
+      frameId: before.main_frame_id, worldName: 'grabowski-exact-pointer'
+    });
+    if (!Number.isInteger(world.executionContextId)) throw new Error('protocol');
+    if (!sameState(before, await readState())) throw new Error('stale-snapshot');
+    const objectId = await verifyElementImmediately(expected, world.executionContextId);
+    // Inspect only the resolved exact node, never a caller-provided selector.
+    function pointerTarget(origin, action) {
+      const el = this;
+      // The exact object remains bound even if its accessible name changes.
+      // An empty filtered AX readback alone cannot establish dismissal.
+      if (action === 'verify_dismissed') {
+        if (!(el instanceof HTMLElement) || el.ownerDocument !== document ||
+            window.top !== window || location.origin !== origin) return null;
+        if (!el.isConnected) return {dismissed:true};
+        const visibility = getComputedStyle(el).visibility;
+        return {dismissed:el.getClientRects().length === 0 ||
+          visibility === 'hidden' || visibility === 'collapse' ||
+          (typeof el.checkVisibility === 'function' &&
+           !el.checkVisibility({opacityProperty:true,visibilityProperty:true}))};
+      }
+      if (!(el instanceof HTMLElement) || !el.isConnected || el.ownerDocument !== document ||
+          window.top !== window || location.origin !== origin || el.getRootNode() !== document ||
+          el.matches(':disabled') || el.closest('[inert],[hidden],[aria-hidden=true],[aria-disabled=true]') ||
+          getComputedStyle(el).visibility !== 'visible' ||
+          (typeof el.checkVisibility === 'function' &&
+           !el.checkVisibility({opacityProperty:true,visibilityProperty:true}))) return null;
+      const r = el.getBoundingClientRect(), x = r.left + r.width/2, y = r.top + r.height/2;
+      if (!r.width || !r.height || x < 0 || y < 0 || x >= innerWidth || y >= innerHeight ||
+          !el.contains(document.elementFromPoint(x,y))) return null;
+      if (action === 'click_gridcell') {
+        if (el.getAttribute('role') !== 'gridcell' || !el.closest('[role=grid],[role=treegrid]')) return null;
+        // A label's native default action can forward a click to an
+        // associated control outside this cell, including a submit button.
+        // Grid activation does not authorize either direct or delegated
+        // native form activation; reject label targets and descendants.
+        if (el.closest('label')) return null;
+        const native = el.closest('a[href],button,input,textarea,select');
+        if (native && (native !== el || el.localName !== 'button' || (el.form && el.type !== 'button'))) return null;
+        // Exact object activation avoids a coordinate click racing onto a
+        // different control. Never submit via a native form control.
+        HTMLElement.prototype.click.call(el);
+        return {clicked:true};
+      }
+      if (action === 'verify_hover') return {hovered:el.matches(':hover')};
+      return {x,y};
+    }
+    try {
+      const invoke = async action => {
+        const response = await call('Runtime.callFunctionOn', {
+          objectId, functionDeclaration:pointerTarget.toString(),
+          arguments:[{value:before.origin},{value:action}], returnByValue:true, awaitPromise:false
+        });
+        if (response.exceptionDetails) throw new Error('protocol');
+        return response.result?.value;
+      };
+      if (gridcell) {
+        const clicked = await invoke('click_gridcell');
+        if (!clicked || clicked.clicked !== true) throw new Error('element-contract');
+        const deadline = Date.now() + Math.min(request.timeout_ms,6000);
+        while (Date.now() <= deadline) {
+          const state = await readState();
+          if (state.origin !== before.origin || state.main_frame_id !== before.main_frame_id ||
+              state.loader_id !== before.loader_id) throw new Error('navigation-uncorrelated');
+          const dismissed = state.elements.length === 0 &&
+            (await invoke('verify_dismissed'))?.dismissed === true;
+          if (dismissed || (state.elements.length === 1 &&
+              state.elements[0].backend_node_id === expected.backend_node_id &&
+              state.elements[0].name === expected.name && state.elements[0].role === role &&
+              expected.interaction_state?.selected !== true &&
+              state.elements[0].interaction_state?.selected === true)) {
+            emit({schema_version:1,ok:true,result_code:'ok',state},0);
+            break;
+          }
+          await new Promise(resolve=>setTimeout(resolve,50));
+        }
+        if (!receiptEmitted) throw new Error('navigation-uncorrelated');
+      } else {
+        const point = await invoke('hover_button');
+        if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y)) throw new Error('element-contract');
+        await call('Input.dispatchMouseEvent',{type:'mouseMoved',x:point.x,y:point.y,button:'none',buttons:0});
+        const state = await readState();
+        const hovered = await invoke('verify_hover');
+        // Hover may legitimately expand a menu without changing the button,
+        // its context binding, document or pressed state. Ignore only the
+        // expansion delta in this comparison; return the real post-state.
+        const hoverIdentity = value => ({...value,elements:value.elements.map(element => {
+          const interaction = {...element.interaction_state};
+          delete interaction.expanded;
+          return {...element,interaction_state:Object.keys(interaction).length ? interaction : null};
+        })});
+        if (!sameState(hoverIdentity(before),hoverIdentity(state)) || hovered?.hovered !== true) {
+          throw new Error('navigation-uncorrelated');
+        }
+        emit({schema_version:1,ok:true,result_code:'ok',state},0);
+      }
+    } finally {
+      try {await call('Runtime.releaseObject',{objectId});} catch {}
+    }
   } else if (['click_button', 'fill_text', 'press_enter'].includes(request.op)) {
     const before = await readState();
     if (!sameState(before, request.expected_state)) throw new Error('stale-snapshot');
@@ -5345,8 +5476,8 @@ def _bounded_browser_elements(raw: Any) -> list[dict[str, Any]]:
             r"[0-9a-f]{64}", navigation_target_sha256
         ) is None:
             navigation_target_sha256 = None
-        # AX state exists only on buttons, with fixed keys and scalar bounded
-        # values; no arbitrary page content enters private snapshot identity.
+        # Only fixed button and gridcell scalar state enters the private
+        # snapshot identity; no arbitrary page content is accepted.
         raw_interaction = entry.get("interaction_state")
         interaction_state: dict[str, bool | str] = {}
         if role == "button" and isinstance(raw_interaction, dict):
@@ -5354,6 +5485,8 @@ def _bounded_browser_elements(raw: Any) -> list[dict[str, Any]]:
                 value = raw_interaction.get(key)
                 if type(value) is bool or (key == "pressed" and value == "mixed"):
                     interaction_state[key] = value
+        elif role == "gridcell" and isinstance(raw_interaction, dict) and type(raw_interaction.get("selected")) is bool:
+            interaction_state["selected"] = raw_interaction["selected"]
         context_binding = entry.get("context_binding")
         if "context_binding" in entry and (
             not isinstance(context_binding, dict)
@@ -5392,6 +5525,15 @@ def _require_exact_browser_control_name(selection: dict[str, str]) -> None:
         raise ValueError("exact browser control name must be shorter than the observation limit")
 
 
+def _require_exact_pointer_filter(action_kind: str, selection: dict[str, str] | None) -> None:
+    contextual = bool(selection and "context_scope_role" in selection)
+    keys = BROWSER_EXACT_FILTER_KEYS | (BROWSER_CONTEXT_FILTER_KEYS if contextual else frozenset())
+    role = BROWSER_ACTION_CATALOG[action_kind]["required_element_role"]
+    if not selection or set(selection) != keys or selection["role"] != role or (contextual and role != "button"):
+        raise ValueError("pointer action requires exact origin, role and name")
+    _require_exact_browser_control_name(selection)
+
+
 def _normalize_browser_observation_filter(
     value: dict[str, str] | None,
 ) -> dict[str, str] | None:
@@ -5409,7 +5551,7 @@ def _normalize_browser_observation_filter(
     if "expected_origin" in value and result.get("role") != "text":
         if result.get("role") not in {"textbox", "checkbox", "radio", "combobox", "listbox",
                                        "slider", "spinbutton", "date", "datetime", "time", "month", "week",
-                                       "button", "menuitem"} or "name_contains" not in value:
+                                       "button", "menuitem", "gridcell"} or "name_contains" not in value:
             raise ValueError("origin-bound observation requires a supported role and name")
     if result.get("role") == "text" or "expected_origin" in value:
         origin = _validate_browser_navigation_target(value.get("expected_origin"))
@@ -6371,10 +6513,12 @@ def browser_semantic_act(
     if selection and selection.get("role") == "text":
         raise ValueError("text observation is read-only and cannot authorize actions")
     contextual = bool(selection and "context_scope_role" in selection)
-    if contextual and action_kind not in {"click_button", "download_audio"}:
-        raise ValueError("context-bound actions are limited to button activation and audio download")
+    if contextual and action_kind not in {"click_button", "download_audio", "hover_button"}:
+        raise ValueError("context-bound actions are limited to button activation, hover and audio download")
     if selection and (action_kind in BROWSER_NATIVE_FORM_ACTIONS or action_kind == "download_audio" or contextual):
         _require_exact_browser_control_name(selection)
+    if action_kind in BROWSER_EXACT_POINTER_ACTIONS:
+        _require_exact_pointer_filter(action_kind, selection)
     action = _browser_action(identifier, snapshot_id, intent, handle_key)
 
     try:
@@ -6403,11 +6547,11 @@ def browser_semantic_act(
             post_observation=None,
         )
 
-    if action_kind in BROWSER_NATIVE_FORM_ACTIONS or action_kind == "download_audio" or contextual:
+    if action_kind in BROWSER_NATIVE_FORM_ACTIONS | BROWSER_EXACT_POINTER_ACTIONS or action_kind == "download_audio" or contextual:
         required_keys = BROWSER_EXACT_FILTER_KEYS | (BROWSER_CONTEXT_FILTER_KEYS if contextual else frozenset())
         if not selection or set(selection) != required_keys:
             raise ValueError("action requires exact origin, role and name")
-        if ((action_kind in {"download_audio", "click_button"}) != (selection["role"] in {"button", "menuitem"})):
+        if ((action_kind in {"download_audio", "click_button", "hover_button"}) != (selection["role"] in {"button", "menuitem"})):
             raise ValueError("action role does not match the origin-bound operation")
         if (len(pre_observation["elements"]) != 1
                 or pre_observation["elements"][0]["name"] != selection["name_contains"]
@@ -6596,7 +6740,12 @@ def browser_semantic_act(
                 action,
                 ok=False,
                 result_code=_browser_outcome_code_from_node(exc.result_code),
-                effect_state="not_applicable" if action_kind == "verify_native_value" else "unknown",
+                effect_state=(
+                    "not_applicable" if action_kind == "verify_native_value"
+                    else "not_started" if action_kind in BROWSER_EXACT_POINTER_ACTIONS
+                    and exc.result_code in {"element-contract", "stale-snapshot"}
+                    else "unknown"
+                ),
                 pre_observation=pre_observation,
                 post_observation=None,
             )
@@ -6651,7 +6800,7 @@ def _browser_semantic_catalog() -> dict[str, Any]:
         "schema_version": 1,
         "operations": list(BROWSER_SEMANTIC_GATEWAY_OPERATIONS),
         "context_selection": {"scope_roles": sorted(BROWSER_CONTEXT_SCOPE_ROLES),
-                              "actions": ["click_button", "download_audio"],
+                              "actions": ["click_button", "download_audio", "hover_button"],
                               "requires_exact_visible_text": True},
         "intents": {
             action_kind: {
@@ -6665,7 +6814,7 @@ def _browser_semantic_catalog() -> dict[str, Any]:
                 ),
                 "requires_text_value": spec.get("requires_text_value", False),
                 **({"semantic_target_resolvable": True, "requires_exact_origin_role_name": True}
-                   if action_kind in BROWSER_NATIVE_FORM_ACTIONS else {}),
+                   if action_kind in BROWSER_NATIVE_FORM_ACTIONS | BROWSER_EXACT_POINTER_ACTIONS else {}),
                 **({"requires_exact_origin_role_name": True,
                     "artifact_lifetime": "until_worker_stop",
                     "max_artifact_bytes": BROWSER_AUDIO_DOWNLOAD_MAX_BYTES,
@@ -6956,18 +7105,20 @@ def browser_semantic_gateway(
     if selection and selection.get("role") == "text":
         raise ValueError("text observation is read-only and cannot authorize actions")
     contextual = bool(selection and "context_scope_role" in selection)
-    if contextual and action_kind not in {"click_button", "download_audio"}:
-        raise ValueError("context-bound actions are limited to button activation and audio download")
+    if contextual and action_kind not in {"click_button", "download_audio", "hover_button"}:
+        raise ValueError("context-bound actions are limited to button activation, hover and audio download")
     if selection and (action_kind in BROWSER_NATIVE_FORM_ACTIONS or action_kind == "download_audio" or contextual):
         _require_exact_browser_control_name(selection)
+    if action_kind in BROWSER_EXACT_POINTER_ACTIONS:
+        _require_exact_pointer_filter(action_kind, selection)
     if action_kind == "download_audio" and (
             not selection or set(selection) != BROWSER_EXACT_FILTER_KEYS | (BROWSER_CONTEXT_FILTER_KEYS if contextual else frozenset())
             or selection["role"] not in {"button", "menuitem"}):
         raise ValueError("audio download requires an exact origin-bound button or menuitem")
-    if action_kind in BROWSER_NATIVE_FORM_ACTIONS and selection and selection.get("role") in {"button", "menuitem"}:
+    if action_kind in BROWSER_NATIVE_FORM_ACTIONS and selection and selection.get("role") in {"button", "menuitem", "gridcell"}:
         raise ValueError("native form action requires a field role")
-    if action_kind in BROWSER_NATIVE_FORM_ACTIONS and snapshot_id is None and element_id is None:
-        if not selection or set(selection) != {"role", "name_contains", "expected_origin"}:
+    if action_kind in BROWSER_NATIVE_FORM_ACTIONS | BROWSER_EXACT_POINTER_ACTIONS and snapshot_id is None and element_id is None:
+        if action_kind in BROWSER_NATIVE_FORM_ACTIONS and (not selection or set(selection) != BROWSER_EXACT_FILTER_KEYS):
             raise ValueError("native form action requires exact origin, role and field name")
         fresh = browser_semantic_observe(
             identifier, timeout_seconds=timeout_seconds, observation_filter=selection,
@@ -6975,7 +7126,7 @@ def browser_semantic_gateway(
         if (len(fresh["elements"]) != 1
                 or fresh["elements"][0]["name"] != selection["name_contains"]
                 or fresh["origin"] != selection["expected_origin"]):
-            raise ValueError("native form field is absent, ambiguous or not an exact match")
+            raise ValueError("native form field or pointer target is absent, ambiguous or not an exact match")
         snapshot_id = fresh["snapshot_id"]
         element_id = fresh["elements"][0]["element_id"]
     if snapshot_id is None or action_kind is None:

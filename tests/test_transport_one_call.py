@@ -862,6 +862,36 @@ class OperatorSignedTransportTests(unittest.TestCase):
         self.assertNotEqual(first["request_id"], fresh["request_id"])
         self.assertFalse((assertion.STATE_ROOT / assertion.REPLAY_FILTER_FILENAME).exists())
 
+    def test_task_observation_fresh_signed_carrier_reaches_domain(self) -> None:
+        tool = SimpleNamespace(annotations=SimpleNamespace(readOnlyHint=False))
+        for tool_name, arguments in (
+            ("grabowski_task_status", {"task_id": "a" * 24, "view": "compact"}),
+            ("grabowski_task_logs", {"task_id": "a" * 24, "max_lines": 40}),
+        ):
+            public = {**arguments, "reason": "Reconcile current task observation",
+                      "user_intent": "Observe the existing task, do not restart"}
+            def dispatch(headers):
+                return operator._require_transport_roundtrip_for_tool(
+                    tool_name=tool_name, arguments=arguments,
+                    transport_arguments=public, context=_ctx(headers), tool=tool,
+                )
+            def headers(request_id):
+                return self._signed_headers_for_arguments(
+                    public, session_id=tool_name, request_id=request_id,
+                    tool_name=tool_name,
+                )
+            original = headers(71)
+            self.assertFalse(operator._transport_roundtrip_exempt_call(tool_name, arguments))
+            self.assertFalse(operator._operator_gate_read_only(tool_name, arguments, tool))
+            first = dispatch(original)
+            self.assertEqual("domain_delegated", first["replay_policy"])
+            with self.assertRaisesRegex(RuntimeError, "already consumed"):
+                dispatch(original)
+            fresh = dispatch(headers(72))
+            self.assertEqual("domain_delegated", fresh["replay_policy"])
+            self.assertNotEqual(first["request_id"], fresh["request_id"])
+        self.assertFalse((assertion.STATE_ROOT / assertion.REPLAY_FILTER_FILENAME).exists())
+
     def test_terminal_bureau_release_fresh_signed_carrier_reaches_domain(self) -> None:
         tool_name = "grabowski_bureau_pickup_release"
         arguments = {"run_id": "BUR-RUN-20261207T055751Z-03dd6cda40"}
