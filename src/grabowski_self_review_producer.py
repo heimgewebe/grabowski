@@ -40,7 +40,7 @@ CANONICAL_REPO = Path.home() / "repos/grabowski"
 SHA = re.compile(r"[a-f0-9]{40}\Z")
 HEX64 = re.compile(r"[a-f0-9]{64}\Z")
 TASK = re.compile(r"[a-f0-9]{24}\Z")
-SUPPORTED_REPO = re.compile(r"(?:heimgewebe/(?P<name>[A-Za-z0-9_.-]+)|alexdermohr/(?P<product_name>kleinanzeiger|machtverflechtungen|magic)|Hall-of-Memory/(?P<memora_name>memoraevents))\Z")
+SUPPORTED_REPO = re.compile(r"(?:heimgewebe/(?P<name>[A-Za-z0-9_.-]+)|alexdermohr/(?P<product_name>kleinanzeiger|machtverflechtungen|magic|geistreiche)|Hall-of-Memory/(?P<memora_name>memoraevents))\Z")
 METHODS = provenance.REQUIRED_AXES
 
 

@@ -3880,6 +3880,141 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(broker.call_args_list[2].args[0]["max_lines"], 50)
         dispatch.assert_not_called()
 
+    def test_repeated_root_task_observations_preserve_lease_and_terminal_truth(self) -> None:
+        # Keep the actual task/resource SQLite stores, terminal projection,
+        # serialized mutations and privileged client reference lifecycle.
+        # Only the external Rootbroker process is replaced by a deterministic
+        # fixture; neither admission nor terminalization is mocked.
+        resource_key = "service:task-observation-repeat-fixture"
+        reference_root = self.root / "rootbroker-requests"
+        references = []
+        real_run = subprocess.run
+        client = "/fixture-rootbroker-client"
+
+        def broker_client(argv, **kwargs):
+            if argv[0] != client:
+                return real_run(argv, **kwargs)
+            path = Path(argv[1])
+            self.assertEqual(path.parent, reference_root)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            reference = json.loads(path.read_text())
+            self.assertEqual(reference["action"], tasks.privileged.ROOT_TASK_SYSTEMD_ACTION)
+            self.assertEqual(reference["replay_policy"], "single-use-external-broker")
+            payload = json.loads(reference["target"])
+            references.append((reference["request_id"], payload))
+            operation = payload["operation"]
+            self.assertIn(operation, ("start", "show", "journal"))
+            output = ""
+            if operation == "show":
+                output = (
+                    "LoadState=loaded\nActiveState=active\nSubState=running\n"
+                    "Result=success\nExecMainCode=0\nExecMainStatus=0\n"
+                )
+            elif operation == "journal":
+                self.assertEqual(payload["max_lines"], 20)
+                output = "bound journal\n"
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps({"returncode": 0, "stdout": output,
+                                     "stderr": "", "timed_out": False}).encode(), b"",
+            )
+
+        async def observe_pair(task_id):
+            # Two fresh callers cross the real scoped task lock boundary.
+            barrier = threading.Barrier(2)
+            def status():
+                barrier.wait(timeout=5)
+                return tasks.grabowski_task_status(task_id)
+            def logs():
+                barrier.wait(timeout=5)
+                return tasks.grabowski_task_logs(task_id, max_lines=20)
+            return await asyncio.gather(asyncio.to_thread(status), asyncio.to_thread(logs))
+
+        with (
+            patch.object(tasks.fleet, "fleet_host", return_value=LOCAL_HOST),
+            patch.object(tasks.recovery, "recovery_status", return_value={
+                "ready_for_user_power_worker": True, "checked_at_unix": 201,
+            }),
+            patch.object(tasks.privileged, "POWER_REFERENCE_DIR", reference_root),
+            patch.object(tasks.privileged, "_privileged_broker_status",
+                         return_value={"ready": True, "request_client": client}),
+            patch.object(tasks.privileged.subprocess, "run", side_effect=broker_client),
+            patch.object(tasks, "_dispatch", side_effect=AssertionError("unexpected fallback")),
+            patch.object(tasks.base, "_append_audit"),
+        ):
+            started = tasks.grabowski_task_start(
+                "local", ["/usr/local/bin/sleep-heimserver"], cwd=str(self.root),
+                runtime_seconds=300, resource_keys=[resource_key],
+            )["task"]
+            task_id, owner = started["task_id"], started["lease_owner_id"]
+            unit = started["authoritative_unit"]
+            before = resources.inspect_resource(resource_key)
+            self.assertIsNotNone(before)
+            for _ in range(2):
+                status, logs = asyncio.run(observe_pair(task_id))
+                self.assertEqual(status["state"], "running")
+                self.assertEqual(status["attempt"], 1)
+                self.assertEqual(status["lease_maintenance"]["mode"], "renewed")
+                self.assertEqual(logs["result"]["stdout"], "bound journal\n")
+                self.assertEqual(logs["authoritative_unit"], unit)
+                current = resources.inspect_resource(resource_key)
+                for key in ("owner_id", "acquired_at_unix", "metadata_sha256"):
+                    self.assertEqual(current[key], before[key])
+                self.assertLessEqual(
+                    current["expires_at_unix"], resources._now() + 600,
+                )
+                self.assertEqual(list(reference_root.iterdir()), [])
+
+            # A crash after revocation, before projection, is a genuine
+            # recoverable native state. A successor may already own the key.
+            record = tasks._row_raw(task_id)
+            observation = {"state": "completed", "source": "repeat-fixture"}
+            transition = resources.begin_task_terminalization(
+                task_id, int(record["attempt"]), owner, "completed",
+                tasks._record_resource_keys(record),
+                task_projection=tasks._terminal_projection(
+                    record, "completed", observation=observation,
+                ),
+                observation_sha256=tasks._sha256_json(observation),
+            )
+            self.assertEqual(transition["phase"], "leases_revoked")
+            self.assertEqual(tasks._row_raw(task_id)["state"], "running")
+            self.assertEqual(resources.list_resources(owner_id=owner), [])
+            resources.acquire_resources(
+                "operator:repeat-fixture-successor", [resource_key],
+                purpose="fixture successor", ttl_seconds=120,
+            )
+            successor = resources.inspect_resource(resource_key)
+            stable_receipt = None
+            receipt_path = tasks.TASK_OUTCOMES_DIR / f"{task_id}.json"
+            for _ in range(2):
+                status, logs = asyncio.run(observe_pair(task_id))
+                self.assertEqual(status["state"], "completed")
+                self.assertEqual(status["attempt"], 1)
+                self.assertIsNone(status["lease_maintenance"])
+                self.assertEqual(status["terminalization_sha256"], transition["transition_sha256"])
+                self.assertEqual(logs["result"]["stdout"], "bound journal\n")
+                self.assertEqual(logs["authoritative_unit"], unit)
+                final = resources.task_terminalization_record(task_id)
+                self.assertEqual(final["phase"], "projected")
+                self.assertEqual(final["lifecycle_receipt_sha256"],
+                                 status["lifecycle_receipt_sha256"])
+                receipt = receipt_path.read_bytes()
+                if stable_receipt is None:
+                    stable_receipt = receipt
+                self.assertEqual(receipt, stable_receipt)
+                self.assertEqual(resources.inspect_resource(resource_key), successor)
+                self.assertEqual(resources.list_resources(owner_id=owner), [])
+                self.assertEqual(list(reference_root.iterdir()), [])
+
+        # Each legitimate observation gets a fresh bounded broker reference.
+        # No persistent duplicate reference, start/stop/resume or foreign
+        # lease mutation is an admissible observation side effect.
+        self.assertEqual(len({request_id for request_id, _ in references}), len(references))
+        self.assertEqual([payload["operation"] for _, payload in references].count("start"), 1)
+        self.assertEqual([payload["operation"] for _, payload in references].count("show"), 4)
+        self.assertEqual([payload["operation"] for _, payload in references].count("journal"), 4)
+        self.assertTrue(all(payload["unit"] == unit for _, payload in references))
+
     def test_root_scope_observation_denial_does_not_fallback_to_user_scope(self) -> None:
         with patch.object(tasks.fleet, "fleet_host", return_value=LOCAL_HOST), patch.object(
             tasks.recovery,
@@ -10920,7 +11055,11 @@ class TaskTests(unittest.TestCase):
                 "reconcile_tasks_refresh",
                 return_value=refreshed,
             ) as refresh,
-            patch("builtins.print"),
+            patch.object(
+                task_reconcile_cli.grabowski_workers, "reconcile_running_workers",
+                return_value={"examined": 1, "terminalized": [], "deferred": [], "errors": []},
+            ) as worker_refresh,
+            patch("builtins.print") as output,
         ):
             self.assertEqual(
                 task_reconcile_cli.main(["--mode", "refresh"]),
@@ -10929,11 +11068,26 @@ class TaskTests(unittest.TestCase):
         refresh.assert_called_once_with(
             batch_size=task_reconcile_cli.DEFAULT_REFRESH_BATCH_SIZE
         )
+        worker_refresh.assert_called_once_with(batch_size=4)
+        self.assertEqual(json.loads(output.call_args.args[0])["worker_reconciliation"]["examined"], 1)
         self.assertEqual(100, task_reconcile_cli.DEFAULT_REFRESH_BATCH_SIZE)
         self.assertIn(
             "in total across terminalization recovery and task scanning",
             " ".join(task_reconcile_cli.parser().format_help().split()),
         )
+
+    def test_reconcile_cli_worker_refresh_failure_is_isolated_and_targeted_unchanged(self):
+        refreshed = {"mode": "refresh", "scanned": 0}
+        with patch.object(task_reconcile_cli.grabowski_tasks, "reconcile_tasks_refresh", return_value=refreshed), patch.object(
+            task_reconcile_cli.grabowski_workers, "reconcile_running_workers", side_effect=RuntimeError("fixture")
+        ) as worker_refresh:
+            targeted = task_reconcile_cli.run(task_reconcile_cli.parser().parse_args(["--mode", "refresh", "--task-id", "a"*24]))
+            self.assertEqual(targeted, refreshed)
+            worker_refresh.assert_not_called()
+            periodic = task_reconcile_cli.run(task_reconcile_cli.parser().parse_args(["--mode", "refresh", "--batch-size", "1"]))
+        worker_refresh.assert_called_once_with(batch_size=1)
+        self.assertEqual(periodic["worker_reconciliation"]["errors"], [{"error_class": "RuntimeError"}])
+        self.assertEqual(periodic["scanned"], 0)
 
     def test_reconcile_cli_resume_requires_reason(self) -> None:
         with patch("sys.stderr", new_callable=io.StringIO):

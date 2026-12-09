@@ -2117,7 +2117,8 @@ class NativeAppReleaseTests(unittest.TestCase):
                      "active_fence": str(self.state / "active.json"), "blocked": False}
 
     def run_release(self, *, target=OTHER, live=None, manager=None, package=None, task_state="running",
-                    drift=False, checkout=True, sync_conflict=False, staged_supported=False, boot_drift=False):
+                    drift=False, checkout=True, sync_conflict=False, staged_supported=False, boot_drift=False,
+                    parameters=None, hold=None, hold_drift=False):
         profile = Mock()
         profile.resolve.return_value = self.profile
         with ExitStack() as stack:
@@ -2129,7 +2130,10 @@ class NativeAppReleaseTests(unittest.TestCase):
             if boot_drift:
                 boot_observer.side_effect = [live or self.live, dict(live or self.live, profile="changed")]
             stack.enter_context(patch.object(native, "_app_staged_release_supported", return_value=staged_supported))
-            stack.enter_context(patch.object(native, "_app_release_manager", return_value=manager or self.manager))
+            manager_mock = stack.enter_context(patch.object(native, "_app_release_manager", return_value=manager or self.manager))
+            hold_observer = stack.enter_context(patch.object(native, "_app_rollback_hold", return_value=hold))
+            if hold_drift:
+                hold_observer.side_effect = [None, {"selected": 2, "forward": [3]}]
             stack.enter_context(patch.object(native, "_app_package_release", return_value=self.release))
             stack.enter_context(patch.object(native, "_functional_promotion_acceptance", return_value=self.acceptance))
             stack.enter_context(patch.object(native, "_protected_revision", return_value=REV))
@@ -2141,7 +2145,9 @@ class NativeAppReleaseTests(unittest.TestCase):
             stack.enter_context(patch.object(native, "_app_build_package", return_value=package))
             task = stack.enter_context(patch.object(native, "_app_task",
                          return_value={"state": task_state, "task_id": TASK_ID} if task_state else None))
-            result = native.app_release(self.op, None)
+            result = native.app_release(self.op, parameters)
+            if manager_mock.called:
+                self.assertEqual(parameters == {"automatic": "true"}, manager_mock.call_args.kwargs["automatic"])
         return result, planner, task, sync
 
     def test_native_app_release_noop_requires_live_profile_and_completed_manager(self):
@@ -2159,9 +2165,9 @@ class NativeAppReleaseTests(unittest.TestCase):
             self.assertFalse(result["success"])
             task.assert_not_called()
 
-    def test_native_app_release_requires_approved_boot_and_existing_authority(self):
-        result, planner, task, _ = self.run_release(live=dict(self.live, approved="different"))
-        self.assertEqual("approved_system_required", result["status"])
+    def test_native_app_release_requires_reconciled_boot_and_existing_authority(self):
+        result, planner, task, _ = self.run_release(live=dict(self.live, current="different"))
+        self.assertEqual("release_reconciliation_required", result["status"])
         planner.assert_not_called()
         task.assert_not_called()
         self.op._trusted_owner_mode.return_value = False
@@ -2194,7 +2200,37 @@ class NativeAppReleaseTests(unittest.TestCase):
         task.assert_not_called()
         for drift in (dict(staged, current=staged["profile"]), dict(staged, booted=staged["profile"])):
             result, planner, task, _ = self.run_release(live=drift, staged_supported=True)
-            self.assertEqual("approved_system_required", result["status"])
+            self.assertEqual("release_reconciliation_required", result["status"])
+            planner.assert_not_called()
+            task.assert_not_called()
+
+    def test_consumed_native_testboot_reuses_release_unit_without_promotion(self):
+        approved = "/nix/store/" + "c" * 32 + "-nixos-system-heim-pc-26.11"
+        live = dict(self.live, approved=approved)
+        result, planner, task, _ = self.run_release(live=live)
+        self.assertEqual("staged_system_executor_required", result["status"])
+        self.assertFalse(result["effect_started"])
+        planner.assert_not_called()
+        task.assert_not_called()
+        result, _, task, _ = self.run_release(live=live, staged_supported=True, package=self.package)
+        self.assertEqual("release_pending", result["status"])
+        self.assertFalse(result["reboot_requested"])
+        self.assertFalse(result["system_activation_requested"])
+        self.assertEqual(["sudo", "-n", "/run/current-system/sw/bin/systemctl",
+                          "start", "grabowski-operator-release@update.service"], task.call_args.kwargs["argv"])
+        self.assertEqual(["host:heim-pc"], task.call_args.kwargs["keys"])
+        result, _, task, _ = self.run_release(live=live, staged_supported=True,
+                                             package=self.package, boot_drift=True)
+        self.assertEqual("release_target_changed", result["status"])
+        task.assert_not_called()
+        result, planner, task, _ = self.run_release(live=live, target=REV)
+        self.assertEqual("already_current", result["status"])
+        planner.assert_not_called()
+        task.assert_not_called()
+        for drift in (dict(live, profile=approved), dict(live, recovery=self.booted)):
+            result, planner, task, _ = self.run_release(live=drift, staged_supported=True)
+            self.assertEqual("release_reconciliation_required", result["status"])
+            self.assertFalse(result["effect_started"])
             planner.assert_not_called()
             task.assert_not_called()
 
@@ -2204,8 +2240,13 @@ class NativeAppReleaseTests(unittest.TestCase):
             self.assertTrue(native._app_staged_release_supported(self.live))
             self.assertEqual([self.live["booted"] + "/sw/bin/heim-pc-nixos-activation-executor", "--help"],
                              run.call_args.args[0])
+            testboot = dict(self.live, approved="previous")
+            self.assertFalse(native._app_staged_release_supported(testboot))
+            run.return_value.stdout += b"\nobserve-application-release\n  observe approved or native-testboot application release boot state"
+            self.assertTrue(native._app_staged_release_supported(testboot))
             run.return_value.stdout = b"usage: {execute-activation}"
             self.assertFalse(native._app_staged_release_supported(self.live))
+            self.assertFalse(native._app_staged_release_supported(testboot))
             run.return_value.returncode = 1
             with self.assertRaisesRegex(RuntimeError, "capability unconfirmed"):
                 native._app_staged_release_supported(self.live)
@@ -2223,6 +2264,70 @@ class NativeAppReleaseTests(unittest.TestCase):
                           "start", "grabowski-operator-release@update.service"], task.call_args.kwargs["argv"])
         self.assertEqual(["host:heim-pc"], task.call_args.kwargs["keys"])
         self.assertEqual(OTHER, task.call_args.kwargs["revision"])
+
+    def test_automatic_app_release_uses_existing_task_identity_and_narrow_unit(self):
+        _, _, manual, _ = self.run_release(package=self.package)
+        result, _, automatic, _ = self.run_release(
+            package=self.package, parameters={"automatic": "true"})
+        self.assertEqual("release_pending", result["status"])
+        self.assertEqual("grabowski-operator-release@update-auto.service",
+                         automatic.call_args.kwargs["argv"][-1])
+        self.assertEqual(manual.call_args.kwargs["fingerprint"],
+                         automatic.call_args.kwargs["fingerprint"])
+        self.assertEqual("", automatic.call_args.kwargs["retry_reason"])
+        self.assertTrue(any(p.startswith("automatic ") for p in
+                            native.app_release_plan(None)["parameter_names"]))
+
+    def test_automatic_app_release_holds_and_rechecks_native_rollback(self):
+        hold = {"selected": 2, "forward": [3], "inode": 1, "mtime_ns": 10}
+        result, planner, task, _ = self.run_release(
+            parameters={"automatic": "true"}, hold=hold)
+        self.assertEqual("rollback_held", result["status"])
+        self.assertFalse(result["effect_started"])
+        planner.assert_not_called()
+        task.assert_not_called()
+        result, _, task, _ = self.run_release(
+            package=self.package, parameters={"automatic": "true"}, hold_drift=True)
+        self.assertEqual("release_target_changed", result["status"])
+        task.assert_not_called()
+
+    def test_rollback_hold_uses_actual_native_generation_link_identity(self):
+        profile = Mock()
+        profile.lstat.return_value = Mock(st_mode=0o120777, st_uid=0,
+                                          st_ino=7, st_dev=9, st_mtime_ns=100)
+        profile.parent.iterdir.return_value = [
+            Path("grabowski-operator-2-link"), Path("grabowski-operator-3-link"),
+            Path("system-100-link"),
+        ]
+        with patch.object(native, "_APP_PROFILE", profile), \
+                patch.object(native.os, "readlink", return_value="grabowski-operator-2-link") as read:
+            self.assertEqual({"selected": 2, "forward": [3], "inode": 7,
+                              "device": 9, "mtime_ns": 100}, native._app_rollback_hold())
+            read.return_value = "grabowski-operator-3-link"
+            self.assertIsNone(native._app_rollback_hold())
+            read.side_effect = ["grabowski-operator-2-link", "grabowski-operator-3-link"]
+            with self.assertRaisesRegex(RuntimeError, "selection changed"):
+                native._app_rollback_hold()
+            read.side_effect = None
+            read.return_value = "foreign-link"
+            with self.assertRaisesRegex(RuntimeError, "selection invalid"):
+                native._app_rollback_hold()
+
+    def test_manual_resume_distinguishes_native_rollback_from_old_completed_attempt(self):
+        _, _, original, _ = self.run_release(package=self.package)
+        hold = {"selected": 2, "forward": [3], "inode": 1, "mtime_ns": 10}
+        _, _, resumed, _ = self.run_release(package=self.package, hold=hold)
+        self.assertEqual("grabowski-operator-release@update.service",
+                         resumed.call_args.kwargs["argv"][-1])
+        self.assertNotEqual(original.call_args.kwargs["fingerprint"],
+                            resumed.call_args.kwargs["fingerprint"])
+        _, _, repeated, _ = self.run_release(package=self.package, hold=hold)
+        self.assertEqual(resumed.call_args.kwargs["fingerprint"],
+                         repeated.call_args.kwargs["fingerprint"])
+        _, _, later, _ = self.run_release(package=self.package,
+                                         hold=dict(hold, mtime_ns=11))
+        self.assertNotEqual(resumed.call_args.kwargs["fingerprint"],
+                            later.call_args.kwargs["fingerprint"])
 
     def test_native_app_release_never_confuses_failed_or_completed_task_with_live_acceptance(self):
         for state, expected in (("completed", "release_observation_required"),
@@ -2295,7 +2400,9 @@ class NativeAppReleaseTests(unittest.TestCase):
         self.assertEqual("", native._app_retry_reason({}))
         self.assertEqual("corrected package build", native._app_retry_reason(
             {"retry_reason": " corrected  package build "}))
-        for invalid in ({"retry_reason": ""}, {"retry_reason": 4}, {"revision": REV}):
+        self.assertEqual("", native._app_retry_reason({"automatic": "true"}))
+        for invalid in ({"retry_reason": ""}, {"retry_reason": 4}, {"revision": REV},
+                        {"automatic": "false"}, {"automatic": "true", "retry_reason": "changed"}):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 native.app_release_plan(invalid)
 

@@ -35,10 +35,9 @@ TASK_UNIT = re.compile(r"grabowski-task-([0-9a-f]{24})-a1\.service")
 ACTIVE = {"launching", "running"}
 MIN_INTENT_REMAINING_SECONDS = 600
 FRESHNESS_SLO_SECONDS = 5400
-# Follow the canonical MCP effect classification, not the apparent operation
-# name: resource inventory and task logs can perform reconciliation/WAL effects.
+# Only actual scheduler operations with possible effects need the existing
+# transport admission. The reserved executor owns resource conflict checks.
 TRANSPORT_GATED_TOOLS = {
-    "grabowski_resource_list",
     "grabowski_task_start",
     "grabowski_task_status",
     "grabowski_task_logs",
@@ -267,21 +266,6 @@ class Native:
         root = CANONICAL_STATE_ROOT / "attempts" / digest(target_sha256)
         return any(os.path.lexists(root / name) for name in ("started.json", "result.json"))
 
-    async def conflict(self, intent: dict[str, Any]) -> bool:
-        # Positive observations defer work; absence is never admission.
-        # The reserved server-side executor still acquires/revalidates all leases.
-        value = await self.call("grabowski_resource_list", {"limit": 200})
-        keys = set(intent["required_resource_keys"])
-        owner = "runtime-refresh:" + intent["intent_sha256"][:16]
-        leases = value.get("leases")
-        if not isinstance(leases, list):
-            raise ReconcileError("lease observation unavailable")
-        return any(
-            row.get("owner_id") != owner
-            and any(resource_overlap(row.get("resource_key"), key) for key in keys)
-            for row in leases
-        )
-
     async def launch(self, intent: dict[str, Any]) -> str:
         sha = digest(intent["intent_sha256"])
         if not reserved_executor_intent(intent):
@@ -377,17 +361,6 @@ class Native:
         if not isinstance(value, dict):
             raise ReconcileError("closeout receipt invalid")
         return value
-
-
-def resource_overlap(left: Any, right: Any) -> bool:
-    if not isinstance(left, str) or not isinstance(right, str):
-        return False
-    if left == right:
-        return True
-    if not left.startswith("path:") or not right.startswith("path:"):
-        return False
-    a, b = Path(left[5:]), Path(right[5:])
-    return a in b.parents or b in a.parents
 
 
 def time_remaining(intent: dict[str, Any]) -> float:
@@ -568,8 +541,10 @@ async def reconcile(native: Any, checkpoint: Checkpoint) -> dict[str, Any]:
     checkpoint.save({"intent_sha256": sha, "task_id": None, "phase": "prepared"})
     if time_remaining(intent) <= MIN_INTENT_REMAINING_SECONDS:
         return report("deferred_expiring_intent", degraded=status == "alert")
-    if await native.conflict(intent):
-        return report("deferred_conflict", degraded=status == "alert")
+    # The reserved executor atomically checks the full resource set. A
+    # separate advisory inventory cannot authorize launch and may fail even
+    # when no resource conflicts exist. Only its typed no-dispatch denial
+    # permits returning to prepared.
     # Persist before crossing the effect boundary, even if the response is lost.
     checkpoint.save({"intent_sha256": sha, "task_id": None, "phase": "launching"})
     try:

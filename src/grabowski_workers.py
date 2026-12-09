@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import hmac
 import http.client
@@ -44,6 +46,8 @@ WORKER_ACTIVE_STATES = {"launching", "running"}
 WORKER_HISTORY_STATES = {"completed", "failed", "stopped", "interrupted"}
 WORKER_LIST_VIEWS = {"current", "history"}
 WORKER_LIST_MAX_SCAN = 500
+PERIODIC_WORKER_BATCH_LIMIT = 4
+PERIODIC_WORKER_PROBE_SECONDS = 5
 WORKER_LIST_CURSOR = re.compile(
     r"(browser|gui):(current|history):([0-9]{1,20}):([0-9a-f]{20})\Z"
 )
@@ -823,6 +827,57 @@ def _worker_directory(worker_id: str) -> Path:
     return directory
 
 
+@contextmanager
+def _worker_lifecycle(worker_id: str):
+    """Serialize lifecycle effects on retained inodes; no new lock files."""
+    directory = WORKER_STATE / "instances" / _validate_worker_id(worker_id)
+    if WORKER_STATE.is_symlink() or directory.parent.is_symlink():
+        raise PermissionError("Worker instance root may not be a symlink")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        root_fd = os.open(directory.parent, flags)
+    except FileNotFoundError:
+        _row(worker_id)
+        raise
+    fd = None
+    try:
+        parent = os.fstat(root_fd)
+        if parent.st_uid != os.getuid() or stat.S_IMODE(parent.st_mode) & 0o022:
+            raise PermissionError("Worker instance root is not owner-controlled")
+        fcntl.flock(root_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        current_parent = directory.parent.lstat()
+        if (parent.st_dev, parent.st_ino) != (current_parent.st_dev, current_parent.st_ino):
+            raise RuntimeError("Worker instance root identity changed")
+        try:
+            fd = os.open(directory, flags)
+        except FileNotFoundError:
+            _row(worker_id)
+            # Known historical workers can lose their evidence directory.
+            # Exclusive parent ownership excludes every normal lifecycle holder,
+            # even one whose instance inode was unlinked during its operation.
+            fcntl.flock(root_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            current_parent = directory.parent.lstat()
+            if (parent.st_dev, parent.st_ino) != (current_parent.st_dev, current_parent.st_ino):
+                raise RuntimeError("Worker instance root identity changed")
+            try:
+                directory.lstat()
+            except FileNotFoundError:
+                yield
+                return
+            raise RuntimeError("Worker instance appeared during recovery")
+        before = os.fstat(fd)
+        if before.st_uid != os.getuid() or stat.S_IMODE(before.st_mode) != 0o700:
+            raise PermissionError("Worker instance directory is not private")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        current = directory.lstat()
+        if (before.st_dev, before.st_ino) != (current.st_dev, current.st_ino):
+            raise RuntimeError("Worker instance identity changed")
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)
+        os.close(root_fd)
+
 def _write_config(directory: Path, config: dict[str, Any]) -> Path:
     target = directory / "worker.json"
     temporary = directory / ".worker.json.tmp"
@@ -1458,25 +1513,219 @@ def _terminalization_action_required(observation: dict[str, Any]) -> bool:
     )
 
 
-def _reconcile_record(record: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-    observation = _observe(record)
-    stored = _update(record["worker_id"], observation["state"], observation=observation)
-    if observation["state"] not in WORKER_ACTIVE_STATES:
+def _native_observation_complete(
+    record: dict[str, Any], observation: dict[str, Any], *, extended: bool
+) -> bool:
+    probe = observation.get("probe")
+    properties = observation.get("properties")
+    if not isinstance(probe, dict) or not isinstance(properties, dict):
+        return False
+    if (probe.get("returncode") != 0 or probe.get("timed_out") is not False
+            or probe.get("stdout_truncated") is not False
+            or probe.get("stderr_truncated") is not False):
+        return False
+    required = ("LoadState", "ActiveState", "SubState")
+    if extended:
+        required += ("Id", "MainPID", "ControlPID", "ControlGroup", "TasksCurrent", "Job")
+    raw = probe.get("stdout")
+    if not isinstance(raw, str):
+        return False
+    for key in required:
+        values = [line.split("=", 1)[1] for line in raw.splitlines() if line.startswith(key + "=")]
+        if len(values) != 1 or values[0] != properties.get(key):
+            return False
+    return not extended or properties["Id"] == record["unit"]
+
+
+def _terminal_observation_confirmed(
+    record: dict[str, Any], observation: dict[str, Any], *, periodic: bool = False
+) -> bool:
+    if observation.get("state") not in WORKER_HISTORY_STATES:
+        return False
+    if not _native_observation_complete(record, observation, extended=periodic):
+        return False
+    properties = observation["properties"]
+    if tuple(properties[key] for key in ("LoadState", "ActiveState", "SubState")) not in {
+        ("not-found", "inactive", "dead"),
+        ("loaded", "inactive", "dead"),
+        ("loaded", "failed", "failed"),
+    }:
+        return False
+    if periodic:
+        if properties["MainPID"] != "0" or properties["ControlPID"] != "0":
+            return False
+        if properties["Job"] not in {"", "0"}:
+            return False
+        if properties["TasksCurrent"] not in {"0", "[not set]"}:
+            return False
+        if properties["ControlGroup"] and properties["TasksCurrent"] != "0":
+            return False
+    return True
+
+
+def _reconcile_record(
+    record: dict[str, Any], *, observation: dict[str, Any] | None = None,
+    periodic: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    launching = record["state"] == "launching"
+    if observation is None:
+        observation = _observe(record, periodic=True) if launching else _observe(record)
+    state = observation["state"]
+    if launching:
+        # Lifecycle exclusion rules out a cooperating launcher. A released
+        # lock alone does not prove that an orphaned systemd-run submitted its
+        # job. Recover a positively identified loaded unit; preserve ambiguity
+        # if no native unit was observed.
+        if not _native_observation_complete(record, observation, extended=True):
+            return record, observation
+        properties = observation["properties"]
+        if properties["LoadState"] != "loaded":
+            return record, observation
+        if state == "running":
+            if properties["ActiveState"] not in {"active", "activating", "reloading", "deactivating"}:
+                return record, observation
+            if not periodic and record["kind"] == "browser" and observation.get("browser_control", {}).get("state") == "not-probed":
+                observation = {**observation, "browser_control": _browser_cdp_target_health(record)}
+            return _update(record["worker_id"], "running", observation=observation), observation
+    if state in WORKER_ACTIVE_STATES:
+        if periodic or record["state"] in WORKER_HISTORY_STATES:
+            return record, observation
+        return _update(record["worker_id"], state, observation=observation), observation
+    if not _terminal_observation_confirmed(record, observation, periodic=periodic or launching):
+        if periodic or launching or record["state"] in WORKER_HISTORY_STATES:
+            return record, observation
+        # An explicit status request must not present stale readiness after
+        # an ambiguous probe. Preserve ownership and expose the uncertainty.
+        observation = {**observation, "state": record["state"], "terminal_observation_unconfirmed": True}
+        if record["kind"] == "browser":
+            observation["browser_control"] = {"state": "process_stopping"}
+        return _update(record["worker_id"], record["state"], observation=observation), observation
+    # The caller holds the instance lifecycle lock. Bind the exact fresh row
+    # before any owner-specific effects; never re-probe with weaker evidence.
+    if _row(record["worker_id"]) != record:
+        raise RuntimeError("Worker lifecycle state changed before terminalization")
+    previous = None
+    if record["state"] in WORKER_HISTORY_STATES:
+        state = record["state"]
+        previous = json.loads(record["last_observation_json"] or "{}")
+        prior = _prior_observation_summary(record)
+        if prior is not None:
+            observation = {**observation, "prior_observation": prior}
+    retained = previous.get("terminalization") if previous else None
+    if periodic and isinstance(retained, dict) and _terminalization_core_complete(retained):
+        # A reset-only retry must not repeat already settled core effects.
+        terminalization = dict(retained)
+    else:
         terminalization = {
-            "release": _release(stored),
-            "cleanup": _cleanup(stored),
+            "release": _release(record),
+            "cleanup": _cleanup(record),
         }
-        observation = {
-            **observation,
-            "terminalization": terminalization,
-        }
-        if _terminalization_core_complete(terminalization):
-            terminalization["unit_reset"] = _reset_failed_unit(stored, observation)
-        stored = _update(
-            record["worker_id"], observation["state"], observation=observation
-        )
+    observation = {**observation, "state": state, "terminalization": terminalization}
+    if _terminalization_core_complete(terminalization):
+        if _failed_unit_evidence(observation):
+            # Reset may erase the last native failure marker. Persist the
+            # terminal proof first; an interrupted reset is recovered by the
+            # existing incomplete-terminalization path without losing it.
+            record = _update(record["worker_id"], state, observation=observation)
+        if periodic and observation["properties"]["ActiveState"] != "failed":
+            # The accepted exact native probe already proves that there is no
+            # failed marker to reset. Retain the previous failure attribution.
+            terminalization["unit_reset"] = {
+                "status": "not-required",
+                "probe": {"status": "not-failed", "properties": observation["properties"],
+                          "result": observation["probe"]},
+            }
+        else:
+            terminalization["unit_reset"] = _reset_failed_unit(record, observation)
+    # A crash during core effects leaves the running row eligible for a fresh
+    # terminal observation; the existing owner-bound effects are retryable.
+    stored = _update(record["worker_id"], state, observation=observation)
     return stored, observation
 
+
+def _pending_terminalization_json(raw: str | None) -> bool:
+    """Derive retry eligibility from the existing receipt, not a second state."""
+    try:
+        observation = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return False
+    return isinstance(observation, dict) and _terminalization_action_required(observation)
+
+
+def _periodic_worker_eligible(record: dict[str, Any]) -> bool:
+    return record["state"] in WORKER_ACTIVE_STATES or (
+        record["state"] in WORKER_HISTORY_STATES
+        and _pending_terminalization_json(record["last_observation_json"])
+    )
+
+
+def reconcile_running_workers(*, batch_size: int = PERIODIC_WORKER_BATCH_LIMIT) -> dict[str, Any]:
+    """Bounded, fault-isolated convergence in the existing periodic refresh."""
+    if type(batch_size) is not int or not 1 <= batch_size <= PERIODIC_WORKER_BATCH_LIMIT:
+        raise ValueError("Invalid periodic worker batch size")
+    result: dict[str, Any] = {"examined": 0, "terminalized": [], "deferred": [], "errors": []}
+    connection = _read_database()
+    if connection is None:
+        return result
+    try:
+        # Keep unfinished terminal receipts in the same rotating budget.
+        # Use the existing predicate for SQL selection and fresh locked
+        # readback, without a second persistent retry flag or queue.
+        connection.create_function("terminalization_pending", 1, _pending_terminalization_json, deterministic=True)
+        eligible = ("state IN ('launching','running') OR "
+                    "(state IN ('completed','failed','stopped','interrupted') "
+                    "AND terminalization_pending(last_observation_json))")
+        connection.execute("BEGIN")
+        count = connection.execute(
+            f"SELECT count(*) FROM workers WHERE {eligible}"
+        ).fetchone()[0]
+        if not count:
+            return result
+        offset = ((_now() // 300) * batch_size) % count
+        rows = connection.execute(
+            f"SELECT worker_id FROM workers WHERE {eligible} ORDER BY worker_id LIMIT ? OFFSET ?",
+            (batch_size, offset),
+        ).fetchall()
+        remaining = min(count, batch_size) - len(rows)
+        if remaining:
+            rows += connection.execute(
+                f"SELECT worker_id FROM workers WHERE {eligible} ORDER BY worker_id LIMIT ?",
+                (remaining,),
+            ).fetchall()
+        identifiers = [row["worker_id"] for row in rows]
+    finally:
+        connection.close()
+    for identifier in identifiers:
+        result["examined"] += 1
+        try:
+            with _worker_lifecycle(identifier):
+                record = _row(identifier)
+                if not _periodic_worker_eligible(record):
+                    result["deferred"].append({"worker_id": identifier, "reason": "state-changed"})
+                    continue
+                if record["kind"] not in {"browser", "gui"} or record["unit"] != f"grabowski-{record['kind']}-worker-{identifier}.service":
+                    raise RuntimeError("Worker unit identity differs")
+                observation = _observe(record, periodic=True)
+                if record["state"] == "launching":
+                    stored, observation = _reconcile_record(record, observation=observation, periodic=True)
+                    if stored["state"] in WORKER_ACTIVE_STATES:
+                        reason = "launch-recovered" if stored["state"] == "running" else "launch-unconfirmed"
+                        result["deferred"].append({"worker_id": identifier, "reason": reason})
+                        continue
+                else:
+                    if not _terminal_observation_confirmed(record, observation, periodic=True):
+                        result["deferred"].append({"worker_id": identifier, "reason": "not-confirmed-terminal"})
+                        continue
+                    stored, observation = _reconcile_record(record, observation=observation, periodic=True)
+                result["terminalized"].append({
+                    "worker_id": identifier, "state": stored["state"],
+                    "settled": _terminalization_settled(observation),
+                })
+        except BlockingIOError:
+            result["deferred"].append({"worker_id": identifier, "reason": "lifecycle-busy"})
+        except Exception as exc:
+            result["errors"].append({"worker_id": identifier, "error_class": type(exc).__name__})
+    return result
 
 _SYSTEMD_TIMESPAN_FACTORS_US = {
     "us": 1,
@@ -1533,7 +1782,7 @@ def _planned_runtime_limit_reached(
     return exec_main_code == "2" and exec_main_status == "15"
 
 
-def _observe(record: dict[str, Any]) -> dict[str, Any]:
+def _observe(record: dict[str, Any], *, periodic: bool = False) -> dict[str, Any]:
     result = operator._run(
         [
             "systemctl",
@@ -1550,9 +1799,13 @@ def _observe(record: dict[str, Any]) -> dict[str, Any]:
             "--property=RuntimeMaxUSec",
             "--property=ActiveEnterTimestampMonotonic",
             "--property=ActiveExitTimestampMonotonic",
+            *([
+                "--property=Id", "--property=MainPID", "--property=ControlPID",
+                "--property=ControlGroup", "--property=TasksCurrent", "--property=Job",
+            ] if periodic else []),
         ],
         cwd=operator.HOME,
-        timeout_seconds=30,
+        timeout_seconds=PERIODIC_WORKER_PROBE_SECONDS if periodic else 30,
         max_output_bytes=operator.DEFAULT_OUTPUT_BYTES,
     )
     properties: dict[str, str] = {}
@@ -1624,6 +1877,7 @@ def _observe(record: dict[str, Any]) -> dict[str, Any]:
     if record.get("kind") == "browser":
         observation["browser_control"] = (
             {"state": "process_stopping"} if stopping
+            else {"state": "not-probed"} if periodic and state == "running"
             else _browser_cdp_target_health(record) if state == "running"
             else {"state": "process_not_running"}
         )
@@ -1680,39 +1934,40 @@ def _start(
     }
     owner = f"worker:{worker_id}"
     try:
-        resources.acquire_resources(
-            owner,
-            lease_keys,
-            purpose=f"isolated {kind} worker",
-            ttl_seconds=min(resources.MAX_TTL_SECONDS, runtime_seconds + 300),
-            metadata={"worker_id": worker_id, "kind": kind},
-        )
-        _insert(record)
-        launcher = operator._run(
-            _launch_argv(record, writable_paths),
-            cwd=operator.HOME,
-            timeout_seconds=60,
-            max_output_bytes=operator.DEFAULT_OUTPUT_BYTES,
-        )
-        state = "running" if launcher["returncode"] == 0 else "failed"
-        stored = _update(worker_id, state, launcher=launcher)
-        if state == "failed":
-            terminalization = {
-                "release": _release(stored),
-                "cleanup": _cleanup(stored),
-            }
-            observation: dict[str, Any] = {
-                "state": "failed",
-                "launcher": launcher,
-                "observed_at_unix": _now(),
-                "terminalization": terminalization,
-            }
-            if _terminalization_core_complete(terminalization):
-                terminalization["unit_reset"] = _reset_failed_unit(
-                    stored, observation, probe_current=True
-                )
-            stored = _update(worker_id, state, observation=observation)
-        return {"worker": _public(stored), "launcher": launcher}
+        with _worker_lifecycle(worker_id):
+            resources.acquire_resources(
+                owner,
+                lease_keys,
+                purpose=f"isolated {kind} worker",
+                ttl_seconds=min(resources.MAX_TTL_SECONDS, runtime_seconds + 300),
+                metadata={"worker_id": worker_id, "kind": kind},
+            )
+            _insert(record)
+            launcher = operator._run(
+                _launch_argv(record, writable_paths),
+                cwd=operator.HOME,
+                timeout_seconds=60,
+                max_output_bytes=operator.DEFAULT_OUTPUT_BYTES,
+            )
+            state = "running" if launcher["returncode"] == 0 else "failed"
+            stored = _update(worker_id, state, launcher=launcher)
+            if state == "failed":
+                terminalization = {
+                    "release": _release(stored),
+                    "cleanup": _cleanup(stored),
+                }
+                observation: dict[str, Any] = {
+                    "state": "failed",
+                    "launcher": launcher,
+                    "observed_at_unix": _now(),
+                    "terminalization": terminalization,
+                }
+                if _terminalization_core_complete(terminalization):
+                    terminalization["unit_reset"] = _reset_failed_unit(
+                        stored, observation, probe_current=True
+                    )
+                stored = _update(worker_id, state, observation=observation)
+            return {"worker": _public(stored), "launcher": launcher}
     except Exception:
         try:
             resources.release_resources(owner, lease_keys)
@@ -2887,6 +3142,18 @@ BROWSER_ACTION_CATALOG: dict[str, dict[str, Any]] = {
         "required_element_role": "button",
         "required_adapter_family": "cdp",
     },
+    "click_gridcell": {
+        "effect_class": "network_navigation",
+        "requires_element": True,
+        "required_element_role": "gridcell",
+        "required_adapter_family": "cdp",
+    },
+    "hover_button": {
+        "effect_class": "local_ui",
+        "requires_element": True,
+        "required_element_role": "button",
+        "required_adapter_family": "cdp",
+    },
     "download_audio": {
         "effect_class": "network_navigation",
         "requires_element": True,
@@ -2950,8 +3217,9 @@ BROWSER_ELEMENT_NAME_MAX = 160
 BROWSER_OBSERVATION_ROLES = frozenset({
     "button", "link", "textbox", "checkbox", "radio", "combobox", "listbox",
     "option", "slider", "spinbutton", "switch", "tab", "menuitem", "treeitem",
-    "heading", "date", "datetime", "time", "month", "week",
+    "heading", "date", "datetime", "time", "month", "week", "gridcell",
 })
+BROWSER_EXACT_POINTER_ACTIONS = frozenset({"click_gridcell", "hover_button"})
 BROWSER_NATIVE_FORM_ACTIONS = frozenset({"set_native_value", "verify_native_value"})
 BROWSER_SEMANTIC_RESULT_CODES = {
     "ok",
@@ -4408,7 +4676,9 @@ async function readElements(identity) {
     if (!node || node.ignored === true || !Number.isInteger(node.backendDOMNodeId)) continue;
     if (node.backendDOMNodeId <= 0 || seen.has(node.backendDOMNodeId)) continue;
     const role = semanticRole(node);
-    if (!semanticRoles.has(role)) continue;
+    // Grid cells are opt-in: a large calendar must not crowd ordinary
+    // controls out of the existing bounded observation.
+    if (!semanticRoles.has(role) && !(role === 'gridcell' && selection?.role === 'gridcell')) continue;
     seen.add(node.backendDOMNodeId);
     if (selection && selection.role && selection.role !== role) continue;
     let naming = null;
@@ -4454,6 +4724,10 @@ async function readElements(identity) {
     // They affect private snapshot identity but are not returned as raw state to callers.
     const interactionState = role === 'button'
       ? await readButtonInteractionState(node.backendDOMNodeId, node.properties) : {};
+    if (role === 'gridcell') {
+      const selected = (node.properties || []).find(property => property.name === 'selected')?.value?.value;
+      if (typeof selected === 'boolean') interactionState.selected = selected;
+    }
     elements.push({
       backend_node_id: String(node.backendDOMNodeId),
       ...(contextBinding ? {context_binding:contextBinding} : {}),
@@ -4817,6 +5091,118 @@ try {
         audioDownload.begins !== 1) throw new Error('protocol');
     emit({schema_version: 1, ok: true, result_code: 'ok', state,
       audio_download: {guid: audioDownload.guid, bytes: audioDownload.completed, disarmed: true}}, 0);
+  } else if (['click_gridcell','hover_button'].includes(request.op)) {
+    const before = await readState();
+    if (!sameState(before, request.expected_state)) throw new Error('stale-snapshot');
+    const filter = request.observation_filter || {};
+    const expected = request.expected_element;
+    const gridcell = request.op === 'click_gridcell';
+    const role = gridcell ? 'gridcell' : 'button';
+    if (!filter.expected_origin || before.origin !== filter.expected_origin ||
+        filter.role !== role || !expected || expected.role !== role ||
+        !filter.name_contains || expected.name.length >= 160 || expected.name !== filter.name_contains ||
+        (gridcell && filter.context_scope_role) || !sameElements(before.elements, [expected])) {
+      throw new Error('element-contract');
+    }
+    const world = await call('Page.createIsolatedWorld', {
+      frameId: before.main_frame_id, worldName: 'grabowski-exact-pointer'
+    });
+    if (!Number.isInteger(world.executionContextId)) throw new Error('protocol');
+    if (!sameState(before, await readState())) throw new Error('stale-snapshot');
+    const objectId = await verifyElementImmediately(expected, world.executionContextId);
+    // Inspect only the resolved exact node, never a caller-provided selector.
+    function pointerTarget(origin, action) {
+      const el = this;
+      // The exact object remains bound even if its accessible name changes.
+      // An empty filtered AX readback alone cannot establish dismissal.
+      if (action === 'verify_dismissed') {
+        if (!(el instanceof HTMLElement) || el.ownerDocument !== document ||
+            window.top !== window || location.origin !== origin) return null;
+        if (!el.isConnected) return {dismissed:true};
+        const visibility = getComputedStyle(el).visibility;
+        return {dismissed:el.getClientRects().length === 0 ||
+          visibility === 'hidden' || visibility === 'collapse' ||
+          (typeof el.checkVisibility === 'function' &&
+           !el.checkVisibility({opacityProperty:true,visibilityProperty:true}))};
+      }
+      if (!(el instanceof HTMLElement) || !el.isConnected || el.ownerDocument !== document ||
+          window.top !== window || location.origin !== origin || el.getRootNode() !== document ||
+          el.matches(':disabled') || el.closest('[inert],[hidden],[aria-hidden=true],[aria-disabled=true]') ||
+          getComputedStyle(el).visibility !== 'visible' ||
+          (typeof el.checkVisibility === 'function' &&
+           !el.checkVisibility({opacityProperty:true,visibilityProperty:true}))) return null;
+      const r = el.getBoundingClientRect(), x = r.left + r.width/2, y = r.top + r.height/2;
+      if (!r.width || !r.height || x < 0 || y < 0 || x >= innerWidth || y >= innerHeight ||
+          !el.contains(document.elementFromPoint(x,y))) return null;
+      if (action === 'click_gridcell') {
+        if (el.getAttribute('role') !== 'gridcell' || !el.closest('[role=grid],[role=treegrid]')) return null;
+        // A label's native default action can forward a click to an
+        // associated control outside this cell, including a submit button.
+        // Grid activation does not authorize either direct or delegated
+        // native form activation; reject label targets and descendants.
+        if (el.closest('label')) return null;
+        const native = el.closest('a[href],button,input,textarea,select');
+        if (native && (native !== el || el.localName !== 'button' || (el.form && el.type !== 'button'))) return null;
+        // Exact object activation avoids a coordinate click racing onto a
+        // different control. Never submit via a native form control.
+        HTMLElement.prototype.click.call(el);
+        return {clicked:true};
+      }
+      if (action === 'verify_hover') return {hovered:el.matches(':hover')};
+      return {x,y};
+    }
+    try {
+      const invoke = async action => {
+        const response = await call('Runtime.callFunctionOn', {
+          objectId, functionDeclaration:pointerTarget.toString(),
+          arguments:[{value:before.origin},{value:action}], returnByValue:true, awaitPromise:false
+        });
+        if (response.exceptionDetails) throw new Error('protocol');
+        return response.result?.value;
+      };
+      if (gridcell) {
+        const clicked = await invoke('click_gridcell');
+        if (!clicked || clicked.clicked !== true) throw new Error('element-contract');
+        const deadline = Date.now() + Math.min(request.timeout_ms,6000);
+        while (Date.now() <= deadline) {
+          const state = await readState();
+          if (state.origin !== before.origin || state.main_frame_id !== before.main_frame_id ||
+              state.loader_id !== before.loader_id) throw new Error('navigation-uncorrelated');
+          const dismissed = state.elements.length === 0 &&
+            (await invoke('verify_dismissed'))?.dismissed === true;
+          if (dismissed || (state.elements.length === 1 &&
+              state.elements[0].backend_node_id === expected.backend_node_id &&
+              state.elements[0].name === expected.name && state.elements[0].role === role &&
+              expected.interaction_state?.selected !== true &&
+              state.elements[0].interaction_state?.selected === true)) {
+            emit({schema_version:1,ok:true,result_code:'ok',state},0);
+            break;
+          }
+          await new Promise(resolve=>setTimeout(resolve,50));
+        }
+        if (!receiptEmitted) throw new Error('navigation-uncorrelated');
+      } else {
+        const point = await invoke('hover_button');
+        if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y)) throw new Error('element-contract');
+        await call('Input.dispatchMouseEvent',{type:'mouseMoved',x:point.x,y:point.y,button:'none',buttons:0});
+        const state = await readState();
+        const hovered = await invoke('verify_hover');
+        // Hover may legitimately expand a menu without changing the button,
+        // its context binding, document or pressed state. Ignore only the
+        // expansion delta in this comparison; return the real post-state.
+        const hoverIdentity = value => ({...value,elements:value.elements.map(element => {
+          const interaction = {...element.interaction_state};
+          delete interaction.expanded;
+          return {...element,interaction_state:Object.keys(interaction).length ? interaction : null};
+        })});
+        if (!sameState(hoverIdentity(before),hoverIdentity(state)) || hovered?.hovered !== true) {
+          throw new Error('navigation-uncorrelated');
+        }
+        emit({schema_version:1,ok:true,result_code:'ok',state},0);
+      }
+    } finally {
+      try {await call('Runtime.releaseObject',{objectId});} catch {}
+    }
   } else if (['click_button', 'fill_text', 'press_enter'].includes(request.op)) {
     const before = await readState();
     if (!sameState(before, request.expected_state)) throw new Error('stale-snapshot');
@@ -5345,8 +5731,8 @@ def _bounded_browser_elements(raw: Any) -> list[dict[str, Any]]:
             r"[0-9a-f]{64}", navigation_target_sha256
         ) is None:
             navigation_target_sha256 = None
-        # AX state exists only on buttons, with fixed keys and scalar bounded
-        # values; no arbitrary page content enters private snapshot identity.
+        # Only fixed button and gridcell scalar state enters the private
+        # snapshot identity; no arbitrary page content is accepted.
         raw_interaction = entry.get("interaction_state")
         interaction_state: dict[str, bool | str] = {}
         if role == "button" and isinstance(raw_interaction, dict):
@@ -5354,6 +5740,8 @@ def _bounded_browser_elements(raw: Any) -> list[dict[str, Any]]:
                 value = raw_interaction.get(key)
                 if type(value) is bool or (key == "pressed" and value == "mixed"):
                     interaction_state[key] = value
+        elif role == "gridcell" and isinstance(raw_interaction, dict) and type(raw_interaction.get("selected")) is bool:
+            interaction_state["selected"] = raw_interaction["selected"]
         context_binding = entry.get("context_binding")
         if "context_binding" in entry and (
             not isinstance(context_binding, dict)
@@ -5392,6 +5780,15 @@ def _require_exact_browser_control_name(selection: dict[str, str]) -> None:
         raise ValueError("exact browser control name must be shorter than the observation limit")
 
 
+def _require_exact_pointer_filter(action_kind: str, selection: dict[str, str] | None) -> None:
+    contextual = bool(selection and "context_scope_role" in selection)
+    keys = BROWSER_EXACT_FILTER_KEYS | (BROWSER_CONTEXT_FILTER_KEYS if contextual else frozenset())
+    role = BROWSER_ACTION_CATALOG[action_kind]["required_element_role"]
+    if not selection or set(selection) != keys or selection["role"] != role or (contextual and role != "button"):
+        raise ValueError("pointer action requires exact origin, role and name")
+    _require_exact_browser_control_name(selection)
+
+
 def _normalize_browser_observation_filter(
     value: dict[str, str] | None,
 ) -> dict[str, str] | None:
@@ -5409,7 +5806,7 @@ def _normalize_browser_observation_filter(
     if "expected_origin" in value and result.get("role") != "text":
         if result.get("role") not in {"textbox", "checkbox", "radio", "combobox", "listbox",
                                        "slider", "spinbutton", "date", "datetime", "time", "month", "week",
-                                       "button", "menuitem"} or "name_contains" not in value:
+                                       "button", "menuitem", "gridcell"} or "name_contains" not in value:
             raise ValueError("origin-bound observation requires a supported role and name")
     if result.get("role") == "text" or "expected_origin" in value:
         origin = _validate_browser_navigation_target(value.get("expected_origin"))
@@ -6371,10 +6768,12 @@ def browser_semantic_act(
     if selection and selection.get("role") == "text":
         raise ValueError("text observation is read-only and cannot authorize actions")
     contextual = bool(selection and "context_scope_role" in selection)
-    if contextual and action_kind not in {"click_button", "download_audio"}:
-        raise ValueError("context-bound actions are limited to button activation and audio download")
+    if contextual and action_kind not in {"click_button", "download_audio", "hover_button"}:
+        raise ValueError("context-bound actions are limited to button activation, hover and audio download")
     if selection and (action_kind in BROWSER_NATIVE_FORM_ACTIONS or action_kind == "download_audio" or contextual):
         _require_exact_browser_control_name(selection)
+    if action_kind in BROWSER_EXACT_POINTER_ACTIONS:
+        _require_exact_pointer_filter(action_kind, selection)
     action = _browser_action(identifier, snapshot_id, intent, handle_key)
 
     try:
@@ -6403,11 +6802,11 @@ def browser_semantic_act(
             post_observation=None,
         )
 
-    if action_kind in BROWSER_NATIVE_FORM_ACTIONS or action_kind == "download_audio" or contextual:
+    if action_kind in BROWSER_NATIVE_FORM_ACTIONS | BROWSER_EXACT_POINTER_ACTIONS or action_kind == "download_audio" or contextual:
         required_keys = BROWSER_EXACT_FILTER_KEYS | (BROWSER_CONTEXT_FILTER_KEYS if contextual else frozenset())
         if not selection or set(selection) != required_keys:
             raise ValueError("action requires exact origin, role and name")
-        if ((action_kind in {"download_audio", "click_button"}) != (selection["role"] in {"button", "menuitem"})):
+        if ((action_kind in {"download_audio", "click_button", "hover_button"}) != (selection["role"] in {"button", "menuitem"})):
             raise ValueError("action role does not match the origin-bound operation")
         if (len(pre_observation["elements"]) != 1
                 or pre_observation["elements"][0]["name"] != selection["name_contains"]
@@ -6596,7 +6995,12 @@ def browser_semantic_act(
                 action,
                 ok=False,
                 result_code=_browser_outcome_code_from_node(exc.result_code),
-                effect_state="not_applicable" if action_kind == "verify_native_value" else "unknown",
+                effect_state=(
+                    "not_applicable" if action_kind == "verify_native_value"
+                    else "not_started" if action_kind in BROWSER_EXACT_POINTER_ACTIONS
+                    and exc.result_code in {"element-contract", "stale-snapshot"}
+                    else "unknown"
+                ),
                 pre_observation=pre_observation,
                 post_observation=None,
             )
@@ -6651,7 +7055,7 @@ def _browser_semantic_catalog() -> dict[str, Any]:
         "schema_version": 1,
         "operations": list(BROWSER_SEMANTIC_GATEWAY_OPERATIONS),
         "context_selection": {"scope_roles": sorted(BROWSER_CONTEXT_SCOPE_ROLES),
-                              "actions": ["click_button", "download_audio"],
+                              "actions": ["click_button", "download_audio", "hover_button"],
                               "requires_exact_visible_text": True},
         "intents": {
             action_kind: {
@@ -6665,7 +7069,7 @@ def _browser_semantic_catalog() -> dict[str, Any]:
                 ),
                 "requires_text_value": spec.get("requires_text_value", False),
                 **({"semantic_target_resolvable": True, "requires_exact_origin_role_name": True}
-                   if action_kind in BROWSER_NATIVE_FORM_ACTIONS else {}),
+                   if action_kind in BROWSER_NATIVE_FORM_ACTIONS | BROWSER_EXACT_POINTER_ACTIONS else {}),
                 **({"requires_exact_origin_role_name": True,
                     "artifact_lifetime": "until_worker_stop",
                     "max_artifact_bytes": BROWSER_AUDIO_DOWNLOAD_MAX_BYTES,
@@ -6956,18 +7360,20 @@ def browser_semantic_gateway(
     if selection and selection.get("role") == "text":
         raise ValueError("text observation is read-only and cannot authorize actions")
     contextual = bool(selection and "context_scope_role" in selection)
-    if contextual and action_kind not in {"click_button", "download_audio"}:
-        raise ValueError("context-bound actions are limited to button activation and audio download")
+    if contextual and action_kind not in {"click_button", "download_audio", "hover_button"}:
+        raise ValueError("context-bound actions are limited to button activation, hover and audio download")
     if selection and (action_kind in BROWSER_NATIVE_FORM_ACTIONS or action_kind == "download_audio" or contextual):
         _require_exact_browser_control_name(selection)
+    if action_kind in BROWSER_EXACT_POINTER_ACTIONS:
+        _require_exact_pointer_filter(action_kind, selection)
     if action_kind == "download_audio" and (
             not selection or set(selection) != BROWSER_EXACT_FILTER_KEYS | (BROWSER_CONTEXT_FILTER_KEYS if contextual else frozenset())
             or selection["role"] not in {"button", "menuitem"}):
         raise ValueError("audio download requires an exact origin-bound button or menuitem")
-    if action_kind in BROWSER_NATIVE_FORM_ACTIONS and selection and selection.get("role") in {"button", "menuitem"}:
+    if action_kind in BROWSER_NATIVE_FORM_ACTIONS and selection and selection.get("role") in {"button", "menuitem", "gridcell"}:
         raise ValueError("native form action requires a field role")
-    if action_kind in BROWSER_NATIVE_FORM_ACTIONS and snapshot_id is None and element_id is None:
-        if not selection or set(selection) != {"role", "name_contains", "expected_origin"}:
+    if action_kind in BROWSER_NATIVE_FORM_ACTIONS | BROWSER_EXACT_POINTER_ACTIONS and snapshot_id is None and element_id is None:
+        if action_kind in BROWSER_NATIVE_FORM_ACTIONS and (not selection or set(selection) != BROWSER_EXACT_FILTER_KEYS):
             raise ValueError("native form action requires exact origin, role and field name")
         fresh = browser_semantic_observe(
             identifier, timeout_seconds=timeout_seconds, observation_filter=selection,
@@ -6975,7 +7381,7 @@ def browser_semantic_gateway(
         if (len(fresh["elements"]) != 1
                 or fresh["elements"][0]["name"] != selection["name_contains"]
                 or fresh["origin"] != selection["expected_origin"]):
-            raise ValueError("native form field is absent, ambiguous or not an exact match")
+            raise ValueError("native form field or pointer target is absent, ambiguous or not an exact match")
         snapshot_id = fresh["snapshot_id"]
         element_id = fresh["elements"][0]["element_id"]
     if snapshot_id is None or action_kind is None:
@@ -7722,9 +8128,17 @@ def _reconcile_stopped_record(
 
 
 def worker_status(worker_id: str, *, expected_kind: str | None = None) -> dict[str, Any]:
+    with _worker_lifecycle(worker_id):
+        return _worker_status_locked(worker_id, expected_kind=expected_kind)
+
+
+def _worker_status_locked(worker_id: str, *, expected_kind: str | None = None) -> dict[str, Any]:
     record = _row(worker_id)
     if expected_kind is not None and record["kind"] != expected_kind:
         raise ValueError(f"Worker is not a {expected_kind} worker")
+    if record["state"] == "launching":
+        stored, _observation = _reconcile_record(record)
+        return _public(stored)
     if record["state"] == "stopped":
         stored, _observation = _reconcile_stopped_record(record)
     elif record["state"] in WORKER_HISTORY_STATES and record[
@@ -7765,9 +8179,24 @@ def worker_status(worker_id: str, *, expected_kind: str | None = None) -> dict[s
 
 
 def worker_stop(worker_id: str, *, expected_kind: str | None = None) -> dict[str, Any]:
+    with _worker_lifecycle(worker_id):
+        return _worker_stop_locked(worker_id, expected_kind=expected_kind)
+
+
+def _worker_stop_locked(worker_id: str, *, expected_kind: str | None = None) -> dict[str, Any]:
     record = _row(worker_id)
     if expected_kind is not None and record["kind"] != expected_kind:
         raise ValueError(f"Worker is not a {expected_kind} worker")
+    if record["state"] == "launching":
+        observation = _observe(record, periodic=True)
+        properties = observation["properties"]
+        if not (
+            _native_observation_complete(record, observation, extended=True)
+            and properties["LoadState"] == "loaded"
+        ):
+            raise RuntimeError("Worker launch is not settled")
+        # A positively identified native unit can be explicitly stopped even
+        # if the launcher's final database update was interrupted.
     result = operator._run_mutating_user_systemd_unit(
         record["unit"],
         "stop",
@@ -7776,10 +8205,11 @@ def worker_stop(worker_id: str, *, expected_kind: str | None = None) -> dict[str
     )
     stop_succeeded = result.get("outcome_unknown") is not True and result["returncode"] == 0
     readback = _observe(record) if stop_succeeded and _browser_native_close(record) else {}
-    state = (
-        readback["state"] if readback.get("state") in WORKER_ACTIVE_STATES
-        else "stopped" if stop_succeeded else record["state"]
-    )
+    if readback and not _terminal_observation_confirmed(record, readback):
+        state = record["state"]
+        stop_succeeded = False
+    else:
+        state = "stopped" if stop_succeeded else record["state"]
     observation: dict[str, Any] = {
         **readback,
         "state": state,

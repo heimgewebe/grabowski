@@ -210,6 +210,14 @@ explicitly skipped non-expected on-demand job is neutral. The catalog therefore
 detects universal checks that failed to run or disappeared. Repositories without a base
 catalog or bootstrap mapping may use the legacy base-side
 `.github/workflows/validate.yml` matrix contract.
+Where none of these explicit policies exists, the ordinary PR review CLI uses
+GitHub's own nonempty `gh pr checks --required` result, bracketed by the exact target
+PR/head/base identity. A failed, empty, ambiguous or non-green native observation
+blocks; an invalid explicit policy is never bypassed. The private exact-base CAS
+fallback continues to require its existing explicit base-owned policy.
+Captain independently revalidates native required checks and server-side merge
+protection at dispatch. No duplicate catalog is needed for a public repository
+with native required checks.
 
 ## Captain contract
 

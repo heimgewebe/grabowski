@@ -366,6 +366,10 @@ class GateInputError(RuntimeError):
     pass
 
 
+class MissingRepositoryCheckPolicy(GateInputError):
+    """No explicit local CI policy exists; not a malformed or unreadable policy."""
+
+
 def _env() -> dict[str, str]:
     env = os.environ.copy()
     env.update({"GIT_TERMINAL_PROMPT": "0", "GH_PROMPT_DISABLED": "1", "GH_PAGER": "cat", "NO_COLOR": "1"})
@@ -4106,7 +4110,81 @@ def expected_check_names_for_repo(
         return tuple(f"{python_job} ({version})" for version in versions)
     if repo_name == "heimgewebe/grabowski":
         return DEFAULT_EXPECTED_CHECK_NAMES
-    raise GateInputError("cannot derive expected checks from base required-check catalog, bootstrap policy, or validate workflow")
+    raise MissingRepositoryCheckPolicy("cannot derive expected checks from base required-check catalog, bootstrap policy, or validate workflow")
+
+
+def expected_check_names_for_pr(repo: Path, state: dict[str, Any]) -> tuple[str, ...]:
+    """Use GitHub's required checks where no explicit repository CI policy exists.
+
+    Do not substitute native CI for a malformed/unreadable base or proposed
+    policy. The existing private-CAS path continues to require a nonempty
+    base-owned repository policy via expected_check_names_for_repo().
+    """
+    pr = state.get("pr") or {}
+    try:
+        return expected_check_names_for_repo(
+            repo,
+            repo_name=state.get("repoName"),
+            head_repo_name=state.get("headRepoName"),
+            head_sha=pr.get("headRefOid"),
+            base_sha=pr.get("baseRefOid"),
+        )
+    except MissingRepositoryCheckPolicy:
+        pass
+
+    slug = _canonical_repo_slug(state.get("repoName"))
+    number = pr.get("number")
+    identity_fields = ("number", "url", "state", "baseRefName", "baseRefOid", "headRefOid")
+    if (
+        slug is None
+        or type(number) is not int or number < 1
+        or _target_repo_from_pr_url(pr.get("url"), expected_pr=number) != slug
+        or pr.get("state") != "OPEN"
+        or not isinstance(pr.get("baseRefName"), str) or not pr["baseRefName"]
+        or any(
+            not isinstance(pr.get(key), str)
+            or re.fullmatch(r"[a-f0-9]{40}", pr[key]) is None
+            for key in ("baseRefOid", "headRefOid")
+        )
+    ):
+        raise GateInputError("native required checks need an exact open PR identity")
+    # Strict return-code handling is intentional: an empty stdout on provider
+    # failure, pending checks, or an unprotected branch must not become PASS.
+    try:
+        required = _run_json(repo, [
+            "gh", "pr", "checks", str(number), "--repo", slug, "--required",
+            "--json", "name,state,bucket",
+        ])
+    except RuntimeError as exc:
+        raise GateInputError("native GitHub required checks unavailable or not green") from exc
+    if (
+        not isinstance(required, list) or not 1 <= len(required) <= MAX_REQUIRED_CHECK_NAMES
+        or any(
+            not isinstance(item, dict)
+            or not isinstance(item.get("name"), str)
+            or not item["name"].strip() or item["name"] != item["name"].strip()
+            or len(item["name"]) > MAX_REQUIRED_CHECK_NAME_LENGTH
+            or item.get("bucket") not in PASS_CHECK_BUCKETS
+            for item in required
+        )
+    ):
+        raise GateInputError("native GitHub required checks incomplete or not green")
+    names = tuple(sorted(item["name"] for item in required))
+    if len(set(names)) != len(names):
+        raise GateInputError("native GitHub required check names ambiguous")
+    # Bracket the policy observation with the same exact PR head/base binding.
+    # This is review preparation only; Captain independently rechecks GitHub
+    # and enforces the native ruleset at merge dispatch.
+    try:
+        live = _run_json(repo, [
+            "gh", "pr", "view", str(number), "--repo", slug,
+            "--json", ",".join(identity_fields),
+        ])
+    except RuntimeError as exc:
+        raise GateInputError("native required-check PR identity unavailable") from exc
+    if not isinstance(live, dict) or any(live.get(key) != pr.get(key) for key in identity_fields):
+        raise GateInputError("native required-check PR identity drifted")
+    return names
 
 
 def _check_link_matches_base_sha(check: dict[str, Any], base_sha: object) -> bool:
@@ -4822,13 +4900,7 @@ def main(argv: list[str] | None = None) -> int:
                 else managed_root or repo
             ),
             policy_waiver=policy_waiver,
-            expected_check_names=expected_check_names_for_repo(
-                repo,
-                repo_name=state.get("repoName"),
-                head_repo_name=state.get("headRepoName"),
-                head_sha=state.get("pr", {}).get("headRefOid"),
-                base_sha=state.get("pr", {}).get("baseRefOid"),
-            ),
+            expected_check_names=expected_check_names_for_pr(repo, state),
         )
         result["execution_status"] = "evaluated"
         if managed_root is not None:

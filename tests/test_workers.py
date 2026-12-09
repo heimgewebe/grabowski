@@ -2252,6 +2252,284 @@ globalThis.fetch = async () => ({
                 with self.assertRaises(ValueError):
                     workers.browser_start(str(self.binary), port=9222, args=[argument])
 
+    def _periodic_unit_probe(self, worker, **overrides):
+        fields = {
+            "Id": worker["unit"], "LoadState": "not-found",
+            "ActiveState": "inactive", "SubState": "dead",
+            "MainPID": "0", "ControlPID": "0", "ControlGroup": "",
+            "TasksCurrent": "[not set]", "Job": "",
+            "Result": "success", "ExecMainStatus": "0",
+        }
+        fields.update(overrides)
+        return result(stdout="".join(f"{key}={value}\n" for key, value in fields.items()))
+
+    def test_periodic_worker_terminalization_single_probe_and_retained_evidence(self):
+        worker = self._running_browser(port=9461)
+        identifier = worker["worker_id"]
+        profile = Path(worker["profile_path"])
+        with patch.object(workers.operator, "_run", return_value=self._periodic_unit_probe(worker)) as run, patch.object(
+            workers, "_browser_native_listener_closed", return_value=True
+        ):
+            observed = workers.reconcile_running_workers()
+        self.assertEqual(observed["terminalized"], [{"worker_id": identifier, "state": "completed", "settled": True}])
+        self.assertEqual(observed["examined"], 1)
+        self.assertEqual(run.call_count, 1)
+        self.assertIn("--property=MainPID", run.call_args.args[0])
+        self.assertFalse(profile.exists())
+        self.assertTrue((self.state / "instances" / identifier / "worker.json").is_file())
+        for key in worker["lease_keys"]:
+            self.assertIsNone(workers.resources.inspect_resource(key))
+        with patch.object(workers, "_observe", side_effect=AssertionError("terminal history must not be scanned")):
+            self.assertEqual(workers.reconcile_running_workers()["examined"], 0)
+
+    def test_periodic_worker_preserves_unconfirmed_and_live_rows(self):
+        worker = self._running_browser(port=9462)
+        identifier = worker["worker_id"]
+        original = workers._row(identifier)
+        terminal = self._periodic_unit_probe(worker)
+        probes = [
+            result(returncode=1), result(stdout="LoadState=loaded\n"),
+            {**terminal, "timed_out": True}, {**terminal, "stdout_truncated": True},
+            {**terminal, "stderr_truncated": True},
+            {**terminal, "stdout": terminal["stdout"] + "ActiveState=inactive\n"},
+            {**terminal, "stdout": terminal["stdout"].replace("Id=" + worker["unit"], "Id=other.service")},
+            self._periodic_unit_probe(worker, MainPID="123"),
+            self._periodic_unit_probe(worker, ControlPID="123"),
+            self._periodic_unit_probe(worker, Job="77"),
+            self._periodic_unit_probe(worker, ControlGroup="/user.slice/worker", TasksCurrent="[not set]"),
+            self._periodic_unit_probe(worker, TasksCurrent="1"),
+            self._periodic_unit_probe(worker, LoadState="loaded", ActiveState="deactivating", SubState="stop-sigterm"),
+            self._periodic_unit_probe(worker, LoadState="loaded", ActiveState="active", SubState="running", MainPID="123"),
+        ]
+        for probe in probes:
+            with self.subTest(probe=probe), patch.object(workers.operator, "_run", return_value=probe) as run, patch.object(
+                workers, "_browser_native_listener_closed", return_value=True
+            ), patch.object(workers, "_browser_cdp_target_health", side_effect=AssertionError("periodic path must not use browser")):
+                observed = workers.reconcile_running_workers()
+            self.assertEqual(run.call_count, 1)
+            self.assertFalse(observed["terminalized"], observed)
+            self.assertFalse(observed["errors"], observed)
+            self.assertEqual(observed["deferred"], [{"worker_id": identifier, "reason": "not-confirmed-terminal"}])
+            self.assertEqual(workers._row(identifier), original)
+            self.assertTrue(Path(worker["profile_path"]).is_dir())
+            for key in worker["lease_keys"]:
+                self.assertEqual(workers.resources.inspect_resource(key)["owner_id"], f"worker:{identifier}")
+
+    def test_periodic_worker_failed_unit_reuses_observation_for_exact_reset(self):
+        worker = self._running_browser(port=9465)
+        probe = self._periodic_unit_probe(
+            worker, LoadState="loaded", ActiveState="failed", SubState="failed",
+            Result="exit-code", ExecMainStatus="1", TasksCurrent="0",
+        )
+        with patch.object(workers.operator, "_run", side_effect=[probe, result()]) as run, patch.object(
+            workers, "_browser_native_listener_closed", return_value=True
+        ):
+            observed = workers.reconcile_running_workers()
+        self.assertEqual(observed["terminalized"], [{"worker_id": worker["worker_id"], "state": "failed", "settled": True}])
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_args_list[1].args[0], ["systemctl", "--user", "reset-failed", worker["unit"]])
+        self.assertFalse(Path(worker["profile_path"]).exists())
+
+    def test_periodic_worker_failed_unit_evidence_survives_reset_interruption(self):
+        worker = self._running_browser(port=9469)
+        identifier = worker["worker_id"]
+        probe = self._periodic_unit_probe(
+            worker, LoadState="loaded", ActiveState="failed", SubState="failed",
+            Result="exit-code", ExecMainStatus="1", TasksCurrent="0",
+        )
+        with patch.object(workers.operator, "_run", return_value=probe), patch.object(
+            workers, "_browser_native_listener_closed", return_value=True
+        ), patch.object(workers, "_reset_failed_unit", side_effect=RuntimeError("interrupted reset")):
+            observed = workers.reconcile_running_workers()
+        self.assertEqual(observed["errors"], [{"worker_id": identifier, "error_class": "RuntimeError"}])
+        record = workers._row(identifier)
+        stored = json.loads(record["last_observation_json"])
+        self.assertEqual(record["state"], "failed")
+        self.assertEqual(stored["properties"]["ActiveState"], "failed")
+        self.assertTrue(workers._terminalization_core_complete(stored["terminalization"]))
+        self.assertTrue(workers._terminalization_action_required(stored))
+        with patch.object(workers.operator, "_run", return_value=self._periodic_unit_probe(worker)), patch.object(
+            workers, "_browser_native_listener_closed", return_value=True
+        ), patch.object(workers, "_release", side_effect=AssertionError("already released")), patch.object(
+            workers, "_cleanup", side_effect=AssertionError("already cleaned")
+        ), patch.object(workers, "_reset_failed_unit", side_effect=AssertionError("already absent")):
+            retried = workers.reconcile_running_workers()
+        self.assertEqual(retried["terminalized"], [{"worker_id": identifier, "state": "failed", "settled": True}])
+        stored = json.loads(workers._row(identifier)["last_observation_json"])
+        self.assertEqual(stored["prior_observation"]["properties"]["ActiveState"], "failed")
+        self.assertTrue(workers._terminalization_settled(stored))
+        self.assertEqual(workers.reconcile_running_workers()["examined"], 0)
+
+    def test_manual_worker_ambiguous_probe_cannot_release_profile(self):
+        worker = self._running_browser(port=9466)
+        identifier = worker["worker_id"]
+        with patch.object(workers, "_browser_native_close", return_value=False), patch.object(
+            workers.operator, "_run", return_value=result(returncode=1)
+        ), patch.object(workers, "_release") as release, patch.object(workers, "_cleanup") as cleanup:
+            status = workers.worker_status(identifier)
+        release.assert_not_called()
+        cleanup.assert_not_called()
+        self.assertEqual(status["state"], "running")
+        self.assertTrue(status["last_observation"]["terminal_observation_unconfirmed"])
+        self.assertEqual(status["control_plane"]["outcome"]["control_state"], "process_stopping")
+        self.assertTrue(Path(worker["profile_path"]).is_dir())
+
+    def test_periodic_worker_native_listener_must_be_closed(self):
+        worker = self._running_browser(port=9463)
+        identifier = worker["worker_id"]
+        # Use the actual native-close classification even with the test executable.
+        with patch.object(workers, "_browser_native_close", return_value=True), patch.object(
+            workers, "_browser_native_listener_closed", return_value=False
+        ), patch.object(workers.operator, "_run", return_value=self._periodic_unit_probe(worker)):
+            self.assertFalse(workers.reconcile_running_workers()["terminalized"])
+        self.assertEqual(workers._row(identifier)["state"], "running")
+        self.assertTrue(Path(worker["profile_path"]).is_dir())
+
+    def test_periodic_worker_launch_and_concurrent_lifecycle_are_excluded(self):
+        worker = self._running_browser(port=9464)
+        identifier = worker["worker_id"]
+        with workers._worker_lifecycle(identifier), patch.object(
+            workers, "_observe", side_effect=AssertionError("busy worker must not be observed")
+        ):
+            observed = workers.reconcile_running_workers()
+            self.assertEqual(observed["deferred"], [{"worker_id": identifier, "reason": "lifecycle-busy"}])
+            with self.assertRaises(BlockingIOError):
+                workers.worker_status(identifier)
+            with self.assertRaises(BlockingIOError):
+                workers.worker_stop(identifier)
+        workers._update(identifier, "launching")
+        with patch.object(workers.operator, "_run", return_value=self._periodic_unit_probe(worker)), patch.object(
+            workers, "_browser_native_listener_closed", return_value=True
+        ), patch.object(workers.operator, "_run_mutating_user_systemd_unit", side_effect=AssertionError("unconfirmed launch must not be stopped")):
+            observed = workers.reconcile_running_workers()
+            self.assertEqual(observed["deferred"], [{"worker_id": identifier, "reason": "launch-unconfirmed"}])
+            self.assertEqual(workers.worker_status(identifier)["state"], "launching")
+            with self.assertRaisesRegex(RuntimeError, "launch is not settled"):
+                workers.worker_stop(identifier)
+        self.assertTrue(Path(worker["profile_path"]).is_dir())
+
+    def test_periodic_worker_orphaned_launch_recovers_positive_native_unit(self):
+        worker = self._running_browser(port=9482)
+        identifier = worker["worker_id"]
+        workers._update(identifier, "launching")
+        active = self._periodic_unit_probe(
+            worker, LoadState="loaded", ActiveState="active", SubState="running", MainPID="123",
+        )
+        with patch.object(workers.operator, "_run", return_value=active), patch.object(
+            workers, "_browser_cdp_target_health", side_effect=AssertionError("periodic path must not use browser")
+        ):
+            recovered = workers.reconcile_running_workers()
+        self.assertEqual(recovered["deferred"], [{"worker_id": identifier, "reason": "launch-recovered"}])
+        self.assertEqual(workers._row(identifier)["state"], "running")
+        self.assertTrue(Path(worker["profile_path"]).is_dir())
+        with patch.object(workers.operator, "_run", return_value=self._periodic_unit_probe(worker)), patch.object(
+            workers, "_browser_native_listener_closed", return_value=True
+        ):
+            self.assertEqual(workers.reconcile_running_workers()["terminalized"],
+                             [{"worker_id": identifier, "state": "completed", "settled": True}])
+
+    def test_orphaned_launch_can_be_stopped_under_existing_lifecycle_lock(self):
+        worker = self._running_browser(port=9483)
+        identifier = worker["worker_id"]
+        workers._update(identifier, "launching")
+        active = self._periodic_unit_probe(
+            worker, LoadState="loaded", ActiveState="active", SubState="running", MainPID="123",
+        )
+        absent = self._periodic_unit_probe(worker)
+        with patch.object(workers.operator, "_run", side_effect=[active, absent, absent]), patch.object(
+            workers, "_browser_native_listener_closed", return_value=True
+        ), patch.object(workers.operator, "_run_mutating_user_systemd_unit", return_value=result()) as stop:
+            stopped = workers.worker_stop(identifier)
+        self.assertEqual(stopped["worker"]["state"], "stopped")
+        self.assertEqual(stop.call_args.args, (worker["unit"], "stop"))
+        self.assertFalse(Path(worker["profile_path"]).exists())
+
+    def test_periodic_worker_retries_partial_terminal_receipt(self):
+        worker = self._running_browser(port=9484)
+        identifier = worker["worker_id"]
+        probe = self._periodic_unit_probe(worker)
+        with patch.object(workers.operator, "_run", return_value=probe), patch.object(
+            workers, "_browser_native_listener_closed", return_value=True
+        ), patch.object(workers, "_cleanup", return_value={"status": "partial"}):
+            first = workers.reconcile_running_workers()
+        self.assertEqual(first["terminalized"], [{"worker_id": identifier, "state": "completed", "settled": False}])
+        self.assertTrue(Path(worker["profile_path"]).exists())
+        with patch.object(workers.operator, "_run", return_value=probe), patch.object(
+            workers, "_browser_native_listener_closed", return_value=True
+        ):
+            second = workers.reconcile_running_workers()
+        self.assertEqual(second["terminalized"], [{"worker_id": identifier, "state": "completed", "settled": True}])
+        self.assertFalse(Path(worker["profile_path"]).exists())
+        self.assertEqual(workers.reconcile_running_workers()["examined"], 0)
+
+    def test_worker_lifecycle_independent_instances_and_missing_inode_exclusion(self):
+        first = self._running_browser(port=9467)
+        second = self._running_browser(port=9468)
+        first_id, second_id = first["worker_id"], second["worker_id"]
+        with workers._worker_lifecycle(first_id):
+            with workers._worker_lifecycle(second_id):
+                pass
+            shutil.rmtree(self.state / "instances" / first_id)
+            with self.assertRaises(BlockingIOError):
+                with workers._worker_lifecycle(first_id):
+                    self.fail("unlinked inode holder must exclude fallback")
+        with workers._worker_lifecycle(first_id):
+            with self.assertRaises(BlockingIOError):
+                with workers._worker_lifecycle(second_id):
+                    self.fail("missing inode recovery must exclude concurrent holder")
+        self.assertFalse((self.state / "instances" / first_id).exists())
+
+    def test_periodic_worker_bounded_rotation_and_failure_isolation(self):
+        workers_by_id = {w["worker_id"]: w for w in (self._running_browser(port=9470+i) for i in range(6))}
+        seen = set()
+        original = {identifier: workers._row(identifier) for identifier in workers_by_id}
+        bad = min(workers_by_id)
+        def observe(record, *, periodic=False):
+            self.assertTrue(periodic)
+            seen.add(record["worker_id"])
+            if record["worker_id"] == bad:
+                raise RuntimeError("fixture failure")
+            return {"state": "running"}
+        for epoch in range(3):
+            with patch.object(workers, "_now", return_value=epoch*300), patch.object(workers, "_observe", side_effect=observe):
+                observed = workers.reconcile_running_workers(batch_size=4)
+            self.assertEqual(observed["examined"], 4)
+            self.assertFalse(observed["terminalized"])
+            self.assertEqual(len(observed["errors"]) + len(observed["deferred"]), 4)
+        self.assertEqual(seen, set(workers_by_id))
+        self.assertEqual({identifier: workers._row(identifier) for identifier in workers_by_id}, original)
+
+    def test_periodic_worker_failed_cleanup_can_be_reobserved_and_retried(self):
+        worker = self._running_browser(port=9480)
+        identifier = worker["worker_id"]
+        with patch.object(workers.operator, "_run", return_value=self._periodic_unit_probe(worker)), patch.object(
+            workers, "_browser_native_listener_closed", return_value=True
+        ), patch.object(workers, "_cleanup", side_effect=RuntimeError("fixture interruption")):
+            first = workers.reconcile_running_workers()
+        self.assertEqual(first["errors"], [{"worker_id": identifier, "error_class": "RuntimeError"}])
+        self.assertEqual(workers._row(identifier)["state"], "running")
+        with patch.object(workers.operator, "_run", return_value=self._periodic_unit_probe(worker)), patch.object(
+            workers, "_browser_native_listener_closed", return_value=True
+        ):
+            second = workers.reconcile_running_workers()
+        self.assertEqual(second["terminalized"][0]["state"], "completed")
+        self.assertTrue(second["terminalized"][0]["settled"])
+
+    def test_periodic_worker_changed_row_cannot_trigger_cleanup(self):
+        worker = self._running_browser(port=9481)
+        identifier = worker["worker_id"]
+        original = workers._row(identifier)
+        with patch.object(workers.operator, "_run", return_value=self._periodic_unit_probe(worker)), patch.object(
+            workers, "_browser_native_listener_closed", return_value=True
+        ):
+            observation = workers._observe(original, periodic=True)
+        workers._update(identifier, "running", observation={"state": "running", "new": True})
+        with workers._worker_lifecycle(identifier), patch.object(workers, "_release") as release, patch.object(workers, "_cleanup") as cleanup:
+            with self.assertRaisesRegex(RuntimeError, "state changed"):
+                workers._reconcile_record(original, observation=observation, periodic=True)
+        release.assert_not_called()
+        cleanup.assert_not_called()
+
     def test_terminal_status_releases_leases_and_ephemeral_profile(self) -> None:
         with patch.object(workers, "_executable", return_value=self.binary.resolve()), patch.object(
             workers.operator, "_run", return_value=result()
@@ -6372,6 +6650,10 @@ globalThis.fetch = async () => ({
                 ("set_native_value", "textbox", {}),
                 ("verify_native_value", "textbox", {}),
                 ("download_audio", "button", {}),
+                ("click_gridcell", "gridcell", {}),
+                ("hover_button", "button", {}),
+                ("hover_button", "button", {
+                    "context_scope_role": "group", "context_text_exact": "Fixture A"}),
                 ("click_button", "button", {
                     "context_scope_role": "group", "context_text_exact": "Fixture A"}),
             ):
@@ -7678,6 +7960,51 @@ globalThis.fetch = async () => ({
             self.assertNotIn(value, json.dumps(outcome))
             self.assertNotIn(value, json.dumps([call.args[0] for call in audit.call_args_list]))
 
+    def test_exact_pointer_gateway_resolves_and_revalidates_target(self) -> None:
+        for index, (action, role, effect) in enumerate((
+            ("click_gridcell", "gridcell", "network_navigation"),
+            ("hover_button", "button", "local_ui"),
+        )):
+            with self.subTest(action=action):
+                worker = self._running_browser(port=9770 + index)
+                selection = {"role": role, "name_contains": "Exact target",
+                             "expected_origin": "https://example.invalid"}
+                before = self._semantic_state_payload(
+                    origin=selection["expected_origin"], elements=[{
+                        "backend_node_id": "201", "role": role, "name": "Exact target",
+                    }])
+                before["state"]["observation_filter"] = selection
+                with patch.object(workers.operator, "_require_operator_capability"), patch.object(
+                    workers.operator, "_require_operator_mutation"
+                ), patch.object(workers, "_observe", return_value=self._running_observation()), patch.object(
+                    workers, "_run_node_browser_semantic", side_effect=[before, before, before]
+                ) as run, patch.object(workers.base, "_append_audit_with_digest", return_value="a" * 64):
+                    outcome = workers.grabowski_browser_worker_semantic(
+                        worker["worker_id"], "act", action_kind=action, observation_filter=selection)
+                self.assertTrue(outcome["ok"], outcome)
+                self.assertEqual(outcome["effect_class"], effect)
+                self.assertFalse(outcome["retry_readback"]["retry_authorized"])
+                self.assertEqual([x.args[1]["op"] for x in run.call_args_list],
+                                 ["read_state", "read_state", action])
+                with patch.object(workers.operator, "_require_operator_capability"), patch.object(
+                    workers.operator, "_require_operator_mutation"
+                ), patch.object(workers, "_observe", return_value=self._running_observation()), patch.object(
+                    workers, "_run_node_browser_semantic",
+                    side_effect=[before, before, {"ok": False, "result_code": "element-contract"}]
+                ), patch.object(workers.base, "_append_audit_with_digest", return_value="b" * 64):
+                    rejected = workers.grabowski_browser_worker_semantic(
+                        worker["worker_id"], "act", action_kind=action, observation_filter=selection)
+                self.assertFalse(rejected["ok"])
+                self.assertEqual(rejected["effect_state"], "not_started")
+                for invalid in (None, {"role": role, "name_contains": "Exact target"},
+                                {**selection, "role": "textbox"}):
+                    with patch.object(workers.operator, "_require_operator_capability"), patch.object(
+                        workers, "browser_semantic_observe"
+                    ) as observe, self.assertRaises(ValueError):
+                        workers.browser_semantic_gateway(
+                            worker["worker_id"], "act", action_kind=action, observation_filter=invalid)
+                    observe.assert_not_called()
+
     def test_browser_semantic_button_and_enter_require_right_role_and_readback(self) -> None:
         cases = (("click_button", "button"), ("press_enter", "textbox"))
         for index, (action, role) in enumerate(cases):
@@ -7802,7 +8129,6 @@ class NativeFormChromiumTests(unittest.TestCase):
         import http.server
         import threading
         import time
-        import urllib.request
 
         chrome = shutil.which("google-chrome-stable") or shutil.which("chromium")
         node = shutil.which("node")
@@ -7886,15 +8212,15 @@ document.querySelector('select').addEventListener('change',()=>{
                                    expected_element=state["elements"][0], text_value=desired)
                     self.assertEqual(outcome["ok"], expected, (name, op, outcome))
 
-                # Wait until the fixture has loaded rather than treating a startup
-                # page as an observation of the requested origin.
-                while time.monotonic() < deadline:
-                    try:
-                        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=1) as response:
-                            if any(t.get("url") == origin + "/index.html" for t in json.load(response)):
-                                break
-                    except OSError:
-                        pass
+                # A target URL may appear before the document and AX tree are ready.
+                ready_deadline = time.monotonic() + 20
+                while True:
+                    ready = call("read_state", "combobox", "Visibility")
+                    if (ready["ok"] and ready["state"]["ready_state"] == "complete"
+                            and len(ready["state"]["elements"]) == 1
+                            and ready["state"]["elements"][0]["name"] == "Visibility"):
+                        break
+                    self.assertLess(time.monotonic(), ready_deadline, ready)
                     time.sleep(.1)
 
                 fields = [
@@ -7940,6 +8266,169 @@ document.querySelector('select').addEventListener('change',()=>{
                                expected_state=state, expected_element=state["elements"][0],
                                text_value="x")
                 self.assertFalse(outcome["ok"])
+            finally:
+                if browser is not None:
+                    browser.terminate()
+                    try:
+                        browser.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        browser.kill()
+                        browser.wait()
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+
+    @unittest.skipUnless(os.environ.get("GRABOWSKI_REAL_BROWSER_TEST") == "1",
+                         "explicit real Chromium test opt-in")
+    def test_exact_pointer_controls(self):
+        import http.server
+        import threading
+        import time
+
+        chrome = shutil.which("google-chrome-stable") or shutil.which("chromium")
+        node = shutil.which("node")
+        self.assertTrue(chrome and node)
+        hits = []
+        page = """<!doctype html><meta charset=utf-8><title>Pointer fixture</title>
+<style>[role=gridcell]{display:inline-block;padding:8px;border:1px solid black}</style>
+<div role=grid><div role=row>
+<div role=gridcell aria-label="Day Four" aria-selected=false onclick="this.setAttribute('aria-selected','true')">4</div>
+<div role=gridcell aria-label="Day Close" onclick="this.remove()">5</div>
+<div role=gridcell aria-label="Day Rename" aria-selected=false onclick="this.setAttribute('aria-label','Different calendar label')">10</div>
+<div role=gridcell aria-label="Day Hidden" onclick="this.hidden=true;this.style.display='none'">11</div>
+<div role=gridcell aria-label="Disabled Day" aria-disabled=true onclick="fetch('/wrong')">6</div>
+<div role=gridcell aria-label="Duplicate Day" onclick="fetch('/wrong')">7</div>
+<div role=gridcell aria-label="Duplicate Day" onclick="fetch('/wrong')">7</div>
+<div role=gridcell id=old aria-label="Stale Day" onclick="fetch('/wrong')">8</div>
+<form action="/wrong"><button role=gridcell aria-label="Submit Day">9</button></form>
+<label role=gridcell aria-label="Label Day" for=label-submit>12</label>
+<label for=label-submit><span role=gridcell aria-label="Wrapped Day">13</span></label>
+</div></div>
+<form action="/wrong" onsubmit="event.preventDefault();document.getElementById('label-effect').hidden=false;fetch('/wrong')"><button id=label-submit>Associated Submit</button></form>
+<h2 id=label-effect hidden>Label Submit Triggered</h2>
+<button type=button onclick="const n=document.getElementById('old');n.replaceWith(n.cloneNode(true));this.textContent='Changed'">Change cell</button>
+<div role=group><p>Fixture A</p><button type=button aria-expanded=false onmouseenter="this.setAttribute('aria-expanded','true');document.getElementById('a').hidden=false" onclick="fetch('/wrong')">Voice control</button>
+<button role=menuitem id=a hidden>Menu A</button></div>
+<div role=group><p>Fixture B</p><button type=button onmouseenter="document.getElementById('b').hidden=false" onclick="fetch('/wrong')">Voice control</button>
+<button role=menuitem id=b hidden>Menu B</button></div>
+<button type=button disabled>Disabled hover</button>
+""".encode("utf-8")
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                if self.path == "/wrong":
+                    hits.append(self.path)
+                data = page if self.path == "/" else b""
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            origin = f"http://127.0.0.1:{server.server_port}"
+            profile = root / "profile"
+            script = root / "semantic.mjs"
+            script.write_text(workers.BROWSER_SEMANTIC_NODE_SOURCE, encoding="utf-8")
+            request = root / "request.json"
+            browser = None
+            try:
+                browser = subprocess.Popen(
+                    [chrome, "--headless=new", "--no-first-run", "--disable-background-networking",
+                     "--no-proxy-server", "--remote-debugging-port=0",
+                     "--remote-debugging-address=127.0.0.1", f"--user-data-dir={profile}",
+                     f"--app={origin}/"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, umask=0o077)
+                deadline = time.monotonic() + 20
+                portfile = profile / "DevToolsActivePort"
+                while not portfile.exists() and time.monotonic() < deadline:
+                    self.assertIsNone(browser.poll())
+                    time.sleep(.1)
+                self.assertTrue(portfile.exists())
+                port = int(portfile.read_text().splitlines()[0])
+
+                def call(op, selection=None, **extra):
+                    payload = {"schema_version": 1, "port": port, "timeout_ms": 10000, "op": op, **extra}
+                    if selection is not None:
+                        payload["observation_filter"] = selection
+                    request.write_text(json.dumps(payload), encoding="utf-8")
+                    run = subprocess.run([node, str(script), str(request)], capture_output=True, text=True, timeout=20)
+                    self.assertTrue(run.stdout, run.stderr[-1000:])
+                    return json.loads(run.stdout.strip().splitlines()[-1])
+
+                def filter_for(role, name, **extra):
+                    return {"role": role, "name_contains": name, "expected_origin": origin, **extra}
+
+                def observe(selection, count):
+                    result = call("read_state", selection)
+                    self.assertTrue(result["ok"], result)
+                    self.assertEqual(len(result["state"]["elements"]), count, result)
+                    return result["state"]
+
+                def act(op, selection, state):
+                    return call(op, selection, expected_state=state, expected_element=state["elements"][0])
+
+                selection = filter_for("gridcell", "Day Four")
+                deadline = time.monotonic() + 20
+                while True:
+                    ready = call("read_state", selection)
+                    if ready["ok"] and len(ready["state"]["elements"]) == 1:
+                        break
+                    self.assertLess(time.monotonic(), deadline, ready)
+                    time.sleep(.1)
+                self.assertFalse(any(x["role"] == "gridcell" for x in call("read_state")["state"]["elements"]))
+                self.assertEqual(ready["state"]["elements"][0]["interaction_state"], {"selected": False})
+                selected = act("click_gridcell", selection, ready["state"])
+                self.assertTrue(selected["ok"], selected)
+                self.assertEqual(selected["state"]["elements"][0]["interaction_state"], {"selected": True})
+                selection = filter_for("gridcell", "Day Close")
+                closed = act("click_gridcell", selection, observe(selection, 1))
+                self.assertTrue(closed["ok"], closed)
+                self.assertEqual(closed["state"]["elements"], [])
+                selection = filter_for("gridcell", "Day Rename")
+                renamed = act("click_gridcell", selection, observe(selection, 1))
+                self.assertFalse(renamed["ok"], renamed)
+                self.assertEqual(renamed["result_code"], "navigation-uncorrelated")
+                observe(filter_for("gridcell", "Different calendar label"), 1)
+                selection = filter_for("gridcell", "Day Hidden")
+                hidden = act("click_gridcell", selection, observe(selection, 1))
+                self.assertTrue(hidden["ok"], hidden)
+                self.assertEqual(hidden["state"]["elements"], [])
+                for name, count in (("Disabled Day", 1), ("Duplicate Day", 2), ("Stale Da", 1),
+                                    ("Submit Day", 1), ("Label Day", 1),
+                                    ("Wrapped Day", 1)):
+                    selection = filter_for("gridcell", name)
+                    blocked = act("click_gridcell", selection, observe(selection, count))
+                    self.assertFalse(blocked["ok"], blocked)
+                    self.assertEqual(blocked["result_code"], "element-contract")
+                observe(filter_for("heading", "Label Submit Triggered"), 0)
+                selection = filter_for("gridcell", "Stale Day")
+                stale = observe(selection, 1)
+                change = filter_for("button", "Change cell")
+                self.assertTrue(act("click_button", change, observe(change, 1))["ok"])
+                rejected = act("click_gridcell", selection, stale)
+                self.assertFalse(rejected["ok"])
+                self.assertEqual(rejected["result_code"], "stale-snapshot")
+
+                selection = filter_for("button", "Voice control")
+                duplicate = act("hover_button", selection, observe(selection, 2))
+                self.assertFalse(duplicate["ok"])
+                self.assertEqual(duplicate["result_code"], "element-contract")
+                selection.update(context_scope_role="group", context_text_exact="Fixture A")
+                hover = act("hover_button", selection, observe(selection, 1))
+                self.assertTrue(hover["ok"], hover)
+                self.assertEqual(hover["state"]["elements"][0]["interaction_state"], {"expanded": True})
+                observe(filter_for("menuitem", "Menu A"), 1)
+                observe(filter_for("menuitem", "Menu B"), 0)
+                selection = filter_for("button", "Disabled hover")
+                self.assertFalse(act("hover_button", selection, observe(selection, 1))["ok"])
+                self.assertEqual(hits, [])
             finally:
                 if browser is not None:
                     browser.terminate()

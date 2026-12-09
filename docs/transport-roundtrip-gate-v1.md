@@ -47,6 +47,14 @@ itself reconcile repetition safely.
   ordinary readers retain their native local WAL/SHM read-mark admission;
   effective read classification removes only the outer transport mutation
   replay step, not capability checks or the native local permission boundary.
+- Exact GitHub CLI observations use the existing server-validated, isolated
+  credential-bound execution path: numeric PR or Actions run ID, explicit
+  owner/repo, JSON projection for views, or a bounded run watch with only
+  interval/exit-status options. The same grammar determines transport and
+  deployment-drain classification and the isolated execution path. These
+  reads do not enter permanent mutation replay state. Cancel, rerun, delete,
+  download, URL selectors, arbitrary API requests and unknown flags retain
+  their existing admission. No new GitHub API or replay database is added.
 - grabowski_task_start validates connector capability, request MAC, freshness,
   runtime binding and the exact raw argument digest. The exact signed request id
   is consumed once in an exact, private, atomically replaced replay state,
@@ -76,6 +84,26 @@ itself reconcile repetition safely.
   task retry/reconcile contract; cancelled work is not reused. After the
   completed-work window expires, an identical unbound execution may start a
   new unit.
+- Task status and logs also use the existing exact, expiry-bound request
+  state. They remain mutation-classified: persisted task scope and blockade
+  checks, serialized terminalization recovery and exact-owner lease maintenance
+  are unchanged. Status observes the current authoritative unit and reuses an
+  existing terminal projection; log retrieval may reconcile that projection
+  or write a bounded native journal reference. Neither path launches, resumes
+  or cancels an execution. A freshly signed observation must reach that domain
+  even if an old body was quarantined; an identical signed packet remains
+  single-use. Distinct live observations may renew the same owner's lease to
+  the bounded current-time TTL; they cannot cumulatively extend that TTL,
+  transfer ownership, or revive a terminal task's lease. Each root observation
+  may create a fresh single-use broker reference, removed in the existing
+  client finally block. Terminal projection and lifecycle receipt remain bound
+  to the existing terminalization, including recovery after lease revocation.
+  Across release changes, the authenticated runtime binding rejects packets
+  signed for a different release before policy selection; old opaque replay
+  evidence stays intact for rollback. The exact store survives reload, and
+  corrupt or lost initialized state fails closed while the lock anchor survives.
+  Cancel, resume and unknown opaque effects retain their existing admission.
+  No new replay store is introduced.
 - grabowski_bureau_candidate_record uses the same exact, expiring transport
   contract. Both record and close require domain-validated idempotency keys;
   the Live Register rejects changed input for an existing key and serializes

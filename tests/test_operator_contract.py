@@ -572,7 +572,7 @@ class OperatorContractTests(unittest.TestCase):
             "cwd": "/home/alex",
             "timeout_seconds": 60,
         }
-        self.assertTrue(operator._github_pr_view_transport_read_only(pr_view))
+        self.assertTrue(operator._github_observation_transport_repository(pr_view))
         self.assertFalse(
             operator._deployment_admission_drain_blocking(
                 "grabowski_github", pr_view, github_tool

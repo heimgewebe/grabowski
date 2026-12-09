@@ -12395,6 +12395,230 @@ class GripResultReadbackTests(unittest.TestCase):
 
 
 
+class CaptainResultReadbackTests(unittest.TestCase):
+    runtime_binding = {
+        "release_id": "test-release",
+        "repo_head": "b" * 40,
+        "entrypoint_contract_sha256": "c" * 64,
+    }
+
+    def _result(self, status="blocked", execution=None, *, phase="action"):
+        receipt = grips._new_receipt(
+            grips.GRIP_SPECS["captain-run"], {"actions": [{"action": "pr-merge"}]}
+        )
+        output = {"executions": [execution] if execution is not None else []}
+        result = grips._finish(receipt, status, phase, output)
+        result["captain_audit"] = {
+            "status": "complete",
+            "intent": {"audit_record_sha256": "d" * 64, "audit_chain_valid": True},
+            "completion": {"audit_record_sha256": "e" * 64},
+        }
+        return result
+
+    def _persist(self, result):
+        return grips.persist_grip_result_readback(
+            "captain-run", result, tool_name="grip_run",
+            runtime_binding=self.runtime_binding,
+            profile="captain", allow_mutation=True,
+        )
+
+    def test_post_result_capture_preserves_actual_inner_guard_codes(self):
+        import grabowski_mcp as mcp_module
+
+        result = self._result(execution={
+            "execution_invoked": False,
+            "execution_attempted": False,
+            "merge_lease_guard": {
+                "status": "blocked_before_guard",
+                "dispatch_called": False,
+                "errors": [
+                    "merge_guard_live_diff_failed",
+                    "merge_guard_live_view_exception:RuntimeError",
+                    "ResourceConflict:private-provider-text /private/path",
+                    "raw-secret-detail",
+                ],
+            },
+        })
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            grips, "GRIP_RESULT_READBACK_ROOT", Path(directory) / "readback"
+        ), patch.object(
+            mcp_module, "_require_capability"
+        ), patch.object(
+            mcp_module, "_grip_run_core", return_value=result
+        ) as dispatch, patch.object(
+            mcp_module, "_grip_result_readback_runtime_binding",
+            side_effect=lambda: self._binding_after_dispatch(dispatch),
+        ):
+            returned = asyncio.run(mcp_module._grip_run_mcp(
+                "captain-run", {}, profile="captain", allow_mutation=True
+            ))
+            dispatch.assert_called_once()
+            self.assertEqual(result["receipt_sha256"], returned["receipt_sha256"])
+            self.assertEqual("blocked", returned["status"])
+            self.assertFalse(grips.grip_requires_durable_result_readback("captain-run"))
+            self.assertIn("readback_sha256", returned["result_readback"])
+            recovered = grips.grip_run(
+                "grip-result-readback",
+                {"receipt_sha256": returned["receipt_sha256"]},
+                profile="observer",
+                command_runner=Mock(side_effect=AssertionError("unexpected execution")),
+                github_runner=Mock(side_effect=AssertionError("unexpected GitHub call")),
+            )
+            dispatch.assert_called_once()
+            self.assertEqual("passed", recovered["status"])
+            value = recovered["output"]
+            captain = value["captain_result"]
+            self.assertEqual("blocked_before_dispatch", captain["outcome"])
+            self.assertEqual("blocked_before_guard", captain["guard"]["status"])
+            self.assertFalse(captain["guard"]["dispatch_called"])
+            self.assertEqual(
+                ["merge_guard_live_diff_failed", "merge_guard_live_view_exception", "ResourceConflict"],
+                captain["guard"]["error_codes"],
+            )
+            self.assertEqual(4, captain["guard"]["observed_error_count"])
+            self.assertEqual(1, captain["guard"]["redacted_or_truncated_error_count"])
+            self.assertEqual({"intent": "d" * 64, "completion": "e" * 64}, captain["audit_refs"])
+            self.assertNotIn("private-provider-text", json.dumps(value))
+            self.assertNotIn("raw-secret-detail", json.dumps(value))
+            self.assertNotIn("/private/path", json.dumps(value))
+
+    def _binding_after_dispatch(self, dispatch):
+        dispatch.assert_called_once()
+        return dict(self.runtime_binding)
+
+    def test_outcomes_distinguish_merge_queue_and_unknown(self):
+        scenarios = [
+            ("passed", {"merge_completion_verified": True}, "merge_verified"),
+            ("passed", {"merge_queued": True, "verification_passed": True,
+                        "execution_invoked": False}, "queue_verified"),
+            ("blocked", {"execution_invoked": False, "external_merge_reconciliation": {
+                "external_merge_observed": True, "dispatch_called": False
+            }}, "external_merge_observed"),
+            ("passed", {"execution_invoked": False, "merge_completion_verified": True,
+                        "external_merge_reconciliation": {
+                            "external_merge_observed": True, "dispatch_called": False
+                        }}, "external_merge_observed"),
+            ("passed", {"execution_invoked": True, "merge_completion_verified": True},
+             "merge_verified"),
+            ("failed", {"execution_invoked": True, "verification_passed": False}, "outcome_unknown"),
+            ("blocked", None, "outcome_unknown"),
+            ("blocked", {"execution_invoked": False, "merge_lease_guard": {
+                "status": "blocked_by_live_lease", "dispatch_called": False,
+                "errors": ["ResourceConflict:private resource"]
+            }}, "blocked_before_dispatch"),
+            ("blocked", {"execution_invoked": False, "merge_lease_guard": {
+                "status": "blocked_after_guard_revalidation_released",
+                "dispatch_called": False, "errors": ["merge_guard_diff_drift"]
+            }}, "blocked_before_dispatch"),
+        ]
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            grips, "GRIP_RESULT_READBACK_ROOT", Path(directory) / "readback"
+        ):
+            for status, execution, expected in scenarios:
+                with self.subTest(expected=expected, execution=execution):
+                    result = self._result(status, execution)
+                    self._persist(result)
+                    value = grips.read_grip_result_readback(result["receipt_sha256"])
+                    captain = value["captain_result"]
+                    self.assertEqual(expected, captain["outcome"])
+                    if execution is None:
+                        self.assertFalse(captain["execution_record_present"])
+                        self.assertIsNone(captain["effect_boundary"]["execution_invoked"])
+                    elif "merge_lease_guard" in execution:
+                        self.assertEqual(execution["merge_lease_guard"]["status"], captain["guard"]["status"])
+
+    def test_storage_failure_does_not_change_returned_execution_result(self):
+        import grabowski_mcp as mcp_module
+
+        result = self._result("passed", {"merge_queued": True, "verification_passed": True})
+        with patch.object(mcp_module, "_require_capability"), patch.object(
+            mcp_module, "_grip_run_core", return_value=result
+        ) as dispatch, patch.object(
+            mcp_module, "_grip_result_readback_runtime_binding",
+            side_effect=RuntimeError("private storage diagnostic"),
+        ):
+            returned = asyncio.run(mcp_module._grip_run_mcp(
+                "captain-run", {}, profile="captain", allow_mutation=True
+            ))
+        dispatch.assert_called_once()
+        self.assertEqual(result["receipt"], returned["receipt"])
+        self.assertEqual(result["output"], returned["output"])
+        self.assertEqual("passed", returned["status"])
+        self.assertEqual("unavailable", returned["result_readback"]["status"])
+        self.assertNotIn("private storage diagnostic", json.dumps(returned["result_readback"]))
+
+    def test_unknown_execution_exception_is_not_relabelled_as_preflight_block(self):
+        import grabowski_mcp as mcp_module
+
+        with patch.object(mcp_module, "_require_capability"), patch.object(
+            mcp_module, "_grip_run_core", side_effect=RuntimeError("unknown effect")
+        ) as dispatch, patch.object(
+            mcp_module, "_grip_result_readback_runtime_binding"
+        ) as binding:
+            with self.assertRaisesRegex(RuntimeError, "unknown effect"):
+                asyncio.run(mcp_module._grip_run_mcp(
+                    "captain-run", {}, profile="captain", allow_mutation=True
+                ))
+        dispatch.assert_called_once()
+        binding.assert_not_called()
+
+    def test_unadmitted_or_nonmutating_calls_do_not_create_readback(self):
+        import grabowski_mcp as mcp_module
+
+        for allow_mutation, audit_state in (
+            (False, "valid"), (True, "missing"), (True, "invalid"),
+        ):
+            with self.subTest(allow_mutation=allow_mutation, audit=audit_state):
+                result = self._result()
+                if audit_state == "missing":
+                    result.pop("captain_audit")
+                elif audit_state == "invalid":
+                    result["captain_audit"]["intent"]["audit_chain_valid"] = False
+                with tempfile.TemporaryDirectory() as directory, patch.object(
+                    grips, "GRIP_RESULT_READBACK_ROOT", Path(directory) / "readback"
+                ), patch.object(
+                    mcp_module, "_require_capability"
+                ), patch.object(
+                    mcp_module, "_grip_run_core", return_value=result
+                ) as dispatch, patch.object(
+                    mcp_module, "_grip_result_readback_runtime_binding"
+                ) as binding:
+                    returned = asyncio.run(mcp_module._grip_run_mcp(
+                        "captain-run", {}, profile="captain", allow_mutation=allow_mutation
+                    ))
+                    dispatch.assert_called_once()
+                    binding.assert_not_called()
+                    self.assertNotIn("result_readback", returned)
+                    self.assertFalse(grips.GRIP_RESULT_READBACK_ROOT.exists())
+
+    def test_receipt_identity_integrity_and_missing_historical_result(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            grips, "GRIP_RESULT_READBACK_ROOT", Path(directory) / "readback"
+        ):
+            missing = grips.grip_run(
+                "grip-result-readback", {"receipt_sha256": "a" * 64}, profile="observer"
+            )
+            self.assertEqual("blocked", missing["status"])
+            self.assertFalse(grips.GRIP_RESULT_READBACK_ROOT.exists())
+            result = self._result("passed", {"merge_completion_verified": True})
+            path = Path(self._persist(result)["path"])
+            original = path.read_bytes()
+            self.assertTrue(self._persist(result)["replayed"])
+            foreign = path.with_name("f" * 64 + ".json")
+            foreign.write_bytes(original)
+            foreign.chmod(0o600)
+            with self.assertRaisesRegex(RuntimeError, "identity or digest"):
+                grips.read_grip_result_readback("f" * 64)
+            payload = json.loads(original)
+            payload["captain_result"]["outcome"] = "blocked_before_dispatch"
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "identity or digest"):
+                grips.read_grip_result_readback(result["receipt_sha256"])
+            result["output"]["executions"][0]["merge_completion_verified"] = False
+            with self.assertRaisesRegex(RuntimeError, "output is not bound"):
+                self._persist(result)
+
+
 class BrowserTextReceiptRedactionTests(unittest.TestCase):
     def test_browser_text_value_never_enters_offline_guessable_grip_hash(self) -> None:
         spec = grips.GRIP_SPECS["browser-semantic-act"]
@@ -15222,6 +15446,9 @@ class CaptainAuthorityPathTests(unittest.TestCase):
             execution["external_merge_reconciliation"]["external_merge_observed"]
         )
         self.assertFalse(execution["external_merge_reconciliation"]["dispatch_called"])
+        projection = grips._captain_result_readback_projection(result)
+        self.assertTrue(projection["effect_boundary"]["external_merge_observed"])
+        self.assertEqual("external_merge_observed", projection["outcome"])
         self.assertEqual([], [call for call in gh.calls if gh.is_merge_dispatch(call)])
         attempted_checks = [
             check
@@ -17226,6 +17453,12 @@ class CaptainAuthorityPathTests(unittest.TestCase):
                 self.assertEqual("blocked", result["receipt"]["status"])
                 self.assertIn(expected_reason, result["output"]["blocked_reasons"])
                 self.assertFalse(result["output"]["executions"][0]["execution_attempted"])
+                if expected_reason == "pr_already_merged_before_execution":
+                    execution = result["output"]["executions"][0]
+                    self.assertTrue(execution["external_merge_reconciliation"]["external_merge_observed"])
+                    projection = grips._captain_result_readback_projection(result)
+                    self.assertTrue(projection["effect_boundary"]["external_merge_observed"])
+                    self.assertEqual("external_merge_observed", projection["outcome"])
                 self.assertEqual([], [call for call in gh.calls if call[:2] == ("pr", "merge")])
 
     def test_captain_run_allows_unstable_when_all_required_checks_pass(self) -> None:
@@ -23485,6 +23718,9 @@ class CaptainAuthorityPathTests(unittest.TestCase):
         self.assertFalse(reconciliation["dispatch_called"])
         self.assertTrue(reconciliation["duplicate_dispatch_prevented"])
         self.assertNotIn("pre_merge_diff_delivery_required", reconciliation)
+        projection = grips._captain_result_readback_projection(result)
+        self.assertTrue(projection["effect_boundary"]["external_merge_observed"])
+        self.assertEqual("external_merge_observed", projection["outcome"])
         self.assertEqual(
             "external_merge_observed_after_merge_guard_block",
             execution["verification_error"],
@@ -24482,10 +24718,15 @@ class WorktreeHygieneReconcileTests(unittest.TestCase):
                     cleanup.assert_not_called()
                     if case in {"head_drift", "branch_drift", "source_error", "physical_drift", "receipt_drift", "binding_drift",
                                 "unknown", "merged_ambiguous", "github_unavailable",
-                                "device_remap_no_witness", "device_remap_replaced_witness",
+                                "device_remap_replaced_witness",
                                 "device_remap_incoherent", "physical_root_drift", "original_owner_drift"}:
                         self.assertEqual("blocked", status)
                         self.assertTrue(result["output"]["errors"])
+                    if case == "device_remap_no_witness":
+                        self.assertEqual("passed", status)
+                        self.assertFalse(result["output"]["errors"])
+                        self.assertIn("legacy_physical_continuity_unproven",
+                                      [entry["reason"] for entry in result["output"]["skipped"]])
                     if case in {"source_false", "source_absent", "merged_source_false", "other_source", "live_retention",
                                 "opened", "updated", "successor", "followup", "owned_opened", "cleanup_opened", "merged_mismatch"}:
                         self.assertEqual("passed", status)

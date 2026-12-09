@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -742,10 +743,10 @@ class ExternalProgrammingCandidateTests(unittest.TestCase):
     def test_bounded_process_times_out_and_terminates_group(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             started = time.monotonic()
-            with self.assertRaisesRegex(candidate_tool.CandidateError, "timed out"):
+            with self.assertRaisesRegex(candidate_tool.ProviderProcessFailure, "timed out") as caught:
                 candidate_tool.run_bounded_process(
-                    ["python3", "-c", "import subprocess,time; subprocess.Popen(['sleep','30']); time.sleep(30)"],
-                    executable="/usr/bin/python3",
+                    [sys.executable, "-c", "import subprocess,sys,time; print('partial', flush=True); subprocess.Popen([sys.executable,'-c','import time; time.sleep(30)']); time.sleep(30)"],
+                    executable=sys.executable,
                     cwd=Path(temp),
                     stdin_path=None,
                     timeout_seconds=1,
@@ -754,6 +755,86 @@ class ExternalProgrammingCandidateTests(unittest.TestCase):
                     environment={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
                 )
             self.assertLess(time.monotonic() - started, 5)
+            self.assertEqual("provider_timeout", caught.exception.reason)
+            self.assertEqual(b"partial\n", caught.exception.stdout)
+            self.assertIsInstance(caught.exception.returncode, int)
+
+    def test_bounded_process_timeout_with_closed_streams(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            started = time.monotonic()
+            with self.assertRaisesRegex(candidate_tool.ProviderProcessFailure, "timed out") as caught:
+                candidate_tool.run_bounded_process(
+                    [sys.executable, "-c", "import os,time; os.close(1); os.close(2); time.sleep(30)"],
+                    executable=sys.executable, cwd=Path(temp), stdin_path=None,
+                    timeout_seconds=1, stdout_limit=1024, stderr_limit=1024,
+                    environment={"PATH": os.environ.get("PATH", ""), "LANG": "C.UTF-8"},
+                )
+            self.assertEqual("provider_timeout", caught.exception.reason)
+            self.assertLess(time.monotonic() - started, 5)
+
+    def test_main_records_provider_failures_without_candidate_effect(self) -> None:
+        cases = (
+            ("codex", "version", "provider_version_preflight_failed", 1, False, b"version diagnostic", b""),
+            ("codex", "version-empty", "provider_version_preflight_failed", 0, False, b"", b""),
+            ("claude", "exit", "provider_exit_nonzero", 1, False, b"provider diagnostic", b""),
+            ("claude", "timeout", "provider_timeout", -15, True, b"partial", b"diagnostic"),
+        )
+        for provider, scenario, reason, exitcode, timed_out, stdout, stderr in cases:
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as temp:
+                root = Path(temp)
+                root.chmod(0o700)
+                repo = root / "repo"
+                repo.mkdir(mode=0o700)
+                directory = root / "candidate"
+                directory.mkdir(mode=0o700)
+                runner, runner_bytes, _ = self._prepare_frozen_runner(directory)
+                # The provider is never invoked; use a supported v3 route packet.
+                packet_path = self._packet(directory, repo, runner_bytes=runner_bytes,
+                                           schema_version=3, provider=provider)
+                snapshot = {"head": "a" * 40, "commit_bound": True, "context_count": 1,
+                            "worktree_clean_required": False}
+                def fake_bounded(argv, **kwargs):
+                    if argv[1:] == ["--version"]:
+                        if scenario.startswith("version"):
+                            return exitcode, stdout, stderr, 0.1
+                        return 0, b"provider 1.0", b"", 0.1
+                    if scenario == "timeout":
+                        raise candidate_tool.ProviderProcessFailure(
+                            "provider timed out", exitcode, stdout, stderr, 1.0)
+                    return exitcode, stdout, stderr, 0.1
+                with (
+                    mock.patch.object(candidate_tool, "__file__", str(runner)),
+                    mock.patch.object(candidate_tool, "repo_snapshot", return_value=snapshot) as snapshots,
+                    mock.patch.object(candidate_tool, "resolve_provider_executable", return_value="/usr/bin/true"),
+                    mock.patch.object(candidate_tool, "run_bounded_process", side_effect=fake_bounded) as bounded,
+                ):
+                    result = self._authorized_main([
+                        "--packet", str(packet_path),
+                        "--output", str(directory / "receipt.json"),
+                        "--raw-output", str(directory / "raw-output.json"),
+                        "--stderr-output", str(directory / "stderr.txt"),
+                        "--timeout-seconds", "60",
+                        "--max-budget-usd", "2" if provider == "claude" else "0",
+                    ])
+                self.assertEqual(2, result)
+                receipt = json.loads((directory / "receipt.json").read_text())
+                self.assertEqual("external_programming_candidate_failure_receipt", receipt["kind"])
+                self.assertEqual(reason, receipt["reason"])
+                self.assertEqual("provider_version_preflight" if scenario.startswith("version")
+                                 else "provider_execution", receipt["phase"])
+                self.assertEqual(exitcode, receipt["returncode"])
+                self.assertIs(timed_out, receipt["timed_out"])
+                self.assertEqual(len(stderr), receipt["stderr_bytes"])
+                self.assertEqual(len(stdout), receipt["stdout_bytes"])
+                self.assertEqual(stdout, (directory / "raw-output.json").read_bytes())
+                self.assertEqual(stderr, (directory / "stderr.txt").read_bytes())
+                self.assertNotIn("candidate", receipt)
+                self.assertFalse(receipt["automatic_apply"])
+                self.assertEqual(2, snapshots.call_count)
+                self.assertEqual(1 if scenario.startswith("version") else 2, bounded.call_count)
+                self.assertEqual(receipt["receipt_sha256"], candidate_tool.sha256_json({
+                    key: value for key, value in receipt.items() if key != "receipt_sha256"
+                }))
 
     def test_main_writes_bound_receipt_without_mutating_repository(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -803,7 +884,7 @@ class ExternalProgrammingCandidateTests(unittest.TestCase):
             with (
                 mock.patch.object(candidate_tool, "__file__", str(runner)),
                 mock.patch.object(candidate_tool, "run_git", side_effect=fake_git),
-                mock.patch.object(candidate_tool.shutil, "which", return_value="/usr/bin/true"),
+                mock.patch.object(candidate_tool.shutil, "which", return_value=sys.executable),
                 mock.patch.object(candidate_tool, "run_bounded_process", side_effect=fake_bounded),
                 mock.patch.dict(os.environ, {"PATH": "/usr/bin", "HOME": str(root), "SECRET_TOKEN": "hidden"}, clear=True),
             ):
@@ -887,7 +968,7 @@ class ExternalProgrammingCandidateTests(unittest.TestCase):
             with (
                 mock.patch.object(candidate_tool, "__file__", str(runner)),
                 mock.patch.object(candidate_tool, "run_git", side_effect=fake_git),
-                mock.patch.object(candidate_tool.shutil, "which", return_value="/usr/bin/true"),
+                mock.patch.object(candidate_tool.shutil, "which", return_value=sys.executable),
                 mock.patch.object(candidate_tool, "run_bounded_process", side_effect=fake_bounded),
             ):
                 result = self._authorized_main([

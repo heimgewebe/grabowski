@@ -782,6 +782,10 @@
       "destination": "config/coding-agent-catalog.json"
     },
     {
+      "source": "config/commonserver-operator-entry.v1.json",
+      "destination": "config/commonserver-operator-entry.v1.json"
+    },
+    {
       "source": "config/privileged-actions.example.json",
       "destination": "config/privileged-actions.example.json"
     },

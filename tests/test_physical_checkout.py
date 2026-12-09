@@ -141,10 +141,22 @@ class PhysicalCheckoutIdentityTests(unittest.TestCase):
                 k: v for k, v in historical.items()
                 if k not in {"historical_witness", "historical_witness_sha256"}
             }
-            with self.assertRaises(physical_checkout.PhysicalCheckoutIdentityError):
+            with self.assertRaises(physical_checkout.HistoricalDeviceRemapUnproven):
                 physical_checkout.verify_physical_checkout_identity(
                     legacy, allow_historical_device_remap=True
                 )
+            with self.assertRaises(physical_checkout.PhysicalCheckoutIdentityError) as strict:
+                physical_checkout.verify_physical_checkout_identity(legacy)
+            self.assertNotIsInstance(strict.exception, physical_checkout.HistoricalDeviceRemapUnproven)
+            for field, attr in (("git_dir", "inode"), ("git_dir", "device")):
+                inconsistent = copy.deepcopy(legacy)
+                inconsistent[field][attr] += 1
+                rehash(inconsistent)
+                with self.assertRaises(physical_checkout.PhysicalCheckoutIdentityError) as bad:
+                    physical_checkout.verify_physical_checkout_identity(
+                        inconsistent, allow_historical_device_remap=True
+                    )
+                self.assertNotIsInstance(bad.exception, physical_checkout.HistoricalDeviceRemapUnproven)
             with patch.object(physical_checkout, "_stable_btrfs_witness", return_value=witness):
                 self.assertEqual(anchored, physical_checkout.verify_physical_checkout_identity(anchored))
                 with self.assertRaises(physical_checkout.PhysicalCheckoutIdentityError):
