@@ -2718,6 +2718,52 @@ def review_route_execution_contract(
     )
 
 
+def _catalog_route_health(
+    route: dict[str, Any], catalog: dict[str, Any], state: dict[str, Any],
+    *, current: bool, grok_current: bool,
+) -> dict[str, str]:
+    """Project existing normal, zero-marginal admission checks, not authority."""
+    def result(status: str, reason: str) -> dict[str, str]:
+        return {"status": status, "reason": reason}
+    if route.get("enabled") is not True:
+        return result("unavailable", route.get("disabled_reason") or "route is disabled")
+    if route["harness"] == "grabowski":
+        return result("not_applicable", "controller route; no external provider admission")
+    if route.get("paid_only") is True:
+        return result("unavailable", "explicit paid execution authorization required")
+    if not current or (route["harness"] == "grok" and not grok_current):
+        return result("degraded", "current route-bound provider metadata unavailable")
+    try:
+        available, reason = _route_available(route, catalog, state)
+        if not available:
+            return result("unavailable", reason)
+        pending = []
+        for pool_id in _route_quota_pools(route, catalog):
+            allowed, reasons, _, execution = _pool_gate(
+                pool_id, catalog, state, critical=False
+            )
+            if not allowed:
+                return result("unavailable", f"{pool_id}: " + "; ".join(reasons))
+            if not execution:
+                pending.append(f"{pool_id}: " + "; ".join(reasons))
+        providers = state["catalog"]["providers"]
+        if route["harness"] == "claude":
+            # The picker is not a model turn or entitlement proof.
+            inventory = providers.get("claude", {}).get("review_model_inventory", {})
+            if inventory.get("subscription_entitlement_verified") is not True:
+                pending.append("Claude exact execution entitlement unverified")
+        if route["harness"] == "codex" and route.get("review_only") is True:
+            inventory = providers.get("codex", {}).get("review_model_inventory", {})
+            if (inventory.get("status") != "observed"
+                    or inventory.get("remote_usage_authenticated") is not True):
+                pending.append("exact Codex reviewer pre-inference preflight required")
+        if pending:
+            return result("degraded", "; ".join([reason, *pending]))
+        return result("available", reason)
+    except (AttributeError, KeyError, TypeError, ValueError, CodingAgentRouterError):
+        return result("degraded", "invalid route-bound provider or quota metadata")
+
+
 @mcp.tool(name="grabowski_coding_agent_catalog", annotations=READ_ONLY)
 def grabowski_coding_agent_catalog(include_disabled: bool = False) -> dict[str, Any]:
     """Read the validated canonical coding-model, harness, route and quota inventory."""
@@ -2725,6 +2771,14 @@ def grabowski_coding_agent_catalog(include_disabled: bool = False) -> dict[str, 
     catalog, validation = _load_catalog()
     state, state_error_type = _load_optional_advisory_state()
     route_derivations = _route_derivations(catalog)
+    physical_occupancy = _physical_pool_occupancy()
+    runtime_state = {**state, "_physical_pool_occupancy": physical_occupancy}
+    current = (
+        state_error_type is None
+        and state.get("catalog_sha256") == validation["catalog_sha256"]
+        and _state_catalog_fresh(state, require_grok_auth_identity=False)
+    )
+    grok_current = current and _state_catalog_fresh(state)
     routes_by_model: dict[str, list[dict[str, Any]]] = {
         model_id: [] for model_id in catalog["models"]
     }
@@ -2739,6 +2793,10 @@ def grabowski_coding_agent_catalog(include_disabled: bool = False) -> dict[str, 
                 "tier": route.get("tier"),
                 "quota_pools": route["quota_pools"],
                 "disabled_reason": route.get("disabled_reason"),
+                "runtime_admission": _catalog_route_health(
+                    route, catalog, runtime_state,
+                    current=current, grok_current=grok_current,
+                ),
                 "permission_mode": route_derivations[route["id"]][
                     "permission_mode"
                 ],
@@ -2790,6 +2848,12 @@ def grabowski_coding_agent_catalog(include_disabled: bool = False) -> dict[str, 
         "adaptive_learning": catalog["policy"].get("adaptive_learning"),
         "direct_work_policy": catalog["policy"].get("direct_work_policy"),
         "models": models,
+        "route_availability_semantics": {
+            "enabled": "configured policy, not provider availability",
+            "model_availability": "historical model evidence, not current entitlement",
+            "runtime_admission": "normal zero-marginal metadata and quota checks; available is not execution authority",
+            "execution_preflight_required": True,
+        },
         "harnesses": catalog["harnesses"],
         "quota_pools": catalog["quota_pools"],
         "task_classes": catalog["task_classes"],
@@ -2806,8 +2870,6 @@ def grabowski_coding_agent_catalog(include_disabled: bool = False) -> dict[str, 
         ],
     }
     inventory_sha256 = _canonical_sha256(body)
-    physical_occupancy = _physical_pool_occupancy()
-    runtime_state = {**state, "_physical_pool_occupancy": physical_occupancy}
     quota_pool_runtime: dict[str, dict[str, Any]] = {}
     for pool_id in sorted(catalog["quota_pools"]):
         effective = _effective_pool(pool_id, catalog, runtime_state)
