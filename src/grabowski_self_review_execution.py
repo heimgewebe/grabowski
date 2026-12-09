@@ -82,6 +82,9 @@ FIRST_PARTY_MAX_DIFF_BYTES = 36 * 1024 * 1024
 FIRST_PARTY_MAX_CHANGED_PATHS = 4608
 # Only signed session inventories may exceed the standard per-record cap.
 FIRST_PARTY_MAX_SESSION_BYTES = 512 * 1024
+# Axes bind the exact authenticated read-ID snapshot. Large reviews need a
+# bounded record budget distinct from ordinary receipts; the format is unchanged.
+FIRST_PARTY_MAX_AXIS_BYTES = FIRST_PARTY_MAX_SESSION_BYTES
 # Valid signed diffs contain generated JSON/JS lines larger than 256 KiB.
 # Bound one read below the 1 MiB response ceiling; retain the strict
 # 1000-line range limit, exact-byte signed receipts and full-diff coverage.
@@ -2139,6 +2142,7 @@ def _load_first_party_axes(
             raise ReviewExecutionRejected("first-party axis receipt name invalid")
         record = _read_signed_record(
             path, signers=signers, root_owned_signers=root_owned_signers,
+            max_bytes=FIRST_PARTY_MAX_AXIS_BYTES,
         )
         issuer = _validate_first_party_issuer(
             record.get("issuer"), expected_tool=FIRST_PARTY_TOOL_SUBMIT,
@@ -2746,7 +2750,7 @@ def submit_first_party_axis_review(
             raise ReviewExecutionRejected("first-party axis review duplicated")
         receipt_sha256, _signature_sha256 = _write_signed_record(
             axis_path, record, key=key, signers=signers,
-            atomic=True,
+            max_bytes=FIRST_PARTY_MAX_AXIS_BYTES, atomic=True,
         )
     finally:
         _release_first_party_lock(lock)
@@ -3195,7 +3199,7 @@ def _verified_first_party_coverage_reuse(
         try:
             old_axis = _read_signed_record(
                 prior_root / "axes" / (axis + ".json"), signers=signers,
-                root_owned_signers=root_owned_signers,
+                root_owned_signers=root_owned_signers, max_bytes=FIRST_PARTY_MAX_AXIS_BYTES,
             )
         except FileNotFoundError as exc:
             raise ReviewExecutionRejected("first-party coverage prior review incomplete") from exc
@@ -3416,7 +3420,11 @@ def verified_first_party_semantic_review_passes(
                 root_owned_signers=root_owned_signers, now_unix=observed_at,
             )
             bound_diff_ranges.extend((first, last) for first, last, _ in reuse_proof["ranges"])
-        if allow_coverage_reuse and axes[REQUIRED_AXES[0]]["report"].get("generated_mirror_coverage") is True:
+        if (
+            allow_coverage_reuse
+            and axes[REQUIRED_AXES[0]]["report"].get("generated_mirror_coverage") is True
+            and not _first_party_ranges_complete(bound_diff_ranges, diff_line_count)
+        ):
             mirror_proof = _verified_generated_mirror_coverage(repository, session, diff, bound_diff_ranges)
             bound_diff_ranges.extend((first, last) for first, last, _ in mirror_proof["ranges"])
         if not _first_party_ranges_complete(bound_diff_ranges, diff_line_count):
