@@ -28,6 +28,32 @@ class MagicFirstPartyOriginTests(unittest.TestCase):
                 self.assertIsNone(review.FIRST_PARTY_ALLOWED_REPO.fullmatch(name))
                 self.assertIsNone(producer.SUPPORTED_REPO.fullmatch(name))
 
+    def test_geistreiche_exact_managed_origin(self) -> None:
+        slug = "alexdermohr/geistreiche"
+        self.assertIsNotNone(review.FIRST_PARTY_ALLOWED_REPO.fullmatch(slug))
+        self.assertIsNotNone(producer.SUPPORTED_REPO.fullmatch(slug))
+        for wrong in ("unrelated/geistreiche", "alexdermohr/geistreiche-copy",
+                      "alexdermohr/Geistreiche", "alexdermohr/geistreiche/extra"):
+            self.assertIsNone(review.FIRST_PARTY_ALLOWED_REPO.fullmatch(wrong))
+            self.assertIsNone(producer.SUPPORTED_REPO.fullmatch(wrong))
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch) / "repos"
+            repo = root / "geistreiche"
+            repo.mkdir(parents=True)
+            def git(*args: str) -> None:
+                subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+            git("init", "-q")
+            git("remote", "add", "origin", "git@github.com:" + slug + ".git")
+            with mock.patch.object(producer, "MANAGED_REPOS_ROOT", root):
+                self.assertEqual(producer._managed_repository_identity(repo, expected_repo=slug),
+                                 (repo.resolve(), slug))
+                git("remote", "set-url", "origin", "git@github.com:unrelated/geistreiche.git")
+                with self.assertRaisesRegex(review.ReviewExecutionRejected, "origin invalid"):
+                    producer._managed_repository_identity(repo)
+                git("remote", "set-url", "origin", "git@github.com:alexdermohr/magic.git")
+                with self.assertRaisesRegex(review.ReviewExecutionRejected, "origin invalid"):
+                    producer._managed_repository_identity(repo)
+
     def test_canonical_origin_and_managed_checkout_remain_required(self) -> None:
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch) / "repos"
