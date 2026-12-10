@@ -2168,18 +2168,19 @@ class WorktreeEnsureTests(unittest.TestCase):
         )
 
     @contextmanager
-    def native_same_checkout_fixture(self):
+    def native_same_checkout_fixture(self, *, advance=False, archived=False, variant=""):
         import grabowski_work_acquire as acquire
 
+        suffix = f"-{variant}" if variant else ""
         params = {
             "source_kind": "direct", "source_id": "test:handoff",
             "controller_actor": "test:controller", "repo": str(self.repo),
-            "base_head": self.head, "branch": "feat/native-handoff",
-            "target_path": str(self.worktree_root / "native"),
+            "base_head": self.head, "branch": "feat/native-handoff" + suffix,
+            "target_path": str(self.worktree_root / ("native" + suffix)),
             "purpose": "native handoff integration fixture",
             "artifact_class": "implementation-worktree",
             "retention_until_unix": self.retention_until,
-            "idempotency_key": "native-original", "ttl_seconds": 3600,
+            "idempotency_key": "native-original" + suffix, "ttl_seconds": 3600,
         }
         original_runner = grips._default_command_runner
         remote_head = self.head
@@ -2239,9 +2240,101 @@ class WorktreeEnsureTests(unittest.TestCase):
             )
             self.assertEqual("pr_opened", closed["terminal_closeout"]["closeout_state"])
             self.assertFalse(acquire._terminal_lane_resource_observation(closed)[2])
+            if advance:
+                (target / "README.md").write_text("published follow-up after closeout\n")
+                self._git(target, "add", "README.md")
+                self._git(target, "commit", "-m", "published follow-up after closeout")
+                remote_head = self._git(target, "rev-parse", "HEAD").stdout.strip()
+            if archived:
+                with patch.object(checkouts.operator, "_require_operator_mutation"), patch.object(
+                    checkouts.base, "_append_audit",
+                ):
+                    checkouts.grabowski_checkout_archive(
+                        repo=str(self.repo), checkout_path=str(target),
+                        owner_id=first["inputs"]["lease_owner_id"],
+                        purpose="preserve the exact published descendant",
+                        retention_until_unix=self.retention_until,
+                        expected_head=remote_head, expected_branch=params["branch"],
+                    )
             successor = {**params, "source_kind": "work_lane", "source_id": first["lane_id"],
-                         "base_head": remote_head, "idempotency_key": "native-successor"}
+                         "base_head": remote_head, "idempotency_key": "native-successor" + suffix}
             yield acquire, params, closed, successor, invoke, ensure, publication
+
+    def test_native_handoff_adopts_exact_published_descendant(self) -> None:
+        for archived in (False, True):
+            with self.subTest(archived=archived), self.native_same_checkout_fixture(
+                advance=True, archived=archived, variant=f"archived-{archived}",
+            ) as (acquire, params, prior, successor, invoke, ensure, publication):
+                target = Path(params["target_path"])
+                previous = prior["terminal_closeout"]["published_pr"]["head_sha"]
+                head = successor["base_head"]
+                self.assertNotEqual(previous, head)
+                receipt_path = acquire._state_root() / f"{prior['lane_id']}.json"
+                historical = receipt_path.read_bytes()
+                archive_before = checkouts._latest_archive_for_key(
+                    prior["worktree_receipt"]["lifecycle"]["checkout_key"]
+                )
+                result = invoke(successor)
+                self.assertEqual("ready", result["state"], result)
+                self.assertEqual(head, result["checkout_handoff"]["publication"]["head_sha"])
+                self.assertEqual(historical, receipt_path.read_bytes())
+                self.assertEqual(head, self._git(target, "rev-parse", "HEAD").stdout.strip())
+                self.assertEqual("", self._git(target, "status", "--porcelain").stdout)
+                self.assertEqual("ready", invoke(successor)["state"])
+                self.assertEqual(
+                    f"lane:{result['lane_id']}",
+                    result["worktree_receipt"]["lifecycle"]["owner_id"],
+                )
+                if archived:
+                    self.assertIsNotNone(archive_before)
+                    self.assertEqual(
+                        archive_before["archive_id"], result["checkout_handoff"]["archive_id"],
+                    )
+                    self.assertTrue(all(
+                        row["present"] for row in checkouts._verify_recovery_refs(
+                            self.repo, archive_before["recovery_refs"],
+                        )
+                    ))
+                    self.assertEqual(
+                        archive_before, checkouts._load_archive(archive_before["archive_id"]),
+                    )
+
+    def test_native_descendant_handoff_rejects_non_descendant_or_unpublished(self) -> None:
+        for case in ("divergent", "unpublished"):
+            with self.subTest(case=case), self.native_same_checkout_fixture(
+                advance=True, variant=case,
+            ) as (acquire, params, prior, successor, invoke, ensure, publication):
+                target = Path(params["target_path"])
+                if case == "divergent":
+                    # The target is clean and its ref exact, but does not contain
+                    # the original terminal publication.
+                    self._git(target, "reset", "--hard", self.head)
+                    successor["base_head"] = self.head
+                else:
+                    publication.side_effect = RuntimeError("live PR head drifted")
+                receipt_path = acquire._state_root() / f"{prior['lane_id']}.json"
+                before = receipt_path.read_bytes()
+                result = invoke(successor)
+                self.assertEqual("blocked", result["state"], result)
+                self.assertEqual(before, receipt_path.read_bytes())
+                self.assertFalse(acquire._terminal_lane_resource_observation(result)[2])
+
+    def test_native_archived_handoff_refuses_missing_recovery_ref(self) -> None:
+        with self.native_same_checkout_fixture(
+            advance=True, archived=True,
+        ) as (acquire, params, prior, successor, invoke, ensure, publication):
+            archive = checkouts._latest_archive_for_key(
+                prior["worktree_receipt"]["lifecycle"]["checkout_key"]
+            )
+            self.assertIsNotNone(archive)
+            self._git(self.repo, "update-ref", "-d", archive["recovery_refs"][0]["ref"])
+            receipt = acquire._state_root() / f"{prior['lane_id']}.json"
+            before = receipt.read_bytes()
+            result = invoke(successor)
+            self.assertEqual("blocked", result["state"], result)
+            self.assertIn("archive recovery refs drifted", result["error"])
+            self.assertEqual(before, receipt.read_bytes())
+            self.assertFalse(acquire._terminal_lane_resource_observation(result)[2])
 
     def test_native_same_checkout_handoff_uses_existing_cas_and_transfers_pointer(self) -> None:
         with self.native_same_checkout_fixture() as (acquire, params, prior, successor, invoke, ensure, publication):

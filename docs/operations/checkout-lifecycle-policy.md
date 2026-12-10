@@ -55,6 +55,20 @@ Cleanup remains blocked by:
 
 Cleanup inventory and dry-run therefore require terminal + clean + remote-secured + lease/process/retention-free evidence together. Disjoint source-path leases do not globally block an unrelated checkout. No cleanup is automatic; archive creation, dry-run and apply remain separate evidenced actions.
 
+## Continuing a terminal PR checkout
+
+An existing native same-checkout Work Lane handoff can continue a clean
+registered checkout at a newer, fully published head of its original open,
+non-draft, same-repository PR. The historical terminal receipt remains
+immutable. The server verifies real Git ancestry (without replace objects),
+the exact live PR and remote branch, the historical physical checkout
+identity, writer/lease freedom and the existing owner-bound identity CAS.
+For an already archived checkout, the original archive record and both
+exact recovery refs must also remain intact; the existing generation
+supersession mechanism preserves them. No cleanup or retention shortening
+is needed. Unknown, divergent, unpublished or unbound heads, altered archive
+refs and foreign writers remain blocking.
+
 ## Non-claims
 
 This policy does not clean legacy worktrees, reclaim foreign ownership, infer a source binding from directory names, bypass repository-specific coordination, or authorize removal merely because a limit is reached. Limits are local policy constants, not evidence that every historical checkout has been migrated.

@@ -508,6 +508,7 @@ def _completed_retained_progress_matches(
     lifecycle: dict[str, Any],
     retention: dict[str, Any],
     now: int,
+    verified_handoff: bool = False,
 ) -> bool:
     """Recognize only a clean, registered, descendant HEAD on the same branch."""
     terminal = lifecycle.get("terminal_at_unix")
@@ -546,7 +547,17 @@ def _completed_retained_progress_matches(
         ):
             return False
         checkouts._require_clean_linked(record)
-        checkouts._require_expected(record, prior["expected_head"], prior["expected_branch"])
+        # A server-validated native handoff binds the actual published successor
+        # while the old lifecycle still binds the earlier terminal commit.
+        # All other reconciliation callers still require exact old HEAD.
+        observed_head = inputs["base_head"] if verified_handoff else prior["expected_head"]
+        checkouts._require_expected(record, observed_head, prior["expected_branch"])
+        if observed_head != prior["expected_head"] and checkouts._git_read(
+            target, ["--no-replace-objects", "merge-base", "--is-ancestor",
+                     prior["expected_head"], observed_head],
+            check=False,
+        ).returncode != 0:
+            return False
         historical = _retained_terminal_physical_identity(inputs, prior)
         if historical is None:
             return False
@@ -584,6 +595,7 @@ def _reconcile_protected_evidence_generation(
     evidence: dict[str, Any],
     current: dict[str, Any],
     now: int,
+    verified_handoff: bool = False,
 ) -> dict[str, Any]:
     """Converge an immutable active generation to exact protected evidence.
 
@@ -641,6 +653,7 @@ def _reconcile_protected_evidence_generation(
         and _completed_retained_progress_matches(
             inputs=inputs, prior=prior, current_identity=current_identity,
             current=current, lifecycle=lifecycle, retention=retention, now=now,
+            verified_handoff=verified_handoff,
         )
     )
     if not (valid or retained):
@@ -990,6 +1003,7 @@ def prepare(inputs: dict[str, Any]) -> dict[str, Any]:
 
         evidence = _load_evidence(connection, checkout_key, now)
         current = _current_generation(connection, checkout_key)
+        verified_handoff = False
         if supersession is not None:
             import grabowski_work_acquire as work_acquire
 
@@ -998,6 +1012,7 @@ def prepare(inputs: dict[str, Any]) -> dict[str, Any]:
                     work_acquire._validate_same_checkout_handoff_cas(
                         prepared_inputs, evidence, current,
                     )
+                    verified_handoff = True
                 except (RuntimeError, ValueError, OSError, sqlite3.Error) as exc:
                     raise CheckoutIdentityHandoffDenied(str(exc)) from exc
         supersession_binding_generation = current
@@ -1014,6 +1029,7 @@ def prepare(inputs: dict[str, Any]) -> dict[str, Any]:
                     evidence=evidence,
                     current=current,
                     now=now,
+                    verified_handoff=verified_handoff,
                 )
 
         exact_replay = _identity_matches(evidence["prior_identity"], identity)
