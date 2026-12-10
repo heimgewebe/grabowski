@@ -158,9 +158,31 @@ def validate_fleet(raw: dict[str, Any]) -> dict[str, Any]:
         if not (isinstance(roles, list) and len(roles) == len(set(roles))
                 and all(isinstance(role, str) and HOST_NAME.fullmatch(role) for role in roles)):
             raise ValueError(f"Fleet host {name} has invalid roles")
-        if not (isinstance(allowlist, list) and allowlist and len(allowlist) == len(set(allowlist))
-                and all(isinstance(item, str) and (item == "*" or re.fullmatch(r"[A-Za-z0-9_.+/-]{1,200}", item)) for item in allowlist)):
+        # Keep the existing executable grants and allow literal argv vectors
+        # in the same authority list when an executable has unsafe modes.
+        if not isinstance(allowlist, list) or not allowlist:
             raise ValueError(f"Fleet host {name} has invalid command_allowlist")
+        seen_grants: set[str | tuple[str, ...]] = set()
+        for item in allowlist:
+            if isinstance(item, str) and (
+                item == "*" or re.fullmatch(r"[A-Za-z0-9_.+/-]{1,200}", item)
+            ):
+                grant = item
+            elif (
+                isinstance(item, list) and 1 <= len(item) <= 32
+                and all(isinstance(arg, str) and 1 <= len(arg.encode("utf-8")) <= 4096
+                        and not any(ord(ch) < 32 or ord(ch) == 127 for ch in arg)
+                        for arg in item)
+                and re.fullmatch(r"/[A-Za-z0-9_.+/-]{1,199}", item[0])
+                and Path(item[0]).as_posix() == item[0]
+                and ".." not in Path(item[0]).parts
+            ):
+                grant = tuple(item)
+            else:
+                raise ValueError(f"Fleet host {name} has invalid command_allowlist")
+            if grant in seen_grants:
+                raise ValueError(f"Fleet host {name} has invalid command_allowlist")
+            seen_grants.add(grant)
         if not isinstance(timeout, int) or not 1 <= timeout <= 30:
             raise ValueError(f"Fleet host {name} has invalid connect timeout")
         if remote_command_mode not in REMOTE_COMMAND_MODES:
@@ -256,7 +278,7 @@ def _ensure_command_allowed(name: str, host: dict[str, Any], command: list[str])
                 f"Fleet host {name} has production role; wildcard command_allowlist is not allowed"
             )
         return
-    if command[0] not in allowlist and executable not in allowlist:
+    if command[0] not in allowlist and executable not in allowlist and command not in allowlist:
         raise FleetCommandDenied(f"Executable is not allowed for fleet host {name}: {command[0]}")
 
 
