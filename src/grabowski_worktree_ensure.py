@@ -1740,6 +1740,22 @@ def ensure_worktree(
                 if isinstance(lane, dict) and work_acquire._terminal_closeout_assessment(lane) is not None:
                     raise WorktreeEnsurePreflight("terminal Work Lane cannot reopen checkout authority")
 
+        # A completed native CAS denial is an exact terminal no-effect
+        # receipt, not an interrupted mutation. Bind it to the original
+        # journal before returning it for the outer guarded compensation.
+        if (
+            recover_existing_only and native_handoff and existing is not None
+            and existing.get("state") == "complete"
+            and existing.get("result_state") == "CONFLICT"
+            and existing.get("error_class") == "CHECKOUT_HANDOFF_PREIMAGE_DENIED"
+            and existing.get("post_state", {}).get("classification") == "ALREADY_CORRECT"
+            and existing.get("mutation") is None
+            and existing.get("lifecycle") is None
+            and existing.get("lifecycle_reservation") is None
+        ):
+            work_acquire._same_checkout_handoff_journal(inputs, require_live_leases=False)
+            return _public_output(existing, receipt_path, replayed=True, recovered=False)
+
         # A verified native handoff can resume even before an inner intent was
         # written. It is an existing-checkout-only transition, never Git create.
         if recover_existing_only and (
