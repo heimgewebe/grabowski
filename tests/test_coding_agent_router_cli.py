@@ -1067,8 +1067,15 @@ class CodingAgentRouterCliTests(unittest.TestCase):
 
     def test_probe_output_declares_no_model_or_paid_invocation(self) -> None:
         catalog, _ = router._load_catalog()
+        observed_at = "2026-12-10T03:00:00Z"
+        now = observed_at
+        def collect_versions(_catalog):
+            nonlocal now
+            now = "2026-12-10T03:05:00Z"
+            return {}
         with (
-            mock.patch.object(cli, "_binary_versions", return_value={}),
+            mock.patch.object(cli, "_iso_now", side_effect=lambda: now),
+            mock.patch.object(cli, "_binary_versions", side_effect=collect_versions),
             mock.patch.object(
                 cli,
                 "_run_metadata",
@@ -1093,6 +1100,8 @@ class CodingAgentRouterCliTests(unittest.TestCase):
             ),
         ):
             probe = cli._probe(catalog)
+        self.assertNotEqual(now, observed_at)
+        self.assertEqual(probe["observed_at"], observed_at)
         self.assertEqual(probe["model_invocations"], 0)
         self.assertEqual(probe["paid_api_requests_authorized"], 0)
         self.assertEqual(probe["verified_quota_pools"], [])

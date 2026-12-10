@@ -1075,6 +1075,9 @@ def _claude_review_inventory(
 
 
 def _probe(catalog: dict[str, Any]) -> dict[str, Any]:
+    # Use the beginning of collection as the conservative snapshot time.
+    # A slow earlier probe must not become newer merely by finishing later.
+    observed_at = _iso_now()
     harnesses = _binary_versions(catalog)
     providers: dict[str, Any] = {}
 
@@ -1253,7 +1256,7 @@ def _probe(catalog: dict[str, Any]) -> dict[str, Any]:
         verified_quota_pools.append("openhands-account")
     body = {
         "schema_version": 2,
-        "observed_at": _iso_now(),
+        "observed_at": observed_at,
         "harnesses": harnesses,
         "providers": providers,
         "verified_quota_pools": verified_quota_pools,
