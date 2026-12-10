@@ -2160,6 +2160,22 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(row["lifecycle_receipt_sha256"], repaired["lifecycle_receipt_sha256"])
         self.assertEqual(receipt, json.loads(receipt_path.read_text()))
 
+    def test_projected_row_without_projection_timestamp_uses_recovery(self) -> None:
+        task_id = self._start()["task"]["task_id"]
+        row = tasks._set_state(task_id, "completed")
+        with closing(resources._database()) as connection, connection:
+            connection.execute(
+                "UPDATE task_terminalizations SET projected_at_unix=NULL WHERE task_id=?",
+                (task_id,),
+            )
+        with patch.object(
+            resources, "complete_task_terminalization", wraps=resources.complete_task_terminalization,
+        ) as finish:
+            repaired = tasks._set_state(task_id, "completed")
+        finish.assert_called_once()
+        self.assertEqual(row["lifecycle_receipt_sha256"], repaired["lifecycle_receipt_sha256"])
+        self.assertIsNotNone(resources.task_terminalization_record(task_id)["projected_at_unix"])
+
     def test_conflicting_terminal_row_is_not_accepted_as_projected(self) -> None:
         task_id = self._start()["task"]["task_id"]
         tasks._set_state(task_id, "completed")

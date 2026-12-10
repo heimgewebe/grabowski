@@ -7228,6 +7228,7 @@ def _apply_terminalization_projection(
         if (
             isinstance(receipt, str) and SHA256.fullmatch(receipt)
             and receipt == terminalization.get("lifecycle_receipt_sha256")
+            and terminalization.get("projected_at_unix") is not None
             and locked_record.get("terminalization_sha256") == transition_sha256
             and locked_record.get("terminalized_at_unix") == terminalization["leases_revoked_at_unix"]
             and all(locked_record[key] == value for key, value in projection.items())
