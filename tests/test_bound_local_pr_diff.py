@@ -12,6 +12,8 @@ from grabowski_pr_diff import (  # noqa: E402
     BoundLocalDiffError,
     _bounded_git_capture,
     bound_local_pr_git_diff,
+    bound_local_pr_file_records,
+    large_pr_file_sample_errors,
 )
 
 
@@ -23,6 +25,61 @@ def _git(repo: Path, *args: str) -> str:
 
 
 class BoundLocalPrDiffTests(unittest.TestCase):
+    def test_large_exact_inventory_and_sample_binding(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            repo = Path(d)
+            _git(repo, "init", "-q")
+            _git(repo, "config", "user.email", "diff@example.invalid")
+            _git(repo, "config", "user.name", "Diff Test")
+            (repo / "deleted").write_text("delete\n")
+            (repo / "modified").write_text("old\n")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-qm", "base")
+            base = _git(repo, "rev-parse", "HEAD")
+            (repo / "deleted").unlink()
+            (repo / "modified").write_text("new\n")
+            for index in range(3000):
+                (repo / f"mirror-{index:04d}").write_text("generated\n")
+            _git(repo, "add", "-A")
+            _git(repo, "commit", "-qm", "head")
+            head = _git(repo, "rev-parse", "HEAD")
+            records, merge_base = bound_local_pr_file_records(repo, base=base, head=head)
+            self.assertEqual(merge_base, base)
+            self.assertEqual(len(records), 3002)
+            self.assertEqual(records[0], {"path": "deleted", "status": "removed"})
+            self.assertEqual(records[-1], {"path": "modified", "status": "modified"})
+            sample = [{"path": "deleted", "changeType": "DELETED"},
+                      {"path": "mirror-0000", "changeType": "ADDED"},
+                      {"path": "modified", "changeType": "MODIFIED"}]
+            self.assertEqual(large_pr_file_sample_errors(
+                records, changed_files=3002, sample=sample), [])
+            for invalid in ([{"path": "deleted", "changeType": "ADDED"}],
+                            [{"path": "wrong", "changeType": "ADDED"}],
+                            [sample[0], sample[0]],
+                            [{"path": "deleted", "changeType": "RENAMED"}], []):
+                self.assertTrue(large_pr_file_sample_errors(
+                    records, changed_files=3002, sample=invalid))
+            self.assertTrue(large_pr_file_sample_errors(
+                records, changed_files=3001, sample=sample))
+            # Dirty tracked content cannot affect the committed inventory.
+            (repo / "modified").write_text("dirty\n")
+            self.assertEqual(bound_local_pr_file_records(repo, base=base, head=head),
+                             (records, base))
+
+    def test_invalid_or_ambiguous_inventory_fails_closed(self) -> None:
+        from unittest import mock
+        base, head = "a" * 40, "b" * 40
+        for replies in ([b"true\n"], [b"false\n", b"a"*40+b"\n"+b"b"*40+b"\n"],
+                        [b"false\n", b"a"*40+b"\n", b"M\0x"],
+                        [b"false\n", b"a"*40+b"\n", b"M\0x\0M\0x\0"],
+                        [b"false\n", b"a"*40+b"\n", b"T\0x\0"],
+                        [b"false\n", b"a"*40+b"\n", b"A\0../x\0"]):
+            with self.subTest(replies=replies), mock.patch(
+                "grabowski_pr_diff._bounded_git_capture", side_effect=replies,
+            ):
+                with self.assertRaises(BoundLocalDiffError):
+                    bound_local_pr_file_records(Path("/tmp"), base=base, head=head)
+
     def test_head_attributes_override_dirty_worktree_without_checkout(self) -> None:
         with tempfile.TemporaryDirectory(prefix="pr-diff-attrs-") as d:
             repo = Path(d) / "repo"

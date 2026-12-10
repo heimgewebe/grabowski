@@ -22,6 +22,10 @@ import grabowski_decision_reviews as decision_reviews
 import grabowski_git_ssh
 from grabowski_pr_diff import (
     GITHUB_PR_DIFF_IDENTITY_CANONICALIZATION,
+    GITHUB_PR_FILES_API_LIMIT,
+    LOCAL_PR_DIFF_MAX_BYTES, LOCAL_PR_MAX_CHANGED_PATHS,
+    LOCAL_PR_MAX_CHANGED_PATH_BYTES, LOCAL_PR_MAX_SINGLE_PATH_BYTES,
+    bound_local_pr_file_records, large_pr_file_sample_errors,
     canonicalize_github_pr_diff_identity,
     github_pr_diff_identity_sha256,
     github_pr_diff_identity_sha256_v1,
@@ -168,13 +172,13 @@ _GITHUB_LOGIN_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\Z"
 _GITHUB_ID_NOREPLY_CUTOFF = datetime(2017, 7, 19, tzinfo=timezone.utc)
 _GITHUB_SCP_REMOTE_RE = re.compile(r"(?:[^@\s]+@)?github\.com:(?P<path>[^?#\s]+)\Z", re.IGNORECASE)
 _MERGE_GUARD_TTL_SECONDS = 300
-_MERGE_GUARD_MAX_CHANGED_PATHS = 10000
+_MERGE_GUARD_MAX_CHANGED_PATHS = LOCAL_PR_MAX_CHANGED_PATHS
 # GitHub returns at most 3,000 PR file records, even with pagination.
-_MERGE_GUARD_GITHUB_PR_FILES_API_LIMIT = 3000
-_MERGE_GUARD_MAX_CHANGED_PATH_BYTES = 512 * 1024
-_MERGE_GUARD_MAX_SINGLE_CHANGED_PATH_BYTES = 8 * 1024
+_MERGE_GUARD_GITHUB_PR_FILES_API_LIMIT = GITHUB_PR_FILES_API_LIMIT
+_MERGE_GUARD_MAX_CHANGED_PATH_BYTES = LOCAL_PR_MAX_CHANGED_PATH_BYTES
+_MERGE_GUARD_MAX_SINGLE_CHANGED_PATH_BYTES = LOCAL_PR_MAX_SINGLE_PATH_BYTES
 _MERGE_GUARD_GITHUB_DIFF_MAX_FILES = 300
-_MERGE_GUARD_MAX_DIFF_BYTES = 32 * 1024 * 1024
+_MERGE_GUARD_MAX_DIFF_BYTES = LOCAL_PR_DIFF_MAX_BYTES
 _MERGE_GUARD_BINARY_DIFF_RE = re.compile(
     rb"(?m)^(?:GIT binary patch|Binary files [^\r\n]+ and [^\r\n]+ differ)\r?$"
 )
@@ -2428,41 +2432,29 @@ def _merge_guard_exact_large_pr_paths(
     receipt["git_objects"] = objects
     if object_errors:
         return [], receipt, object_errors
-    paths, local_receipt, path_errors = _merge_guard_local_changed_paths(
-        repo_path, base_sha=base_sha, head_sha=head_sha,
-    )
-    receipt["local_paths"] = local_receipt
-    if path_errors:
-        return [], receipt, path_errors
+    try:
+        records, merge_base = bound_local_pr_file_records(
+            repo_path, base=base_sha, head=head_sha,
+        )
+    except (OSError, BoundLocalDiffError, subprocess.SubprocessError) as exc:
+        receipt["status"] = "blocked"
+        receipt["local_error_class"] = type(exc).__name__
+        return [], receipt, ["merge_guard_large_pr_local_file_records_unavailable"]
+    paths = [record["path"] for record in records]
+    receipt["local_paths"] = {
+        "source": "local-bound-git-name-status",
+        "merge_base_sha": merge_base,
+        "records_sha256": _sha256_json(records),
+    }
     receipt["complete_path_count"] = len(paths)
     receipt["complete_paths_sha256"] = _sha256_json(paths)
-    errors: list[str] = []
-    if len(paths) != changed_files:
-        errors.append("merge_guard_large_pr_changed_file_count_drift")
-    if not isinstance(view_files, list) or not 1 <= len(view_files) <= 100:
-        errors.append("merge_guard_large_pr_provider_file_sample_missing_or_invalid")
-    else:
-        local_set = set(paths)
-        sampled: set[str] = set()
-        for index, item in enumerate(view_files):
-            if not isinstance(item, dict):
-                errors.append(f"merge_guard_large_pr_provider_file_invalid:{index}")
-                continue
-            path = item.get("path")
-            change_type = item.get("changeType")
-            # No provider rename/copy is silently rewritten as a local add.
-            # The small-PR path continues to handle those types explicitly.
-            if (
-                not isinstance(path, str) or not path or path.startswith("/")
-                or "\x00" in path
-                or len(path.encode("utf-8")) > _MERGE_GUARD_MAX_SINGLE_CHANGED_PATH_BYTES
-                or any(part in {"", ".", ".."} for part in path.split("/"))
-                or path in sampled or path not in local_set
-                or change_type not in {"ADDED", "MODIFIED", "DELETED"}
-            ):
-                errors.append(f"merge_guard_large_pr_provider_sample_drift:{index}")
-                continue
-            sampled.add(path)
+    errors = [
+        "merge_guard_" + error
+        for error in large_pr_file_sample_errors(
+            records, changed_files=changed_files, sample=view_files,
+        )
+    ]
+    if isinstance(view_files, list):
         receipt["provider_sample_count"] = len(view_files)
         receipt["provider_sample_sha256"] = _sha256_json(view_files)
     if (
@@ -6704,24 +6696,33 @@ class CaptainMergeGuardRunner:
         if type(changed_files) is int and _merge_guard_github_diff_too_large(
             diff_info, changed_files=changed_files
         ):
-            object_receipt, object_errors = _merge_guard_ensure_pr_objects(
-                self.repo_path,
-                base_branch=expected_base,
-                pr_number=pr_number,
-                base_sha=base_sha,
-                head_sha=expected_head,
-            )
+            if large_pr_mode and not large_errors:
+                # The exact revisions and complete no-rename inventory were
+                # already verified in this same invocation.
+                object_receipt = large_receipt["git_objects"]
+                object_errors: list[str] = []
+                local_paths = changed_paths
+                local_paths_info = large_receipt["local_paths"]
+                local_path_errors: list[str] = []
+            else:
+                object_receipt, object_errors = _merge_guard_ensure_pr_objects(
+                    self.repo_path,
+                    base_branch=expected_base,
+                    pr_number=pr_number,
+                    base_sha=base_sha,
+                    head_sha=expected_head,
+                )
+                local_paths = []
+                local_paths_info = {"skipped": bool(object_errors)}
+                local_path_errors = []
+                if not object_errors:
+                    local_paths, local_paths_info, local_path_errors = (
+                        _merge_guard_local_changed_paths(
+                            self.repo_path, base_sha=base_sha, head_sha=expected_head
+                        )
+                    )
             self.receipt["local_object_fallback"] = object_receipt
             errors.extend(object_errors)
-            local_paths: list[str] = []
-            local_paths_info: dict[str, Any] = {"skipped": bool(object_errors)}
-            local_path_errors: list[str] = []
-            if not object_errors:
-                local_paths, local_paths_info, local_path_errors = (
-                    _merge_guard_local_changed_paths(
-                        self.repo_path, base_sha=base_sha, head_sha=expected_head
-                    )
-                )
             self.receipt["local_changed_paths_fallback"] = local_paths_info
             errors.extend(local_path_errors)
             if not local_path_errors and local_paths != changed_paths:

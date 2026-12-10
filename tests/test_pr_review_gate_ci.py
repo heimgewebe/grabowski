@@ -726,6 +726,30 @@ class ReviewEvidenceOversizedDiffTests(unittest.TestCase):
             )))
             self.assertEqual(hashes, expected)
 
+    def test_large_inventory_reobservation_and_diff_share_exact_local_contract(self):
+        from unittest import mock
+        records = [{"path": f"generated/{i:04d}", "status": "added"} for i in range(3001)]
+        view = {"number": 254, "state": "OPEN", "baseRefName": "main",
+                "url": "https://github.com/heimgewebe/commonworld/pull/254",
+                "headRepository": {"nameWithOwner": "heimgewebe/commonworld"},
+                "baseRefOid": "a"*40, "headRefOid": "b"*40,
+                "changedFiles": len(records),
+                "files": [{"path": records[0]["path"], "changeType": "ADDED"}]}
+        raw = b"diff --git a/x b/x\n"
+        with (mock.patch.object(ci, "load_live_pr", return_value=view),
+              mock.patch.object(ci, "_large_pr_local_files", return_value=(records, "a"*40)),
+              mock.patch.object(ci, "bound_local_pr_git_diff", return_value=raw),
+              mock.patch.object(gate, "_load_pull_file_evidence") as rest):
+            state = ci._require_rename_aware_pr("heimgewebe/commonworld", 254, view)
+            self.assertEqual(state["files"], records)
+            self.assertTrue(state["pullFilesEvidenceComplete"])
+            self.assertEqual(ci._bound_oversized_diff("heimgewebe/commonworld", 254), raw)
+            rest.assert_not_called()
+        with (mock.patch.object(ci, "_large_pr_local_files", return_value=(records, "a"*40)),
+              mock.patch.object(ci, "load_live_pr", return_value={**view, "headRefOid": "c"*40})):
+            with self.assertRaisesRegex(ci.CiEvidenceError, "changed"):
+                ci._require_rename_aware_pr("heimgewebe/commonworld", 254, view)
+
     def test_empty_successful_provider_diff_is_not_authoritative(self):
         from unittest import mock
         with mock.patch.object(ci, "_run_bytes", return_value=b""):

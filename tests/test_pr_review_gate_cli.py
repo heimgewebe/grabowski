@@ -45,6 +45,40 @@ REVIEW_FOCUS = ["correctness", "regression_risk", "tests", "security", "integrat
 
 
 class PrReviewGateTargetIdentityTests(unittest.TestCase):
+    def test_large_file_cap_uses_bound_inventory_and_reobserves_revision(self) -> None:
+        records = [{"path": f"generated/{i:04d}", "status": "added"} for i in range(3001)]
+        view = {"number": 254, "state": "OPEN", "baseRefName": "main",
+                "url": "https://github.com/heimgewebe/commonworld/pull/254",
+                "headRepository": {"nameWithOwner": "heimgewebe/commonworld"},
+                "baseRefOid": "a"*40, "headRefOid": "b"*40,
+                "changedFiles": len(records),
+                "files": [{"path": records[0]["path"], "changeType": "ADDED"}]}
+        raw = b"diff --git a/x b/x\n"
+        for drift in (False, True):
+            with self.subTest(drift=drift):
+                views = iter([dict(view), {**view, "headRefOid": "c"*40 if drift else "b"*40}])
+                def run_json(repo, argv, **kwargs):
+                    if argv[:3] == ["gh", "pr", "view"]:
+                        return next(views)
+                    if argv[:3] == ["gh", "pr", "checks"]:
+                        return []
+                    if argv[:3] == ["gh", "repo", "view"]:
+                        return {"nameWithOwner": "heimgewebe/commonworld"}
+                    raise AssertionError(argv)
+                with (mock.patch.object(pr_review_gate, "_run_json", side_effect=run_json),
+                      mock.patch.object(pr_review_gate, "_load_pull_file_evidence") as rest,
+                      mock.patch.object(pr_review_gate, "_current_pr_diff_bytes") as provider,
+                      mock.patch.object(pr_review_gate, "bound_local_pr_file_records",
+                                        return_value=(records, "a"*40)),
+                      mock.patch.object(pr_review_gate, "bound_local_pr_git_diff", return_value=raw)):
+                    state = pr_review_gate.load_pr_state(Path("/tmp/commonworld"), 254)
+                rest.assert_not_called()
+                provider.assert_not_called()
+                self.assertEqual(state["pr"]["pullFilesEvidenceComplete"], not drift)
+                self.assertEqual(state["pr_diff_sha256"] is not None, not drift)
+                if not drift:
+                    self.assertEqual(len(state["pr"]["files"]), 3001)
+
     def test_pr_target_repository_not_local_fork_controls_policy_identity(self) -> None:
         view = {
             "number": 7,
