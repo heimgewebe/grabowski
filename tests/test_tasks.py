@@ -2130,6 +2130,45 @@ class TaskTests(unittest.TestCase):
 
 
 
+    def test_repeated_terminal_state_checks_receipt_without_reprojecting(self) -> None:
+        task_id = self._start()["task"]["task_id"]
+        row = tasks._set_state(task_id, "completed")
+        with patch.object(resources, "complete_task_terminalization") as finish, patch.object(
+            tasks.chronik, "record_task_state_safely", wraps=tasks.chronik.record_task_state_safely,
+        ) as capture:
+            self.assertEqual(row, tasks._set_state(task_id, "completed"))
+            finish.assert_not_called()
+            capture.assert_called_once_with(row, "completed")
+            receipt_path = tasks.TASK_OUTCOMES_DIR / f"{task_id}.json"
+            receipt = json.loads(receipt_path.read_text())
+            receipt["state"] = "failed"
+            receipt_path.write_text(json.dumps(receipt))
+            with self.assertRaisesRegex(RuntimeError, "receipt integrity"):
+                tasks._set_state(task_id, "completed")
+
+    def test_missing_receipt_on_projected_row_uses_recovery(self) -> None:
+        task_id = self._start()["task"]["task_id"]
+        row = tasks._set_state(task_id, "completed")
+        receipt_path = tasks.TASK_OUTCOMES_DIR / f"{task_id}.json"
+        receipt = json.loads(receipt_path.read_text())
+        receipt_path.unlink()
+        with patch.object(tasks, "_now", return_value=receipt["observed_at_unix"]), patch.object(
+            resources, "complete_task_terminalization", wraps=resources.complete_task_terminalization,
+        ) as finish:
+            repaired = tasks._set_state(task_id, "completed")
+        finish.assert_called_once()
+        self.assertEqual(row["lifecycle_receipt_sha256"], repaired["lifecycle_receipt_sha256"])
+        self.assertEqual(receipt, json.loads(receipt_path.read_text()))
+
+    def test_conflicting_terminal_row_is_not_accepted_as_projected(self) -> None:
+        task_id = self._start()["task"]["task_id"]
+        tasks._set_state(task_id, "completed")
+        with tasks._database_connection() as connection:
+            connection.execute("UPDATE tasks SET state='failed' WHERE task_id=?", (task_id,))
+            connection.commit()
+        with self.assertRaisesRegex(RuntimeError, "terminal state conflicts"):
+            tasks._set_state(task_id, "completed")
+
     def test_lifecycle_receipt_link_race_with_legacy_primary_uses_lifecycle_path(self) -> None:
         result = self._start(
             resource_keys=["component:test-terminalization-receipt-race"]
