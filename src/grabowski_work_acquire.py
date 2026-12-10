@@ -4788,8 +4788,16 @@ def _recover_interrupted_ensure(
         and existing.get("compensation") is None
         and existing.get("next_action") == "reconcile_lease_compensation_before_retry"
     )
+    pending_denial = (
+        existing.get("error_class") == "CHECKOUT_HANDOFF_PENDING"
+        and existing.get("effect_observed") is False
+        and isinstance(existing.get("worktree_receipt"), dict)
+        and existing["worktree_receipt"].get("error_class") == "CHECKOUT_HANDOFF_PREIMAGE_DENIED"
+        and existing.get("compensation") is None
+        and existing.get("next_action") == "reconcile_lease_compensation_before_retry"
+    )
     if (
-        (not pending_absence and (
+        (not (pending_absence or pending_denial) and (
             existing.get("error_class") not in {"ResourceSchemaInventoryChanged", "CHECKOUT_HANDOFF_PENDING"}
             or existing.get("effect_observed") is not None
             or existing.get("worktree_receipt") is not None
@@ -4894,13 +4902,24 @@ def _recover_interrupted_ensure(
             _ensure_parameters(inputs, lifecycle_source, existing.get("checkout_handoff")), runner, inspect_exact,
             recover_existing_only=True,
         )
-        if pending_absence and (
+        if (pending_absence or pending_denial) and (
             not isinstance(output, dict)
             or output.get("durable_receipt_sha256") != existing["worktree_receipt"].get("durable_receipt_sha256")
-            or output.get("error_class") != "VERIFIED_CREATE_ABSENT"
+            or output.get("error_class") != existing["worktree_receipt"].get("error_class")
         ):
-            raise RuntimeError("verified absent creation receipt drifted before compensation")
-        if (
+            raise RuntimeError("verified no-effect receipt drifted before compensation")
+        verified_denial = (
+            existing.get("error_class") == "CHECKOUT_HANDOFF_PENDING"
+            and isinstance(output, dict)
+            and output.get("result_state") == "CONFLICT"
+            and output.get("error_class") == "CHECKOUT_HANDOFF_PREIMAGE_DENIED"
+            and output.get("replayed") is True
+            and output.get("post_state", {}).get("classification") == "ALREADY_CORRECT"
+            and output.get("lifecycle") is None
+            and output.get("lifecycle_reservation") is None
+            and re.fullmatch(r"[0-9a-f]{64}", str(output.get("durable_receipt_sha256") or ""))
+        )
+        if verified_denial or (
             isinstance(output, dict)
             and output.get("result_state") == "CONFLICT"
             and output.get("error_class") == "VERIFIED_CREATE_ABSENT"
@@ -4917,15 +4936,16 @@ def _recover_interrupted_ensure(
                 "state": "outcome_unknown",
                 "decision": "HARD_BLOCK",
                 "worktree_receipt": output,
-                "error_class": "VERIFIED_CREATE_ABSENT",
+                "error_class": "CHECKOUT_HANDOFF_PENDING" if verified_denial else "VERIFIED_CREATE_ABSENT",
                 "error": output.get("error"),
                 "effect_observed": False,
                 "interrupted_ensure_recovery": {
                     "previous_receipt_sha256": (
                         existing["interrupted_ensure_recovery"]["previous_receipt_sha256"]
-                        if pending_absence else existing["receipt_sha256"]
+                        if pending_absence or pending_denial else existing["receipt_sha256"]
                     ),
-                    "same_lease_generations": True,
+                    "same_lease_generations": not fresh_reentry,
+                    "fresh_lease_authority": fresh_reentry,
                     "git_create_repeated": False,
                     "worktree_receipt_sha256": output["durable_receipt_sha256"],
                 },
@@ -4934,8 +4954,22 @@ def _recover_interrupted_ensure(
             }
             _write_state(receipt_path, absent)
             plan = _resource_acquisition_plan(inputs["resource_keys"])
+            compensation_receipt = (
+                existing["handoff_recovery_lease"]["lease_receipt"]
+                if verified_denial and fresh_reentry else lease_receipt
+            )
             if len(plan) == 1:
-                acquisitions = [_acquisition_evidence(plan[0], lease_receipt, owner_id=owner)]
+                acquisitions = [_acquisition_evidence(plan[0], compensation_receipt, owner_id=owner)]
+            elif verified_denial and fresh_reentry:
+                group_receipts = compensation_receipt.get("acquisitions", [])
+                if len(group_receipts) != len(plan):
+                    raise LeaseAcquisitionOutcomeUnknown("handoff denial lacks recovery acquisition groups")
+                acquisitions = [
+                    _acquisition_evidence(group, receipt, owner_id=owner)
+                    for group, receipt in zip(plan, group_receipts)
+                ]
+                if _acquisition_bundle(owner, plan, acquisitions) != compensation_receipt:
+                    raise LeaseAcquisitionOutcomeUnknown("handoff denial recovery acquisition binding differs")
             else:
                 acquisitions = existing.get("lease_acquisition_groups")
                 if (
@@ -4944,21 +4978,36 @@ def _recover_interrupted_ensure(
                     or len(acquisitions) != len(plan)
                     or _acquisition_bundle(owner, plan, acquisitions) != lease_receipt
                 ):
-                    raise LeaseAcquisitionOutcomeUnknown("absent creation lacks original acquisition groups")
+                    raise LeaseAcquisitionOutcomeUnknown("no-effect recovery lacks original acquisition groups")
             for key in snapshots:
                 inspect_exact(key)
+            if verified_denial:
+                # The recovery path already checked the exact live generation.
+                # Preserve the original attempt's preserved-set semantics.
+                acquisitions = [
+                    {
+                        **acquisition,
+                        "attempt_lease_snapshots": [
+                            snapshots[row["resource_key"]]
+                            for row in acquisition["attempt_lease_snapshots"]
+                        ],
+                    }
+                    for acquisition in acquisitions
+                ]
             compensation, complete = _compensate_acquisitions(
                 owner_id=owner, plan=plan, acquisitions=acquisitions,
                 release_resources_fn=release_resources_fn, receipt_path=receipt_path,
-                base_record=absent, lease_receipt=lease_receipt,
+                base_record=absent, lease_receipt=compensation_receipt,
             )
             record = _write_state(receipt_path, {
                 **absent,
                 "state": "blocked" if complete else "outcome_unknown",
                 "decision": "AUTO_PREPARE_FAILED" if complete else "HARD_BLOCK",
                 "compensation": compensation,
+                "error_class": output["error_class"] if complete else absent["error_class"],
                 "next_action": (
-                    "plan_new_lane_after_verified_absence" if complete
+                    "retry_after_definite_handoff_denial" if complete and verified_denial
+                    else "plan_new_lane_after_verified_absence" if complete
                     else "reconcile_lease_compensation_before_retry"
                 ),
             })
@@ -5924,13 +5973,35 @@ def acquire_work(
                 ),
             }
             try:
-                if continuation_authorized:
+                if handoff is not None and continuation_preimage is None:
+                    # The CAS commits before sidecar setup. Pin the existing
+                    # ResourceStore writer slot through final authority
+                    # publication and revalidate the original native journal.
+                    with closing(resources._database()) as resource_guard:
+                        resource_guard.execute("BEGIN IMMEDIATE")
+                        _same_checkout_handoff_journal(
+                            worktree_ensure._normalize_inputs(ensure_parameters)
+                        )
+                        record = _write_state(receipt_path, ready_payload)
+                elif continuation_authorized:
                     record = _write_state(receipt_path, ready_payload)
                 else:
                     with _continuation_authorization_guard(continuation_preimage):
                         record = _write_state(receipt_path, ready_payload)
                     continuation_authorized = True
             except Exception as exc:
+                if handoff is not None and continuation_preimage is None:
+                    # Do not compensate a possibly committed identity change
+                    # or report ready without live authority. Resume the
+                    # already journaled handoff via the existing recovery path.
+                    record = _write_state(receipt_path, {
+                        **base_record, "state": "outcome_unknown", "decision": "HARD_BLOCK",
+                        "lease_receipt": acquired, **group_evidence,
+                        "error_class": "CHECKOUT_HANDOFF_PENDING", "error": str(exc)[:2048],
+                        "effect_observed": None, "compensation": None,
+                        "next_action": "reconcile_checkout_handoff",
+                    })
+                    return {**record, "durable_receipt_path": str(receipt_path), "replayed": existing is not None}
                 if existing_writer_job is not None:
                     return continuation_conflict(
                         exc,
