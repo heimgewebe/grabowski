@@ -181,6 +181,34 @@ class CodingAgentRouterCliTests(unittest.TestCase):
             self.assertTrue(all(x["dispatch_scheduled"] for x in
                                 json.loads(self.state.read_text())["provider_auth_attention"].values()))
 
+    def test_probe_never_replaces_newer_auth_observation(self):
+        _, validation = router._load_catalog()
+        def observation(minute, healthy):
+            return {
+                "observed_at": f"2026-12-09T19:{minute:02d}:00Z",
+                "verified_quota_pools": [],
+                "providers": {"claude": {
+                    "signin_lifetime": {"status": "valid_until_window" if healthy else "sign_in_required"},
+                    "auth": {"logged_in": healthy},
+                }},
+            }
+        with mock.patch("grabowski_alert_outbox.enqueue_and_schedule",
+                        return_value={"dispatch_scheduled": True}) as enqueue:
+            cli._write_probe(observation(55, False), validation)
+            newer = self.state.read_bytes()
+            for minute in (50, 55):
+                cli._write_probe(observation(minute, True), validation)
+                self.assertEqual(self.state.read_bytes(), newer)
+            stale_catalog = {**validation, "catalog_sha256": "a" * 64}
+            cli._write_probe(observation(50, True), stale_catalog)
+            self.assertEqual(self.state.read_bytes(), newer)
+            cli._write_probe(observation(56, True), validation)
+            recovered = self.state.read_bytes()
+            self.assertEqual(json.loads(recovered)["provider_auth_attention"], {})
+            cli._write_probe(observation(55, False), validation)
+            self.assertEqual(self.state.read_bytes(), recovered)
+            self.assertEqual(enqueue.call_count, 1)
+
     def test_auth_attention_no_write_does_not_enqueue(self):
         fake = {"providers": {"claude": {"signin_lifetime": {"status": "sign_in_required"}}}}
         with mock.patch.object(cli, "_probe", return_value=fake), \

@@ -1278,8 +1278,11 @@ def _default_state(catalog_sha256: str) -> dict[str, Any]:
     }
 
 
-def _load_mutable_state(catalog_sha256: str) -> dict[str, Any]:
-    value = router._load_state()
+def _load_mutable_state(
+    catalog_sha256: str, *, value: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if value is None:
+        value = router._load_state()
     if not value:
         return _default_state(catalog_sha256)
     if value.get("schema_version") != 2:
@@ -1500,7 +1503,8 @@ def _enqueue_provider_auth_attention(attention: dict[str, Any]) -> bool:
 
 def _write_probe_locked(probe: dict[str, Any], validation: dict[str, Any]) -> None:
     observed_at = probe.get("observed_at")
-    if router._parse_time(observed_at) is None:
+    observed_time = router._parse_time(observed_at)
+    if observed_time is None:
         raise CodingAgentRouterCliError("probe observed_at must be timezone-aware")
     verified_pools = probe.get("verified_quota_pools", [])
     if (
@@ -1513,7 +1517,13 @@ def _write_probe_locked(probe: dict[str, Any], validation: dict[str, Any]) -> No
         )
     ):
         raise CodingAgentRouterCliError("probe verified_quota_pools is invalid")
-    state = _load_mutable_state(str(validation["catalog_sha256"]))
+    previous = router._load_state()
+    state = _load_mutable_state(str(validation["catalog_sha256"]), value=previous)
+    # Collection precedes the existing write lock. Preserve the most recent
+    # observation even when a delayed probe belongs to another catalog.
+    previous_time = router._parse_time(previous.get("catalog", {}).get("observed_at"))
+    if previous_time is not None and observed_time <= previous_time:
+        return
     state["catalog"] = probe
     state["catalog_sha256"] = validation["catalog_sha256"]
     for pool_id in PROBE_VERIFIABLE_QUOTA_POOLS:
