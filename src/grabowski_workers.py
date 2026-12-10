@@ -4276,16 +4276,8 @@ function semanticVisibleTextFromSnapshot(snapshot, backendNodeId, textContext = 
       layoutBounds.length !== layoutNodeIndexes.length || layoutText.length !== layoutNodeIndexes.length) {
     return {ok: false, name: ''};
   }
-  const layoutByNode = textContext === null ? new Map() : textContext.layoutByNode;
-  if (textContext === null) {
-    for (let index = 0; index < layoutNodeIndexes.length; index += 1) {
-      const nodeIndex = layoutNodeIndexes[index];
-      if (!Number.isInteger(nodeIndex) || nodeIndex < 0 || nodeIndex >= nodeCount || layoutByNode.has(nodeIndex)) {
-        return {ok: false, name: ''};
-      }
-      layoutByNode.set(nodeIndex, index);
-    }
-  }
+  const {layoutByNode} = textContext ?? semanticSnapshotLayoutIndexMap(document, true);
+  if (!layoutByNode) return {ok: false, name: ''};
 
   const targetVisibility = semanticSnapshotTargetAncestorsLayoutVisible(
     document, strings, selected.targetIndex, layoutByNode

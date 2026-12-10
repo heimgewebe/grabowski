@@ -391,7 +391,8 @@ let historyCalls = 0;
 let describeCalls = 0;
 const activateScenario = scenario.startsWith('activate-');
 const readNameFailureScenario = scenario === 'read-name-lookup-failure' || scenario === 'read-name-snapshot-failure';
-const readNameFallbackScenario = scenario === 'read-name-fallback' || readNameFailureScenario;
+const readNameFallbackScenario = scenario === 'read-name-fallback' ||
+  scenario.startsWith('read-name-duplicate-') || readNameFailureScenario;
 const readSensitiveDescendantFallbackScenario = scenario === 'read-sensitive-descendant-fallback';
 const readSensitiveRootFallbackScenario = scenario === 'read-sensitive-root-fallback';
 const readRoleTokenDescendantFallbackScenario = scenario === 'read-role-token-descendant-fallback';
@@ -497,6 +498,10 @@ function makeSemanticSnapshot(spec, child = null) {
     }
     if (frameName === 'main-frame') {
       const duplicateId = {
+        'read-name-duplicate-unrelated': 104,
+        'read-name-duplicate-target': 101,
+        'read-name-duplicate-descendant': 103,
+        'read-name-duplicate-ancestor': 100,
         'read-visible-text-duplicate-unrelated': 112,
         'read-visible-text-duplicate-target': 102,
         'read-visible-text-duplicate-ancestor': 101,
@@ -566,9 +571,11 @@ function fallbackSnapshot() {
     {parent: 0, backendNodeId: 202, nodeName: '#text', layoutText: 'frame-' + marker},
   ]});
   if (readNameFallbackScenario) return makeSemanticSnapshot([
-    {parent: -1, backendNodeId: 101, nodeName: 'BUTTON', attributes: ['aria-label', '   ', 'title', '\\t']},
-    {parent: 0, backendNodeId: 102, nodeName: 'SPAN'},
-    {parent: 1, backendNodeId: 103, nodeName: '#text', layoutText: '  Dismiss   onboarding  ' + 'x'.repeat(200)},
+    {parent: -1, backendNodeId: 100, nodeName: 'MAIN'},
+    {parent: 0, backendNodeId: 101, nodeName: 'BUTTON', attributes: ['aria-label', '   ', 'title', '\\t']},
+    {parent: 1, backendNodeId: 102, nodeName: 'SPAN'},
+    {parent: 2, backendNodeId: 103, nodeName: '#text', layoutText: '  Dismiss   onboarding  ' + 'x'.repeat(200)},
+    {parent: 0, backendNodeId: 104, nodeName: 'DIV'},
   ]);
   if (readSensitiveDescendantFallbackScenario) return makeSemanticSnapshot([
     {parent: -1, backendNodeId: 101, nodeName: 'DIV', attributes: ['role', 'button']},
@@ -5936,6 +5943,31 @@ globalThis.fetch = async () => ({
         self.assertEqual(fresh["elements"][0]["role"], "link")
         self.assertEqual(fresh["elements"][0]["name"], "Quellen Ergebnis")
         self.assertNotEqual(first["snapshot_id"], fresh["snapshot_id"])
+
+    def test_name_filter_accepts_unrelated_layout_fragments_only(self) -> None:
+        for location, needle, expected_count in (
+            ("unrelated", "onboarding", 1),
+            ("unrelated", "absent", 0),
+            ("target", "onboarding", None),
+            ("ancestor", "onboarding", None),
+            ("descendant", "onboarding", None),
+        ):
+            with self.subTest(location=location, needle=needle):
+                execution, payload = self._run_browser_semantic_node(
+                    f"read-name-duplicate-{location}",
+                    observation_filter={"role": "button", "name_contains": needle},
+                )
+                if expected_count is None:
+                    self.assertNotEqual(execution.returncode, 0)
+                    self.assertEqual(payload["result_code"], "protocol")
+                    self.assertIsNone(payload["state"])
+                else:
+                    self.assertEqual(execution.returncode, 0, execution.stderr)
+                    names = [e["name"] for e in payload["state"]["elements"]]
+                    self.assertEqual(len(names), expected_count)
+                    if names:
+                        self.assertTrue(names[0].startswith("Dismiss onboarding "))
+                        self.assertNotIn("secret", names[0])
 
     def test_selected_ax_name_lookup_failure_is_not_an_empty_match(self) -> None:
         selection = {"role": "button", "name_contains": "onboarding"}
