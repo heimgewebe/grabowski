@@ -100,6 +100,33 @@ class FleetRegistryMutationTests(unittest.TestCase):
             self.assertEqual(receipt["before_registry_sha256"], _sha256(before))
             self.assertEqual(receipt["after_registry_sha256"], _sha256(config.read_bytes()))
 
+    def test_update_persists_exact_argv_grants_without_broadening(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "fleet.json"
+            state = root / "state"
+            old = {"transport": "local", "target": "local", "enabled": True,
+                   "roles": ["production"], "command_allowlist": ["free"],
+                   "connect_timeout_seconds": 10, "remote_command_mode": "posix"}
+            unaffected = _host()
+            before = _write_registry(config, {"commonserver": old, "other": unaffected})
+            new = {**old, "command_allowlist": ["free", ["/usr/bin/pidstat", "-u", "1", "1"]]}
+            receipt = mutation.mutate_registry(
+                _request("update", "commonserver", _sha256(before), new),
+                path=config, state_root=state,
+            )
+            self.assertEqual(receipt["result"], "success")
+            self.assertTrue(receipt["readback"]["unaffected_hosts_preserved"])
+            self.assertEqual(fleet.validate_fleet(json.loads(config.read_text()))["hosts"]["commonserver"], new)
+            with self.assertRaises(fleet.FleetCommandDenied):
+                fleet._ensure_command_allowed("commonserver", new, ["/usr/bin/pidstat", "-e", "/usr/bin/true"])
+            restored = mutation.mutate_registry(
+                _request("update", "commonserver", receipt["after_registry_sha256"], old),
+                path=config, state_root=state,
+            )
+            self.assertEqual(restored["result"], "success")
+            self.assertEqual(json.loads(config.read_text())["hosts"]["commonserver"], old)
+
     def test_update_changes_only_selected_host(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

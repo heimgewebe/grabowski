@@ -85,6 +85,70 @@ def _load_fleet_module(root: Path):
 
 
 class FleetTransportGateTests(unittest.TestCase):
+    def test_exact_commonserver_diagnostic_grants_do_not_grant_executable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            module, fake = _load_fleet_module(Path(tmp))
+            locator = json.loads((ROOT / "config/commonserver-operator-entry.v1.json").read_text())
+            def find_diagnostics(value):
+                if isinstance(value, dict):
+                    if "diagnosticArgv" in value:
+                        return value
+                    for child in value.values():
+                        found = find_diagnostics(child)
+                        if found is not None:
+                            return found
+                elif isinstance(value, list):
+                    for child in value:
+                        found = find_diagnostics(child)
+                        if found is not None:
+                            return found
+                return None
+            diagnostics = find_diagnostics(locator)
+            self.assertIsNotNone(diagnostics)
+            grants = [diagnostics["diagnosticArgv"][key] for key in
+                      ("diskIo", "cpuAndPressure", "processCpu", "blockDevices")]
+            grants.append(diagnostics["readinessArgv"])
+            host = {"transport": "local", "target": "local", "enabled": True,
+                    "roles": ["production"], "command_allowlist": ["free", *grants]}
+            config = {"schema_version": 1, "hosts": {"commonserver": host}}
+            module.FLEET_CONFIG.write_text(json.dumps(config), encoding="utf-8")
+            self.assertEqual(module.fleet_host("commonserver")["command_allowlist"],
+                             ["free", *grants])
+            for argv in [*grants, ["/usr/bin/free", "-b"]]:
+                result = module.run_fleet_host("commonserver", argv, timeout_seconds=5,
+                                               max_output_bytes=4096)
+                self.assertEqual(result["result"]["returncode"], 0)
+                self.assertEqual(fake._run.call_args.args[0], argv)
+            fake._run.reset_mock()
+            for argv in (["/usr/bin/pidstat", "-e", "/usr/bin/true"],
+                         ["pidstat", "-u", "1", "1"],
+                         ["/tmp/pidstat", "-u", "1", "1"],
+                         [*grants[0], "extra"]):
+                with self.subTest(argv=argv), self.assertRaises(module.FleetCommandDenied):
+                    module.run_fleet_host("commonserver", argv, timeout_seconds=5,
+                                          max_output_bytes=4096)
+            fake._run.assert_not_called()
+            host["command_allowlist"].append("*")
+            module.FLEET_CONFIG.write_text(json.dumps(config), encoding="utf-8")
+            with self.assertRaises(PermissionError):
+                module.run_fleet_host("commonserver", grants[0], timeout_seconds=5,
+                                      max_output_bytes=4096)
+            fake._run.assert_not_called()
+
+    def test_malformed_and_duplicate_exact_grants_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            module, _fake = _load_fleet_module(Path(tmp))
+            raw = json.loads(module.FLEET_CONFIG.read_text(encoding="utf-8"))
+            host = raw["hosts"]["local"]
+            for grants in ([], ["free", "free"], [None], [[]], [["pidstat", "-u"]],
+                           [["/usr/bin/../bin/pidstat", "-u"]],
+                           [["/usr/bin/pidstat", 1]], [["/usr/bin/pidstat", ""]],
+                           [["/usr/bin/pidstat", "a\nb"]],
+                           [["/usr/bin/pidstat"], ["/usr/bin/pidstat"]]):
+                host["command_allowlist"] = grants
+                with self.subTest(grants=grants), self.assertRaises(ValueError):
+                    module.validate_fleet(raw)
+
     def test_operator_core_exports_server_owned_sync_contract(self) -> None:
         import grabowski_operator_core as core
 
