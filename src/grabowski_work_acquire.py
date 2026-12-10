@@ -4252,13 +4252,18 @@ def _direct_controller_record(record: dict[str, Any]) -> bool:
     )
 
 
-def _handoff_publication(prior: dict[str, Any], assessment: dict[str, Any]) -> dict[str, Any]:
+def _handoff_publication(
+    prior: dict[str, Any], assessment: dict[str, Any], *, successor_head: str,
+) -> dict[str, Any]:
     inputs = prior["inputs"]
     repo = Path(inputs["repo"])
     branch = inputs["branch"]
-    head = assessment["terminal_head_sha"]
+    historical_head = assessment.get("published_head_sha", assessment["terminal_head_sha"])
+    head = successor_head
     publication = prior["terminal_closeout"].get("published_pr")
     if publication is None:
+        if head != historical_head:
+            raise RuntimeError("descendant handoff requires a bound historical PR publication")
         # Legacy native receipts bind the PR number in the observation digest.
         # Discover it from the exact live branch rather than asking a caller to
         # reconstruct a digest or accepting another PR with a matching head.
@@ -4360,29 +4365,88 @@ def _same_checkout_local_preimage(
         or bound.get("repo") != inputs["repo"]
         or bound.get("target_path") != inputs["target_path"]
         or bound.get("branch") != inputs["branch"]
-        or assessment.get("terminal_head_sha") != inputs["base_head"]
     ):
         raise RuntimeError("same-checkout handoff requires exact terminal direct PR predecessor")
+    terminal_head = assessment["terminal_head_sha"]
+    historical_head = assessment.get("published_head_sha", terminal_head)
+    head = inputs["base_head"]
+    if head != historical_head:
+        if not isinstance(prior["terminal_closeout"].get("published_pr"), dict):
+            raise RuntimeError("descendant handoff requires a bound historical PR publication")
+        proof = _git_runner(
+            Path(inputs["repo"]),
+            ["--no-replace-objects", "merge-base", "--is-ancestor", historical_head, head],
+        )
+        if (
+            proof.get("returncode") != 0
+            or proof.get("timed_out") is True
+            or proof.get("stdout_truncated") is True
+        ):
+            raise RuntimeError("same-checkout handoff does not prove published ancestry")
     lifecycle = evidence.get("lifecycle") or {}
     retention = evidence.get("retention") or {}
     prior_identity = evidence.get("prior_identity") or {}
+    archive = evidence.get("archive")
+    archived = archive is not None
+    expected_retained_head = head if archived else terminal_head
     if (
-        not evidence.get("protected") or evidence.get("archive") is not None
-        or lifecycle.get("phase") != "completed_retained"
+        not evidence.get("protected")
+        or lifecycle.get("phase") != ("archived" if archived else "completed_retained")
         or not isinstance(generation, dict) or generation.get("state") != "active"
         or not isinstance(generation.get("generation_id"), str)
         or json.loads(generation["identity_json"]).get("owner_id") != owner
         or any(prior_identity.get(k) != v for k, v in {
-            "owner_id": owner, "expected_head": inputs["base_head"],
+            "owner_id": owner, "expected_head": expected_retained_head,
             "expected_branch": inputs["branch"], "source_kind": "work_lane",
             "source_id": prior["lane_id"],
         }.items())
         or any(retention.get(k) != lifecycle.get(k) for k in (
             "checkout_key", "repo_common_dir", "checkout_path", "owner_id",
-            "purpose", "expected_head", "expected_branch",
+            "expected_head", "expected_branch",
         ))
+        or (not archived and retention.get("purpose") != lifecycle.get("purpose"))
     ):
         raise RuntimeError("same-checkout handoff retained identity or generation drifted")
+    archive_evidence = {}
+    if archived:
+        # Native archive operations already record recovery refs and preserve
+        # the previous owner. Consume that exact evidence via the existing
+        # identity supersession CAS; never delete the checkout or its refs.
+        if (
+            not isinstance(archive, dict)
+            or archive.get("cleaned_at_unix") is not None
+            or archive.get("head") != head
+            or archive.get("branch") != inputs["branch"]
+            or archive.get("purpose") != retention.get("purpose")
+            or any(archive.get(k) != lifecycle.get(k) for k in (
+                "checkout_key", "repo_common_dir", "checkout_path", "owner_id",
+            ))
+            or type(archive.get("created_at_unix")) is not int
+            or type(lifecycle.get("terminal_at_unix")) is not int
+            or archive["created_at_unix"] < lifecycle["terminal_at_unix"]
+            or archive["created_at_unix"] != lifecycle.get("archived_at_unix")
+        ):
+            raise RuntimeError("same-checkout handoff archive identity drifted")
+        public_archive = checkouts._archive_public(archive)
+        refs = public_archive["recovery_refs"]
+        ref_base = (
+            f"{checkouts.ARCHIVE_REF_ROOT}/{lifecycle['checkout_key'][:16]}"
+            f"/{archive['archive_id']}"
+        )
+        if (
+            sorted(refs, key=lambda item: item["ref"]) != [
+                {"role": "branch-head", "ref": f"{ref_base}/branch-head", "target": head},
+                {"role": "head", "ref": f"{ref_base}/head", "target": head},
+            ]
+            or not all(item["present"] for item in checkouts._verify_recovery_refs(
+                Path(inputs["repo"]), refs,
+            ))
+        ):
+            raise RuntimeError("same-checkout handoff archive recovery refs drifted")
+        archive_evidence = {
+            "archive_id": archive["archive_id"],
+            "archive_sha256": _sha(public_archive),
+        }
     workspace = _same_checkout_workspace_preimage(prior, inputs)
     if (
         lifecycle.get("checkout_key") != workspace["checkout_key"]
@@ -4393,6 +4457,7 @@ def _same_checkout_local_preimage(
     return {
         "checkout_key": workspace["checkout_key"], "generation_id": generation["generation_id"],
         "physical_checkout": workspace["physical_checkout"], "retained_identity": prior_identity,
+        **archive_evidence,
     }
 
 
@@ -4413,7 +4478,7 @@ def _derive_same_checkout_handoff(
             )
     before = observe()
     assessment = _terminal_closeout_assessment(prior)
-    publication = _handoff_publication(prior, assessment)
+    publication = _handoff_publication(prior, assessment, successor_head=inputs["base_head"])
     after = observe()
     if before != after or _read_state(_state_root() / f"{prior['lane_id']}.json") != prior:
         raise RuntimeError("same-checkout handoff preimage changed during publication readback")
@@ -4435,7 +4500,8 @@ def _handoff_supersession(handoff: dict[str, Any]) -> dict[str, Any]:
     identity = handoff["retained_identity"]
     return {
         "schema_version": 1, "expected_checkout_key": handoff["checkout_key"],
-        "expected_generation_id": handoff["generation_id"], "expected_archive_id": None,
+        "expected_generation_id": handoff["generation_id"],
+        "expected_archive_id": handoff.get("archive_id"),
         "expected_owner_id": identity["owner_id"], "expected_head": identity["expected_head"],
         "expected_branch": identity["expected_branch"],
         "authorized_by_owner_id": identity["owner_id"],
@@ -4680,6 +4746,7 @@ def _check_handoff_publication_before_reservation(
         committed = _committed_handoff_reservation(ensure_inputs, handoff, connection)
     if not committed and _handoff_publication(
         prior, _terminal_closeout_assessment(prior),
+        successor_head=handoff["publication"]["head_sha"],
     ) != handoff["publication"]:
         raise RuntimeError("handoff recovery publication drifted")
 
@@ -4725,6 +4792,7 @@ def _recover_expired_handoff_leases(
                 raise RuntimeError("handoff recovery initial preimage drifted")
     if not committed and _handoff_publication(
         prior, _terminal_closeout_assessment(prior),
+        successor_head=handoff["publication"]["head_sha"],
     ) != handoff["publication"]:
         raise RuntimeError("handoff recovery publication drifted")
     owner = inputs["lease_owner_id"]
