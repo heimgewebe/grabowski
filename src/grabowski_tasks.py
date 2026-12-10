@@ -1162,6 +1162,28 @@ def _read_existing_outcome_receipt(
     raise RuntimeError("Stored task lifecycle receipt belongs to another transition")
 
 
+def _outcome_receipt_paths(task_id: str, *, terminalizing: bool) -> list[tuple[Path, bool]]:
+    paths = [(TASK_OUTCOMES_DIR / f"{task_id}.json", terminalizing)]
+    if terminalizing:
+        paths.append((TASK_OUTCOMES_DIR / f"{task_id}.lifecycle.json", False))
+    return paths
+
+
+def _existing_outcome_receipt(
+    candidates: list[tuple[Path, bool]], transition_sha256: str | None,
+) -> str | None:
+    for path, allow_legacy in candidates:
+        try:
+            digest = _read_existing_outcome_receipt(
+                path, transition_sha256=transition_sha256, allow_legacy=allow_legacy,
+            )
+        except FileNotFoundError:
+            continue
+        if digest is not None:
+            return digest
+    return None
+
+
 def _write_outcome_receipt(
     record: dict[str, Any],
     state: str,
@@ -1172,7 +1194,6 @@ def _write_outcome_receipt(
     if not _is_terminal_state(state):
         return None
     TASK_OUTCOMES_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-    primary_path = TASK_OUTCOMES_DIR / f"{record['task_id']}.json"
     terminalization_payload: dict[str, Any] | None = None
     transition_sha256: str | None = None
     if terminalization is not None:
@@ -1216,21 +1237,10 @@ def _write_outcome_receipt(
         {key: value for key, value in payload.items() if key != "receipt_sha256"}
     )
 
-    candidates = [(primary_path, terminalization is not None)]
-    if terminalization is not None:
-        candidates.append(
-            (TASK_OUTCOMES_DIR / f"{record['task_id']}.lifecycle.json", False)
-        )
-    for path, allow_legacy in candidates:
-        if not path.exists():
-            continue
-        existing_digest = _read_existing_outcome_receipt(
-            path,
-            transition_sha256=transition_sha256,
-            allow_legacy=allow_legacy,
-        )
-        if existing_digest is not None:
-            return existing_digest
+    candidates = _outcome_receipt_paths(record["task_id"], terminalizing=terminalization is not None)
+    existing_digest = _existing_outcome_receipt(candidates, transition_sha256)
+    if existing_digest is not None:
+        return existing_digest
 
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{record['task_id']}.", suffix=".tmp", dir=TASK_OUTCOMES_DIR
@@ -7194,7 +7204,8 @@ def _terminal_projection(
 
 
 def _apply_terminalization_projection(
-    terminalization: dict[str, Any], *, recovered: bool = False
+    terminalization: dict[str, Any], *, recovered: bool = False,
+    locked_record: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     projection = terminalization.get("task_projection")
     required = {
@@ -7212,6 +7223,27 @@ def _apply_terminalization_projection(
     transition_sha256 = terminalization.get("transition_sha256")
     if not isinstance(transition_sha256, str) or SHA256.fullmatch(transition_sha256) is None:
         raise RuntimeError("Task terminalization digest is invalid")
+    if locked_record is not None and terminalization["phase"] == "projected":
+        receipt = locked_record.get("lifecycle_receipt_sha256")
+        if (
+            isinstance(receipt, str) and SHA256.fullmatch(receipt)
+            and receipt == terminalization.get("lifecycle_receipt_sha256")
+            and terminalization.get("projected_at_unix") is not None
+            and locked_record.get("terminalization_sha256") == transition_sha256
+            and locked_record.get("terminalized_at_unix") == terminalization["leases_revoked_at_unix"]
+            and all(locked_record[key] == value for key, value in projection.items())
+            and _sha256_json(projection) == terminalization["task_projection_sha256"]
+        ):
+            _validate_unit(projection["unit"])
+            _validate_unit(projection["authoritative_unit"])
+            paths = _outcome_receipt_paths(task_id, terminalizing=True)
+            existing_digest = _existing_outcome_receipt(paths, transition_sha256)
+            if existing_digest == receipt:
+                # Retry best-effort outbox capture even when both databases have converged.
+                chronik.record_task_state_safely(locked_record, state)
+                return locked_record
+            if existing_digest is not None:
+                raise RuntimeError("Task lifecycle receipt digest drift")
     with _database_connection() as connection:
         connection.execute("BEGIN IMMEDIATE")
         current = connection.execute(
@@ -8728,6 +8760,7 @@ def _set_state(
         return _apply_terminalization_projection(
             existing_terminalization,
             recovered=existing_terminalization["phase"] != "projected",
+            locked_record=current,
         )
     if _is_terminal_state(current["state"]):
         recovered = _recover_task_terminalization(identifier)
