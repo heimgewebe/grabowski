@@ -4058,7 +4058,8 @@ def _compensate_acquisitions(
         {
             key
             for acquisition in acquisitions
-            for key in acquisition["receipt"]["preserved"]
+            for key in acquisition["resource_keys"]
+            if key not in {row["resource_key"] for row in acquisition["attempt_lease_snapshots"]}
         }
     )
     for acquisition in reversed(acquisitions):
@@ -4819,6 +4820,7 @@ def _recover_interrupted_ensure(
             row["resource_key"]: _lease_snapshot(row, owner_id=owner)
             for row in lease_receipt.get("leases", [])
         }
+        original_snapshots = dict(snapshots)
         if sorted(snapshots) != inputs["resource_keys"] or len(snapshots) != len(
             lease_receipt["leases"]
         ):
@@ -4982,14 +4984,27 @@ def _recover_interrupted_ensure(
             for key in snapshots:
                 inspect_exact(key)
             if verified_denial:
-                # The recovery path already checked the exact live generation.
-                # Preserve the original attempt's preserved-set semantics.
+                # A recovery acquisition can describe surviving attempt leases
+                # as preserved. Only genuinely pre-existing generations from
+                # the original attempt are preserved during compensation.
+                original_preserved = lease_receipt.get("preserved")
+                if (
+                    not isinstance(original_preserved, list)
+                    or any(not isinstance(key, str) for key in original_preserved)
+                    or len(set(original_preserved)) != len(original_preserved)
+                    or not set(original_preserved).issubset(original_snapshots)
+                ):
+                    raise LeaseAcquisitionOutcomeUnknown("handoff denial original preserved-set binding invalid")
+                preserved = {
+                    key for key in original_preserved
+                    if _same_handoff_lease_generation(original_snapshots[key], snapshots[key])
+                }
                 acquisitions = [
                     {
                         **acquisition,
                         "attempt_lease_snapshots": [
-                            snapshots[row["resource_key"]]
-                            for row in acquisition["attempt_lease_snapshots"]
+                            snapshots[key] for key in acquisition["resource_keys"]
+                            if key not in preserved
                         ],
                     }
                     for acquisition in acquisitions

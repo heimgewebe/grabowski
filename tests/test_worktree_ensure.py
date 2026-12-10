@@ -2565,6 +2565,54 @@ class WorktreeEnsureTests(unittest.TestCase):
                 result = invoke(successor)
                 self.assertEqual("ready", result["state"], result)
 
+    def test_native_handoff_recovers_interrupted_denial_after_partial_lease_loss(self) -> None:
+        with self.native_same_checkout_fixture() as (acquire, params, prior, successor, invoke, ensure, publication):
+            late_key = f"path:{self.root / 'late-predecessor-partial-loss'}"
+            captured = {}
+
+            def interrupted(parameters, runner, inspect_resource, **kwargs):
+                acquire.resources.acquire_resources(
+                    prior["inputs"]["lease_owner_id"], [late_key],
+                    purpose="isolated CAS race", ttl_seconds=3600,
+                )
+                captured.update(ensure(parameters, runner, inspect_resource, **kwargs))
+                raise SystemExit("after complete denial")
+
+            with self.assertRaisesRegex(SystemExit, "after complete denial"):
+                invoke(successor, interrupted)
+            self.assertEqual("CHECKOUT_HANDOFF_PREIMAGE_DENIED", captured["error_class"])
+            denied_path = Path(captured["durable_receipt_path"])
+            denied_bytes = denied_path.read_bytes()
+            normalized = acquire._normalize(successor)
+            owner = normalized["lease_owner_id"]
+            pending = acquire._read_state(acquire._state_root() / f"{normalized['lane_id']}.json")
+            self.assertEqual([], pending["lease_receipt"]["preserved"])
+            key = f"path:{params['target_path']}"
+            other_keys = [resource for resource in normalized["resource_keys"] if resource != key]
+            self.assertTrue(other_keys)
+            lost = acquire.resources.inspect_resource(key)
+            acquire.resources.release_resources(owner, [key], expected_leases=[lost])
+            for resource in other_keys:
+                self.assertEqual(owner, acquire.resources.inspect_resource(resource)["owner_id"])
+            late = acquire.resources.inspect_resource(late_key)
+            acquire.resources.release_resources(
+                prior["inputs"]["lease_owner_id"], [late_key], expected_leases=[late],
+            )
+            recovered = invoke(successor)
+            self.assertEqual("blocked", recovered["state"], recovered)
+            self.assertFalse(recovered["effect_observed"])
+            self.assertTrue(recovered["interrupted_ensure_recovery"]["fresh_lease_authority"])
+            self.assertEqual("complete", recovered["compensation"]["state"])
+            self.assertEqual([], recovered["compensation"]["preserved_resource_keys"])
+            self.assertIsNone(recovered.get("authority"))
+            for resource in normalized["resource_keys"]:
+                self.assertIsNone(acquire.resources.inspect_resource(resource))
+            result = invoke(successor)
+            self.assertEqual("ready", result["state"], result)
+            self.assertEqual(recovered["lane_id"], result["lane_id"])
+            self.assertNotEqual(str(denied_path), result["worktree_receipt"]["durable_receipt_path"])
+            self.assertEqual(denied_bytes, denied_path.read_bytes())
+
     def test_native_handoff_withholds_authority_after_lease_loss(self) -> None:
         with self.native_same_checkout_fixture() as (acquire, params, prior, successor, invoke, ensure, publication):
             key = f"path:{params['target_path']}"
