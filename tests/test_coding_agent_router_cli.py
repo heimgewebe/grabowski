@@ -209,6 +209,59 @@ class CodingAgentRouterCliTests(unittest.TestCase):
             self.assertEqual(self.state.read_bytes(), recovered)
             self.assertEqual(enqueue.call_count, 1)
 
+    def test_probe_serializes_collection_and_write_with_existing_lock(self):
+        _, validation = router._load_catalog()
+        active = False
+        original_lock = cli._exclusive_state_write_lock
+        original_write = cli._write_probe_locked
+
+        @contextlib.contextmanager
+        def tracked_lock(path):
+            nonlocal active
+            with original_lock(path):
+                self.assertFalse(active)
+                active = True
+                try:
+                    yield
+                finally:
+                    active = False
+
+        def collect(_catalog):
+            self.assertTrue(active)
+            return next(observations)
+
+        def write(probe, verified):
+            self.assertTrue(active)
+            return original_write(probe, verified)
+
+        def observation(fraction, healthy):
+            return {
+                "observed_at": f"2026-12-10T03:00:00.{fraction}Z",
+                "verified_quota_pools": [],
+                "providers": {"claude": {
+                    "signin_lifetime": {"status": "valid_until_window" if healthy else "sign_in_required"},
+                    "auth": {"logged_in": healthy},
+                }},
+            }
+        first = observation("100000", True)
+        second = observation("200000", False)
+        observations = iter((first, second, first))
+        with (
+            mock.patch.object(cli, "_exclusive_state_write_lock", tracked_lock),
+            mock.patch.object(cli, "_probe", side_effect=collect),
+            mock.patch.object(cli, "_write_probe_locked", side_effect=write),
+            mock.patch("grabowski_alert_outbox.enqueue_and_schedule", return_value={"dispatch_scheduled": True}) as enqueue,
+        ):
+            self.assertEqual(self._main(["probe"]), (0, first))
+            self.assertEqual(self._main(["probe"]), (0, second))
+            newest = self.state.read_bytes()
+            self.assertEqual(json.loads(newest)["catalog"], second)
+            self.assertEqual(enqueue.call_count, 1)
+            status, _ = self._main(["probe"])
+            self.assertEqual(status, 1)
+            self.assertEqual(self.state.read_bytes(), newest)
+        self.assertFalse(active)
+
     def test_auth_attention_no_write_does_not_enqueue(self):
         fake = {"providers": {"claude": {"signin_lifetime": {"status": "sign_in_required"}}}}
         with mock.patch.object(cli, "_probe", return_value=fake), \
@@ -1067,14 +1120,14 @@ class CodingAgentRouterCliTests(unittest.TestCase):
 
     def test_probe_output_declares_no_model_or_paid_invocation(self) -> None:
         catalog, _ = router._load_catalog()
-        observed_at = "2026-12-10T03:00:00Z"
-        now = observed_at
+        completed_at = "2026-12-10T03:05:00.123456Z"
+        now = "2026-12-10T03:00:00.000000Z"
         def collect_versions(_catalog):
             nonlocal now
-            now = "2026-12-10T03:05:00Z"
+            now = completed_at
             return {}
         with (
-            mock.patch.object(cli, "_iso_now", side_effect=lambda: now),
+            mock.patch.object(cli, "_iso_now", side_effect=lambda *, timespec="seconds": now),
             mock.patch.object(cli, "_binary_versions", side_effect=collect_versions),
             mock.patch.object(
                 cli,
@@ -1100,8 +1153,7 @@ class CodingAgentRouterCliTests(unittest.TestCase):
             ),
         ):
             probe = cli._probe(catalog)
-        self.assertNotEqual(now, observed_at)
-        self.assertEqual(probe["observed_at"], observed_at)
+        self.assertEqual(probe["observed_at"], completed_at)
         self.assertEqual(probe["model_invocations"], 0)
         self.assertEqual(probe["paid_api_requests_authorized"], 0)
         self.assertEqual(probe["verified_quota_pools"], [])

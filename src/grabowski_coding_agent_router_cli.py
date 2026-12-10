@@ -73,8 +73,8 @@ class CodingAgentRouterCliError(RuntimeError):
     pass
 
 
-def _iso_now() -> str:
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace(
+def _iso_now(*, timespec: str = "seconds") -> str:
+    return datetime.now(timezone.utc).isoformat(timespec=timespec).replace(
         "+00:00", "Z"
     )
 
@@ -1075,9 +1075,6 @@ def _claude_review_inventory(
 
 
 def _probe(catalog: dict[str, Any]) -> dict[str, Any]:
-    # Use the beginning of collection as the conservative snapshot time.
-    # A slow earlier probe must not become newer merely by finishing later.
-    observed_at = _iso_now()
     harnesses = _binary_versions(catalog)
     providers: dict[str, Any] = {}
 
@@ -1256,7 +1253,7 @@ def _probe(catalog: dict[str, Any]) -> dict[str, Any]:
         verified_quota_pools.append("openhands-account")
     body = {
         "schema_version": 2,
-        "observed_at": observed_at,
+        "observed_at": _iso_now(timespec="microseconds"),
         "harnesses": harnesses,
         "providers": providers,
         "verified_quota_pools": verified_quota_pools,
@@ -1504,7 +1501,7 @@ def _enqueue_provider_auth_attention(attention: dict[str, Any]) -> bool:
     return changed
 
 
-def _write_probe_locked(probe: dict[str, Any], validation: dict[str, Any]) -> None:
+def _write_probe_locked(probe: dict[str, Any], validation: dict[str, Any]) -> bool:
     observed_at = probe.get("observed_at")
     observed_time = router._parse_time(observed_at)
     if observed_time is None:
@@ -1522,11 +1519,11 @@ def _write_probe_locked(probe: dict[str, Any], validation: dict[str, Any]) -> No
         raise CodingAgentRouterCliError("probe verified_quota_pools is invalid")
     previous = router._load_state()
     state = _load_mutable_state(str(validation["catalog_sha256"]), value=previous)
-    # Collection precedes the existing write lock. Preserve the most recent
-    # observation even when a delayed probe belongs to another catalog.
+    # Preserve the last accepted observation even for a pre-collected input
+    # or a backwards wall-clock adjustment.
     previous_time = router._parse_time(previous.get("catalog", {}).get("observed_at"))
     if previous_time is not None and observed_time <= previous_time:
-        return
+        return False
     state["catalog"] = probe
     state["catalog_sha256"] = validation["catalog_sha256"]
     for pool_id in PROBE_VERIFIABLE_QUOTA_POOLS:
@@ -1542,6 +1539,7 @@ def _write_probe_locked(probe: dict[str, Any], validation: dict[str, Any]) -> No
     _atomic_write_private_json(router._state_path(), state)
     if _enqueue_provider_auth_attention(attention):
         _atomic_write_private_json(router._state_path(), state)
+    return True
 
 
 def _write_probe(probe: dict[str, Any], validation: dict[str, Any]) -> None:
@@ -1878,9 +1876,16 @@ def main(argv: list[str] | None = None) -> int:
         if arguments.command == "validate":
             output: dict[str, Any] = validation
         elif arguments.command == "probe":
-            output = _probe(catalog)
-            if not arguments.no_write:
-                _write_probe(output, validation)
+            if arguments.no_write:
+                output = _probe(catalog)
+            else:
+                # A snapshot comprises multiple provider observations. Serialize
+                # collection as well as persistence using the existing state lock;
+                # neither start nor finish order alone can order overlapping reads.
+                with _exclusive_state_write_lock(router._state_path()):
+                    output = _probe(catalog)
+                    if not _write_probe_locked(output, validation):
+                        raise CodingAgentRouterCliError("probe observation was not newer than stored state")
         elif arguments.command == "codex-review-inventory":
             output = _codex_review_inventory(catalog, available=True)
         elif arguments.command == "claude-review-inventory":
