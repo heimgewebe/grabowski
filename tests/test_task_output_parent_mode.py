@@ -5,12 +5,13 @@ import stat
 import unittest
 from unittest.mock import patch
 
-from tests.test_tasks import LOCAL_HOST, TaskTests, tasks
+from tests import test_tasks
+from tests.test_tasks import LOCAL_HOST, tasks
 
 
 class TaskOutputParentModeTests(unittest.TestCase):
     def test_task_logs_reads_files_under_traversable_parent(self) -> None:
-        fixture = TaskTests(methodName="test_task_output_paths_are_attempt_bound")
+        fixture = test_tasks.TaskTests(methodName="test_task_output_paths_are_attempt_bound")
         fixture.setUp()
         try:
             task = fixture._start()["task"]

@@ -7,7 +7,7 @@ outcome_unknown. B must remain unresolved and recoverable, not be hidden.
 import unittest
 
 import test_midcutover_resume as fixture
-from test_pr1662_successor_terminal import PublicationRollbackTerminalProofTests
+import test_pr1662_successor_terminal as rollback_fixture
 import test_self_deploy as source
 
 SD = source.SELF_DEPLOY
@@ -16,7 +16,7 @@ SD = source.SELF_DEPLOY
 class HistoricalRollbackForeignRecoveryTests(unittest.TestCase):
     def setUp(self):
         # Reuse the existing producer-shaped, SHA-bound clean-blue rollback.
-        case = PublicationRollbackTerminalProofTests(
+        case = rollback_fixture.PublicationRollbackTerminalProofTests(
             "test_actual_effect_free_and_verified_rollback_are_terminal"
         )
         case.setUp()

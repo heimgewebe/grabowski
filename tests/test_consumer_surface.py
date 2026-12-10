@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
-from tests.test_friction import FrictionFailureRuntimeTests
+from tests import test_friction
 from tests.test_operator_contract import _load_operator_module
 from tests.test_operator_v2_runtime import grabowski_mcp
 from tests.test_read_surface import read_surface
@@ -1528,6 +1528,8 @@ class ConsumerSurfaceTests(unittest.TestCase):
             audit_log = root / "state" / "write-audit.jsonl"
             resource_database = root / "state" / "resources.sqlite3"
             with mock.patch.object(tasks, "TASK_DB", database), mock.patch.object(
+                tasks, "TASK_OUTPUT_ROOT", root / "state" / "task-output",
+            ), mock.patch.object(
                 tasks.base,
                 "AUDIT_LOG",
                 audit_log,
@@ -1691,7 +1693,7 @@ class ConsumerSurfaceTests(unittest.TestCase):
                 read_surface.grabowski_checkout_summary(fields=["missing"])
 
     def test_friction_pagination_has_no_duplicates_and_cursor_is_view_bound(self) -> None:
-        case = FrictionFailureRuntimeTests(methodName="runTest")
+        case = test_friction.FrictionFailureRuntimeTests(methodName="runTest")
         module = case._load_module()
         module.operator = self.operator
         try:
