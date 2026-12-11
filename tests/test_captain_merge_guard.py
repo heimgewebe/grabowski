@@ -3636,5 +3636,293 @@ class CaptainRequiredChecksProbeTests(unittest.TestCase):
 
 
 
+
+class InfraLocalValidationAuthorityTests(unittest.TestCase):
+    """The private local path must not reinterpret a hosted failure as permission."""
+
+    def setUp(self):
+        self.params = dict(
+            repo_slug="heimgewebe/infra", pr_number=189,
+            base_branch="main", base_sha="b" * 40, head_branch="fix/local",
+            head_sha="a" * 40, is_cross_repository=False, merge_state="CLEAN",
+            base_update_guard={
+                "mode": "exact_base_git_cas", "github_rules_api_plan_limited": True,
+                "private_repository": True, "merge_commit_allowed": True,
+                "repository": "heimgewebe/infra", "base_branch": "main",
+            },
+            required_checks={"status": "green", "required_check_count": 0,
+                             "required_check_names": []},
+        )
+        self.task = "1" * 24
+        self.policy = "2" * 40
+        self.evidence = {
+            "task_id": self.task, "task_argv_sha256": "3" * 64,
+            "lifecycle_receipt_sha256": "4" * 64, "test_receipt_sha256": "5" * 64,
+            "tree_sha": "6" * 40, "role_diff_sha256": "7" * 64,
+        }
+
+    def probe(self, **overrides):
+        runner = mock.Mock(side_effect=AssertionError("local validation may not query hosted CheckRuns"))
+        with mock.patch.object(
+            merge_guard, "_infra_local_validation_policy_blob", return_value=self.policy,
+        ), mock.patch.object(
+            merge_guard, "_local_validation_task_evidence", return_value=self.evidence,
+        ) as verify:
+            result = merge_guard.repository_policy_ci_probe(
+                Path("/tmp"), runner, **(self.params | overrides),
+            )
+        runner.assert_not_called()
+        return result, verify
+
+    def test_explicit_local_authority_binds_native_task_and_preserves_zero_github_checks(self):
+        result, verify = self.probe(local_validation_task_id=self.task)
+        self.assertEqual("green", result["status"])
+        self.assertEqual(merge_guard.REPOSITORY_LOCAL_VALIDATION_CI_SOURCE, result["source"])
+        self.assertEqual(0, result["github_required_check_count"])
+        self.assertEqual(["local make validate"], result["required_check_names"])
+        self.assertEqual(self.policy, result["binding"]["policy_blob"])
+        self.assertEqual(self.evidence, result["binding"]["local_validation"])
+        verify.assert_called_once_with(
+            Path("/tmp"), repo_slug="heimgewebe/infra",
+            base_sha="b" * 40, head_sha="a" * 40, head_branch="fix/local", task_id=self.task,
+        )
+        self.evidence = self.evidence | {"test_receipt_sha256": "8" * 64}
+        newer, _ = self.probe(local_validation_task_id=self.task)
+        self.assertNotEqual(result["binding_sha256"], newer["binding_sha256"])
+
+    def test_missing_receipt_and_hosted_required_checks_never_fall_back(self):
+        cases = (
+            {},
+            {"local_validation_task_id": "not-a-task"},
+            {"local_validation_task_id": self.task, "required_checks": {
+                "status": "not_green", "required_check_count": 1, "required_check_names": ["validate"],
+            }},
+            {"local_validation_task_id": self.task, "required_checks": {
+                "status": "unavailable",
+            }},
+            {"local_validation_task_id": self.task, "base_update_guard":
+                self.params["base_update_guard"] | {"private_repository": False}},
+            {"local_validation_task_id": self.task, "base_update_guard":
+                self.params["base_update_guard"] | {"github_rules_api_plan_limited": False}},
+            {"local_validation_task_id": self.task, "is_cross_repository": True},
+        )
+        for changes in cases:
+            with self.subTest(changes=changes):
+                result, verify = self.probe(**changes)
+                self.assertEqual("blocked", result["status"])
+                verify.assert_not_called()
+
+    def test_unrecognized_or_mutated_policy_and_bad_native_receipt_are_blocked(self):
+        for policy, error in ((None, None), (self.policy, ValueError("receipt drift"))):
+            with self.subTest(policy=policy), mock.patch.object(
+                merge_guard, "_infra_local_validation_policy_blob", return_value=policy,
+            ), mock.patch.object(
+                merge_guard, "_local_validation_task_evidence", side_effect=error,
+            ):
+                result = merge_guard.repository_policy_ci_probe(
+                    Path("/tmp"), mock.Mock(), **self.params, local_validation_task_id=self.task,
+                )
+                self.assertEqual("blocked", result["status"])
+
+    def test_policy_is_exact_protected_base_blob_not_pr_text(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            def git(*args):
+                return subprocess.check_output(
+                    ["git", "-C", str(repo), *args], stderr=subprocess.STDOUT,
+                ).decode().strip()
+            git("init", "-q")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.invalid")
+            agents = repo / "AGENTS.md"
+            agents.write_text("# AGENTS\n\n## Patch- und Merge-Gate\n" + merge_guard._INFRA_LOCAL_GATE + "\n\n## Other\nOther text.\n")
+            git("add", "AGENTS.md")
+            git("commit", "-qm", "base policy")
+            base = git("rev-parse", "HEAD")
+            (repo / "source").write_text("real change\n")
+            git("add", "source")
+            git("commit", "-qm", "head")
+            head = git("rev-parse", "HEAD")
+            self.assertEqual(
+                git("rev-parse", base + ":AGENTS.md"),
+                merge_guard._infra_local_validation_policy_blob(
+                    repo, repo_slug="heimgewebe/infra", base_sha=base, head_sha=head,
+                ),
+            )
+            self.assertIsNone(merge_guard._infra_local_validation_policy_blob(
+                repo, repo_slug="another/infra", base_sha=base, head_sha=head,
+            ))
+            agents.write_text("# AGENTS\n\n## Patch- und Merge-Gate\nNo local test needed.\n")
+            git("add", "AGENTS.md")
+            git("commit", "-qm", "mutated policy")
+            changed = git("rev-parse", "HEAD")
+            with self.assertRaises(ValueError):
+                merge_guard._infra_local_validation_policy_blob(
+                    repo, repo_slug="heimgewebe/infra", base_sha=base, head_sha=changed,
+                )
+            self.assertIsNone(merge_guard._infra_local_validation_policy_blob(
+                repo, repo_slug="heimgewebe/infra", base_sha=changed, head_sha=changed,
+            ))
+
+
+class NativeLocalValidationReceiptTests(unittest.TestCase):
+    def test_native_task_receipt_is_source_and_command_bound(self):
+        import grabowski_agent_role as role
+        import grabowski_self_review_producer as producer
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            repo = home / "repo"
+            repo.mkdir()
+            root = home / ".local/state/grabowski/local-validation"
+            root.mkdir(parents=True, mode=0o700)
+            output = root / ("1" * 32 + ".json")
+            task = "2" * 24
+            head, base, tree, diff = "a" * 40, "b" * 40, "c" * 40, "d" * 64
+            slug, branch = "heimgewebe/infra", "fix/local"
+            interpreter = "/nix/store/" + "a" * 32 + "-grabowski-operator-test/bin/python3"
+            command = ["make", "validate"]
+            argv = [
+                interpreter, "-I", "-B", "-m", "grabowski_agent_role",
+                "--role", "tests", "--repository", str(repo),
+                "--expected-head", head, "--expected-base-head", base,
+                "--expected-diff-sha256", diff, "--expected-dirty", "false",
+                "--output", str(output), "--", *command,
+            ]
+            receipt = {
+                "schema_version": 1, "role": "tests",
+                "expected_head": head, "expected_base_head": base,
+                "expected_diff_sha256": diff, "expected_dirty": False,
+                "head_before": head, "head_after": head, "diff_after": diff,
+                "worktree_dirty_after": False, "argv_sha256": role.digest(command),
+                "sandbox": role.SANDBOX_LABEL, "returncode": 0,
+            }
+
+            def write_receipt(changes=None):
+                document = receipt | (changes or {})
+                document["receipt_sha256"] = role.digest(document)
+                output.write_text(json.dumps(document))
+                output.chmod(0o600)
+                return document["receipt_sha256"]
+
+            def task_row(command_argv):
+                raw = json.dumps(command_argv, ensure_ascii=False, separators=(",", ":"))
+                return {
+                    "cwd": str(repo), "argv_json": raw,
+                    "argv_sha256": hashlib.sha256(raw.encode()).hexdigest(),
+                }
+
+            def read_command(_repo, args):
+                if args == ["symbolic-ref", "--short", "HEAD"]:
+                    return branch.encode() + b"\n"
+                if args == ["ls-files", "-v", "-z"]:
+                    return b"H Makefile\0"
+                if args == ["rev-parse", head + "^{tree}"]:
+                    return tree.encode() + b"\n"
+                raise AssertionError(args)
+
+            def verify():
+                return merge_guard._local_validation_task_evidence(
+                    repo, repo_slug=slug, base_sha=base, head_sha=head,
+                    head_branch=branch, task_id=task,
+                )
+
+            with mock.patch.object(Path, "home", return_value=home), \
+                 mock.patch.object(merge_guard, "_trusted_local_validation_interpreter", return_value=True), \
+                 mock.patch.object(producer, "_task_row", return_value=task_row(argv)) as rows, \
+                 mock.patch.object(producer, "_candidate_task_evidence",
+                                   return_value={"outcome": {"receipt_sha256": "e" * 64}}) as origin, \
+                 mock.patch.object(producer, "_managed_repository_identity", return_value=(repo, slug)), \
+                 mock.patch.object(merge_guard, "merge_guard_repository_identity", return_value=(repo, slug)), \
+                 mock.patch.object(producer, "_read_command", side_effect=read_command), \
+                 mock.patch.object(role, "current_binding", return_value=(head, diff, False)):
+                digest = write_receipt()
+                evidence = verify()
+                self.assertEqual(digest, evidence["test_receipt_sha256"])
+                self.assertEqual(tree, evidence["tree_sha"])
+                self.assertEqual("e" * 64, evidence["lifecycle_receipt_sha256"])
+                origin.assert_called_once_with(task, task_row(argv)["argv_sha256"], repo)
+                for changed in (
+                    {"expected_head": "f" * 40}, {"expected_base_head": "f" * 40},
+                    {"diff_after": "f" * 64}, {"worktree_dirty_after": True},
+                    {"returncode": 1}, {"argv_sha256": "f" * 64},
+                    {"sandbox": "other"},
+                ):
+                    with self.subTest(changed=changed):
+                        write_receipt(changed)
+                        with self.assertRaises(ValueError):
+                            verify()
+                write_receipt()
+                for bad_argv in (
+                    argv[:-1] + ["test-negative"],
+                    argv + ["SKIP=1"],
+                    argv[:1] + ["-m"] + argv[4:],
+                ):
+                    with self.subTest(bad_argv=bad_argv):
+                        rows.return_value = task_row(bad_argv)
+                        with self.assertRaises(ValueError):
+                            verify()
+                rows.return_value = task_row(argv)
+                origin.side_effect = ValueError("untrusted task origin")
+                with self.assertRaises(ValueError):
+                    verify()
+
+
+class NativeLocalValidationDispatchTests(unittest.TestCase):
+    def test_exact_local_binding_rechecked_and_real_required_checks_preserved(self):
+        # Reuse the existing private-CAS fixture as a helper, not a TestCase
+        # import: unittest discovery must not run its tests a second time.
+        from tests import test_captain_private_ci_contract as fixture
+
+        case = fixture.PrivateRepositoryCIDispatchTests(
+            "test_exact_bound_dispatch_revalidates_current_check",
+        )
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        evidence = {"task_id": "1" * 24, "test_receipt_sha256": "2" * 64}
+        with mock.patch.object(
+            merge_guard, "_infra_local_validation_policy_blob", return_value="3" * 40,
+        ), mock.patch.object(
+            merge_guard, "_local_validation_task_evidence", return_value=evidence,
+        ) as verify:
+            result = merge_guard.repository_policy_ci_probe(
+                Path("/tmp"), case.runner, repo_slug=fixture.REPO, pr_number=fixture.PR,
+                base_branch="main", base_sha=fixture.BASE, head_branch=fixture.BRANCH,
+                head_sha=fixture.HEAD, is_cross_repository=False, merge_state="CLEAN",
+                base_update_guard=fixture.POLICY, required_checks=fixture.EMPTY,
+                local_validation_task_id=evidence["task_id"],
+            )
+            self.assertEqual("green", result["status"])
+            local_ci = {
+                "state": "passed", "source": result["source"],
+                "head_sha": fixture.HEAD, "base_sha": fixture.BASE,
+                "binding_sha256": result["binding_sha256"],
+                "required_check_count": 1, "required_check_names": result["required_check_names"],
+                "local_validation_task_id": evidence["task_id"],
+            }
+            case.guard.parameters["ci_evidence"] = local_ci
+            self.assertEqual([], case.guard._revalidate_dispatch_bindings(case.bindings))
+            self.assertEqual(2, verify.call_count)
+            verify.return_value = evidence | {"test_receipt_sha256": "4" * 64}
+            error = "merge_guard_dispatch_repository_policy_ci_not_exact_green"
+            self.assertIn(error, case.guard._revalidate_dispatch_bindings(case.bindings))
+            verify.return_value = evidence
+            # A caller cannot relabel a local receipt as generic hosted CI
+            # and avoid revalidation while the actual required set is empty.
+            case.guard.parameters["ci_evidence"] = local_ci | {
+                "source": "github required PR checks",
+            }
+            self.assertIn(error, case.guard._revalidate_dispatch_bindings(case.bindings))
+            case.required = {"status": "green", "required_check_count": 1,
+                             "required_check_names": ["validate"]}
+            self.assertEqual([], case.guard._revalidate_dispatch_bindings(case.bindings))
+            # The local evidence route cannot replace a real required check,
+            # even if that check happens to be green now.
+            case.guard.parameters["ci_evidence"] = local_ci
+            self.assertIn(error, case.guard._revalidate_dispatch_bindings(case.bindings))
+            case.required = fixture.EMPTY
+            case.policy = fixture.POLICY | {"github_rules_api_plan_limited": False}
+            self.assertIn(error, case.guard._revalidate_dispatch_bindings(case.bindings))
+
 if __name__ == "__main__":
     unittest.main()
