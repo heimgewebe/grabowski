@@ -2077,7 +2077,7 @@
     },
     {
       "category": "bureau",
-      "description": "Release exactly one terminal coordinated run's unchanged Grabowski leases.",
+      "description": "Release a terminal run or retire one exact published direct-controller PR.",
       "effects": [
         "resource_lease_release",
         "private_release_receipt"
