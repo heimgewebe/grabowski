@@ -4405,19 +4405,27 @@ def _same_checkout_local_preimage(
     terminal_head = assessment["terminal_head_sha"]
     historical_head = assessment.get("published_head_sha", terminal_head)
     head = inputs["base_head"]
-    if head != historical_head:
+    if terminal_head != historical_head or historical_head != head:
         if not isinstance(prior["terminal_closeout"].get("published_pr"), dict):
             raise RuntimeError("descendant handoff requires a bound historical PR publication")
-        proof = _git_runner(
-            Path(inputs["repo"]),
-            ["--no-replace-objects", "merge-base", "--is-ancestor", historical_head, head],
-        )
-        if (
-            proof.get("returncode") != 0
-            or proof.get("timed_out") is True
-            or proof.get("stdout_truncated") is True
+        # A native descendant-publication closeout binds two different heads:
+        # the retained local terminal commit and its published successor.
+        # Prove both links again before allowing the existing forward effect.
+        for ancestor, descendant in (
+            (terminal_head, historical_head), (historical_head, head),
         ):
-            raise RuntimeError("same-checkout handoff does not prove published ancestry")
+            if ancestor == descendant:
+                continue
+            proof = _git_runner(
+                Path(inputs["repo"]),
+                ["--no-replace-objects", "merge-base", "--is-ancestor", ancestor, descendant],
+            )
+            if (
+                proof.get("returncode") != 0
+                or proof.get("timed_out") is True
+                or proof.get("stdout_truncated") is True
+            ):
+                raise RuntimeError("same-checkout handoff does not prove published ancestry")
     lifecycle = evidence.get("lifecycle") or {}
     retention = evidence.get("retention") or {}
     prior_identity = evidence.get("prior_identity") or {}
@@ -4483,11 +4491,12 @@ def _same_checkout_local_preimage(
             "archive_id": archive["archive_id"],
             "archive_sha256": _sha(public_archive),
         }
-    # Only an unarchived, exactly published terminal predecessor may need a
-    # native fast-forward. Existing archive and exact-head contracts stay strict.
+    # Only an unarchived terminal predecessor with exact native publication
+    # and proven ancestry may need a fast-forward. A descendant closeout
+    # deliberately retains the original local terminal head.
     predecessor_head = (
         terminal_head if allow_published_predecessor and not archived
-        and terminal_head == historical_head and terminal_head != head
+        and terminal_head != head
         and isinstance(prior["terminal_closeout"].get("published_pr"), dict)
         else None
     )

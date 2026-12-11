@@ -2170,7 +2170,7 @@ class WorktreeEnsureTests(unittest.TestCase):
     @contextmanager
     def native_same_checkout_fixture(
         self, *, advance=False, archived=False, variant="", source_kind="direct",
-        remote_only=False,
+        remote_only=False, descendant_at_closeout=False,
     ):
         import grabowski_work_acquire as acquire
 
@@ -2238,6 +2238,15 @@ class WorktreeEnsureTests(unittest.TestCase):
             self._git(target, "add", "README.md")
             self._git(target, "commit", "-m", "published change")
             remote_head = self._git(target, "rev-parse", "HEAD").stdout.strip()
+            if descendant_at_closeout:
+                terminal_head = remote_head
+                # The provider has advanced the same PR before native closeout.
+                # Keep the actual local predecessor and the real descendant object.
+                (target / "README.md").write_text("published before closeout\n")
+                self._git(target, "add", "README.md")
+                self._git(target, "commit", "-m", "published before closeout")
+                remote_head = self._git(target, "rev-parse", "HEAD").stdout.strip()
+                self._git(target, "reset", "--hard", terminal_head)
             closed = acquire._persist_terminal_closeout_impl(
                 first["lane_id"], None, expected_receipt_sha256=None,
                 _published_pr={"expected_inputs": first["inputs"], "pr_number": 42, "pr_origin": "opened"},
@@ -2245,6 +2254,8 @@ class WorktreeEnsureTests(unittest.TestCase):
             self.assertEqual("pr_opened", closed["terminal_closeout"]["closeout_state"])
             self.assertFalse(acquire._terminal_lane_resource_observation(closed)[2])
             if advance:
+                if descendant_at_closeout:
+                    self._git(target, "reset", "--hard", remote_head)
                 (target / "README.md").write_text("published follow-up after closeout\n")
                 self._git(target, "add", "README.md")
                 self._git(target, "commit", "-m", "published follow-up after closeout")
@@ -2372,6 +2383,61 @@ class WorktreeEnsureTests(unittest.TestCase):
             self.assertEqual(f"lane:{result['lane_id']}", result["worktree_receipt"]["lifecycle"]["owner_id"])
             self.assertFalse(acquire._terminal_lane_resource_observation(prior)[2])
             self.assertEqual("ready", invoke(successor)["state"])
+
+    def test_native_handoff_advances_native_descendant_closeout(self) -> None:
+        for further in (False, True):
+            with self.subTest(further=further), self.native_same_checkout_fixture(
+                descendant_at_closeout=True, advance=further, remote_only=True,
+                variant=f"descendant-closeout-{further}", source_kind="github_issue",
+            ) as (acquire, params, prior, successor, invoke, ensure, publication):
+                target = Path(params["target_path"])
+                bound = prior["terminal_closeout"]["published_pr"]
+                terminal = bound["head_sha"]
+                historical = bound["published_head_sha"]
+                head = successor["base_head"]
+                self.assertNotEqual(terminal, historical)
+                self.assertEqual(further, historical != head)
+                self.assertEqual(terminal, self._git(target, "rev-parse", "HEAD").stdout.strip())
+                receipt = acquire._state_root() / f"{prior['lane_id']}.json"
+                before = receipt.read_bytes()
+                result = invoke(successor)
+                self.assertEqual("ready", result["state"], result.get("error"))
+                self.assertEqual(terminal, result["checkout_handoff"]["advance_from_head"])
+                self.assertEqual(head, result["checkout_handoff"]["publication"]["head_sha"])
+                self.assertEqual(head, self._git(target, "rev-parse", "HEAD").stdout.strip())
+                self.assertEqual("", self._git(target, "status", "--porcelain").stdout)
+                self.assertEqual(
+                    "published follow-up after closeout\n" if further else "published before closeout\n",
+                    (target / "README.md").read_text(),
+                )
+                self.assertEqual(before, receipt.read_bytes())
+                self.assertFalse(acquire._terminal_lane_resource_observation(prior)[2])
+                self.assertEqual("ready", invoke(successor)["state"])
+
+    def test_native_handoff_rejects_unproven_closeout_ancestry(self) -> None:
+        with self.native_same_checkout_fixture(
+            descendant_at_closeout=True, variant="descendant-proof-failure",
+            source_kind="github_issue",
+        ) as (acquire, params, prior, successor, invoke, ensure, publication):
+            target = Path(params["target_path"])
+            bound = prior["terminal_closeout"]["published_pr"]
+            terminal, historical = bound["head_sha"], bound["published_head_sha"]
+            receipt = acquire._state_root() / f"{prior['lane_id']}.json"
+            before = receipt.read_bytes()
+            original = acquire._git_runner
+            def reject_missing_proof(repo, argv, **kwargs):
+                if argv == ["--no-replace-objects", "merge-base", "--is-ancestor", terminal, historical]:
+                    return {"returncode": 1, "stdout": "", "stderr": ""}
+                return original(repo, argv, **kwargs)
+            with patch.object(acquire, "_git_runner", side_effect=reject_missing_proof):
+                result = invoke(successor)
+            self.assertEqual("blocked", result["state"], result)
+            self.assertIn("does not prove published ancestry", result["error"])
+            self.assertFalse(result["effect_observed"])
+            self.assertEqual(terminal, self._git(target, "rev-parse", "HEAD").stdout.strip())
+            self.assertEqual("", self._git(target, "status", "--porcelain").stdout)
+            self.assertEqual(before, receipt.read_bytes())
+            self.assertFalse(acquire._terminal_lane_resource_observation(result)[2])
 
     def test_native_stale_checkout_reuses_prior_definitive_denial(self) -> None:
         with self.native_same_checkout_fixture(
