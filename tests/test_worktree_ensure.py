@@ -2169,7 +2169,8 @@ class WorktreeEnsureTests(unittest.TestCase):
 
     @contextmanager
     def native_same_checkout_fixture(
-        self, *, advance=False, archived=False, variant="", source_kind="direct"
+        self, *, advance=False, archived=False, variant="", source_kind="direct",
+        remote_only=False,
     ):
         import grabowski_work_acquire as acquire
 
@@ -2248,6 +2249,10 @@ class WorktreeEnsureTests(unittest.TestCase):
                 self._git(target, "add", "README.md")
                 self._git(target, "commit", "-m", "published follow-up after closeout")
                 remote_head = self._git(target, "rev-parse", "HEAD").stdout.strip()
+                if remote_only:
+                    # Synthetic Git fixture: provider has the descendant object,
+                    # while the retained local checkout stays at its published head.
+                    self._git(target, "reset", "--hard", closed["terminal_closeout"]["published_pr"]["head_sha"])
             if archived:
                 with patch.object(checkouts.operator, "_require_operator_mutation"), patch.object(
                     checkouts.base, "_append_audit",
@@ -2344,6 +2349,132 @@ class WorktreeEnsureTests(unittest.TestCase):
                     self.assertEqual(
                         archive_before, checkouts._load_archive(archive_before["archive_id"]),
                     )
+
+    def test_native_handoff_advances_stale_published_checkout(self) -> None:
+        with self.native_same_checkout_fixture(
+            advance=True, remote_only=True, variant="remote-only", source_kind="github_issue",
+        ) as (acquire, params, prior, successor, invoke, ensure, publication):
+            target = Path(params["target_path"])
+            previous = prior["terminal_closeout"]["published_pr"]["head_sha"]
+            head = successor["base_head"]
+            old_receipt = acquire._state_root() / f"{prior['lane_id']}.json"
+            historical = old_receipt.read_bytes()
+            self.assertNotEqual(previous, head)
+            self.assertEqual(previous, self._git(target, "rev-parse", "HEAD").stdout.strip())
+            result = invoke(successor)
+            self.assertEqual("ready", result["state"], result.get("error"))
+            self.assertEqual(head, result["checkout_handoff"]["publication"]["head_sha"])
+            self.assertEqual(previous, result["checkout_handoff"]["advance_from_head"])
+            self.assertEqual(head, self._git(target, "rev-parse", "HEAD").stdout.strip())
+            self.assertEqual("published follow-up after closeout\n", (target / "README.md").read_text())
+            self.assertEqual("", self._git(target, "status", "--porcelain").stdout)
+            self.assertEqual(historical, old_receipt.read_bytes())
+            self.assertEqual(f"lane:{result['lane_id']}", result["worktree_receipt"]["lifecycle"]["owner_id"])
+            self.assertFalse(acquire._terminal_lane_resource_observation(prior)[2])
+            self.assertEqual("ready", invoke(successor)["state"])
+
+    def test_native_stale_checkout_reuses_prior_definitive_denial(self) -> None:
+        with self.native_same_checkout_fixture(
+            advance=True, remote_only=True, variant="remote-only-previous-denial", source_kind="github_issue",
+        ) as (acquire, params, prior, successor, invoke, ensure, publication):
+            target = Path(params["target_path"])
+            previous = prior["terminal_closeout"]["published_pr"]["head_sha"]
+            # Reproduce the legacy pre-effect HEAD denial on the same inputs.
+            with patch.object(acquire, "_derive_same_checkout_handoff",
+                              side_effect=RuntimeError("Checkout HEAD precondition failed")):
+                blocked = invoke(successor)
+            self.assertEqual("CHECKOUT_HANDOFF_DENIED", blocked["error_class"])
+            self.assertFalse(blocked["effect_observed"])
+            self.assertEqual("complete", blocked["compensation"]["state"])
+            self.assertFalse(acquire._terminal_lane_resource_observation(blocked)[2])
+            self.assertEqual(previous, self._git(target, "rev-parse", "HEAD").stdout.strip())
+            result = invoke(successor)
+            self.assertEqual("ready", result["state"], result.get("error"))
+            self.assertEqual(blocked["lane_id"], result["lane_id"])
+            self.assertEqual(successor["base_head"], self._git(target, "rev-parse", "HEAD").stdout.strip())
+            self.assertEqual("", self._git(target, "status", "--porcelain").stdout)
+            self.assertFalse(acquire._terminal_lane_resource_observation(prior)[2])
+
+    def test_native_stale_checkout_recovers_after_exact_git_advance(self) -> None:
+        with self.native_same_checkout_fixture(
+            advance=True, remote_only=True, variant="remote-only-recover", source_kind="github_issue",
+        ) as (acquire, params, prior, successor, invoke, ensure, publication):
+            target = Path(params["target_path"])
+            head = successor["base_head"]
+            old_receipt = acquire._state_root() / f"{prior['lane_id']}.json"
+            historical = old_receipt.read_bytes()
+            original = acquire._advance_same_checkout_handoff
+
+            def interrupt(*args, **kwargs):
+                original(*args, **kwargs)
+                raise SystemExit("after Git advance before identity CAS")
+
+            with patch.object(acquire, "_advance_same_checkout_handoff", side_effect=interrupt):
+                with self.assertRaisesRegex(SystemExit, "after Git advance"):
+                    invoke(successor)
+            lane_id = acquire._normalize(successor)["lane_id"]
+            pending = acquire._read_state(acquire._state_root() / f"{lane_id}.json")
+            self.assertEqual("CHECKOUT_HANDOFF_PENDING", pending["error_class"])
+            self.assertIsNone(pending.get("authority"))
+            self.assertEqual(head, self._git(target, "rev-parse", "HEAD").stdout.strip())
+            self.assertEqual("", self._git(target, "status", "--porcelain").stdout)
+            log = self._git(target, "reflog", "--format=%H").stdout
+            # A now-exact checkout is read back, never advanced a second time.
+            recovered = invoke(successor)
+            self.assertEqual("ready", recovered["state"], recovered.get("recovery_blocker"))
+            self.assertEqual(pending["checkout_handoff"], recovered["checkout_handoff"])
+            self.assertEqual(log, self._git(target, "reflog", "--format=%H").stdout)
+            self.assertEqual(historical, old_receipt.read_bytes())
+
+    def test_native_stale_checkout_fences_partial_git_effect(self) -> None:
+        import grabowski_post_merge_sync_apply as sync
+        with self.native_same_checkout_fixture(
+            advance=True, remote_only=True, variant="remote-only-partial",
+        ) as (acquire, params, prior, successor, invoke, ensure, publication):
+            target = Path(params["target_path"])
+            previous = prior["terminal_closeout"]["published_pr"]["head_sha"]
+            original = sync._run
+            def interrupted(repo, runner, argv, **kwargs):
+                if argv[:1] == ["update-ref"]:
+                    raise RuntimeError("synthetic interruption before exact ref CAS")
+                return original(repo, runner, argv, **kwargs)
+            with patch.object(sync, "_run", side_effect=interrupted):
+                pending = invoke(successor)
+            self.assertEqual("outcome_unknown", pending["state"], pending)
+            self.assertEqual("CHECKOUT_HANDOFF_PENDING", pending["error_class"])
+            self.assertIsNone(pending.get("authority"))
+            self.assertIsNone(pending.get("compensation"))
+            self.assertEqual(previous, self._git(target, "rev-parse", "HEAD").stdout.strip())
+            dirty = self._git(target, "status", "--porcelain").stdout
+            self.assertTrue(dirty)
+            # Do not reset a partially advanced tree or infer that the mutation
+            # was absent. Its original journal must remain the recovery fence.
+            again = invoke(successor)
+            self.assertEqual("outcome_unknown", again["state"], again)
+            self.assertIsNone(again.get("authority"))
+            self.assertEqual(dirty, self._git(target, "status", "--porcelain").stdout)
+            self.assertEqual(previous, self._git(target, "rev-parse", "HEAD").stdout.strip())
+
+    def test_native_stale_checkout_denies_dirty_or_drifted_publication(self) -> None:
+        for case in ("dirty", "unpublished"):
+            with self.subTest(case=case), self.native_same_checkout_fixture(
+                advance=True, remote_only=True, variant="stale-" + case, source_kind="github_issue",
+            ) as (acquire, params, prior, successor, invoke, ensure, publication):
+                target = Path(params["target_path"])
+                previous = prior["terminal_closeout"]["published_pr"]["head_sha"]
+                historical = (acquire._state_root() / f"{prior['lane_id']}.json").read_bytes()
+                if case == "dirty":
+                    (target / "README.md").write_text("uncommitted local work\n")
+                else:
+                    publication.side_effect = RuntimeError("live PR head drifted")
+                result = invoke(successor)
+                self.assertEqual("blocked", result["state"], result)
+                self.assertFalse(result["effect_observed"])
+                self.assertEqual(previous, self._git(target, "rev-parse", "HEAD").stdout.strip())
+                self.assertFalse(acquire._terminal_lane_resource_observation(result)[2])
+                self.assertEqual(historical, (acquire._state_root() / f"{prior['lane_id']}.json").read_bytes())
+                if case == "dirty":
+                    self.assertEqual("uncommitted local work\n", (target / "README.md").read_text())
 
     def test_native_descendant_handoff_rejects_non_descendant_or_unpublished(self) -> None:
         for case in ("divergent", "unpublished"):
