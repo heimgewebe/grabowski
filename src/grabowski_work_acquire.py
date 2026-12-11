@@ -430,7 +430,7 @@ def _terminal_pending_retry_equivalent(
 def _published_pr_controller_record(record: dict[str, Any]) -> bool:
     """Issue-bound controller lanes have the same native publication proof.
 
-    Do not broaden the distinct same-checkout successor-handoff contract.
+    Same-checkout handoff separately validates the exact predecessor source.
     """
     if _direct_controller_record(record):
         return True
@@ -4252,6 +4252,26 @@ def _direct_controller_record(record: dict[str, Any]) -> bool:
     )
 
 
+def _same_checkout_predecessor_source(record: dict[str, Any]) -> dict[str, str] | None:
+    """Recover the original lifecycle source without relabeling historical lanes."""
+    if _direct_controller_record(record):
+        expected = {"kind": "work_lane", "id": record.get("lane_id")}
+    else:
+        source = (record.get("inputs") or {}).get("source") or {}
+        if (
+            source.get("kind") != "github_issue"
+            or not _published_pr_controller_record(record)
+            or not isinstance(
+                (record.get("terminal_closeout") or {}).get("published_pr"), dict
+            )
+        ):
+            return None
+        # Issue lanes need the native historical publication receipt; the
+        # legacy direct-lane discovery path is not a new source authority.
+        expected = source
+    return expected if record.get("lifecycle_source") == expected else None
+
+
 def _handoff_publication(
     prior: dict[str, Any], assessment: dict[str, Any], *, successor_head: str,
 ) -> dict[str, Any]:
@@ -4307,11 +4327,13 @@ def _same_checkout_workspace_preimage(prior: dict[str, Any], inputs: dict[str, A
     top, common, checkout = checkouts._worktree_for_path(repo, target)
     key = checkout.get("checkout_key")
     old_lifecycle = (prior.get("worktree_receipt") or {}).get("lifecycle") or {}
+    predecessor_source = _same_checkout_predecessor_source(prior)
     if (
-        not key or key != old_lifecycle.get("checkout_key")
+        predecessor_source is None
+        or not key or key != old_lifecycle.get("checkout_key")
         or old_lifecycle.get("checkout_path") != str(target)
         or old_lifecycle.get("owner_id") != prior["inputs"]["lease_owner_id"]
-        or old_lifecycle.get("source") != {"kind": "work_lane", "id": prior["lane_id"]}
+        or old_lifecycle.get("source") != predecessor_source
     ):
         raise RuntimeError("same-checkout handoff checkout identity drifted")
     checkouts._require_clean_linked(checkout)
@@ -4348,18 +4370,18 @@ def _same_checkout_local_preimage(
     assessment = _terminal_closeout_assessment(prior)
     bound = prior.get("inputs") or {}
     owner = bound.get("lease_owner_id")
+    predecessor_source = _same_checkout_predecessor_source(prior)
     source = {"kind": "work_lane", "id": prior.get("lane_id")}
     if (
         not isinstance(assessment, dict)
         or assessment.get("closeout_state") not in {"pr_opened", "pr_updated"}
         or assessment.get("lease_release_ready") is not True
         or prior.get("state") != "ready"
-        or not _direct_controller_record(prior)
+        or predecessor_source is None
         or prior.get("writer_job") is not None
         or prior.get("writer_start") is not None
         or prior.get("inputs_sha256") != _sha(bound)
         or owner != f"lane:{prior.get('lane_id')}"
-        or prior.get("lifecycle_source") != source
         or inputs["source"] != source
         or inputs.get("scoped_writer") is not None
         or bound.get("repo") != inputs["repo"]
@@ -4397,8 +4419,9 @@ def _same_checkout_local_preimage(
         or json.loads(generation["identity_json"]).get("owner_id") != owner
         or any(prior_identity.get(k) != v for k, v in {
             "owner_id": owner, "expected_head": expected_retained_head,
-            "expected_branch": inputs["branch"], "source_kind": "work_lane",
-            "source_id": prior["lane_id"],
+            "expected_branch": inputs["branch"],
+            "source_kind": predecessor_source["kind"],
+            "source_id": predecessor_source["id"],
         }.items())
         or any(retention.get(k) != lifecycle.get(k) for k in (
             "checkout_key", "repo_common_dir", "checkout_path", "owner_id",
