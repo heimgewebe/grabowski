@@ -154,6 +154,7 @@ TASK_OUTPUT_CAPTURE_SCRIPT_ROOT = Path(operator.STATE_DIR) / "task-capture"
 # re-reads that file. A single ExecStart argument of this many bytes or more fails
 # to resolve, so the unit loads as bad-setting after the next daemon-reload.
 TASK_OUTPUT_CAPTURE_ARGUMENT_MAX_BYTES = 4096
+TASK_LIMIT_CORE_PROPERTY = "--property=LimitCORE=0"
 TASK_LOG_RATE_LIMIT_INTERVAL_SECONDS = 30
 TASK_LOG_RATE_LIMIT_BURST = 200
 TASK_OUTPUT_CAPTURE_CODE = r"""
@@ -7024,7 +7025,7 @@ def _launch_argv(
         "--property=Type=exec",
         "--property=KillMode=control-group",
         "--property=TimeoutStopSec=10s",
-        "--property=LimitCORE=0",
+        TASK_LIMIT_CORE_PROPERTY,
         "--property=NoNewPrivileges=no",
         "--property=ProtectSystem=off",
         "--property=ProtectHome=no",
@@ -9196,7 +9197,7 @@ def _legacy_recovery_unit_observation(
             "--property=Type=exec",
             "--property=KillMode=control-group",
             "--property=TimeoutStopSec=10s",
-            "--property=LimitCORE=0",
+            TASK_LIMIT_CORE_PROPERTY,
             "--property=NoNewPrivileges=no",
             "--property=ProtectSystem=off",
             "--property=ProtectHome=no",
