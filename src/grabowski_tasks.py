@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import sqlite3
 import stat
 import subprocess
@@ -9137,6 +9138,131 @@ def _recovery_local_task_host_names() -> tuple[str, ...]:
     return local_hosts
 
 
+def _legacy_recovery_unit_observation(
+    record: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Observe an acknowledged pre-binding SSH attempt for drain purposes only.
+
+    The stored launcher is evidence, never a command to execute. Do not repair
+    its binding, infer output authority, resolve its historical outcome, or
+    reuse this compatibility path for normal observation/resume/cancel.
+    """
+    if (
+        record.get("state") != "outcome_unknown"
+        or record.get("resume_policy") != "never"
+        or _execution_backend(record) != "systemd-user"
+        or _systemd_scope(record) != "user"
+        or not _task_launch_acknowledged(record)
+    ):
+        return None
+    launcher = json.loads(record["launcher_json"])
+    if any(key in launcher for key in (
+        TASK_OUTPUT_REMOTE_TARGET_BINDING_KEY,
+        TASK_OUTPUT_REMOTE_HOME_BINDING_KEY,
+        TASK_OUTPUT_LAUNCHER_BINDING_KEY,
+        command_identity.TASK_TERMINAL_JOURNAL_BINDING,
+    )):
+        # Missing legacy fields are not permission to repair a modern,
+        # partially bound, or explicitly mismatched attempt.
+        return None
+    argv = launcher.get("argv")
+    try:
+        if (
+            command_identity.argv_sha256(argv) != launcher.get("argv_sha256")
+            or len(argv) != 10
+            or not Path(argv[0]).is_absolute()
+            or Path(argv[0]).name != "ssh"
+            or argv[1:6] != ["-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes", "-o"]
+            or re.fullmatch(r"ConnectTimeout=[1-9][0-9]*", argv[6]) is None
+            or argv[7] != "--"
+        ):
+            return None
+        task_id = _validate_task_id(record["task_id"])
+        attempt = record["attempt"]
+        if type(attempt) is not int or attempt < 1:
+            return None
+        unit = _task_unit(task_id, attempt)
+        if record["unit"] != unit or _authoritative_unit(record) != unit:
+            return None
+        # The old launcher used this exact, pre-terminal-journal user-unit
+        # header. In particular it bound the attempt to a control-group and
+        # a finite runtime. Parse the saved POSIX argv, never evaluate it.
+        description = operator._systemd_safe_description(
+            "task", unit, record["argv_sha256"]
+        )
+        expected_header = [
+            "exec", "systemd-run", "--user", f"--description={description}",
+            "--unit", unit, "--slice=grabowski-tasks.slice",
+            "--property=Type=exec",
+            "--property=KillMode=control-group",
+            "--property=TimeoutStopSec=10s",
+            "--property=LimitCORE=0",
+            "--property=NoNewPrivileges=no",
+            "--property=ProtectSystem=off",
+            "--property=ProtectHome=no",
+            "--property=PrivateTmp=no",
+            "--property=MemoryDenyWriteExecute=no",
+            "--property=UMask=0077",
+            "--property=StandardOutput=null",
+            "--property=StandardError=journal",
+            f"--property=LogRateLimitIntervalSec={TASK_LOG_RATE_LIMIT_INTERVAL_SECONDS}s",
+            f"--property=LogRateLimitBurst={TASK_LOG_RATE_LIMIT_BURST}",
+            f"--property=RuntimeMaxSec={record['runtime_seconds']}s",
+            f"--property=WorkingDirectory={record['cwd']}",
+            f"--property=CPUWeight={record['cpu_weight']}",
+            f"--property=IOWeight={record['io_weight']}",
+        ]
+        if type(record["runtime_seconds"]) is not int or record["runtime_seconds"] <= 0:
+            return None
+        if record.get("memory_max_bytes") is not None:
+            expected_header.append(f"--property=MemoryMax={record['memory_max_bytes']}")
+        command = shlex.split(argv[9])
+        if (
+            command[:len(expected_header) + 1] != [*expected_header, "--"]
+            or len(command) <= len(expected_header) + 1
+            or argv[9] != "exec " + shlex.join(command[1:])
+        ):
+            return None
+    except (KeyError, TypeError, ValueError):
+        return None
+    host = fleet.fleet_host(str(record["host"]))
+    if (
+        host["transport"] != "ssh"
+        or host.get("remote_command_mode") != "posix"
+        or host["target"] != argv[8]
+    ):
+        return None
+    # Bind the actual observation to the historical endpoint again at dispatch.
+    # This is the existing fixed systemctl-show seam, not generic execution.
+    observed = fleet.run_fleet_task_unit_show(
+        record["host"], unit, fleet.TASK_UNIT_SHOW_PROPERTIES,
+        timeout_seconds=30, max_output_bytes=8192, expected_target=argv[8],
+    )
+    if observed.get("host") != record["host"] or observed.get("transport") != "ssh":
+        raise RuntimeError("legacy recovery observation transport mismatch")
+    result = observed["result"]
+    properties: dict[str, str] = {}
+    for line in str(result.get("stdout") or "").splitlines():
+        if "=" in line:
+            key, value = line.split("=", 1)
+            if key in properties:
+                raise RuntimeError("legacy recovery observation has duplicate properties")
+            properties[key] = value
+    # Always retain historical outcome uncertainty, even when the unit reports
+    # a terminal result. The existing drain requires fresh confirmed absence.
+    return {
+        "state": "outcome_unknown",
+        "properties": properties,
+        "probe": result,
+        "observer": {
+            "kind": "legacy-recovery-unit-show-v1",
+            "host": observed["host"], "transport": observed["transport"],
+            "execution_backend": "systemd-user", "systemd_scope": "user",
+        },
+        "observed_at_unix": _now(),
+    }
+
+
 def recovery_active_task_effects(
     *,
     limit: int = RECOVERY_ACTIVE_TASK_SCAN_LIMIT,
@@ -9174,7 +9300,11 @@ def recovery_active_task_effects(
     for row in rows:
         record = dict(row)
         try:
-            observation = _observe(record, effect_only=True)
+            observation = (
+                None if local_only else _legacy_recovery_unit_observation(record)
+            )
+            if observation is None:
+                observation = _observe(record, effect_only=True)
         except Exception as exc:
             raise RuntimeError(
                 f"recovery_task_observation_unavailable:{record.get('task_id', 'unknown')}"
