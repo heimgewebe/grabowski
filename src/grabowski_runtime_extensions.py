@@ -35,6 +35,7 @@ HOST_OPERATOR_ENTRY_DEFAULT = HOME / ".config" / "heimgewebe" / "operator-entry.
 HOST_OPERATOR_ENTRY_MAX_BYTES = 512 * 1024
 COMMONSERVER_ENTRY_ASSET = Path("config/commonserver-operator-entry.v1.json")
 HOST_CAPABILITY_MAX_INTENT_CHARS = 160
+HOST_CAPABILITY_MAX_DISCOVERY_HINTS = 32
 HOST_CAPABILITY_AUTHORITY_KIND = "capability_locator_only"
 HOST_CAPABILITY_DOES_NOT_ESTABLISH = (
     "execution_authority",
@@ -452,6 +453,30 @@ def _host_projection_identity(
     }
 
 
+def _host_discovery_hints(locators: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Project bounded, non-authoritative names from already validated locators."""
+    hints: list[dict[str, str]] = []
+    for locator in locators.values():
+        purpose = locator.get("purpose")
+        # Purpose is an optional display field, not part of exact resolution.
+        # An invalid or oversized description must not block an unknown intent.
+        try:
+            description = _host_text(purpose, label="locator purpose")
+        except HostCapabilityResolutionError:
+            description = None
+        for intent in locator["_normalized_intents"]:
+            hint = {"intent": intent}
+            if description is not None:
+                hint["purpose"] = description
+            hints.append(hint)
+    hints.sort(key=lambda hint: hint["intent"])
+    return {
+        "advisory_only": True,
+        "candidates": hints[:HOST_CAPABILITY_MAX_DISCOVERY_HINTS],
+        "truncated": len(hints) > HOST_CAPABILITY_MAX_DISCOVERY_HINTS,
+    }
+
+
 def resolve_host_capability(intent: str) -> dict[str, Any]:
     """Resolve one host-local capability intent from the installed static contract."""
     try:
@@ -486,6 +511,7 @@ def resolve_host_capability(intent: str) -> dict[str, Any]:
                         for locator in locators.values()
                     ),
                 },
+                "discovery": _host_discovery_hints(locators),
                 "contract_identity": projection,
                 "does_not_establish": list(HOST_CAPABILITY_DOES_NOT_ESTABLISH),
             }

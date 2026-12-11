@@ -258,6 +258,7 @@ Limit = Annotated[int, 5]
             "capabilityLocators": {
                 "audioTranscription": {
                     "schemaVersion": 1,
+                    "purpose": "Transcribe local audio",
                     "intents": [
                         "audio.transcribe",
                         "speech_to_text",
@@ -296,6 +297,7 @@ Limit = Annotated[int, 5]
         wrong_source: bool = False,
         unbound_release: bool = False,
         wrong_override: bool = False,
+        extra_locator: dict[str, object] | None = None,
     ) -> dict[str, object]:
         with tempfile.TemporaryDirectory(prefix="qwen-fixture-") as directory:
             home = Path(directory)
@@ -314,6 +316,8 @@ Limit = Annotated[int, 5]
                 json.loads((ROOT / "config/commonserver-operator-entry.v1.json").read_text())
                 if use_commonserver_contract else self._host_capability_contract()
             )
+            if extra_locator is not None:
+                contract["capabilityLocators"]["extraFixture"] = extra_locator
             if wrong_source:
                 contract["host"]["canonicalEntryFile"] = "${HOME}/repos/other/config/entry.json"
             encoded = json.dumps(contract, ensure_ascii=False, indent=2) + "\n"
@@ -450,6 +454,7 @@ print(json.dumps(runtime.resolve_host_capability({intent!r}), sort_keys=True))
     def test_host_capability_resolver_resolves_transcription_without_model_pinning(self) -> None:
         result = self._run_host_capability_resolution(intent="transcription")
         self.assertEqual(result["status"], "resolved")
+        self.assertNotIn("discovery", result)
         self.assertEqual(result["authority"], "heim_pc_asr_open_engine")
         self.assertEqual(result["authority_kind"], "capability_locator_only")
         self.assertEqual(result["matching"]["locator_id"], "audioTranscription")
@@ -503,6 +508,70 @@ print(json.dumps(runtime.resolve_host_capability({intent!r}), sort_keys=True))
         self.assertEqual(result["status"], "not_found")
         self.assertEqual(result["matching"]["match_count"], 0)
         self.assertNotIn("authority", result)
+        self.assertNotIn("locator", result)
+        self.assertNotIn("resolved_locator", result)
+        self.assertEqual(result["discovery"], {
+            "advisory_only": True,
+            "candidates": [
+                {"intent": intent, "purpose": "Transcribe local audio"}
+                for intent in ("asr", "audio.transcribe", "speech_to_text", "transcription")
+            ],
+            "truncated": False,
+        })
+
+    def test_host_discovery_lists_diagnostic_intents_without_private_locator_fields(self) -> None:
+        result = self._run_host_capability_resolution(
+            intent="diagnostic",
+            extra_locator={
+                "schemaVersion": 1,
+                "intents": ["HOST.Diagnostics", "netdata.diagnostics"],
+                "purpose": "Host health and profiling",
+                "authority": "fixture_diagnostics",
+                "authorityKind": "capability_locator_only",
+                "entryArgvPrefix": ["/private/diagnostic"],
+                "runbook": "${HOME}/private/runbook.md",
+            },
+        )
+        self.assertEqual(result["status"], "not_found")
+        hints = result["discovery"]
+        self.assertTrue(hints["advisory_only"])
+        self.assertEqual(hints["candidates"], [
+            {"intent": "asr", "purpose": "Transcribe local audio"},
+            {"intent": "audio.transcribe", "purpose": "Transcribe local audio"},
+            {"intent": "host.diagnostics", "purpose": "Host health and profiling"},
+            {"intent": "netdata.diagnostics", "purpose": "Host health and profiling"},
+            {"intent": "speech_to_text", "purpose": "Transcribe local audio"},
+            {"intent": "transcription", "purpose": "Transcribe local audio"},
+        ])
+        self.assertNotIn("authority", result)
+        self.assertNotIn("private", json.dumps(hints))
+
+    def test_host_discovery_bounds_hints_and_omits_invalid_purpose(self) -> None:
+        result = self._run_host_capability_resolution(
+            intent="diagnostic",
+            extra_locator={
+                "schemaVersion": 1,
+                "intents": [f"probe.{index:02d}" for index in reversed(range(40))],
+                "purpose": "x" * 513,
+                "authority": "fixture_diagnostics",
+                "authorityKind": "capability_locator_only",
+            },
+        )
+        hints = result["discovery"]
+        self.assertEqual(result["status"], "not_found")
+        self.assertEqual(result["matching"]["available_intent_count"], 44)
+        self.assertTrue(hints["truncated"])
+        self.assertEqual(len(hints["candidates"]), 32)
+        self.assertEqual(hints["candidates"][2], {"intent": "probe.00"})
+        self.assertEqual(hints["candidates"][-1], {"intent": "probe.29"})
+
+    def test_host_discovery_never_offers_hints_on_blocked_contract(self) -> None:
+        result = self._run_host_capability_resolution(
+            intent="diagnostic", drift_canonical=True,
+        )
+        self.assertEqual(result["status"], "blocked")
+        self.assertNotIn("discovery", result)
+        self.assertNotIn("authority", result)
 
     def test_commonserver_host_diagnostics_resolves_bound_native_asset(self) -> None:
         result = self._run_host_capability_resolution(intent="host.diagnostics", commonserver=True)
@@ -551,6 +620,9 @@ print(json.dumps(runtime.resolve_host_capability({intent!r}), sort_keys=True))
         result = self._run_host_capability_resolution(intent="audio.transcribe", commonserver=True)
         self.assertEqual(result["status"], "not_found")
         self.assertNotIn("authority", result)
+        intents = [hint["intent"] for hint in result["discovery"]["candidates"]]
+        self.assertIn("host.diagnostics", intents)
+        self.assertNotIn("audio.transcribe", intents)
 
     def test_browser_operator_default_is_runtime_bound_and_generated(self) -> None:
         contract = json.loads(
