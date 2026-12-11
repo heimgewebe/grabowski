@@ -3304,6 +3304,101 @@ class ResourceTests(unittest.TestCase):
         )
         self.assertNotIn("resource_key", acquire_audit["reclamation_evidence"][0])
 
+    def _bureau_pr_release_fixture(self):
+        run_id = "BUR-RUN-20261211T060000Z-0123456789"
+        owner = "bureau-run:" + run_id
+        claim = "a" * 64
+        publication = "b" * 64
+        keys = ["component:pr-release-a", "component:pr-release-b"]
+        resources.acquire_resources(
+            owner, keys, purpose="isolated PR retirement fixture",
+            metadata={"run_id": run_id, "claim_intent_sha256": claim},
+        )
+        snapshots = [resources.inspect_resource(key) for key in keys]
+        return run_id, owner, claim, publication, keys, snapshots
+
+    def test_bureau_pr_owner_release_is_atomic_and_replays_after_lost_reply(self):
+        run_id, owner, claim, publication, keys, snapshots = (
+            self._bureau_pr_release_fixture()
+        )
+
+        def release():
+            return resources.release_bureau_pr_owner(
+                run_id, keys, claim_intent_sha256=claim,
+                publication_sha256=publication, expected_leases=snapshots,
+            )
+
+        receipt = release()
+        self.assertTrue(receipt["release_confirmed"])
+        self.assertEqual(keys, receipt["resource_keys"])
+        self.assertEqual([], resources.list_resources(owner_id=owner))
+        # A foreign successor may use a released key; replay never deletes it.
+        resources.acquire_resources("operator:successor", [keys[0]], purpose="successor")
+        self.assertEqual(receipt, release())
+        self.assertEqual("operator:successor", resources.inspect_resource(keys[0])["owner_id"])
+        with self.assertRaisesRegex(PermissionError, "retired Bureau PR owner"):
+            resources.acquire_resources(owner, [keys[1]], purpose="forbidden reentry")
+        with self.assertRaisesRegex(RuntimeError, "replay binding drift"):
+            resources.release_bureau_pr_owner(
+                run_id, keys, claim_intent_sha256=claim,
+                publication_sha256="c" * 64, expected_leases=snapshots,
+            )
+
+    def test_bureau_pr_owner_release_receipt_readback(self):
+        run_id, owner, claim, publication, keys, snapshots = (
+            self._bureau_pr_release_fixture()
+        )
+        self.assertIsNone(resources.read_bureau_pr_owner_release(run_id))
+        receipt = resources.release_bureau_pr_owner(
+            run_id, keys, claim_intent_sha256=claim,
+            publication_sha256=publication, expected_leases=snapshots,
+        )
+        self.assertEqual(receipt, resources.read_bureau_pr_owner_release(run_id))
+        self.assertEqual([], resources.list_resources(owner_id=owner))
+
+    def test_bureau_pr_owner_release_blocks_additional_owner_guards(self):
+        run_id, owner, claim, publication, keys, snapshots = (
+            self._bureau_pr_release_fixture()
+        )
+        extra = "component:pr-release-inflight-effect"
+        resources.acquire_resources(
+            owner, [extra], purpose="isolated additional owner guard",
+            metadata={"run_id": run_id, "claim_intent_sha256": claim},
+        )
+
+        def release():
+            return resources.release_bureau_pr_owner(
+                run_id, keys, claim_intent_sha256=claim,
+                publication_sha256=publication, expected_leases=snapshots,
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "additional guards"):
+            release()
+        self.assertEqual(3, len(resources.list_resources(owner_id=owner)))
+        resources.release_resources(owner, [extra])
+        self.assertTrue(release()["release_confirmed"])
+
+    def test_bureau_pr_owner_release_rejects_missing_or_changed_original(self):
+        run_id, owner, claim, publication, keys, snapshots = (
+            self._bureau_pr_release_fixture()
+        )
+        resources.renew_resources(owner, [keys[0]], ttl_seconds=7200)
+
+        def release():
+            return resources.release_bureau_pr_owner(
+                run_id, keys, claim_intent_sha256=claim,
+                publication_sha256=publication, expected_leases=snapshots,
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "snapshot changed"):
+            release()
+        self.assertEqual(2, len(resources.list_resources(owner_id=owner)))
+        resources.release_resources(owner, [keys[0]])
+        with self.assertRaisesRegex(RuntimeError, "owner set changed"):
+            release()
+        self.assertIsNotNone(resources.inspect_resource(keys[1]))
+
+
     def test_release_is_owner_bound_and_force_is_explicit(self) -> None:
         resources.acquire_resources("owner-a", ["display:9"], purpose="gui", ttl_seconds=60)
         with self.assertRaises(PermissionError):

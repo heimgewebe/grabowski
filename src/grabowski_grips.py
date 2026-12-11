@@ -521,7 +521,7 @@ GRIP_SPECS: dict[str, GripSpec] = {
     "bureau-pickup-release": GripSpec(
         name="bureau-pickup-release",
         version="1.0",
-        summary="Release only one terminal coordinated pickup's unchanged owner-bound leases.",
+        summary="Release one terminal pickup or retire one exactly published PR writer.",
         effect=MUTATING,
         required_parameters=("run_id",),
         acceptance_ids=(
@@ -4441,7 +4441,12 @@ def _run_bureau_pickup_release(
     run_id = parameters.get("run_id")
     pickup = _bureau_pickup_module()
     try:
-        output = pickup.grabowski_bureau_pickup_release(run_id)
+        if parameters.get("published_pr") is None:
+            output = pickup.grabowski_bureau_pickup_release(run_id)
+        else:
+            output = pickup.grabowski_bureau_pickup_release(
+                run_id, published_pr=parameters["published_pr"],
+            )
     except ValueError as exc:
         _check(receipt, "run-id-bound", "fail", str(exc))
         raise GripPreflightError(str(exc)) from exc

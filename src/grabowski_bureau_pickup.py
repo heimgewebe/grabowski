@@ -5916,6 +5916,9 @@ def _classify_execution_binding(
             reason_codes.append("state_missing")
             missing_bindings.append("state")
             demote("attention_required")
+        elif state == "verifying" and run.get("external_system") == "github-pr":
+            reason_codes.append("writer_retired_for_pr_verification")
+            demote("unbound")
         elif state in TERMINAL_EXECUTION_STATES:
             reason_codes.append("state_not_active")
             demote("unbound")
@@ -6122,6 +6125,8 @@ def _existing_assignment_repair_external_binding(
         "external_observed_at",
     )
     snapshot = {field: run.get(field) for field in fields}
+    if snapshot["external_system"] == "github-pr":
+        raise BureauPickupError("existing-assignment-writer-retired")
     if all(value is None for value in snapshot.values()):
         return {"external_unbound": True, **snapshot}
     if any(value is None for value in snapshot.values()):
@@ -9131,8 +9136,12 @@ def _require_terminal_release_authority(binding: dict[str, Any]) -> None:
 
 
 @mcp.tool(name="grabowski_bureau_pickup_release", annotations=MUTATING)
-def grabowski_bureau_pickup_release(run_id: str) -> dict[str, Any]:
-    """Release exactly one terminal coordinated run's unchanged Grabowski leases."""
+def grabowski_bureau_pickup_release(
+    run_id: str, published_pr: int | None = None,
+) -> dict[str, Any]:
+    """Release a terminal run or retire one exact published direct-controller PR."""
+    if published_pr is not None and (type(published_pr) is not int or published_pr <= 0):
+        raise ValueError("published_pr must be a positive pull request number")
     normalized_run_id = _text(run_id, label="run_id", maximum=128)
     binding = _root_binding_for_run(normalized_run_id)
     registry_root = binding["registry_root"]
@@ -9150,7 +9159,224 @@ def grabowski_bureau_pickup_release(run_id: str) -> dict[str, Any]:
     operator._require_operator_mutation("resource_lease")
     run_dir = _run_directory(normalized_run_id)
     with _own_pr_convergence_attempt_lock(run_dir, operation="terminal-release"):
+        if published_pr is not None:
+            return _release_published_pr_locked(
+                normalized_run_id, binding, run_dir, published_pr,
+            )
         return _release_terminal_run_locked(normalized_run_id, binding, run_dir)
+
+
+def _release_published_pr_locked(
+    run_id: str, binding: dict[str, Any], run_dir: Path, pull_request: int,
+) -> dict[str, Any]:
+    """The direct controller's native, resumable publication-to-verification handoff."""
+    import grabowski_checkouts as checkouts
+
+    _require_terminal_release_authority(binding)
+    intent = _read_bound_json(run_dir / "intent.json", label="intent")
+    acquisition = _read_bound_json(run_dir / "acquisition.json", label="acquisition")
+    _validate_acquisition(acquisition)
+    identity = _journal_run_identity(run_dir, intent)
+    commit = _read_bound_json(run_dir / "commit-result.json", label="commit-result")
+    execution = commit["envelope"]["task"]["execution"]
+    owner = acquisition["owner_id"]
+    keys = acquisition["resource_keys"]
+    claim = intent.get("intent_sha256")
+    if (
+        identity["run_id"] != run_id
+        or owner != f"bureau-run:{run_id}"
+        or owner != intent.get("lease_owner_id")
+        or keys != intent.get("required_resource_keys")
+        or acquisition.get("claim_intent_sha256") != claim
+        or not keys
+        or execution.get("mode") != "interactive-agent"
+        or not identity.get("workspace_path")
+        or not identity.get("workspace_branch")
+        or not isinstance(execution.get("working_repository"), str)
+    ):
+        raise BureauPickupError("pr-retirement-original-claim-invalid")
+
+    def current_status():
+        status, _ = _coordination_status_for_binding(run_id, binding)
+        run = status.get("run")
+        release = status.get("release")
+        if (
+            status.get("status") != "coordinated"
+            or not isinstance(run, dict)
+            or any(run.get(key) != value for key, value in identity.items())
+            or status.get("claim_intent_sha256") != claim
+            or not isinstance(release, dict)
+            or release.get("owner_id") != owner
+            or release.get("resource_keys") != keys
+            or release.get("claim_intent_sha256") != claim
+        ):
+            raise BureauPickupError("pr-retirement-run-binding-drift")
+        return status, run, release
+
+    def observe_liveness(expected_head=None):
+        target = Path(identity["workspace_path"])
+        top, common, checkout = checkouts._worktree_for_path(
+            Path(execution["working_repository"]), target,
+        )
+        head = _text(checkout.get("head"), label="PR retirement HEAD", maximum=40)
+        if re.fullmatch(r"[0-9a-f]{40}", head) is None:
+            raise BureauPickupError("pr-retirement-head-invalid")
+        checkouts._require_expected(
+            checkout, expected_head or head, identity["workspace_branch"],
+        )
+        checkouts._require_clean_linked(checkout)
+        observation = checkouts._linked_checkout_coordination(
+            target, top, common, branch=identity["workspace_branch"],
+            include_processes=True, include_tasks=True, include_resources=True,
+            ignored_lease_owner_ids=[owner],
+        )
+        checkouts._require_no_blockers(observation)
+        if observation.get("blocking_counts") != {
+            "resource_leases": 0, "tasks": 0, "processes": 0,
+        }:
+            raise BureauPickupError("pr-retirement-liveness-unproven")
+        return head, observation
+
+    def bureau_handoff(arguments):
+        return _bound_bureau_call(
+            binding["registry_binding"],
+            lambda: bureau._invoke_bureau(
+                [
+                    *_bureau_arguments(
+                        "handoff",
+                        registry_root=binding["registry_root"],
+                        coordination_root=binding["coordination_root"],
+                    ),
+                    run_id, *arguments,
+                ],
+                mutation=True, required_readback=[f"bureau_run:{run_id}"],
+                timeout_seconds=CLAIM_PHASE_TIMEOUT_SECONDS,
+            ),
+        )
+
+    status, run, release = current_status()
+    receipt = resources.read_bureau_pr_owner_release(run_id)
+    if run.get("external_system") != "github-pr":
+        if receipt is not None:
+            raise BureauPickupError("pr-retirement-resource-proof-without-run-binding")
+        if (
+            run.get("state") not in {"assigned", "running"}
+            or any(run.get(key) is not None for key in (
+                "external_system", "external_id", "external_state", "external_observed_at",
+            ))
+            or status.get("lease", {}).get("status") != "active-bound"
+        ):
+            raise BureauPickupError("pr-retirement-requires-direct-active-controller")
+        head, observation = observe_liveness()
+        proof = {
+            "schema_version": 1,
+            "kind": "grabowski.bureau_pr_writer_retirement",
+            "identity": identity,
+            "owner_id": owner,
+            "claim_intent_sha256": claim,
+            "resource_keys": keys,
+            "pull_request": pull_request,
+            "head_sha": head,
+            "writer_kind": "direct-controller",
+            "checkout_blocking": observation["blocking"],
+            "blocking_counts": observation["blocking_counts"],
+            "observed_at_unix": int(time.time()),
+        }
+        digest = _sha256(proof)
+        _write_bound_json(run_dir / f"pr-retirement-{digest}.json", proof)
+        bureau_handoff([
+            "--retire-published-pr", str(pull_request),
+            "--expected-head", head, "--retirement-sha256", digest,
+        ])
+        # A lost reply is not release permission. Reconstruct the committed
+        # exact Bureau binding before touching any resource row.
+        status, run, release = current_status()
+        if (
+            run.get("external_system") != "github-pr"
+            or release.get("writer_retired") is not True
+        ):
+            raise BureauPickupError("pr-retirement-not-recorded")
+
+    external_id = run.get("external_id")
+    match = re.fullmatch(
+        r"github-pr:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]*)@([0-9a-f]{40})",
+        external_id if isinstance(external_id, str) else "",
+    )
+    if match is None or int(match.group(2)) != pull_request:
+        raise BureauPickupError("pr-retirement-publication-binding-drift")
+    head = match.group(3)
+    if run.get("state") == "succeeded":
+        if (
+            receipt is None or receipt.get("claim_intent_sha256") != claim
+            or receipt.get("resource_keys") != keys
+        ):
+            raise BureauPickupError("pr-retirement-completed-without-native-release")
+        return {
+            "status": "already-released", "run_id": run_id, "owner_id": owner,
+            "resource_keys": keys, "release": receipt, "verification_pending": False,
+        }
+    publication = release.get("publication")
+    if (
+        run.get("state") != "verifying"
+        or release.get("writer_retired") is not True
+        or not isinstance(publication, dict)
+        or publication.get("run_id") != run_id
+        or publication.get("task_id") != run.get("task_id")
+        or publication.get("envelope_sha256") != run.get("envelope_sha256")
+        or publication.get("pull_request") != pull_request
+        or publication.get("head_sha") != head
+        or publication.get("repository") != match.group(1)
+    ):
+        raise BureauPickupError("pr-retirement-publication-binding-drift")
+    publication_digest = _sha256(publication)
+    original = {
+        row["resource_key"]: row for row in acquisition.get("leases", [])
+    }
+    if sorted(original) != keys:
+        raise BureauPickupError("pr-retirement-acquisition-snapshots-incomplete")
+    if receipt is None:
+        # The authoritative retirement state now excludes fresh delegation.
+        # Check actual checkout liveness again before the native owner CAS.
+        observe_liveness(head)
+        snapshots = []
+        for key in keys:
+            observed = resources.inspect_resource(key, include_expired=True)
+            if (
+                observed is None or observed.get("owner_id") != owner
+                or not _owner_lease_matches_terminal_lineage(original[key], observed)
+                or observed.get("acquired_at_unix") != original[key].get("acquired_at_unix")
+            ):
+                raise BureauPickupError("pr-retirement-original-owner-drift")
+            snapshots.append(_lease_snapshot(observed))
+        receipt = resources.release_bureau_pr_owner(
+            run_id, keys, claim_intent_sha256=claim,
+            publication_sha256=publication_digest, expected_leases=snapshots,
+        )
+    else:
+        # Native DB receipt survives lost reply before journal materialization.
+        # Foreign successors must not be touched or require a new liveness check.
+        receipt = resources.release_bureau_pr_owner(
+            run_id, keys, claim_intent_sha256=claim,
+            publication_sha256=publication_digest,
+            expected_leases=[original[key] for key in keys],
+        )
+    _write_bound_json(run_dir / "pr-owner-release-result.json", receipt)
+    if release.get("confirmed") is not True:
+        bureau_handoff(["--confirm-pr-release"])
+    _, after, after_release = current_status()
+    if not (
+        after.get("state") == "succeeded"
+        or (after.get("state") == "verifying" and after_release.get("confirmed") is True)
+    ):
+        raise BureauPickupError(
+            "pr-retirement-release-confirmation-pending",
+            details={"run_id": run_id, "receipt_sha256": receipt["receipt_sha256"]},
+        )
+    return {
+        "status": "released", "run_id": run_id, "owner_id": owner,
+        "resource_keys": keys, "release": receipt,
+        "verification_pending": after.get("state") == "verifying",
+    }
 
 
 def _release_terminal_run_locked(
