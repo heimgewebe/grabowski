@@ -295,8 +295,11 @@ def _bound_task_destination(name: str, expected_target: str | None) -> dict[str,
 
 
 def run_fleet_host(name: str, argv: list[str], *, timeout_seconds: int,
-                   max_output_bytes: int, expected_target: str | None = None) -> dict[str, Any]:
+                   max_output_bytes: int, expected_target: str | None = None,
+                   require_local: bool = False) -> dict[str, Any]:
     host = _bound_task_destination(name, expected_target)
+    if require_local and host["transport"] != "local":
+        raise PermissionError("Maulwurf native diagnostic target must remain local")
     command = _safe_argv(argv)
     timeout = operator._timeout(timeout_seconds)
     output_limit = operator._output_limit(max_output_bytes)
@@ -706,11 +709,39 @@ def grabowski_fleet_list() -> dict[str, Any]:
     return {"schema_version": 1, "hosts": hosts, "count": len(hosts)}
 
 
+def maulwurf_diagnostic_request(host: Any, argv: Any) -> bool:
+    """Recognize only the verified installed host's existing diagnostic vectors.
+
+    The locator is not execution authority; the actual domain dispatch also
+    retains the fleet allowlist and binds the same host snapshot to local.
+    """
+    if host != "commonserver" or not isinstance(argv, list) or not argv:
+        return False
+    if not all(isinstance(item, str) for item in argv):
+        return False
+    from grabowski_runtime_extensions import resolve_host_capability
+
+    resolved = resolve_host_capability("host.diagnostics")
+    if (
+        resolved.get("status") != "resolved"
+        or resolved.get("matching", {}).get("locator_id") != "nativeDiagnostics"
+        or resolved.get("authority") != "commonserver_native_diagnostics"
+        or resolved.get("contract_identity", {}).get("matches") is not True
+    ):
+        return False
+    locator = resolved.get("resolved_locator", {})
+    diagnostics = locator.get("diagnosticArgv")
+    if not isinstance(diagnostics, dict):
+        return False
+    return argv in [*diagnostics.values(), locator.get("readinessArgv")]
+
+
 def run_public_fleet_host(
     host: str,
     argv: list[str],
     *,
     surface: str,
+    require_local: bool = False,
 ) -> dict[str, Any]:
     """Gate one generic fleet call with fixed server-owned sync limits."""
     command = _safe_argv(argv)
@@ -730,6 +761,7 @@ def run_public_fleet_host(
         command,
         timeout_seconds=timeout,
         max_output_bytes=output_limit,
+        **({"require_local": True} if require_local else {}),
     )
     result["synchronous_contract"] = operator._synchronous_public_contract(
         surface=surface
@@ -743,6 +775,9 @@ def grabowski_fleet_run(
     argv: list[str],
 ) -> dict[str, Any]:
     """Run one fleet command with fixed server-owned synchronous limits."""
+    mole = operator._maulwurf_runtime_active()
+    if mole and not maulwurf_diagnostic_request(host, argv):
+        raise PermissionError("Maulwurf generic fleet execution is not a bound native diagnostic")
     fleet_host(host)
     operator._require_operator_mutation(
         "terminal_execute", host=host, opaque_command=True
@@ -751,6 +786,7 @@ def grabowski_fleet_run(
         host,
         argv,
         surface="grabowski_fleet_run",
+        require_local=mole,
     )
 
 

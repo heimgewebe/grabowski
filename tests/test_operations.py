@@ -194,6 +194,64 @@ class NativePromotionAdmissionTests(unittest.TestCase):
             admission.assert_called_once()
 
 
+class MaulwurfFixedPowerRecipeTests(unittest.TestCase):
+    def test_actual_rendered_power_recipes_are_bound_before_execution(self) -> None:
+        suffixes = {
+            "heim-pc-power-status": ["status", "--json"],
+            "heim-pc-power-next": ["next"],
+            "heim-pc-power-weekly-status": ["weekly", "status"],
+            "heim-pc-power-timer-status": ["timer", "status"],
+            "heim-pc-power-on": ["on"],
+        }
+        prefix = ["/usr/bin/sudo", "-n", "-u", "alex", "-H", "/usr/local/bin/heimctl", "power"]
+        recipes = {
+            name: {"description": name, "parameters": {}, "steps": [{
+                "phase": "action", "target": "local", "argv": prefix + suffix,
+                "timeout_seconds": 60 if name == "heim-pc-power-on" else 30,
+            }]}
+            for name, suffix in suffixes.items()
+        }
+        with tempfile.TemporaryDirectory() as raw:
+            path = Path(raw) / "operations.json"
+            def write(ops):
+                path.write_text(json.dumps({"schema_version": 1, "operations": ops}))
+            write(recipes)
+            with (
+                patch.object(operations, "OPERATIONS_CONFIG", path),
+                patch.object(operations.operator, "_maulwurf_runtime_active", return_value=True),
+                patch.object(operations.operator, "_validate_argv", side_effect=lambda argv, **_: argv),
+                patch.object(operations.operator, "_redact_argv", side_effect=lambda argv: argv),
+                patch.object(operations.operator, "_require_operator_mutation") as require,
+                patch.object(operations.base, "_append_audit"),
+                patch.object(operations, "_run_step", return_value={
+                    "target": "local", "result": {"returncode": 0},
+                }) as run,
+            ):
+                for name, suffix in suffixes.items():
+                    with self.subTest(name=name):
+                        self.assertEqual(
+                            "wake" if name.endswith("-on") else "read",
+                            operations.maulwurf_power_operation_kind(name, None),
+                        )
+                        self.assertTrue(operations.grabowski_operation_run(name)["success"])
+                        self.assertEqual(prefix + suffix, run.call_args.args[0]["argv"])
+                self.assertEqual(5, require.call_count)
+                name = "heim-pc-power-next"
+                good = recipes[name]["steps"][0]
+                for bad_steps in (
+                    [{**good, "argv": prefix + ["on"]}],
+                    [{**good, "allow_failure": True}],
+                    [{**good, "timeout_seconds": 31}],
+                    [good, {**good, "phase": "rollback", "argv": prefix + ["on"]}],
+                ):
+                    with self.subTest(steps=bad_steps):
+                        write({**recipes, name: {**recipes[name], "steps": bad_steps}})
+                        run.reset_mock()
+                        with self.assertRaisesRegex(PermissionError, "fixed local contract"):
+                            operations.grabowski_operation_run(name)
+                        run.assert_not_called()
+
+
 class MaulwurfRecoveryOperationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.detached_effects = patch.object(

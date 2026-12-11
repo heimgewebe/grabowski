@@ -589,18 +589,51 @@ def _maulwurf_recovery_control_call(tool_name: Any, arguments: Any) -> bool:
 
 
 def _maulwurf_recovery_restricted() -> bool:
-    return _maulwurf_runtime_active() and not _trusted_owner_mode()
+    # The secondary role is independent of the owner capability profile.
+    return _maulwurf_runtime_active()
 
 
 def _enforce_maulwurf_recovery_mode(
     tool_name: Any, arguments: Any, tool: Any
-) -> None:
+) -> str | None:
+    """Return the existing local mode guard required by this exact call.
+
+    This classification does not change transport, capability or domain
+    authorization. Mixed-effect tools keep their original public annotations.
+    """
     if not _maulwurf_recovery_restricted():
-        return
+        return None
     if _maulwurf_recovery_control_call(tool_name, arguments):
-        return
+        return None
     if _operator_gate_read_only(tool_name, arguments, tool):
-        return
+        return None
+    if (
+        tool_name == "grabowski_github"
+        and _github_observation_transport_repository(arguments) is not None
+    ):
+        return None
+    if isinstance(arguments, dict):
+        if tool_name == "grabowski_operation_run" and not set(arguments) - {
+            "operation", "parameters",
+        }:
+            import grabowski_operations as operations
+
+            kind = operations.maulwurf_power_operation_kind(
+                arguments.get("operation"), arguments.get("parameters")
+            )
+            if kind == "read":
+                return None
+            if kind == "wake":
+                # The actual rendered recipe is checked by the domain runner.
+                # Serialize ON against the existing exclusive mode transition.
+                if _maulwurf_recovery_enabled():
+                    raise PermissionError("Maulwurf independent wake requires NORMAL mode")
+                return "normal"
+        if tool_name == "grabowski_fleet_run" and set(arguments) == {"host", "argv"}:
+            import grabowski_fleet as fleet
+
+            if fleet.maulwurf_diagnostic_request(arguments["host"], arguments["argv"]):
+                return None
     recovery_enabled = _maulwurf_recovery_enabled()
     if not recovery_enabled:
         raise PermissionError(
@@ -631,6 +664,7 @@ def _enforce_maulwurf_recovery_mode(
             "der kleine maulwurf RECOVERY mode does not allow untracked generic execution; "
             "use tracked jobs, tasks, or agent workspaces for recovery commands"
         )
+    return "recovery"
 
 
 def _deployment_admission_invalid(reason: str) -> dict[str, Any]:
@@ -3218,7 +3252,9 @@ def _install_deployment_admission_gate() -> None:
             )
         except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
             observer_evidence = None
-        _enforce_maulwurf_recovery_mode(tool_name, policy_arguments, tool)
+        maulwurf_guard_mode = _enforce_maulwurf_recovery_mode(
+            tool_name, policy_arguments, tool
+        )
         if (
             observer_evidence is not None
             and observer_evidence.get("marker_bound") is True
@@ -3264,9 +3300,6 @@ def _install_deployment_admission_gate() -> None:
 
         read_only_hint = _tool_read_only_hint(tool)
         effective_read_only = _operator_gate_read_only(tool_name, policy_arguments, tool)
-        maulwurf_recovery_operation = _maulwurf_recovery_operation_name(
-            tool_name, policy_arguments
-        )
         maulwurf_recovery_restricted = _maulwurf_recovery_restricted()
         kind = (
             _DEPLOYMENT_ADMISSION_EXECUTION_KIND_SYNC
@@ -3329,11 +3362,11 @@ def _install_deployment_admission_gate() -> None:
                     "Grabowski deployment admission drain rejects new tool calls "
                     f"while marker state is {marker.get('state')}"
                 )
-            if (
-                maulwurf_recovery_restricted
-                and not effective_read_only
-                and maulwurf_recovery_operation is None
-            ):
+            if maulwurf_guard_mode == "normal":
+                maulwurf_guard = _maulwurf_recovery_module().acquire_recovery_mutation_guard(
+                    expected_mode="normal"
+                )
+            elif maulwurf_guard_mode == "recovery":
                 maulwurf_guard = (
                     _maulwurf_recovery_module().acquire_recovery_mutation_guard()
                 )
@@ -3376,7 +3409,9 @@ def _install_deployment_admission_gate() -> None:
             ) = _effect_admission_transport_inputs(transport_evidence)
             enforcement_configured = (
                 grabowski_effect_interceptor.fence_enforcement_required()
-                if not effective_read_only and not maulwurf_recovery_restricted
+                if not effective_read_only and (
+                    not maulwurf_recovery_restricted or _trusted_owner_mode()
+                )
                 else False
             )
             if not effective_read_only:

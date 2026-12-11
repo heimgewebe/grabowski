@@ -1330,7 +1330,7 @@ class OperatorContractTests(unittest.TestCase):
                 ):
                     operator._enforce_maulwurf_recovery_mode(name, arguments, tool)
 
-    def test_maulwurf_trusted_owner_bypasses_recovery_restrictions(self) -> None:
+    def test_maulwurf_trusted_owner_obeys_normal_and_recovery_boundaries(self) -> None:
         operator = _load_operator_module()
         tool = types.SimpleNamespace(
             is_async=True,
@@ -1342,24 +1342,57 @@ class OperatorContractTests(unittest.TestCase):
                 {"GRABOWSKI_MCP_BRANDING_VARIANT": "der-kleine-maulwurf"},
             ),
             patch.object(operator, "_trusted_owner_mode", return_value=True),
-            patch.object(
-                operator,
-                "_maulwurf_recovery_enabled",
-                side_effect=AssertionError("trusted-owner must not consult recovery mode"),
-            ),
+            patch.object(operator, "_maulwurf_recovery_enabled", return_value=False) as enabled,
         ):
+            self.assertTrue(operator._maulwurf_recovery_restricted())
             for name, arguments in (
                 ("grabowski_terminal_run", {"argv": ["true"]}),
                 ("grabowski_tmux_send", {"target": "ops:0", "text": "repair"}),
-                (
-                    "grabowski_user_service",
-                    {"unit": "example.service", "action": "restart"},
-                ),
+                ("grabowski_github", {"arguments": ["pr", "merge", "1", "-R", "heimgewebe/infra"]}),
+                ("grabowski_operation_run", {"operation": "other", "parameters": None}),
+                ("grabowski_task_start", {}),
             ):
-                with self.subTest(name=name):
+                with self.subTest(name=name), self.assertRaisesRegex(PermissionError, "NORMAL mode"):
                     operator._enforce_maulwurf_recovery_mode(name, arguments, tool)
+            self.assertIsNone(operator._enforce_maulwurf_recovery_mode(
+                "grabowski_github",
+                {"arguments": ["pr", "view", "1", "-R", "heimgewebe/infra", "--json", "state,headRefOid"]},
+                tool,
+            ))
+            for operation in (
+                "heim-pc-power-status", "heim-pc-power-next",
+                "heim-pc-power-weekly-status", "heim-pc-power-timer-status",
+            ):
+                with self.subTest(operation=operation):
+                    self.assertIsNone(operator._enforce_maulwurf_recovery_mode(
+                        "grabowski_operation_run", {"operation": operation, "parameters": None}, tool,
+                    ))
+            self.assertEqual("normal", operator._enforce_maulwurf_recovery_mode(
+                "grabowski_operation_run", {"operation": "heim-pc-power-on"}, tool,
+            ))
+            with self.assertRaisesRegex(PermissionError, "NORMAL mode"):
+                operator._enforce_maulwurf_recovery_mode(
+                    "grabowski_operation_run",
+                    {"operation": "heim-pc-power-next", "parameters": {"extra": "value"}},
+                    tool,
+                )
+            import grabowski_fleet as fleet
+            with patch.object(fleet, "maulwurf_diagnostic_request", return_value=True):
+                self.assertIsNone(operator._enforce_maulwurf_recovery_mode(
+                    "grabowski_fleet_run", {"host": "commonserver", "argv": ["/usr/bin/free", "-b"]}, tool,
+                ))
+            enabled.return_value = True
+            self.assertEqual("recovery", operator._enforce_maulwurf_recovery_mode(
+                "grabowski_task_start", {}, tool,
+            ))
+            with self.assertRaisesRegex(PermissionError, "independent wake requires NORMAL"):
+                operator._enforce_maulwurf_recovery_mode(
+                    "grabowski_operation_run", {"operation": "heim-pc-power-on"}, tool,
+                )
+            with self.assertRaisesRegex(PermissionError, "untracked generic execution"):
+                operator._enforce_maulwurf_recovery_mode("grabowski_terminal_run", {"argv": ["true"]}, tool)
 
-    def test_maulwurf_trusted_owner_skips_recovery_guard(self) -> None:
+    def test_maulwurf_trusted_owner_holds_recovery_guard(self) -> None:
         operator = _load_operator_module()
         events: list[str] = []
         fake_mole = types.SimpleNamespace(
@@ -1378,23 +1411,52 @@ class OperatorContractTests(unittest.TestCase):
             annotations=types.SimpleNamespace(readOnlyHint=False),
         )
         with (
-            patch.dict(
-                os.environ,
-                {"GRABOWSKI_MCP_BRANDING_VARIANT": "der-kleine-maulwurf"},
-            ),
+            patch.dict(os.environ, {"GRABOWSKI_MCP_BRANDING_VARIANT": "der-kleine-maulwurf"}),
             patch.object(operator, "_trusted_owner_mode", return_value=True),
+            patch.object(operator, "_maulwurf_recovery_enabled", return_value=True),
             patch.object(operator, "_maulwurf_recovery_module", return_value=fake_mole),
-            patch.object(
-                operator.grabowski_effect_interceptor,
-                "fence_enforcement_required",
-                return_value=False,
-            ),
+            patch.object(operator.grabowski_effect_interceptor, "fence_enforcement_required", return_value=False),
             patch.object(operator, "_require_transport_roundtrip_for_tool", return_value=None),
         ):
             operator._configure_http_runtime()
             result = operator.asyncio.run(operator.mcp._tool_manager.call_tool("write", {}))
         self.assertTrue(result["called"])
-        self.assertEqual(["domain"], events)
+        self.assertEqual(["acquire", "domain", "release"], events)
+
+    def test_maulwurf_independent_wake_holds_normal_guard_and_transport(self) -> None:
+        operator = _load_operator_module()
+        events = []
+        fake_mole = types.SimpleNamespace(
+            acquire_recovery_mutation_guard=lambda **kw: events.append(("acquire", kw)) or 17,
+            release_recovery_mutation_guard=lambda fd: events.append(("release", fd)),
+        )
+
+        async def domain_call(*_args, **_kwargs):
+            events.append(("domain", None))
+            return {"called": True}
+
+        operator.mcp._tool_manager.call_tool = domain_call
+        operator.mcp._tool_manager.get_tool = lambda _name: types.SimpleNamespace(
+            is_async=True, context_kwarg=None,
+            annotations=types.SimpleNamespace(readOnlyHint=False),
+        )
+        with (
+            patch.dict(os.environ, {"GRABOWSKI_MCP_BRANDING_VARIANT": "der-kleine-maulwurf"}),
+            patch.object(operator, "_trusted_owner_mode", return_value=True),
+            patch.object(operator, "_maulwurf_recovery_enabled", return_value=False),
+            patch.object(operator, "_maulwurf_recovery_module", return_value=fake_mole),
+            patch.object(operator.grabowski_effect_interceptor, "fence_enforcement_required", return_value=False),
+            patch.object(operator, "_require_transport_roundtrip_for_tool", return_value=None) as transport,
+        ):
+            operator._configure_http_runtime()
+            result = operator.asyncio.run(operator.mcp._tool_manager.call_tool(
+                "grabowski_operation_run", {"operation": "heim-pc-power-on"},
+            ))
+        self.assertTrue(result["called"])
+        self.assertEqual([
+            ("acquire", {"expected_mode": "normal"}), ("domain", None), ("release", 17),
+        ], events)
+        transport.assert_called_once()
 
     def test_maulwurf_mutation_holds_recovery_guard_through_domain_call(self) -> None:
         operator = _load_operator_module()

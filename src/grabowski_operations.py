@@ -118,6 +118,48 @@ BACKUP_NTFS_CHECK_EVIDENCE_TTL_SECONDS = 600
 _BACKUP_NTFS_LAST_CHECK: dict[str, Any] | None = None
 
 
+# These are the already provisioned Infra power-operation vectors. A registry
+# name alone must never exempt a mixed-effect call from the recovery guard.
+_MAULWURF_POWER_SUFFIXES = {
+    "heim-pc-power-status": ("status", "--json"),
+    "heim-pc-power-next": ("next",),
+    "heim-pc-power-weekly-status": ("weekly", "status"),
+    "heim-pc-power-timer-status": ("timer", "status"),
+    "heim-pc-power-on": ("on",),
+}
+
+
+def maulwurf_power_operation_kind(operation: Any, parameters: Any) -> str | None:
+    if (
+        not isinstance(operation, str)
+        or operation not in _MAULWURF_POWER_SUFFIXES
+        or (parameters is not None and parameters != {})
+    ):
+        return None
+    return "wake" if operation == "heim-pc-power-on" else "read"
+
+
+def _require_bound_maulwurf_power_plan(plan: dict[str, Any]) -> None:
+    name = plan["name"]
+    if not operator._maulwurf_runtime_active() or name not in _MAULWURF_POWER_SUFFIXES:
+        return
+    suffix = _MAULWURF_POWER_SUFFIXES[name]
+    expected = {
+        "phase": "action",
+        "target": "local",
+        "argv": [
+            "/usr/bin/sudo", "-n", "-u", "alex", "-H",
+            "/usr/local/bin/heimctl", "power", *suffix,
+        ],
+        "timeout_seconds": 60 if name == "heim-pc-power-on" else 30,
+        "allow_failure": False,
+    }
+    # Validate the actual plan consumed by _run_step, not a separately
+    # rendered or caller-supplied preview. Additional phases are forbidden.
+    if plan["parameter_names"] != [] or plan["steps"] != [expected]:
+        raise PermissionError("Maulwurf power recipe does not match the fixed local contract")
+
+
 def _hash(value: Any) -> str:
     data = json.dumps(value, ensure_ascii=False, sort_keys=True,
                       separators=(",", ":")).encode("utf-8")
@@ -239,9 +281,11 @@ def _render(name: str, parameters: dict[str, str] | None) -> dict[str, Any]:
         if target != "local":
             fleet.fleet_host(target)
         rendered.append({**step, "target": target, "argv": argv})
-    return {"name": name, "description": operation["description"],
+    plan = {"name": name, "description": operation["description"],
             "parameter_names": sorted(supplied), "parameters_sha256": _hash(supplied),
             "steps": rendered}
+    _require_bound_maulwurf_power_plan(plan)
+    return plan
 
 
 def _run_step(step: dict[str, Any]) -> dict[str, Any]:
