@@ -4264,7 +4264,7 @@ class BureauPickupTests(unittest.TestCase):
             )
         with (
             mock.patch.object(pickup, "_coordination_status", return_value=terminal),
-            mock.patch.object(pickup.resources, "inspect_resource", side_effect=live.get),
+            mock.patch.object(pickup.resources, "inspect_resource", side_effect=lambda key, **_kwargs: live.get(key)),
             mock.patch.object(pickup.resources, "release_resources", side_effect=release) as effect,
             mock.patch.object(pickup.resources, "acquire_resources") as acquire,
         ):
@@ -4306,7 +4306,7 @@ class BureauPickupTests(unittest.TestCase):
             )
         with (
             mock.patch.object(pickup, "_coordination_status", return_value=terminal),
-            mock.patch.object(pickup.resources, "inspect_resource", side_effect=live.get),
+            mock.patch.object(pickup.resources, "inspect_resource", side_effect=lambda key, **_kwargs: live.get(key)),
             mock.patch.object(pickup.resources, "release_resources", side_effect=release) as effect,
             mock.patch.object(pickup.resources, "acquire_resources") as acquire,
         ):
@@ -6849,6 +6849,91 @@ class BureauPickupTests(unittest.TestCase):
                 pickup.grabowski_bureau_pickup_release(intent["run_id"])
         release.assert_not_called()
 
+    def test_terminal_release_removes_expired_original_row(self) -> None:
+        intent = self.intent()
+        key = intent["required_resource_keys"][0]
+        with mock.patch.object(pickup.resources, "RESOURCE_DB", self.root / "leases.sqlite3"):
+            with mock.patch.object(pickup.resources, "_now", return_value=100):
+                original = pickup.resources.acquire_resources(
+                    intent["lease_owner_id"], [key], purpose="test terminal release",
+                    ttl_seconds=120, metadata={"fixture": True},
+                )["leases"][0]
+            self.create_acquisition_journal(intent, original)
+            with (
+                mock.patch.object(pickup.resources, "_now", return_value=221),
+                mock.patch.object(pickup.bureau, "_invoke_bureau",
+                                  return_value=self.terminal_status(intent, state="orphaned")),
+            ):
+                self.assertIsNone(pickup.resources.inspect_resource(key))
+                self.assertEqual(1, pickup.resources.count_resources(
+                    owner_id=intent["lease_owner_id"], include_expired=True))
+                result = pickup.grabowski_bureau_pickup_release(intent["run_id"])
+                self.assertEqual([key], result["released_resource_keys"])
+                self.assertEqual(0, pickup.resources.count_resources(
+                    owner_id=intent["lease_owner_id"], include_expired=True))
+                replay = pickup.grabowski_bureau_pickup_release(intent["run_id"])
+                self.assertEqual("already-released", replay["status"])
+
+    def test_terminal_release_preserves_immutable_prior_result_with_expired_row(self) -> None:
+        intent = self.intent()
+        key = intent["required_resource_keys"][0]
+        with mock.patch.object(pickup.resources, "RESOURCE_DB", self.root / "leases.sqlite3"):
+            with mock.patch.object(pickup.resources, "_now", return_value=100):
+                original = pickup.resources.acquire_resources(
+                    intent["lease_owner_id"], [key], purpose="test terminal release",
+                    ttl_seconds=120, metadata={"fixture": True},
+                )["leases"][0]
+            run_dir, _ = self.create_acquisition_journal(intent, original)
+            saved = run_dir / "release-result.json"
+            pickup._write_bound_json(saved, {
+                "schema_version": 1, "status": "no-op",
+                "owner_id": intent["lease_owner_id"], "released": [],
+                "released_resource_keys": [], "preserved_resource_keys": [key],
+            })
+            before = saved.read_bytes()
+            with (
+                mock.patch.object(pickup.resources, "_now", return_value=221),
+                mock.patch.object(pickup.bureau, "_invoke_bureau",
+                                  return_value=self.terminal_status(intent, state="orphaned")),
+                mock.patch.object(pickup.resources, "release_resources") as release,
+            ):
+                with self.assertRaisesRegex(pickup.BureauPickupError,
+                                            "terminal-release-existing-result-owner-rows"):
+                    pickup.grabowski_bureau_pickup_release(intent["run_id"])
+                release.assert_not_called()
+                self.assertEqual(before, saved.read_bytes())
+                self.assertEqual(1, pickup.resources.count_resources(
+                    owner_id=intent["lease_owner_id"], include_expired=True))
+
+    def test_terminal_release_preserves_expired_foreign_successor_row(self) -> None:
+        intent = self.intent()
+        key = intent["required_resource_keys"][0]
+        foreign = "bureau-run:fixture-foreign"
+        with mock.patch.object(pickup.resources, "RESOURCE_DB", self.root / "leases.sqlite3"):
+            with mock.patch.object(pickup.resources, "_now", return_value=100):
+                original = pickup.resources.acquire_resources(
+                    intent["lease_owner_id"], [key], purpose="test terminal release",
+                    ttl_seconds=120, metadata={"fixture": True},
+                )["leases"][0]
+            self.create_acquisition_journal(intent, original)
+            with mock.patch.object(pickup.resources, "_now", return_value=221):
+                successor = pickup.resources.acquire_resources(
+                    foreign, [key], purpose="test successor",
+                    ttl_seconds=120, metadata={"fixture": "successor"},
+                )["leases"][0]
+            with (
+                mock.patch.object(pickup.resources, "_now", return_value=342),
+                mock.patch.object(pickup.bureau, "_invoke_bureau",
+                                  return_value=self.terminal_status(intent, state="orphaned")),
+            ):
+                result = pickup.grabowski_bureau_pickup_release(intent["run_id"])
+                self.assertEqual([], result["released_resource_keys"])
+                self.assertEqual([key], result["preserved_resource_keys"])
+                self.assertEqual(successor, pickup.resources.inspect_resource(
+                    key, include_expired=True))
+                self.assertEqual(1, pickup.resources.count_resources(
+                    owner_id=foreign, include_expired=True))
+
     def test_terminal_release_checks_snapshot_and_releases_exact_keys(self) -> None:
         intent = self.intent()
         key = intent["required_resource_keys"][0]
@@ -7684,7 +7769,7 @@ class BureauPickupTests(unittest.TestCase):
         ):
             result = pickup.grabowski_bureau_pickup_release(intent["run_id"])
         self.assertEqual("already-released", result["status"])
-        inspect.assert_called_once_with(key)
+        inspect.assert_called_once_with(key, include_expired=True)
         invoke.assert_not_called()
         release.assert_not_called()
 
