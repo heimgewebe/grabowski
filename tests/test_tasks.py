@@ -11263,6 +11263,150 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(result["blocked"][0]["task_id"], started["task"]["task_id"])
         self.assertIn("completed", result["blocked"][0]["reason"])
 
+    def _legacy_recovery_record(self) -> tuple[dict, dict, list, list]:
+        task_id = "e" * 24
+        unit = tasks._task_unit(task_id, 1)
+        argv_digest = command_identity.argv_sha256(["/bin/true"])
+        row = {
+            "task_id": task_id, "attempt": 1, "unit": unit,
+            "authoritative_unit": unit, "host": "remote-node",
+            "state": "outcome_unknown", "resume_policy": "never",
+            "execution_backend": "systemd-user", "systemd_scope": "user",
+            "argv_sha256": argv_digest, "cwd": "/home/alex/repos/example",
+            "runtime_seconds": 300, "cpu_weight": 100, "io_weight": 100,
+            "memory_max_bytes": None,
+        }
+        remote = [
+            "systemd-run", "--user",
+            f"--description=Grabowski task {unit} argv={argv_digest[:12]}",
+            "--unit", unit, "--slice=grabowski-tasks.slice",
+            "--property=Type=exec", "--property=KillMode=control-group",
+            "--property=TimeoutStopSec=10s", "--property=LimitCORE=0",
+            "--property=NoNewPrivileges=no", "--property=ProtectSystem=off",
+            "--property=ProtectHome=no", "--property=PrivateTmp=no",
+            "--property=MemoryDenyWriteExecute=no", "--property=UMask=0077",
+            "--property=StandardOutput=null", "--property=StandardError=journal",
+            "--property=LogRateLimitIntervalSec=30s", "--property=LogRateLimitBurst=200",
+            "--property=RuntimeMaxSec=300s",
+            "--property=WorkingDirectory=/home/alex/repos/example",
+            "--property=CPUWeight=100", "--property=IOWeight=100",
+            "--", "/bin/true",
+        ]
+        argv = [
+            "/usr/bin/ssh", "-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes",
+            "-o", "ConnectTimeout=10", "--", "alex@heim-pc",
+            "exec " + shlex.join(remote),
+        ]
+        launcher = {**_launcher(), "argv": argv, "argv_sha256": command_identity.argv_sha256(argv)}
+        row["launcher_json"] = json.dumps(launcher)
+        host = {
+            **REMOTE_HOST, "target": "alex@heim-pc", "task_home": "/home/alex",
+            "remote_command_mode": "posix",
+        }
+        return row, host, argv, remote
+
+    def test_legacy_recovery_drain_uses_only_bound_unit_absence(self) -> None:
+        row, host, _, _ = self._legacy_recovery_record()
+        unit = row["unit"]
+        original = dict(row)
+        @contextmanager
+        def snapshot():
+            yield types.SimpleNamespace(execute=lambda *_: types.SimpleNamespace(
+                fetchall=lambda: [row],
+            ))
+        absent = (
+            "LoadState=not-found\nActiveState=inactive\nSubState=dead\n"
+            "Result=success\nExecMainCode=0\nExecMainStatus=0\n"
+        )
+        for output, changes, expected_empty in (
+            (absent, {}, True),
+            (absent, {"returncode": 4}, True),
+            ("LoadState=loaded\nActiveState=active\nSubState=running\n", {}, False),
+            (absent.replace("LoadState=not-found", "LoadState=loaded"), {}, False),
+            (absent, {"timed_out": True}, False),
+            (absent, {"outcome_unknown": True}, False),
+            (absent, {"stdout_truncated": True}, False),
+            ("", {"returncode": 255}, False),
+        ):
+            with self.subTest(output=output, changes=changes):
+                probe = {**_launcher(), "stdout": output, **changes}
+                observed = {"host": row["host"], "transport": "ssh", "result": probe}
+                with (
+                    patch.object(tasks, "_task_read_snapshot", snapshot),
+                    patch.object(tasks.fleet, "fleet_host", return_value=host),
+                    patch.object(tasks.fleet, "run_fleet_task_unit_show", return_value=observed) as show,
+                    patch.object(tasks, "_dispatch") as dispatch,
+                    patch.object(tasks, "_set_state") as persist,
+                    patch.object(tasks.fleet, "run_fleet_task_terminal_journal") as journal,
+                ):
+                    effects = tasks.recovery_active_task_effects()
+                    self.assertEqual(expected_empty, effects == [])
+                    show.assert_called_once_with(
+                        row["host"], unit, tasks.fleet.TASK_UNIT_SHOW_PROPERTIES,
+                        timeout_seconds=30, max_output_bytes=8192, expected_target="alex@heim-pc",
+                    )
+                    dispatch.assert_not_called()
+                    persist.assert_not_called()
+                    journal.assert_not_called()
+                    with self.assertRaisesRegex(RuntimeError, "target binding missing or stale"):
+                        tasks._task_output_remote_target(row)
+                    with self.assertRaisesRegex(RuntimeError, "target binding missing or stale"):
+                        tasks._observe(row)
+                    show.assert_called_once()
+                self.assertEqual(row, original)
+                self.assertEqual(row["state"], "outcome_unknown")
+
+    def test_legacy_recovery_requires_exact_acknowledged_launcher_and_current_target(self) -> None:
+        row, host, argv, remote = self._legacy_recovery_record()
+        launcher = json.loads(row["launcher_json"])
+        def changed_launcher(**changes):
+            return {**row, "launcher_json": json.dumps({**launcher, **changes})}
+        def changed_argv(value):
+            return changed_launcher(argv=value, argv_sha256=command_identity.argv_sha256(value))
+        wrong_unit = list(remote)
+        wrong_unit[wrong_unit.index("--unit") + 1] = tasks._task_unit("f" * 24, 1)
+        wrong_mode = list(remote)
+        wrong_mode[1] = "--system"
+        duplicate_unit = [*remote[:remote.index("--")], "--unit", tasks._task_unit("f" * 24, 1),
+                          *remote[remote.index("--"):]]
+        cases = [
+            ({**row, "resume_policy": "retry-safe"}, host),
+            ({**row, "state": "launching"}, host),
+            (changed_launcher(returncode=1), host),
+            (changed_launcher(pending=True), host),
+            (changed_launcher(launch_not_dispatched=True), host),
+            (changed_launcher(timed_out=True), host),
+            (changed_launcher(outcome_unknown=True), host),
+            (changed_launcher(argv_sha256="0" * 64), host),
+            (changed_launcher(task_output_remote_target=None), host),
+            (changed_launcher(task_output_remote_home="/home/alex"), host),
+            (changed_launcher(task_output_managed_from_attempt=1), host),
+            (changed_launcher(terminal_journal_v1=True), host),
+            (changed_argv([*argv[:8], "alex@different-host", argv[9]]), host),
+            (changed_argv([*argv[:9], "exec " + shlex.join(wrong_unit)]), host),
+            (changed_argv([*argv[:9], "exec " + shlex.join(wrong_mode)]), host),
+            (changed_argv([*argv[:9], "exec " + shlex.join(duplicate_unit)]), host),
+            (row, {**host, "target": "alex@different-host"}),
+            (row, {**host, "transport": "local"}),
+            (row, {**host, "remote_command_mode": "windows-powershell"}),
+        ]
+        for candidate, registry in cases:
+            with self.subTest(launcher=candidate.get("launcher_json"), target=registry["target"]):
+                with (
+                    patch.object(tasks.fleet, "fleet_host", return_value=registry),
+                    patch.object(tasks.fleet, "run_fleet_task_unit_show") as show,
+                ):
+                    self.assertIsNone(tasks._legacy_recovery_unit_observation(candidate))
+                    show.assert_not_called()
+        with (
+            patch.object(tasks.fleet, "fleet_host", return_value=host),
+            patch.object(tasks.fleet, "run_fleet_task_unit_show", side_effect=RuntimeError(
+                "task SSH target changed before dispatch"
+            )),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "target changed"):
+                tasks._legacy_recovery_unit_observation(row)
+
     def test_recovery_active_task_effects_observes_each_recorded_backend(self) -> None:
         rows = [
             {
@@ -11361,8 +11505,10 @@ class TaskTests(unittest.TestCase):
             patch.object(tasks.fleet, "load_fleet", return_value=fleet_registry),
             patch.object(tasks, "_task_read_snapshot", snapshot),
             patch.object(tasks, "_observe", return_value={"state": "running"}) as observe,
+            patch.object(tasks, "_legacy_recovery_unit_observation") as legacy,
         ):
             effects = tasks.recovery_active_task_effects(local_only=True)
+        legacy.assert_not_called()
         self.assertEqual(2, observe.call_count)
         self.assertIn(
             "(host IN (?,?) OR execution_backend = ?)", connection.query

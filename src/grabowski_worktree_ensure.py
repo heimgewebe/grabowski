@@ -1731,6 +1731,10 @@ def ensure_worktree(
             if prior is None or prior.get("receipt_sha256") != handoff["predecessor_receipt_sha256"]:
                 raise WorktreeEnsureAction("same-checkout handoff predecessor receipt drifted")
             work_acquire._check_handoff_publication_before_reservation(inputs, handoff, prior)
+            # Old native journals do not authorize a Git effect. A new
+            # descendant journal may converge its exact retained checkout
+            # before the existing identity reservation.
+            work_acquire._advance_same_checkout_handoff(inputs, handoff, runner)
 
         if not native_handoff and (existing is None or existing.get("state") == "intent"):
             owner = str(inputs["lease_owner_id"])
@@ -2187,6 +2191,10 @@ def ensure_worktree(
                 checkout_identity.CheckoutIdentitySupersessionRequired,
                 checkout_identity.CheckoutIdentityHandoffDenied,
             ) as exc:
+                if handoff is not None and "advance_from_head" in handoff:
+                    raise WorktreeEnsureAction(
+                        "identity handoff denied after possible published-head advancement"
+                    ) from exc
                 denied = _durable_record(
                     inputs=inputs,
                     parameters_sha256=parameters_sha256,
