@@ -5679,6 +5679,7 @@ def acquire_merge_guard_resources(
                 if observed_bindings_sha256 != delegated_bindings_sha256:
                     raise ValueError("delegated Operator lease bindings changed")
             if delegated_bureau is not None:
+                _require_unretired_bureau_owner(connection, lease_owner)
                 bureau_rows = [row for row in rows if row["owner_id"] == lease_owner]
                 bureau_keys = [str(row["resource_key"]) for row in bureau_rows]
                 if bureau_keys != delegated_resource_keys:
@@ -8508,6 +8509,76 @@ def _bureau_pr_owner_release_key(owner: str) -> str:
     return "bureau-pr-owner-release-v1:" + match.group(1)
 
 
+def _bureau_pr_retirement_fence_sql() -> dict[str, str]:
+    # The native SQLite invariant also protects a rollback to a resource
+    # writer that understands schema 3 but not PR-retirement receipts.
+    condition = (
+        "NEW.owner_id LIKE 'bureau-run:%' AND EXISTS "
+        "(SELECT 1 FROM metadata WHERE key='bureau-pr-owner-release-v1:' "
+        "|| substr(NEW.owner_id, 12))"
+    )
+    return {
+        f"resource_bureau_pr_retired_{event.lower()}_v1": (
+            f"CREATE TRIGGER resource_bureau_pr_retired_{event.lower()}_v1 "
+            f"BEFORE {event} ON leases WHEN {condition} "
+            "BEGIN SELECT RAISE(ABORT, 'retired Bureau PR owner'); END"
+        )
+        for event in ("INSERT", "UPDATE")
+    }
+
+
+def _require_bureau_pr_retirement_fence(
+    connection: sqlite3.Connection, *, install: bool = False,
+) -> None:
+    for name, sql in _bureau_pr_retirement_fence_sql().items():
+        row = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?", (name,),
+        ).fetchone()
+        if row is None and install:
+            connection.execute(sql)
+            row = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?", (name,),
+            ).fetchone()
+        if (
+            row is None
+            or _normalize_reconcile_contract_sql(row["sql"])
+            != _normalize_reconcile_contract_sql(sql)
+        ):
+            raise RuntimeError("native PR retirement resource fence missing or drifted")
+
+
+def _require_no_delegated_bureau_pr_guard(
+    connection: sqlite3.Connection, run_id: str,
+) -> None:
+    run_digest = hashlib.sha256(run_id.encode("utf-8")).hexdigest()
+    # Guards have their own owner, so the complete original owner set alone
+    # cannot prove quiescence. Include residual/expired rows: expiry is not a
+    # native effect-completion observation. Never delete another owner's rows.
+    rows = connection.execute(
+        "SELECT * FROM leases WHERE resource_key LIKE 'gate:github-merge:%' "
+        "OR instr(metadata_json, ?) > 0 ORDER BY resource_key",
+        ('"bureau_run_lease_delegation"',),
+    )
+    for row in rows:
+        metadata = _row_metadata(row)
+        _, digest = _metadata(metadata)
+        if row["metadata_sha256"] != digest:
+            raise RuntimeError("delegated merge guard metadata integrity mismatch")
+        if "bureau_run_lease_delegation" not in metadata:
+            continue
+        delegation = metadata["bureau_run_lease_delegation"]
+        if (
+            not isinstance(delegation, dict)
+            or not isinstance(delegation.get("run_id_sha256"), str)
+            or SHA256_RE.fullmatch(delegation["run_id_sha256"]) is None
+        ):
+            raise RuntimeError("delegated Bureau merge guard binding invalid")
+        if delegation["run_id_sha256"] == run_digest:
+            raise ResourceConflict(
+                row["resource_key"], row["owner_id"], row["expires_at_unix"],
+            )
+
+
 def _read_bureau_pr_owner_release(
     connection: sqlite3.Connection, owner: str,
 ) -> dict[str, Any] | None:
@@ -8531,6 +8602,7 @@ def _read_bureau_pr_owner_release(
         or hashlib.sha256(_canonical_json(material).encode("utf-8")).hexdigest() != digest
     ):
         raise RuntimeError("native PR owner release receipt drift")
+    _require_bureau_pr_retirement_fence(connection)
     return receipt
 
 
@@ -8596,6 +8668,7 @@ def release_bureau_pr_owner(
         connection.execute("BEGIN IMMEDIATE")
         try:
             existing = _read_bureau_pr_owner_release(connection, owner)
+            _require_no_delegated_bureau_pr_guard(connection, run_id)
             rows = connection.execute(
                 "SELECT * FROM leases WHERE owner_id=? ORDER BY resource_key", (owner,),
             ).fetchall()
@@ -8629,6 +8702,7 @@ def release_bureau_pr_owner(
             receipt["receipt_sha256"] = hashlib.sha256(
                 _canonical_json(receipt).encode("utf-8")
             ).hexdigest()
+            _require_bureau_pr_retirement_fence(connection, install=True)
             connection.execute("DELETE FROM leases WHERE owner_id=?", (owner,))
             connection.execute(
                 "INSERT INTO metadata(key,value) VALUES(?,?)",

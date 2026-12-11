@@ -3378,6 +3378,96 @@ class ResourceTests(unittest.TestCase):
         resources.release_resources(owner, [extra])
         self.assertTrue(release()["release_confirmed"])
 
+    def test_bureau_pr_release_serializes_native_delegated_captain_guard(self):
+        repository = self.root / "pr-retirement-repo"
+        repository.mkdir()
+        changed_path = repository / "src" / "changed.py"
+        run_id = "BUR-RUN-20261211T060001Z-0123456789"
+        owner = "bureau-run:" + run_id
+        claim = "a" * 64
+        publication = "b" * 64
+        keys = [f"path:{changed_path}"]
+        resources.acquire_resources(
+            owner, keys, purpose="original Bureau writer",
+            metadata={"run_id": run_id, "claim_intent_sha256": claim},
+        )
+        delegation = {
+            **resources.bureau_run_lease_delegation_evidence(owner),
+            "delegation_sha256": "d" * 64,
+        }
+        guard_owner = "captain-merge:pr-retirement-delegated"
+        guard_keys = [
+            f"component:github-repository:{REPOSITORY_ID}",
+            f"component:github-branch:{REPOSITORY_ID}:{MAIN_BRANCH_ID}",
+            f"service:github-main:{REPOSITORY_ID}",
+            f"service:github-pr:{REPOSITORY_ID}:57",
+            f"gate:github-merge:{REPOSITORY_ID}:{MAIN_BRANCH_ID}",
+            f"deployment:github:{REPOSITORY_ID}:{MAIN_BRANCH_ID}",
+        ]
+
+        def guard():
+            return resources.acquire_merge_guard_resources(
+                guard_owner, owner, guard_keys, repository=str(repository),
+                changed_paths=[str(changed_path)], purpose="actual delegated guard",
+                metadata={"merge_guard": {
+                    "head_sha": "a" * 40, "diff_sha256": "b" * 64,
+                    "base_branch": "main", "head_branch": "feat/work",
+                }},
+                delegated_bureau=delegation,
+            )
+
+        def release():
+            return resources.release_bureau_pr_owner(
+                run_id, keys, claim_intent_sha256=claim,
+                publication_sha256=publication,
+                expected_leases=delegation["lease_snapshots"],
+            )
+
+        acquired = guard()
+        original = resources.inspect_resource(keys[0])
+        with self.assertRaises(resources.ResourceConflict):
+            release()
+        self.assertEqual(original, resources.inspect_resource(keys[0]))
+        self.assertIsNone(resources.read_bureau_pr_owner_release(run_id))
+        self.assertEqual(
+            sorted(acquired["held_resource_keys"]),
+            sorted(row["resource_key"] for row in resources.list_resources(owner_id=guard_owner)),
+        )
+        resources.release_resources(guard_owner, acquired["held_resource_keys"])
+        receipt = release()
+        self.assertTrue(receipt["release_confirmed"])
+        self.assertEqual(receipt, release())
+        # A previously signed delegation cannot acquire another guard.
+        with self.assertRaisesRegex(PermissionError, "retired Bureau PR owner"):
+            guard()
+        self.assertEqual([], resources.list_resources(owner_id=guard_owner))
+
+    def test_bureau_pr_release_fence_blocks_legacy_sql_writer(self):
+        run_id, owner, claim, publication, keys, snapshots = self._bureau_pr_release_fixture()
+        receipt = resources.release_bureau_pr_owner(
+            run_id, keys, claim_intent_sha256=claim,
+            publication_sha256=publication, expected_leases=snapshots,
+        )
+        successor = "operator:pr-retirement-successor"
+        resources.acquire_resources(successor, [keys[0]], purpose="unrelated writer")
+        # Model the schema-3 SQL used by a previous binary. The persisted
+        # native constraint is independent of the current Python checks.
+        with sqlite3.connect(self.database) as connection:
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "retired Bureau PR owner"):
+                connection.execute(
+                    "UPDATE leases SET owner_id=? WHERE resource_key=?", (owner, keys[0]),
+                )
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "retired Bureau PR owner"):
+                connection.execute(
+                    "INSERT INTO leases SELECT ?,?,purpose,acquired_at_unix,updated_at_unix,"
+                    "expires_at_unix,metadata_sha256,metadata_json,reclaimed_from_owner "
+                    "FROM leases WHERE resource_key=?", (keys[1], owner, keys[0]),
+                )
+        self.assertEqual(receipt, resources.read_bureau_pr_owner_release(run_id))
+        self.assertEqual(successor, resources.inspect_resource(keys[0])["owner_id"])
+        self.assertIsNone(resources.inspect_resource(keys[1]))
+
+
     def test_bureau_pr_owner_release_rejects_missing_or_changed_original(self):
         run_id, owner, claim, publication, keys, snapshots = (
             self._bureau_pr_release_fixture()
