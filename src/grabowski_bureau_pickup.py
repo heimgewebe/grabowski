@@ -9001,7 +9001,7 @@ def _verify_release_binding(
         expected = expected_by_key.get(key)
         if expected is None:
             raise BureauPickupError("lease-release-snapshot-missing")
-        observed = resources.inspect_resource(key)
+        observed = resources.inspect_resource(key, include_expired=True)
         if observed is None:
             preserved_keys.append(key)
             continue
@@ -9164,7 +9164,7 @@ def _release_terminal_run_locked(
     if existing_release_path.is_file() and not existing_release_path.is_symlink():
         remaining_existing: dict[str, dict[str, Any]] = {}
         for key in acquisition["resource_keys"]:
-            observed = resources.inspect_resource(key)
+            observed = resources.inspect_resource(key, include_expired=True)
             if (
                 observed is not None
                 and observed.get("owner_id") == acquisition["owner_id"]
@@ -9202,6 +9202,8 @@ def _release_terminal_run_locked(
                 "release": saved_release,
                 "journal": str(run_dir),
             }
+        raise BureauPickupError("terminal-release-existing-result-owner-rows",
+                                details={"resource_keys": sorted(remaining_existing)})
     status, effective_binding = _coordination_status_for_binding(
         normalized_run_id, binding
     )
@@ -9250,7 +9252,7 @@ def _release_terminal_run_locked(
     _write_bound_json(run_dir / "release-result.json", result)
     remaining: dict[str, dict[str, Any]] = {}
     for key in keys:
-        observed = resources.inspect_resource(key)
+        observed = resources.inspect_resource(key, include_expired=True)
         if observed is not None and observed.get("owner_id") == owner_id:
             remaining[key] = observed
     if remaining:

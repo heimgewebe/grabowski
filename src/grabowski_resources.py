@@ -8569,10 +8569,13 @@ def release_resources(
 
 
 def inspect_resource(
-    resource_key: str, *, read_only: bool = False, private_snapshot: bool = False
+    resource_key: str, *, read_only: bool = False, private_snapshot: bool = False,
+    include_expired: bool = False,
 ) -> dict[str, Any] | None:
     key = normalize_resource_key(resource_key)
     now = _now()
+    if not isinstance(include_expired, bool):
+        raise ValueError("include_expired must be boolean")
     if not isinstance(read_only, bool):
         raise ValueError("read_only must be boolean")
     if not isinstance(private_snapshot, bool) or (private_snapshot and not read_only):
@@ -8589,9 +8592,9 @@ def inspect_resource(
         row = connection.execute(
             "SELECT * FROM leases WHERE resource_key=?", (key,)
         ).fetchone()
-    if row is None or not _is_live_lease(
+    if row is None or (not include_expired and not _is_live_lease(
         expires_at_unix=row["expires_at_unix"], now_unix=now
-    ):
+    )):
         return None
     return _public(row)
 
