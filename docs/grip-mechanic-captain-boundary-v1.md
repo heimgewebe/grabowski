@@ -24,6 +24,15 @@ prepared request.
 
 `captain-settlement-prepare` is read-only and derives one ordinary Captain execution request from the exact selected PR, review and live evidence. Its `prepare_pr_settlement` selector requires `actor_id` and `purpose`, with optional `lease_owner_id`. Supplying the existing `review_batch_id` selects the immutable, authenticated high-critical batch. Without a batch ID, `local_repo` must select the exact PR worktree: the adapter reads the documented untracked `.review-audits/pr-<PR>-self-review.json` and any existing `pr-<PR>-self-review-audit.json` from that directory, without accepting arbitrary paths or caller-provided audit data.
 
+PR settlement preparation derives its existing status projection from the live
+GitHub PR identity before and after the required-check observation. The source
+is the already allowlisted Captain projection; its digest references those
+native observations. It does not depend on Bureau repository registration or
+unrelated Bureau health. Bureau-owned resource leases and explicit run
+delegation remain subject to the existing atomic merge guard. This change
+does not release any PR from review, CI, branch protection, finding debt,
+authority or lease checks.
+
 The installed review gate re-evaluates the existing self-review against complete current PR file evidence and the exact head, base and diff. This derives the actual policy tier and depth for `documentation`, `very_small`, `standard` and `important_repo`; a high-critical classification still requires the sealed batch. Any existing audit must agree with the re-evaluated evidence, and an existing explicit independent-review requirement is preserved. No additional review iteration is created or claimed, and no local audit is overwritten. Tracked, symlinked, non-owner-controlled, stale, malformed or insufficient evidence fails closed. All existing Captain preflight and atomic merge guard requirements remain in force; preparation neither authorizes nor executes the merge.
 
 ## Captain authority gates

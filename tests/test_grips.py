@@ -14017,7 +14017,6 @@ class CaptainAuthorityPathTests(unittest.TestCase):
             "baseRefName": action["target"]["base"],
             "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
         }
-        status = {"healthy": True, "generated_at": datetime.now(timezone.utc).isoformat()}
         checks = {"status": "green", "required_check_count": 1,
                   "required_check_names": ["validate"]}
         # Ordinary diagnostic calls retain their exact local-only transport
@@ -14041,7 +14040,8 @@ class CaptainAuthorityPathTests(unittest.TestCase):
         with patch.object(merge_guard, "merge_guard_repository_identity",
                           return_value=(Path(request["local_repo"]), action["target"]["repo"])), \
              patch.object(orchestration, "_settlement_read_sealed_review", return_value=audit), \
-             patch.object(orchestration, "_settlement_bureau_status", return_value=status), \
+             patch("grabowski_bureau_intake._invoke_bureau", \
+                   side_effect=AssertionError("PR settlement must not call Bureau")) as bureau, \
              patch.object(grips, "_captain_pr_view", return_value=(live, {})), \
              patch.object(merge_guard, "required_pr_checks_probe", return_value=checks), \
              patch.object(merge_guard, "high_critical_review_pass_evidence_errors", return_value=[]):
@@ -14054,6 +14054,15 @@ class CaptainAuthorityPathTests(unittest.TestCase):
             self.assertEqual(audit, prepared["review_evidence"])
             self.assertEqual("passed", prepared["ci_evidence"]["state"])
             self.assertEqual(grips.sha256_json(prepared["status_projection"]), prepared["status_projection_sha256"])
+            projection = prepared["status_projection"]
+            self.assertEqual("captain status-projection", projection["source"])
+            self.assertTrue(projection["healthy"])
+            self.assertEqual(grips.sha256_json({
+                "repo": action["target"]["repo"], "pr": audit["pr"],
+                "base": action["target"]["base"], "before": live, "after": live,
+                "required_checks": checks,
+            }), projection["receipt_ref"])
+            bureau.assert_not_called()
             self.assertNotIn("prepare_pr_settlement", prepared)
             self.assertFalse(result["output"]["execution_invoked"])
             self.assertEqual(merge_guard.captain_request_sha256(prepared),
@@ -14097,7 +14106,7 @@ class CaptainAuthorityPathTests(unittest.TestCase):
                 blocked = grips.grip_run("captain-settlement-prepare", request, profile="captain")
                 self.assertEqual("blocked", blocked["receipt"]["status"])
                 self.assertNotIn("prepared_parameters", blocked["output"])
-            with patch.object(orchestration, "_settlement_bureau_status", return_value={**status, "healthy": False}):
+            with patch.object(merge_guard, "required_pr_checks_probe", return_value={"status": "red"}):
                 blocked = grips.grip_run("captain-settlement-prepare", request, profile="captain")
                 self.assertEqual("blocked", blocked["receipt"]["status"])
                 self.assertNotIn("prepared_parameters", blocked["output"])
@@ -14122,11 +14131,6 @@ class CaptainAuthorityPathTests(unittest.TestCase):
                 blocked = grips.grip_run("captain-settlement-prepare", request, profile="captain")
                 self.assertEqual("blocked", blocked["receipt"]["status"])
                 self.assertNotIn("prepared_parameters", blocked["output"])
-            with patch.object(orchestration, "_settlement_bureau_status",
-                              return_value={**status, "generated_at": "2020-01-01T00:00:00Z"}):
-                blocked = grips.grip_run("captain-settlement-prepare", request, profile="captain")
-                self.assertEqual("blocked", blocked["receipt"]["status"])
-                self.assertNotIn("prepared_parameters", blocked["output"])
             with patch.object(grips, "_run_captain_pr_merge", side_effect=AssertionError("preview cannot merge")) as merge:
                 prepared_only = grips.grip_run("captain-settlement-prepare", request, profile="captain")
                 self.assertEqual("passed", prepared_only["receipt"]["status"])
@@ -14139,6 +14143,8 @@ class CaptainAuthorityPathTests(unittest.TestCase):
         audit = dict(_self_review_audit(head=CAPTAIN_HEAD, diff_sha256=CAPTAIN_DIFF),
                      base_sha=CAPTAIN_BASE_SHA, pr=96)
         action = full["actions"][0]
+        action["target"]["repo"] = "example/external-app"
+        audit["repo"] = action["target"]["repo"]
         request = {
             "actions": full["actions"], "local_repo": "/tmp/exact-settlement",
             "trusted_owner_mode": True,
@@ -14152,14 +14158,14 @@ class CaptainAuthorityPathTests(unittest.TestCase):
             "baseRefName": action["target"]["base"],
             "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN",
         }
-        status = {"healthy": True, "generated_at": datetime.now(timezone.utc).isoformat()}
         checks = {"status": "green", "required_check_count": 1, "required_check_names": ["validate"]}
         with patch.object(merge_guard, "merge_guard_repository_identity",
                           return_value=(Path(request["local_repo"]), action["target"]["repo"])), \
              patch.object(orchestration, "_settlement_read_local_review", return_value=audit) as ordinary, \
              patch.object(orchestration, "_settlement_read_sealed_review",
                           side_effect=AssertionError("ordinary preparation must not invent a batch")), \
-             patch.object(orchestration, "_settlement_bureau_status", return_value=status), \
+             patch("grabowski_bureau_intake._invoke_bureau", \
+                   side_effect=AssertionError("PR settlement must not call Bureau")) as bureau, \
              patch.object(grips, "_captain_pr_view", return_value=(live, {})), \
              patch.object(merge_guard, "required_pr_checks_probe", return_value=checks), \
              patch.object(grips, "_run_captain_pr_merge", side_effect=AssertionError("preview cannot merge")) as merge:
@@ -14168,6 +14174,9 @@ class CaptainAuthorityPathTests(unittest.TestCase):
             self.assertEqual(audit, result["output"]["prepared_parameters"]["review_evidence"])
             self.assertFalse(result["output"]["execution_invoked"])
             ordinary.assert_called_once()
+            bureau.assert_not_called()
+            self.assertEqual("captain status-projection",
+                             result["output"]["prepared_parameters"]["status_projection"]["source"])
             merge.assert_not_called()
             with patch.object(merge_guard, "required_pr_checks_probe", return_value={"status": "red"}):
                 result = grips.grip_run("captain-settlement-prepare", request, profile="captain")
