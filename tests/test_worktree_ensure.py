@@ -2168,12 +2168,15 @@ class WorktreeEnsureTests(unittest.TestCase):
         )
 
     @contextmanager
-    def native_same_checkout_fixture(self, *, advance=False, archived=False, variant=""):
+    def native_same_checkout_fixture(
+        self, *, advance=False, archived=False, variant="", source_kind="direct"
+    ):
         import grabowski_work_acquire as acquire
 
         suffix = f"-{variant}" if variant else ""
         params = {
-            "source_kind": "direct", "source_id": "test:handoff",
+            "source_kind": source_kind,
+            "source_id": "test/repo#41" if source_kind == "github_issue" else "test:handoff",
             "controller_actor": "test:controller", "repo": str(self.repo),
             "base_head": self.head, "branch": "feat/native-handoff" + suffix,
             "target_path": str(self.worktree_root / ("native" + suffix)),
@@ -2259,6 +2262,49 @@ class WorktreeEnsureTests(unittest.TestCase):
             successor = {**params, "source_kind": "work_lane", "source_id": first["lane_id"],
                          "base_head": remote_head, "idempotency_key": "native-successor" + suffix}
             yield acquire, params, closed, successor, invoke, ensure, publication
+
+    def test_native_issue_handoff_preserves_historical_source(self) -> None:
+        with self.native_same_checkout_fixture(
+            variant="issue-source", source_kind="github_issue",
+        ) as (acquire, params, prior, successor, invoke, ensure, publication):
+            target = Path(params["target_path"])
+            receipt = acquire._state_root() / f"{prior['lane_id']}.json"
+            before = receipt.read_bytes()
+            source = {"kind": "github_issue", "id": "test/repo#41"}
+            self.assertEqual(source, prior["lifecycle_source"])
+            self.assertEqual(source, prior["worktree_receipt"]["lifecycle"]["source"])
+            result = invoke(successor)
+            self.assertEqual("ready", result["state"], result)
+            self.assertEqual(before, receipt.read_bytes())
+            self.assertEqual(
+                {"kind": "work_lane", "id": result["lane_id"]},
+                result["lifecycle_source"],
+            )
+            handoff = result["checkout_handoff"]
+            self.assertEqual(prior["receipt_sha256"], handoff["predecessor_receipt_sha256"])
+            self.assertEqual("github_issue", handoff["retained_identity"]["source_kind"])
+            self.assertEqual("test/repo#41", handoff["retained_identity"]["source_id"])
+            self.assertEqual(42, handoff["publication"]["pr_number"])
+            self.assertEqual(successor["base_head"], self._git(target, "rev-parse", "HEAD").stdout.strip())
+            self.assertEqual("", self._git(target, "status", "--porcelain").stdout)
+            self.assertFalse(acquire._terminal_lane_resource_observation(prior)[2])
+            self.assertEqual("ready", invoke(successor)["state"])
+
+    def test_native_issue_handoff_requires_bound_publication(self) -> None:
+        with self.native_same_checkout_fixture(
+            variant="issue-unbound", source_kind="github_issue",
+        ) as (acquire, params, prior, successor, invoke, ensure, publication):
+            receipt = acquire._state_root() / f"{prior['lane_id']}.json"
+            old = acquire._read_state(receipt)
+            old["terminal_closeout"].pop("published_pr")
+            acquire._write_state(receipt, old)
+            before = receipt.read_bytes()
+            result = invoke(successor)
+            self.assertEqual("blocked", result["state"], result)
+            self.assertEqual("CHECKOUT_HANDOFF_DENIED", result["error_class"])
+            self.assertFalse(result["effect_observed"])
+            self.assertEqual(before, receipt.read_bytes())
+            self.assertFalse(acquire._terminal_lane_resource_observation(result)[2])
 
     def test_native_handoff_adopts_exact_published_descendant(self) -> None:
         for archived in (False, True):
