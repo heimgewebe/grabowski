@@ -19,8 +19,11 @@ class SignedGeneratedDiffBudgetTests(unittest.TestCase):
         # PR #237 on base 9390e869 -> head 2e6f343c with --full-index.
         self.assertLessEqual(35_776_527, review.FIRST_PARTY_MAX_DIFF_BYTES)
         self.assertLessEqual(4_158, review.FIRST_PARTY_MAX_CHANGED_PATHS)
-        self.assertEqual(review.FIRST_PARTY_MAX_DIFF_BYTES, 36 * 1024 * 1024)
-        self.assertEqual(review.FIRST_PARTY_MAX_CHANGED_PATHS, 4_608)
+        # Actual #254: full-index bytes and complete changed-file inventory.
+        self.assertLessEqual(44_301_723, review.FIRST_PARTY_MAX_DIFF_BYTES)
+        self.assertLessEqual(5_141, review.FIRST_PARTY_MAX_CHANGED_PATHS)
+        self.assertEqual(review.FIRST_PARTY_MAX_DIFF_BYTES, 64 * 1024 * 1024)
+        self.assertEqual(review.FIRST_PARTY_MAX_CHANGED_PATHS, 10_000)
         # The existing bounded, signed chunk contract remains unchanged.
         self.assertEqual(review.FIRST_PARTY_MAX_READ_BYTES, 768 * 1024)
         self.assertEqual(review.FIRST_PARTY_MAX_READ_LINES, 1_000)
@@ -44,7 +47,7 @@ class SignedGeneratedDiffBudgetTests(unittest.TestCase):
                    "review_purpose": "pull_request"}
         with mock.patch.object(review, "_git_read", return_value=b"diff --git a/x b/x\n") as read:
             review._first_party_diff(Path("."), binding)
-        self.assertEqual(read.call_args.kwargs["maximum"], 36 * 1024 * 1024)
+        self.assertEqual(read.call_args.kwargs["maximum"], review.FIRST_PARTY_MAX_DIFF_BYTES)
         argv = read.call_args.args[1]
         self.assertIn("--full-index", argv)
         self.assertIn("--no-renames", argv)

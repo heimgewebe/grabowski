@@ -31,6 +31,9 @@ from grabowski_pr_diff import (  # noqa: E402
     github_pr_diff_identity_sha256,
     github_pr_diff_identity_sha256_v1,
     bound_local_pr_git_diff,
+    bound_local_pr_file_records,
+    large_pr_file_sample_errors,
+    GITHUB_PR_FILES_API_LIMIT,
     local_pr_git_environment,
 )
 
@@ -864,6 +867,41 @@ def _local_bound_pr_diff_bytes(repo: Path, view: Any) -> bytes:
     return raw_diff
 
 
+def _large_pr_identity(view: Any, *, repo_slug: str, pr: int) -> tuple[Any, ...]:
+    """Bind the no-rename local inventory to the exact live same-repo PR."""
+    if not isinstance(view, dict):
+        raise RuntimeError("large PR metadata unavailable")
+    head_repo = view.get("headRepository")
+    base, head = view.get("baseRefOid"), view.get("headRefOid")
+    count = view.get("changedFiles")
+    if (
+        view.get("number") != pr or view.get("state") != "OPEN"
+        or _target_repo_from_pr_url(view.get("url"), expected_pr=pr) != repo_slug
+        or not isinstance(head_repo, dict)
+        or _canonical_repo_slug(head_repo.get("nameWithOwner")) != repo_slug
+        or any(not isinstance(sha, str) or re.fullmatch(r"[0-9a-f]{40}", sha) is None
+               for sha in (base, head))
+        or type(count) is not int or count <= GITHUB_PR_FILES_API_LIMIT
+    ):
+        raise RuntimeError("large PR requires exact open same-repository head/base identity")
+    return base, head, count, view.get("baseRefName")
+
+
+def _large_pr_file_evidence(
+    repo: Path, view: Any, *, repo_slug: str, pr: int,
+) -> tuple[list[dict[str, Any]], str]:
+    base, head, count, _ = _large_pr_identity(view, repo_slug=repo_slug, pr=pr)
+    records, merge_base = bound_local_pr_file_records(repo, base=base, head=head)
+    errors = large_pr_file_sample_errors(records, changed_files=count, sample=view.get("files"))
+    if errors:
+        raise RuntimeError("large PR local/provider file evidence disagrees: " + "; ".join(errors))
+    if _complete_pr_diff_paths({
+        "pullFilesEvidenceComplete": True, "files": records,
+    }) is None:
+        raise RuntimeError("large PR local file evidence invalid")
+    return records, merge_base
+
+
 def load_pr_state(repo: Path, pr: int) -> dict[str, Any]:
     view = _run_json(repo, ["gh", "pr", "view", str(pr), "--json", ",".join(PR_FIELDS)])
     checks = _run_json(repo, ["gh", "pr", "checks", str(pr), "--json", ",".join(CHECK_FIELDS)], allow_nonzero=True)
@@ -871,6 +909,9 @@ def load_pr_state(repo: Path, pr: int) -> dict[str, Any]:
     checkout_name = repo_info.get("nameWithOwner") if isinstance(repo_info, dict) else None
     target_name = _target_repo_from_pr_url(view.get("url"), expected_pr=pr) if isinstance(view, dict) else None
     pull_files_complete = False
+    large_merge_base: str | None = None
+    large_error: str | None = None
+    large_mode = isinstance(view, dict) and type(view.get("changedFiles")) is int and view["changedFiles"] > GITHUB_PR_FILES_API_LIMIT
     if isinstance(view, dict):
         changed_files = view.get("changedFiles")
         changed_files_valid = (
@@ -878,7 +919,18 @@ def load_pr_state(repo: Path, pr: int) -> dict[str, Any]:
             and not isinstance(changed_files, bool)
             and changed_files >= 0
         )
-        if isinstance(target_name, str) and changed_files_valid:
+        if large_mode:
+            try:
+                if not isinstance(target_name, str) or _canonical_repo_slug(checkout_name) != target_name:
+                    raise RuntimeError("large PR checkout identity does not match target")
+                pull_files, large_merge_base = _large_pr_file_evidence(
+                    repo, view, repo_slug=target_name, pr=pr,
+                )
+                view["files"] = pull_files
+                pull_files_complete = True
+            except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                large_error = _brief_error(str(exc))
+        elif isinstance(target_name, str) and changed_files_valid:
             try:
                 pull_files = _load_pull_file_evidence(repo, repo_slug=target_name, pr=pr)
             except RuntimeError:
@@ -905,26 +957,44 @@ def load_pr_state(repo: Path, pr: int) -> dict[str, Any]:
     pr_diff_source: str | None = None
     pr_diff_provider_error: str | None = None
     raw_pr_diff_bytes: bytes | None = None
-    try:
-        raw_pr_diff_bytes, pr_diff_provider_error, provider_too_large = (
-            _current_pr_diff_bytes(repo, pr, changed_files=view.get("changedFiles"))
-        )
-    except RuntimeError as exc:
-        pr_diff_error = _brief_error(str(exc))
+    if large_mode:
+        try:
+            if not pull_files_complete or large_merge_base is None:
+                raise RuntimeError(large_error or "large PR file evidence unavailable")
+            raw_pr_diff_bytes = bound_local_pr_git_diff(
+                repo, merge_base=large_merge_base, head=view["headRefOid"],
+            )
+            updated = _run_json(repo, ["gh", "pr", "view", str(pr), "--json", ",".join(PR_FIELDS)])
+            if not raw_pr_diff_bytes or _large_pr_identity(
+                updated, repo_slug=target_name, pr=pr
+            ) != _large_pr_identity(view, repo_slug=target_name, pr=pr):
+                raise RuntimeError("large PR identity changed during local diff readback")
+            pr_diff_source = "local-bound-git-diff-after-github-files-api-cap"
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            raw_pr_diff_bytes = None
+            view["pullFilesEvidenceComplete"] = False
+            pr_diff_error = _brief_error(str(exc))
     else:
-        if raw_pr_diff_bytes is not None:
-            pr_diff_source = "github-pr-diff"
-        elif provider_too_large:
-            try:
-                raw_pr_diff_bytes = _local_bound_pr_diff_bytes(repo, view)
-                pr_diff_source = "local-bound-git-diff-after-github-too-large"
-            except RuntimeError as fallback_exc:
-                pr_diff_error = (
-                    f"{pr_diff_provider_error}; local PR diff fallback unavailable: "
-                    f"{_brief_error(str(fallback_exc))}"
-                )
+        try:
+            raw_pr_diff_bytes, pr_diff_provider_error, provider_too_large = (
+                _current_pr_diff_bytes(repo, pr, changed_files=view.get("changedFiles"))
+            )
+        except RuntimeError as exc:
+            pr_diff_error = _brief_error(str(exc))
         else:
-            pr_diff_error = pr_diff_provider_error
+            if raw_pr_diff_bytes is not None:
+                pr_diff_source = "github-pr-diff"
+            elif provider_too_large:
+                try:
+                    raw_pr_diff_bytes = _local_bound_pr_diff_bytes(repo, view)
+                    pr_diff_source = "local-bound-git-diff-after-github-too-large"
+                except RuntimeError as fallback_exc:
+                    pr_diff_error = (
+                        f"{pr_diff_provider_error}; local PR diff fallback unavailable: "
+                        f"{_brief_error(str(fallback_exc))}"
+                    )
+            else:
+                pr_diff_error = pr_diff_provider_error
     if raw_pr_diff_bytes is not None:
         pr_diff_bytes = canonicalize_github_pr_diff_identity(raw_pr_diff_bytes)
         pr_diff_previous_bytes = canonicalize_github_pr_diff_identity_v1(

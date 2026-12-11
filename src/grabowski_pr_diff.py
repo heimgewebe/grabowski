@@ -67,7 +67,14 @@ def github_pr_diff_identity_sha256_v1(diff_bytes: bytes) -> str:
     """Return the immediately preceding canonical identity for transition checks."""
     return hashlib.sha256(canonicalize_github_pr_diff_identity_v1(diff_bytes)).hexdigest()
 
-LOCAL_PR_DIFF_MAX_BYTES = 32 * 1024 * 1024
+# One admission budget across local review, signed diff and atomic merge.
+# Commonworld #254: 44,301,723 full-index bytes and 5,141 paths. Acquisition
+# is bounded while Git is producing output, never by truncating a completed diff.
+LOCAL_PR_DIFF_MAX_BYTES = 64 * 1024 * 1024
+LOCAL_PR_MAX_CHANGED_PATHS = 10_000
+LOCAL_PR_MAX_CHANGED_PATH_BYTES = 1024 * 1024
+LOCAL_PR_MAX_SINGLE_PATH_BYTES = 8 * 1024
+GITHUB_PR_FILES_API_LIMIT = 3_000
 _LOCAL_DIFF_STDERR_LIMIT = 128 * 1024
 
 
@@ -180,6 +187,86 @@ def local_pr_git_environment() -> dict[str, str]:
         LC_ALL="C",
     )
     return env
+
+
+def bound_local_pr_file_records(
+    repo: Path, *, base: str, head: str,
+) -> tuple[list[dict[str, str]], str]:
+    """Read exact no-rename file statuses from immutable, complete Git history."""
+    if any(not isinstance(sha, str) or re.fullmatch(r"[a-f0-9]{40}", sha) is None
+           for sha in (base, head)):
+        raise BoundLocalDiffError("invalid local PR revisions")
+    repo = Path(repo).resolve()
+    env = local_pr_git_environment()
+
+    def read(*args: str, limit: int = 8192) -> bytes:
+        return _bounded_git_capture(
+            ["git", "-C", str(repo), "--no-replace-objects", *args],
+            cwd=str(repo), env=env, stdout_limit=limit, timeout=60,
+        )
+
+    if read("rev-parse", "--is-shallow-repository").strip() != b"false":
+        raise BoundLocalDiffError("local PR file evidence requires complete history")
+    bases = read("merge-base", "--all", base, head).splitlines()
+    if len(bases) != 1 or re.fullmatch(rb"[a-f0-9]{40}", bases[0]) is None:
+        raise BoundLocalDiffError("local PR file evidence requires unique merge base")
+    merge_base = bases[0].decode("ascii")
+    raw = read(
+        "diff", "--name-status", "-z", "--no-ext-diff", "--no-textconv",
+        "--no-renames", "--ignore-submodules=none", "--no-color",
+        merge_base, head, "--", limit=LOCAL_PR_MAX_CHANGED_PATH_BYTES,
+    )
+    if not raw or not raw.endswith(b"\0"):
+        raise BoundLocalDiffError("local PR file evidence incomplete")
+    parts = raw[:-1].split(b"\0")
+    if len(parts) % 2 or not 1 <= len(parts) // 2 <= LOCAL_PR_MAX_CHANGED_PATHS:
+        raise BoundLocalDiffError("local PR file count invalid")
+    statuses = {b"A": "added", b"M": "modified", b"D": "removed"}
+    records: dict[str, str] = {}
+    for status, value in zip(parts[::2], parts[1::2]):
+        try:
+            path = value.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise BoundLocalDiffError("local PR path is not UTF-8") from exc
+        if (
+            status not in statuses or not path or path.startswith("/")
+            or any(part in {"", ".", ".."} for part in path.split("/"))
+            or len(value) > LOCAL_PR_MAX_SINGLE_PATH_BYTES or path in records
+        ):
+            raise BoundLocalDiffError("local PR file path/status invalid or ambiguous")
+        records[path] = statuses[status]
+    return [{"path": path, "status": records[path]} for path in sorted(records)], merge_base
+
+
+def large_pr_file_sample_errors(
+    records: list[dict[str, str]], *, changed_files: int, sample: object,
+) -> list[str]:
+    """Provider count and bounded sample corroborate, never replace, Git objects."""
+    errors: list[str] = []
+    if type(changed_files) is not int or not 1 <= changed_files <= LOCAL_PR_MAX_CHANGED_PATHS:
+        return ["large_pr_count_out_of_bounds"]
+    if len(records) != changed_files:
+        errors.append("large_pr_changed_file_count_drift")
+    if not isinstance(sample, list) or not 1 <= len(sample) <= min(100, changed_files):
+        return [*errors, "large_pr_provider_file_sample_missing_or_invalid"]
+    local = {item["path"]: item["status"] for item in records}
+    provider_status = {"ADDED": "added", "MODIFIED": "modified", "DELETED": "removed"}
+    seen: set[str] = set()
+    for index, item in enumerate(sample):
+        if not isinstance(item, dict):
+            errors.append(f"large_pr_provider_file_invalid:{index}")
+            continue
+        path, change = item.get("path"), item.get("changeType")
+        if (
+            not isinstance(path, str) or path in seen or path not in local
+            or not isinstance(change, str) or change not in provider_status
+            or item.get("previousPath") is not None
+            or provider_status[change] != local[path]
+        ):
+            errors.append(f"large_pr_provider_sample_drift:{index}")
+            continue
+        seen.add(path)
+    return errors
 
 
 def bound_local_pr_git_diff(

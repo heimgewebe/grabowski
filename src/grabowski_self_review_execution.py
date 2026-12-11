@@ -26,6 +26,11 @@ import tempfile
 import time
 from typing import Any, Callable
 
+from grabowski_pr_diff import (
+    LOCAL_PR_DIFF_MAX_BYTES, LOCAL_PR_MAX_CHANGED_PATHS, _bounded_git_capture,
+    BoundLocalDiffError,
+)
+
 KIND = "grabowski_server_self_review_pass"
 PRODUCER = "grabowski-self-review-runner"
 PRINCIPAL = "grabowski-review-gate@heimgewebe"
@@ -78,8 +83,8 @@ FIRST_PARTY_REVIEW_ROOT = (
     Path.home() / ".local/state/grabowski/first-party-self-reviews"
 )
 FIRST_PARTY_SESSION_TTL_SECONDS = 24 * 60 * 60
-FIRST_PARTY_MAX_DIFF_BYTES = 36 * 1024 * 1024
-FIRST_PARTY_MAX_CHANGED_PATHS = 4608
+FIRST_PARTY_MAX_DIFF_BYTES = LOCAL_PR_DIFF_MAX_BYTES
+FIRST_PARTY_MAX_CHANGED_PATHS = LOCAL_PR_MAX_CHANGED_PATHS
 # Signed session inventories and exact axis read sets use bounded larger records.
 FIRST_PARTY_MAX_SESSION_BYTES = 512 * 1024
 # Axes bind the exact authenticated read-ID snapshot. Large reviews need a
@@ -1128,9 +1133,20 @@ def _git_read(
         if not key.startswith("GIT_")
     }
     environment.update({"GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"})
+    argv = ["git", "--no-replace-objects", "-C", str(repository), *arguments]
+    if arguments and arguments[0] == "diff" and input_data is None:
+        # Keep the canonical full-index rendering and historical digest while
+        # enforcing the shared cap before allocation, as Git produces bytes.
+        try:
+            return _bounded_git_capture(
+                argv, cwd=str(repository), env=environment,
+                stdout_limit=maximum, timeout=timeout,
+            )
+        except (OSError, BoundLocalDiffError, subprocess.SubprocessError) as exc:
+            raise ReviewExecutionRejected("first-party review Git read failed or over budget") from exc
     try:
         result = subprocess.run(
-            ["git", "--no-replace-objects", "-C", str(repository), *arguments],
+            argv,
             capture_output=True, timeout=timeout, check=False,
             env=environment,
             **({"input": input_data} if input_data is not None else {}),

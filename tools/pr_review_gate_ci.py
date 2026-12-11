@@ -22,6 +22,8 @@ from grabowski_pr_diff import (  # noqa: E402
     BoundLocalDiffError,
     _bounded_git_capture,
     bound_local_pr_git_diff,
+    GITHUB_PR_FILES_API_LIMIT,
+    LOCAL_PR_MAX_CHANGED_PATHS,
     local_pr_git_environment,
 )
 
@@ -656,7 +658,7 @@ def load_live_pr(repo_name: str, pr_number: int) -> dict[str, Any]:
             "--repo",
             repo_name,
             "--json",
-            "number,state,isDraft,headRefOid,baseRefOid,changedFiles,additions,deletions,files,url,title",
+            "number,state,isDraft,headRefOid,baseRefOid,baseRefName,headRepository,changedFiles,additions,deletions,files,url,title",
         ]
     )
 
@@ -718,9 +720,13 @@ def _require_rename_aware_pr(
         _normalize_repo(repo_name) != repo_name
         or type(pr_number) is not int or pr_number <= 0
         or not isinstance(pr, dict) or pr.get("number") != pr_number
-        or type(count) is not int or count <= 0 or count > 3000
+        or type(count) is not int or count <= 0 or count > LOCAL_PR_MAX_CHANGED_PATHS
     ):
         raise CiEvidenceError("complete rename-aware PR file evidence is missing or invalid")
+    if count > GITHUB_PR_FILES_API_LIMIT:
+        records, _ = _large_pr_local_files(repo_name, pr_number, pr)
+        _reobserve_large_pr(repo_name, pr_number, pr)
+        return {**pr, "files": records, "pullFilesEvidenceComplete": True}
     try:
         rest_files = gate._load_pull_file_evidence(
             Path.cwd(), repo_slug=repo_name, pr=pr_number
@@ -846,6 +852,38 @@ def _fetch_exact_review_objects(
     )
 
 
+def _large_pr_local_files(
+    repo_name: str, pr_number: int, pr: dict[str, Any],
+) -> tuple[list[dict[str, Any]], str]:
+    repo = Path.cwd().resolve()
+    try:
+        base, head, _, _ = gate._large_pr_identity(pr, repo_slug=repo_name, pr=pr_number)
+        if _trusted_revision_git(repo, "rev-parse", "--is-shallow-repository").strip() != b"false":
+            raise CiEvidenceError("large PR requires complete Git history")
+        try:
+            _trusted_revision_git(repo, "cat-file", "-e", f"{base}^{{commit}}", limit=8192)
+            _trusted_revision_git(repo, "cat-file", "-e", f"{head}^{{commit}}", limit=8192)
+        except CiEvidenceError:
+            _fetch_exact_review_objects(
+                repo, repo_name, pr_number, base=base, head=head,
+                base_ref=pr.get("baseRefName"),
+            )
+        return gate._large_pr_file_evidence(repo, pr, repo_slug=repo_name, pr=pr_number)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        raise CiEvidenceError("large PR exact file evidence unavailable") from exc
+
+
+def _reobserve_large_pr(repo_name: str, pr_number: int, pr: dict[str, Any]) -> None:
+    try:
+        updated = load_live_pr(repo_name, pr_number)
+        if gate._large_pr_identity(updated, repo_slug=repo_name, pr=pr_number) != gate._large_pr_identity(
+            pr, repo_slug=repo_name, pr=pr_number
+        ):
+            raise CiEvidenceError("large PR changed during local readback")
+    except RuntimeError as exc:
+        raise CiEvidenceError("large PR identity unavailable during local readback") from exc
+
+
 def _bound_oversized_diff(repo_name: str, pr_number: int) -> bytes:
     """Prove a complete provider-sized diff from immutable PR commits.
 
@@ -859,10 +897,20 @@ def _bound_oversized_diff(repo_name: str, pr_number: int) -> bytes:
     if (
         pr.get("state") != "OPEN"
         or base is None or head is None
-        or type(count) is not int or not 0 < count <= 3000
+        or type(count) is not int or not 0 < count <= LOCAL_PR_MAX_CHANGED_PATHS
     ):
         raise CiEvidenceError("local PR fallback requires exact open head/base and file count")
     repo = Path.cwd().resolve()
+    if count > GITHUB_PR_FILES_API_LIMIT:
+        _, merge_base = _large_pr_local_files(repo_name, pr_number, pr)
+        try:
+            diff = bound_local_pr_git_diff(repo, merge_base=merge_base, head=head)
+        except (BoundLocalDiffError, OSError, subprocess.SubprocessError) as exc:
+            raise CiEvidenceError("large PR trusted diff could not be proven") from exc
+        if not diff:
+            raise CiEvidenceError("large PR trusted diff is empty")
+        _reobserve_large_pr(repo_name, pr_number, pr)
+        return diff
     if _trusted_revision_git(repo, "rev-parse", "--is-shallow-repository").strip() != b"false":
         raise CiEvidenceError("local PR fallback requires complete Git history")
     try:
@@ -921,7 +969,6 @@ def _bound_oversized_diff(repo_name: str, pr_number: int) -> bytes:
     try:
         diff = bound_local_pr_git_diff(
             repo, merge_base=merge_base, head=head,
-            max_diff_bytes=32 * 1024 * 1024,
         )
     except (BoundLocalDiffError, OSError, subprocess.SubprocessError) as exc:
         raise CiEvidenceError("trusted local PR diff could not be proven") from exc

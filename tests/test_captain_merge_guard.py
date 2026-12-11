@@ -734,15 +734,15 @@ class CaptainLargePrProviderCapTests(unittest.TestCase):
             merge_guard, "_merge_guard_ensure_pr_objects",
             return_value=({"available": True}, []),
         ) as objects, mock.patch.object(
-            merge_guard, "_merge_guard_local_changed_paths",
-            return_value=(self.paths, {"source": "local-bound-git-name-only"}, []),
+            merge_guard, "bound_local_pr_file_records",
+            return_value=([{"path": path, "status": "added"} for path in self.paths], "a" * 40),
         ) as local:
             result = merge_guard._merge_guard_exact_large_pr_paths(
                 Path.cwd(), **inputs
             )
         self.assertEqual(objects.call_count, 1)
         self.assertEqual(local.call_count, 1)
-        self.assertEqual(local.call_args.kwargs["head_sha"], "b" * 40)
+        self.assertEqual(local.call_args.kwargs["head"], "b" * 40)
         return result
 
     def test_accept_complete_local_paths_with_exact_provider_count_and_sample(self) -> None:
@@ -761,6 +761,9 @@ class CaptainLargePrProviderCapTests(unittest.TestCase):
             ]}, "provider_sample_drift"),
             ("renamed sample", {"view_files": [
                 {"path": self.paths[0], "changeType": "RENAMED", "previousPath": "other"}
+            ]}, "provider_sample_drift"),
+            ("status mismatch", {"view_files": [
+                {"path": self.paths[0], "changeType": "MODIFIED"}
             ]}, "provider_sample_drift"),
             ("duplicate sample", {"view_files": [
                 self.sample[0], self.sample[0]
@@ -799,8 +802,8 @@ class CaptainLargePrProviderCapTests(unittest.TestCase):
             merge_guard, "_merge_guard_ensure_pr_objects",
             return_value=({"available": True}, []),
         ), mock.patch.object(
-            merge_guard, "_merge_guard_local_changed_paths",
-            return_value=(self.paths, {"source": "local-bound-git-name-only"}, []),
+            merge_guard, "bound_local_pr_file_records",
+            return_value=([{"path": path, "status": "added"} for path in self.paths], "a" * 40),
         ), mock.patch.object(
             merge_guard, "_merge_guard_local_diff_bytes",
             return_value=(raw, {"raw_sha256": hashlib.sha256(raw).hexdigest()}, []),
