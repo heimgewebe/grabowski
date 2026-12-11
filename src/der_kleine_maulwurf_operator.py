@@ -2592,7 +2592,23 @@ def _clear_recovery_transition_marker(parent_fd: int, target: Path) -> None:
         pass
 
 
-def acquire_recovery_mutation_guard(*, path: Path | None = None) -> int:
+def acquire_recovery_mutation_guard(
+    *, path: Path | None = None, expected_mode: str = RECOVERY_MODE_RECOVERY,
+) -> int:
+    # The independent wake is the only NORMAL mutation admitted by the
+    # ingress using this lock; use the same lock as the recovery transition.
+    if expected_mode not in RECOVERY_MODE_VALUES:
+        raise ValueError("unsupported recovery guard mode")
+
+    def require_mode(status: dict[str, object]) -> None:
+        if status.get("valid") is True and status.get("mode") == expected_mode:
+            return
+        if expected_mode == RECOVERY_MODE_NORMAL:
+            raise PermissionError("Maulwurf independent wake requires valid NORMAL mode")
+        raise PermissionError(
+            "der kleine maulwurf is in NORMAL mode; mutating tools are disabled"
+        )
+
     target = recovery_mode_path() if path is None else Path(path)
     parent_fd = _open_recovery_state_parent(target)
     try:
@@ -2600,14 +2616,7 @@ def acquire_recovery_mutation_guard(*, path: Path | None = None) -> int:
             raise PermissionError(
                 "der kleine maulwurf is transitioning to NORMAL; new mutations are disabled"
             )
-        initial = recovery_mode_status(path=target)
-        if not (
-            initial.get("valid") is True
-            and initial.get("mode") == RECOVERY_MODE_RECOVERY
-        ):
-            raise PermissionError(
-                "der kleine maulwurf is in NORMAL mode; mutating tools are disabled"
-            )
+        require_mode(recovery_mode_status(path=target))
         descriptor = _open_recovery_mode_lock(parent_fd, target)
     finally:
         os.close(parent_fd)
@@ -2630,13 +2639,7 @@ def acquire_recovery_mutation_guard(*, path: Path | None = None) -> int:
             raise PermissionError(
                 "der kleine maulwurf is transitioning to NORMAL; new mutations are disabled"
             )
-        if not (
-            status.get("valid") is True
-            and status.get("mode") == RECOVERY_MODE_RECOVERY
-        ):
-            raise PermissionError(
-                "der kleine maulwurf is in NORMAL mode; mutating tools are disabled"
-            )
+        require_mode(status)
         return descriptor
     except BaseException:
         try:

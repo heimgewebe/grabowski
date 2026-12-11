@@ -58,6 +58,7 @@ def _load_fleet_module(root: Path):
     fake._timeout = lambda value: value
     fake._output_limit = lambda value: value
     fake._require_operator_mutation = Mock()
+    fake._maulwurf_runtime_active = lambda: False
     fake._require_operator_capability = lambda capability: None
     fake._enforce_synchronous_call_shape = Mock()
     fake._synchronous_public_contract = lambda *, surface: {
@@ -85,6 +86,54 @@ def _load_fleet_module(root: Path):
 
 
 class FleetTransportGateTests(unittest.TestCase):
+    def test_maulwurf_diagnostics_bind_locator_and_actual_local_dispatch(self) -> None:
+        from grabowski_runtime_extensions import resolve_host_capability
+        import grabowski_runtime_extensions as extensions
+
+        locator = json.loads((ROOT / "config/commonserver-operator-entry.v1.json").read_text())[
+            "capabilityLocators"
+        ]["nativeDiagnostics"]
+        vectors = [*locator["diagnosticArgv"].values(), locator["readinessArgv"]]
+        resolved = {
+            "status": "resolved", "matching": {"locator_id": "nativeDiagnostics"},
+            "authority": "commonserver_native_diagnostics",
+            "contract_identity": {"matches": True}, "resolved_locator": locator,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            module, fake = _load_fleet_module(Path(tmp))
+            fake._maulwurf_runtime_active = lambda: True
+            local = {"transport": "local", "roles": ["production"], "command_allowlist": vectors}
+            remote = {**local, "transport": "ssh", "target": "other-host"}
+            with patch.object(extensions, "resolve_host_capability", return_value=resolved):
+                with patch.object(module, "fleet_host", return_value=local):
+                    for argv in vectors:
+                        self.assertTrue(module.maulwurf_diagnostic_request("commonserver", argv))
+                        self.assertEqual(0, module.grabowski_fleet_run("commonserver", argv)["result"]["returncode"])
+                        self.assertEqual(argv, fake._run.call_args.args[0])
+                    fake._run.reset_mock()
+                    for host, argv in (
+                        ("other", vectors[0]),
+                        ("commonserver", [*vectors[0], "extra"]),
+                        ("commonserver", ["/usr/bin/pidstat", "-e", "/usr/bin/true"]),
+                    ):
+                        with self.subTest(host=host, argv=argv), self.assertRaises(PermissionError):
+                            module.grabowski_fleet_run(host, argv)
+                    fake._run.assert_not_called()
+                with patch.object(module, "fleet_host", side_effect=[local, remote]):
+                    with self.assertRaisesRegex(PermissionError, "must remain local"):
+                        module.grabowski_fleet_run("commonserver", vectors[0])
+                with patch.object(module, "fleet_host", return_value={**local, "command_allowlist": []}):
+                    with self.assertRaises(module.FleetCommandDenied):
+                        module.grabowski_fleet_run("commonserver", vectors[0])
+                fake._run.assert_not_called()
+            with patch.object(extensions, "resolve_host_capability", return_value={
+                **resolved, "contract_identity": {"matches": False},
+            }):
+                self.assertFalse(module.maulwurf_diagnostic_request("commonserver", vectors[0]))
+                with self.assertRaises(PermissionError):
+                    module.grabowski_fleet_run("commonserver", vectors[0])
+            fake._run.assert_not_called()
+
     def test_exact_commonserver_diagnostic_grants_do_not_grant_executable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             module, fake = _load_fleet_module(Path(tmp))

@@ -220,6 +220,29 @@ class TestDerKleineMaulwurfOperator(unittest.TestCase):
             self.assertFalse(path.exists())
             self.assertFalse(lock_path.exists())
 
+    def test_normal_wake_guard_serializes_existing_mode_transition(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mode.json"
+            guard = mole.acquire_recovery_mutation_guard(path=path, expected_mode="normal")
+            try:
+                with (
+                    patch.object(mole, "RECOVERY_MODE_LOCK_TIMEOUT_SECONDS", 0.02),
+                    self.assertRaisesRegex(RuntimeError, "recovery_mode_lock_timeout"),
+                ):
+                    mole.enable_recovery_mode("test-recovery", path=path)
+                self.assertEqual("normal", mole.recovery_mode_status(path=path)["mode"])
+            finally:
+                mole.release_recovery_mutation_guard(guard)
+            mole.enable_recovery_mode("test-recovery", path=path)
+            with self.assertRaisesRegex(PermissionError, "independent wake requires valid NORMAL"):
+                mole.acquire_recovery_mutation_guard(path=path, expected_mode="normal")
+            mole.disable_recovery_mode(path=path)
+            guard = mole.acquire_recovery_mutation_guard(path=path, expected_mode="normal")
+            mole.release_recovery_mutation_guard(guard)
+            path.write_text("invalid")
+            with self.assertRaisesRegex(PermissionError, "independent wake requires valid NORMAL"):
+                mole.acquire_recovery_mutation_guard(path=path, expected_mode="normal")
+
     def test_recovery_off_drains_active_mutation_guard(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "mode.json"
