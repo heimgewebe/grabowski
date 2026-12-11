@@ -6832,6 +6832,128 @@ class BureauPickupTests(unittest.TestCase):
             "bureau_mutation", path=str(pickup.LEGACY_COORDINATION_ROOT)
         )
 
+    def test_published_pr_handoff_recovers_after_lost_confirmation(self):
+        from contextlib import ExitStack
+        import grabowski_checkouts as checkouts
+
+        intent = self.intent()
+        intent["workspace"] = {
+            "workspace_path": str(self.root / "writer"),
+            "workspace_branch": "test-branch",
+        }
+        run_id = intent["run_id"]
+        owner = intent["lease_owner_id"]
+        keys = intent["required_resource_keys"]
+        binding = {
+            "registry_root": str(self.registry_root),
+            "coordination_root": str(self.coordination_root),
+            "registry_binding": self.default_registry_binding,
+        }
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(
+                pickup.resources, "RESOURCE_DB", self.root / "isolated-resource.sqlite3",
+            ))
+            lease = pickup.resources.acquire_resources(
+                owner, keys, purpose="isolated PR handoff fixture",
+                metadata={"run_id": run_id, "claim_intent_sha256": intent["intent_sha256"]},
+            )["leases"][0]
+            run_dir, _ = self.create_acquisition_journal(intent, lease)
+            pickup._write_bound_json(run_dir / "intent.json", intent)
+            committed = pickup._read_bound_json(
+                run_dir / "commit-result.json", label="commit-result",
+            )
+            # Change only the isolated test fixture before deriving its binding.
+            committed["envelope"]["task"] = {"execution": {
+                "mode": "interactive-agent",
+                "working_repository": str(self.root / "repo"),
+            }}
+            (run_dir / "commit-result.json").unlink()
+            pickup._write_bound_json(run_dir / "commit-result.json", committed)
+            identity = pickup._journal_run_identity(run_dir, intent)
+            head = "b" * 40
+            publication = {
+                "run_id": run_id,
+                "task_id": identity["task_id"],
+                "envelope_sha256": identity["envelope_sha256"],
+                "repository": "heimgewebe/example",
+                "pull_request": 7,
+                "head_sha": head,
+            }
+            status = self.coordinated_status(intent)
+            status["run"].update(identity)
+            status["lease"] = {"status": "active-bound"}
+
+            def readback(*_):
+                return status, binding
+
+            def invoke(argv, **kwargs):
+                if "--retire-published-pr" in argv:
+                    digest = argv[argv.index("--retirement-sha256") + 1]
+                    proof = pickup._read_bound_json(
+                        run_dir / f"pr-retirement-{digest}.json", label="retirement",
+                    )
+                    self.assertEqual(identity, proof["identity"])
+                    self.assertEqual(digest, pickup._sha256(proof))
+                    status["run"].update(
+                        state="verifying", external_system="github-pr",
+                        external_id=f"github-pr:heimgewebe/example#7@{head}",
+                    )
+                    status["release"].update(
+                        writer_retired=True, publication=publication, confirmed=False,
+                    )
+                elif "--confirm-pr-release" in argv:
+                    self.assertIsNotNone(pickup.resources.read_bureau_pr_owner_release(run_id))
+                    if not lost[0]:
+                        status["release"]["confirmed"] = True
+                    lost[0] = False
+                return {"status": "fixture-reply-unavailable"}
+
+            lost = [True]
+            stack.enter_context(mock.patch.object(
+                pickup, "_coordination_status_for_binding", side_effect=readback,
+            ))
+            stack.enter_context(mock.patch.object(
+                pickup, "_bound_bureau_call", side_effect=lambda _, call: call(),
+            ))
+            stack.enter_context(mock.patch.object(
+                pickup.bureau, "_invoke_bureau", side_effect=invoke,
+            ))
+            stack.enter_context(mock.patch.object(
+                checkouts, "_worktree_for_path",
+                return_value=(self.root, self.root, {"head": head}),
+            ))
+            stack.enter_context(mock.patch.object(checkouts, "_require_expected"))
+            stack.enter_context(mock.patch.object(checkouts, "_require_clean_linked"))
+            liveness = stack.enter_context(mock.patch.object(
+                checkouts, "_linked_checkout_coordination",
+                return_value={
+                    "blocking": False,
+                    "blocking_counts": {"resource_leases": 0, "tasks": 0, "processes": 0},
+                },
+            ))
+            with self.assertRaisesRegex(
+                pickup.BureauPickupError, "pr-retirement-release-confirmation-pending",
+            ):
+                pickup._release_published_pr_locked(run_id, binding, run_dir, 7)
+            receipt = pickup.resources.read_bureau_pr_owner_release(run_id)
+            self.assertTrue(receipt["release_confirmed"])
+            self.assertEqual([], pickup.resources.list_resources(owner_id=owner))
+            pickup.resources.acquire_resources("operator:successor", keys, purpose="successor")
+            liveness.reset_mock()
+            result = pickup._release_published_pr_locked(run_id, binding, run_dir, 7)
+            self.assertTrue(result["verification_pending"])
+            self.assertEqual(receipt, result["release"])
+            liveness.assert_not_called()
+            self.assertEqual(
+                "operator:successor", pickup.resources.inspect_resource(keys[0])["owner_id"],
+            )
+
+    def test_published_pr_retirement_rejects_writer_repair(self):
+        run = {"state": "verifying", "external_system": "github-pr"}
+        self.assertFalse(pickup._classify_execution_binding(run)["actively_bound"])
+        with self.assertRaisesRegex(pickup.BureauPickupError, "writer-retired"):
+            pickup._existing_assignment_repair_external_binding(run)
+
     def test_release_requires_terminal_readback(self) -> None:
         intent = self.intent()
         key = intent["required_resource_keys"][0]

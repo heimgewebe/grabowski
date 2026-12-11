@@ -5679,6 +5679,7 @@ def acquire_merge_guard_resources(
                 if observed_bindings_sha256 != delegated_bindings_sha256:
                     raise ValueError("delegated Operator lease bindings changed")
             if delegated_bureau is not None:
+                _require_unretired_bureau_owner(connection, lease_owner)
                 bureau_rows = [row for row in rows if row["owner_id"] == lease_owner]
                 bureau_keys = [str(row["resource_key"]) for row in bureau_rows]
                 if bureau_keys != delegated_resource_keys:
@@ -6729,6 +6730,7 @@ def acquire_resources(
     with closing(_database()) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
         try:
+            _require_unretired_bureau_owner(connection, owner)
             if task_owner_match is not None:
                 terminalization = connection.execute(
                     "SELECT transition_sha256 FROM task_terminalizations WHERE task_id=?",
@@ -8338,6 +8340,7 @@ def renew_resources(
     with closing(_database()) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
         try:
+            _require_unretired_bureau_owner(connection, owner)
             _check_bureau_semantic_conflicts(
                 connection,
                 keys=keys,
@@ -8497,6 +8500,221 @@ def restore_renewed_work_lane_leases(
         "snapshot_guarded": True,
         "restored": restored,
     }
+
+
+def _bureau_pr_owner_release_key(owner: str) -> str:
+    match = BUREAU_RUN_OWNER_RE.fullmatch(owner)
+    if match is None:
+        raise ValueError("PR owner release requires an exact Bureau run owner")
+    return "bureau-pr-owner-release-v1:" + match.group(1)
+
+
+def _bureau_pr_retirement_fence_sql() -> dict[str, str]:
+    # The native SQLite invariant also protects a rollback to a resource
+    # writer that understands schema 3 but not PR-retirement receipts.
+    condition = (
+        "NEW.owner_id LIKE 'bureau-run:%' AND EXISTS "
+        "(SELECT 1 FROM metadata WHERE key='bureau-pr-owner-release-v1:' "
+        "|| substr(NEW.owner_id, 12))"
+    )
+    return {
+        f"resource_bureau_pr_retired_{event.lower()}_v1": (
+            f"CREATE TRIGGER resource_bureau_pr_retired_{event.lower()}_v1 "
+            f"BEFORE {event} ON leases WHEN {condition} "
+            "BEGIN SELECT RAISE(ABORT, 'retired Bureau PR owner'); END"
+        )
+        for event in ("INSERT", "UPDATE")
+    }
+
+
+def _require_bureau_pr_retirement_fence(
+    connection: sqlite3.Connection, *, install: bool = False,
+) -> None:
+    for name, sql in _bureau_pr_retirement_fence_sql().items():
+        row = connection.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?", (name,),
+        ).fetchone()
+        if row is None and install:
+            connection.execute(sql)
+            row = connection.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?", (name,),
+            ).fetchone()
+        if (
+            row is None
+            or _normalize_reconcile_contract_sql(row["sql"])
+            != _normalize_reconcile_contract_sql(sql)
+        ):
+            raise RuntimeError("native PR retirement resource fence missing or drifted")
+
+
+def _require_no_delegated_bureau_pr_guard(
+    connection: sqlite3.Connection, run_id: str,
+) -> None:
+    run_digest = hashlib.sha256(run_id.encode("utf-8")).hexdigest()
+    # Guards have their own owner, so the complete original owner set alone
+    # cannot prove quiescence. Include residual/expired rows: expiry is not a
+    # native effect-completion observation. Never delete another owner's rows.
+    rows = connection.execute(
+        "SELECT * FROM leases WHERE resource_key LIKE 'gate:github-merge:%' "
+        "OR instr(metadata_json, ?) > 0 ORDER BY resource_key",
+        ('"bureau_run_lease_delegation"',),
+    )
+    for row in rows:
+        metadata = _row_metadata(row)
+        _, digest = _metadata(metadata)
+        if row["metadata_sha256"] != digest:
+            raise RuntimeError("delegated merge guard metadata integrity mismatch")
+        if "bureau_run_lease_delegation" not in metadata:
+            continue
+        delegation = metadata["bureau_run_lease_delegation"]
+        if (
+            not isinstance(delegation, dict)
+            or not isinstance(delegation.get("run_id_sha256"), str)
+            or SHA256_RE.fullmatch(delegation["run_id_sha256"]) is None
+        ):
+            raise RuntimeError("delegated Bureau merge guard binding invalid")
+        if delegation["run_id_sha256"] == run_digest:
+            raise ResourceConflict(
+                row["resource_key"], row["owner_id"], row["expires_at_unix"],
+            )
+
+
+def _read_bureau_pr_owner_release(
+    connection: sqlite3.Connection, owner: str,
+) -> dict[str, Any] | None:
+    row = connection.execute(
+        "SELECT value FROM metadata WHERE key=?", (_bureau_pr_owner_release_key(owner),)
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        receipt = json.loads(row["value"])
+        material = dict(receipt)
+        digest = material.pop("receipt_sha256")
+    except (TypeError, ValueError, KeyError) as exc:
+        raise RuntimeError("native PR owner release receipt invalid") from exc
+    if (
+        receipt.get("schema_version") != 1
+        or receipt.get("kind") != "grabowski.bureau_pr_owner_release"
+        or receipt.get("owner_id") != owner
+        or receipt.get("run_id") != owner.removeprefix("bureau-run:")
+        or receipt.get("release_confirmed") is not True
+        or hashlib.sha256(_canonical_json(material).encode("utf-8")).hexdigest() != digest
+    ):
+        raise RuntimeError("native PR owner release receipt drift")
+    _require_bureau_pr_retirement_fence(connection)
+    return receipt
+
+
+def read_bureau_pr_owner_release(run_id: str) -> dict[str, Any] | None:
+    """Read the native atomic receipt without reacquiring writer authority."""
+    owner = _owner(f"bureau-run:{run_id}")
+    _bureau_pr_owner_release_key(owner)
+    with _resource_readonly_snapshot() as connection:
+        receipt = _read_bureau_pr_owner_release(connection, owner)
+        if receipt is not None and connection.execute(
+            "SELECT 1 FROM leases WHERE owner_id=? LIMIT 1", (owner,),
+        ).fetchone():
+            raise RuntimeError("retired Bureau PR owner has resource rows")
+        return receipt
+
+
+def _require_unretired_bureau_owner(connection: sqlite3.Connection, owner: str) -> None:
+    if (
+        BUREAU_RUN_OWNER_RE.fullmatch(owner) is not None
+        and _read_bureau_pr_owner_release(connection, owner) is not None
+    ):
+        raise PermissionError("retired Bureau PR owner cannot acquire or renew resources")
+
+
+def release_bureau_pr_owner(
+    run_id: str,
+    resource_keys: Iterable[str],
+    *,
+    claim_intent_sha256: str,
+    publication_sha256: str,
+    expected_leases: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Internal exact native PR-retirement release and atomic durable readback.
+
+    The caller must have obtained authoritative Bureau writer-retirement
+    readback under the existing pickup run lock. This resource transaction
+    independently guards the entire original owner set and snapshot CAS,
+    including additional in-flight merge guard leases. The immutable proof
+    lives in the same existing Resource database as the deletion; the
+    pickup journal may materialize it again after a lost response.
+    """
+    owner = _owner(f"bureau-run:{run_id}")
+    _bureau_pr_owner_release_key(owner)
+    keys = normalize_resource_keys(resource_keys)
+    if not keys or any(key.startswith("gate:github-merge:") for key in keys):
+        raise ValueError("PR retirement requires original pickup resources only")
+    for value in (claim_intent_sha256, publication_sha256):
+        if not isinstance(value, str) or SHA256_RE.fullmatch(value) is None:
+            raise ValueError("PR retirement digest invalid")
+    expected = _normalize_mutation_lease_snapshots(
+        expected_leases, expected_owner_id=owner, resource_keys=keys,
+    )
+    binding = {
+        "schema_version": 1,
+        "kind": "grabowski.bureau_pr_owner_release",
+        "run_id": run_id,
+        "owner_id": owner,
+        "claim_intent_sha256": claim_intent_sha256,
+        "publication_sha256": publication_sha256,
+        "resource_keys": keys,
+    }
+    with closing(_database()) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            existing = _read_bureau_pr_owner_release(connection, owner)
+            _require_no_delegated_bureau_pr_guard(connection, run_id)
+            rows = connection.execute(
+                "SELECT * FROM leases WHERE owner_id=? ORDER BY resource_key", (owner,),
+            ).fetchall()
+            if existing is not None:
+                if any(existing.get(key) != value for key, value in binding.items()):
+                    raise RuntimeError("native PR owner release replay binding drift")
+                if rows:
+                    raise RuntimeError("retired Bureau PR owner has resource rows")
+                connection.commit()
+                return existing
+            if [row["resource_key"] for row in rows] != keys:
+                raise RuntimeError("native PR owner set changed or has additional guards")
+            for row, snapshot in zip(rows, expected, strict=True):
+                if _release_lease_snapshot(row) != snapshot:
+                    raise RuntimeError("native PR owner lease snapshot changed")
+                metadata = _row_metadata(row)
+                _, metadata_digest = _metadata(metadata)
+                if (
+                    metadata_digest != row["metadata_sha256"]
+                    or metadata.get("run_id") != run_id
+                    or metadata.get("claim_intent_sha256") != claim_intent_sha256
+                    or BRANCH_MUTATION_ATTEMPT_METADATA_KEY in metadata
+                ):
+                    raise RuntimeError("native PR owner lease claim or effect binding changed")
+            receipt = {
+                **binding,
+                "released": expected,
+                "release_confirmed": True,
+                "released_at_unix": _now(),
+            }
+            receipt["receipt_sha256"] = hashlib.sha256(
+                _canonical_json(receipt).encode("utf-8")
+            ).hexdigest()
+            _require_bureau_pr_retirement_fence(connection, install=True)
+            connection.execute("DELETE FROM leases WHERE owner_id=?", (owner,))
+            connection.execute(
+                "INSERT INTO metadata(key,value) VALUES(?,?)",
+                (_bureau_pr_owner_release_key(owner), _canonical_json(receipt)),
+            )
+            if _read_bureau_pr_owner_release(connection, owner) != receipt:
+                raise RuntimeError("native PR owner release readback mismatch")
+            connection.commit()
+            return receipt
+        except Exception:
+            connection.rollback()
+            raise
 
 
 def release_resources(
