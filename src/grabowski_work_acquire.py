@@ -4321,7 +4321,10 @@ def _handoff_publication(
     )
 
 
-def _same_checkout_workspace_preimage(prior: dict[str, Any], inputs: dict[str, Any]) -> dict[str, Any]:
+def _same_checkout_workspace_preimage(
+    prior: dict[str, Any], inputs: dict[str, Any], *,
+    allowed_predecessor_head: str | None = None,
+) -> dict[str, Any]:
     """Revalidate the physical checkout and actual writer liveness."""
     repo, target = Path(inputs["repo"]), Path(inputs["target_path"])
     top, common, checkout = checkouts._worktree_for_path(repo, target)
@@ -4337,7 +4340,15 @@ def _same_checkout_workspace_preimage(prior: dict[str, Any], inputs: dict[str, A
     ):
         raise RuntimeError("same-checkout handoff checkout identity drifted")
     checkouts._require_clean_linked(checkout)
-    checkouts._require_expected(checkout, inputs["base_head"], inputs["branch"])
+    actual_head = checkout.get("head")
+    advance = (
+        allowed_predecessor_head is not None
+        and actual_head == allowed_predecessor_head
+        and actual_head != inputs["base_head"]
+    )
+    checkouts._require_expected(
+        checkout, allowed_predecessor_head if advance else inputs["base_head"], inputs["branch"],
+    )
     index_flags = checkouts._git_read(target, ["ls-files", "-v", "-z"])
     if any(entry and (entry[0].islower() or entry[0] == "S")
            for entry in index_flags.stdout.split("\0")):
@@ -4360,12 +4371,14 @@ def _same_checkout_workspace_preimage(prior: dict[str, Any], inputs: dict[str, A
         target, top, common, branch=inputs["branch"],
         ignored_lease_owner_ids=[inputs["lease_owner_id"]],
     ))
-    return {"checkout_key": key, "repo_common_dir": str(common), "physical_checkout": observed}
+    return {"checkout_key": key, "repo_common_dir": str(common), "physical_checkout": observed,
+            **({"advance_from_head": actual_head} if advance else {})}
 
 
 def _same_checkout_local_preimage(
     prior: dict[str, Any], inputs: dict[str, Any],
-    evidence: dict[str, Any], generation: dict[str, Any] | None,
+    evidence: dict[str, Any], generation: dict[str, Any] | None, *,
+    allow_published_predecessor: bool = False,
 ) -> dict[str, Any]:
     assessment = _terminal_closeout_assessment(prior)
     bound = prior.get("inputs") or {}
@@ -4470,7 +4483,17 @@ def _same_checkout_local_preimage(
             "archive_id": archive["archive_id"],
             "archive_sha256": _sha(public_archive),
         }
-    workspace = _same_checkout_workspace_preimage(prior, inputs)
+    # Only an unarchived, exactly published terminal predecessor may need a
+    # native fast-forward. Existing archive and exact-head contracts stay strict.
+    predecessor_head = (
+        terminal_head if allow_published_predecessor and not archived
+        and terminal_head == historical_head and terminal_head != head
+        and isinstance(prior["terminal_closeout"].get("published_pr"), dict)
+        else None
+    )
+    workspace = _same_checkout_workspace_preimage(
+        prior, inputs, allowed_predecessor_head=predecessor_head,
+    )
     if (
         lifecycle.get("checkout_key") != workspace["checkout_key"]
         or lifecycle.get("checkout_path") != inputs["target_path"]
@@ -4480,6 +4503,8 @@ def _same_checkout_local_preimage(
     return {
         "checkout_key": workspace["checkout_key"], "generation_id": generation["generation_id"],
         "physical_checkout": workspace["physical_checkout"], "retained_identity": prior_identity,
+        **({"advance_from_head": workspace["advance_from_head"]}
+           if "advance_from_head" in workspace else {}),
         **archive_evidence,
     }
 
@@ -4498,6 +4523,7 @@ def _derive_same_checkout_handoff(
             return _same_checkout_local_preimage(
                 prior, inputs, _load_evidence(connection, key, checkouts._now()),
                 _current_generation(connection, key),
+                allow_published_predecessor=True,
             )
     before = observe()
     assessment = _terminal_closeout_assessment(prior)
@@ -4612,6 +4638,86 @@ def _same_checkout_handoff_journal(
         ):
             raise RuntimeError("same-checkout handoff successor lease generation drifted")
     return handoff
+
+
+def _advance_same_checkout_handoff(
+    ensure_inputs: dict[str, Any], handoff: dict[str, Any],
+    runner: Callable[[Path, list[str]], dict[str, Any]],
+) -> None:
+    """Advance only a journal-bound clean published predecessor, then allow identity CAS.
+
+    The outer pending Work Lane intent precedes all Git effects. A partial Git
+    effect stays fenced: never reset, force or compensate from an uncertain tree.
+    An exact clean target is a readback, not a reason to run the Git effect again.
+    """
+    old = handoff.get("advance_from_head")
+    if old is None:
+        return
+    from grabowski_checkout_identity import _current_generation, _load_evidence
+    from grabowski_post_merge_sync_apply import _run, _tree, _stdout
+
+    with checkouts._operation_lock(), closing(checkouts._database()) as connection, closing(resources._database()) as resource_guard:
+        connection.execute("BEGIN IMMEDIATE")
+        resource_guard.execute("BEGIN IMMEDIATE")
+        if _same_checkout_handoff_journal(ensure_inputs) != handoff:
+            raise RuntimeError("same-checkout advancement journal changed")
+        record = _read_state(_state_root() / f"{handoff['successor_lane_id']}.json")
+        prior = _read_state(_state_root() / f"{handoff['predecessor_lane_id']}.json")
+        inputs = record["inputs"]
+        target = Path(inputs["target_path"])
+        head, branch = inputs["base_head"], inputs["branch"]
+        if branch in {"main", "master"} or old == head:
+            raise RuntimeError("same-checkout advancement requires a non-protected descendant branch")
+        workspace = _same_checkout_workspace_preimage(prior, inputs, allowed_predecessor_head=old)
+        if any(workspace[k] != handoff.get(k) for k in ("checkout_key", "physical_checkout")):
+            raise RuntimeError("same-checkout advancement physical identity drifted")
+        if "advance_from_head" not in workspace:
+            return
+        if _committed_handoff_reservation(ensure_inputs, handoff, connection):
+            raise RuntimeError("same-checkout advancement cannot change a committed successor")
+        current = _same_checkout_local_preimage(
+            prior, inputs, _load_evidence(connection, handoff["checkout_key"], checkouts._now()),
+            _current_generation(connection, handoff["checkout_key"]),
+            allow_published_predecessor=True,
+        )
+        if (current.get("advance_from_head") != old
+                or any(current[k] != handoff.get(k) for k in current)):
+            raise RuntimeError("same-checkout advancement preimage drifted")
+        if _handoff_publication(prior, _terminal_closeout_assessment(prior),
+                                successor_head=head) != handoff["publication"]:
+            raise RuntimeError("same-checkout advancement publication drifted")
+        # No in-progress Git operation or hidden index state may be consumed.
+        git_dir = Path(workspace["physical_checkout"]["git_dir"]["path"])
+        if any(os.path.lexists(git_dir / name) for name in (
+            "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD",
+            "rebase-merge", "rebase-apply", "sequencer", "BISECT_LOG", "index.lock",
+        )):
+            raise RuntimeError("same-checkout advancement has an in-progress Git operation")
+        if _same_checkout_handoff_journal(ensure_inputs) != handoff:
+            raise RuntimeError("same-checkout advancement lease changed before Git effect")
+        # Reuse the native sync's non-destructive index transition and ref CAS.
+        # The resource writer slot and checkout operation lock are held through
+        # exact readback. The runner is the existing server-owned Git runner.
+        ref = f"refs/heads/{branch}"
+        if _stdout(_run(target, runner, ["symbolic-ref", "HEAD"])) != ref:
+            raise RuntimeError("same-checkout advancement branch changed")
+        if _stdout(_run(target, runner, ["rev-parse", "--verify", ref])) != old:
+            raise RuntimeError("same-checkout advancement ref changed")
+        physical_checkout.verify_physical_checkout_identity(handoff["physical_checkout"])
+        _run(target, runner, ["--no-replace-objects", "-c", "submodule.recurse=false",
+                              "read-tree", "-u", "-m", old, head])
+        target_tree = _tree(target, runner, head)
+        if (_stdout(_run(target, runner, ["write-tree"])).lower() != target_tree
+                or _run(target, runner, ["diff", "--quiet", "--"], allowed_returncodes=(0, 1))["returncode"] != 0):
+            raise RuntimeError("same-checkout advancement index or worktree differs from target")
+        physical_checkout.verify_physical_checkout_identity(handoff["physical_checkout"])
+        _run(target, runner, ["update-ref", "--no-deref", ref, head, old])
+        final = _same_checkout_workspace_preimage(prior, inputs)
+        if any(final[k] != handoff.get(k) for k in ("checkout_key", "physical_checkout")):
+            raise RuntimeError("same-checkout advancement post-state physical identity drifted")
+        if _handoff_publication(prior, _terminal_closeout_assessment(prior),
+                                successor_head=head) != handoff["publication"]:
+            raise RuntimeError("same-checkout advancement publication changed during effect")
 
 
 def _validate_same_checkout_handoff_reservation_replay(ensure_inputs: dict[str, Any]) -> None:
@@ -4794,7 +4900,9 @@ def _recover_expired_handoff_leases(
     prior = _read_state(_state_root() / f"{handoff['predecessor_lane_id']}.json")
     if prior is None:
         raise RuntimeError("handoff predecessor missing")
-    workspace = _same_checkout_workspace_preimage(prior, inputs)
+    workspace = _same_checkout_workspace_preimage(
+        prior, inputs, allowed_predecessor_head=handoff.get("advance_from_head"),
+    )
     if workspace["checkout_key"] != handoff["checkout_key"] or workspace["physical_checkout"] != handoff["physical_checkout"]:
         raise RuntimeError("handoff recovery physical identity drifted")
     # Confirm the existing reservation (or untouched predecessor) before
@@ -4810,6 +4918,7 @@ def _recover_expired_handoff_leases(
             current = _same_checkout_local_preimage(
                 prior, inputs, _load_evidence(connection, handoff["checkout_key"], checkouts._now()),
                 _current_generation(connection, handoff["checkout_key"]),
+                allow_published_predecessor="advance_from_head" in handoff,
             )
             if any(current[key] != handoff.get(key) for key in current):
                 raise RuntimeError("handoff recovery initial preimage drifted")
@@ -5788,6 +5897,15 @@ def acquire_work(
                     inspect_resource_fn,
                 )
         except worktree_ensure.WorktreeEnsurePreflight as exc:
+            if handoff is not None and "advance_from_head" in handoff:
+                record = _write_state(receipt_path, {
+                    **base_record, "state": "outcome_unknown", "decision": "HARD_BLOCK",
+                    "lease_receipt": acquired, **group_evidence,
+                    "error_class": "CHECKOUT_HANDOFF_PENDING", "error": str(exc)[:2048],
+                    "effect_observed": None, "compensation": None,
+                    "next_action": "reconcile_checkout_handoff",
+                })
+                return {**record, "durable_receipt_path": str(receipt_path), "replayed": existing is not None}
             compensation, compensation_complete = _compensate_acquisitions(
                 owner_id=inputs["lease_owner_id"],
                 plan=acquisition_plan,
@@ -6169,6 +6287,18 @@ def acquire_work(
                 audit_fn({"operation": "work-acquire", "lane_id": lane_id, "state": "ready", "decision": decision, "inputs_sha256": inputs_sha256, "worktree_receipt_sha256": output.get("durable_receipt_sha256")})
             return {**record, "durable_receipt_path": str(receipt_path), "replayed": existing is not None}
 
+        if handoff is not None and "advance_from_head" in handoff:
+            # Git advancement and identity binding are two effects. A negative
+            # inner ensure result alone no longer proves the first was absent.
+            record = _write_state(receipt_path, {
+                **base_record, "state": "outcome_unknown", "decision": "HARD_BLOCK",
+                "lease_receipt": acquired, **group_evidence,
+                "error_class": "CHECKOUT_HANDOFF_PENDING",
+                "error": str(output.get("error") or result_state)[:2048],
+                "effect_observed": None, "compensation": None,
+                "next_action": "reconcile_checkout_handoff",
+            })
+            return {**record, "durable_receipt_path": str(receipt_path), "replayed": existing is not None}
         mutation_attempted = isinstance(output.get("mutation"), dict)
         effect_observed = mutation_attempted and _effect_observed(output)
         compensation: dict[str, Any] | None = None
