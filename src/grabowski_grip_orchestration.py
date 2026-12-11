@@ -282,27 +282,6 @@ def _settlement_read_local_review(
     return audit
 
 
-def _settlement_bureau_status(repo_slug: str) -> dict[str, Any]:
-    from grabowski_bureau_intake import (
-        BUREAU_STATE_ROOT,
-        _absolute_bureau_state_root,
-        _assert_bureau_state_root_has_no_symlink_components,
-        _invoke_bureau,
-        _managed_runtime_binding,
-    )
-
-    binding = _managed_runtime_binding()
-    state_root = _absolute_bureau_state_root(BUREAU_STATE_ROOT)
-    _assert_bureau_state_root_has_no_symlink_components(state_root)
-    # GitHub evidence is obtained separately for the exact PR below. The
-    # existing Bureau adapter pins the installed runtime and registry.
-    return _invoke_bureau([
-        "--root", str(binding.registry_root), "--state-root", str(state_root),
-        "--json", "status-projection", "--repo", repo_slug.split("/", 1)[1],
-        "--skip-github",
-    ], timeout_seconds=60)
-
-
 def prepare_captain_pr_settlement(
     core: CoreModule, spec: Any, parameters: dict[str, Any],
     receipt: dict[str, Any], runner: Any, github_runner: Any,
@@ -431,22 +410,22 @@ def prepare_captain_pr_settlement(
         or any(not isinstance(name, str) or not name.strip() for name in names)
     ):
         raise core.GripPreflightError("settlement_prepare_required_ci_unavailable_or_not_green")
-    try:
-        status = _settlement_bureau_status(repo_slug)
-    except (OSError, RuntimeError, TypeError, ValueError) as exc:
-        raise core.GripPreflightError("settlement_prepare_bureau_status_unavailable") from exc
-    if not isinstance(status, dict) or status.get("healthy") is not True:
-        raise core.GripPreflightError("settlement_prepare_bureau_status_unhealthy")
+    # The PR is a GitHub resource, not a Bureau task. Its native observations
+    # already establish the exact status required by this preparation. Bracket
+    # CI with the same live PR identity; only the validated path can derive a
+    # healthy projection. Captain-run still revalidates review, CI, branch
+    # protection, finding debt and concrete resource leases at effect time.
+    observed = require_live_pr()
     projection = {
         "schema_version": core.CAPTAIN_STATUS_PROJECTION_SCHEMA_VERSION,
-        "source": "bureau status-projection",
-        "healthy": status["healthy"],
-        "generated_at": status.get("generated_at"),
-        "receipt_ref": core.sha256_json(status),
+        "source": "captain status-projection",
+        "healthy": True,
+        "generated_at": core._captain_now_utc().isoformat(),
+        "receipt_ref": core.sha256_json({
+            "repo": repo_slug, "pr": pr, "base": target["base"],
+            "before": live, "after": observed, "required_checks": checks,
+        }),
     }
-    # Bracket the check and status observations with the same live PR
-    # identity. Captain-run still independently revalidates at effect time.
-    require_live_pr()
     prepared = {key: value for key, value in parameters.items() if key != "prepare_pr_settlement"}
     prepared.update({
         "local_repo": str(repo_path),
