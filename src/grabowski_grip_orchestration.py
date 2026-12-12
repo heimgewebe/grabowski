@@ -300,13 +300,15 @@ def prepare_captain_pr_settlement(
     if (
         not isinstance(request, dict)
         or not required.issubset(request)
-        or set(request) - (required | {"lease_owner_id", "review_batch_id"})
+        or set(request) - (required | {"lease_owner_id", "review_batch_id", "local_validation_task_id"})
         or any(
             not isinstance(value, str) or not value.strip() or len(value) > 1024
             for value in request.values()
         )
         or ("review_batch_id" in request
             and re.fullmatch(r"[a-f0-9]{32}", request["review_batch_id"]) is None)
+        or ("local_validation_task_id" in request
+            and re.fullmatch(r"[a-f0-9]{24}", request["local_validation_task_id"]) is None)
     ):
         raise core.GripPreflightError("settlement_prepare_selector_invalid")
     derived = {
@@ -394,13 +396,23 @@ def prepare_captain_pr_settlement(
                 is_cross_repository=live.get("isCrossRepository"),
                 merge_state=live.get("mergeStateStatus"),
                 base_update_guard=guard, required_checks=checks,
+                **({"local_validation_task_id": request["local_validation_task_id"]}
+                   if "local_validation_task_id" in request else {}),
             )
             receipt["repository_policy_ci"] = checks
-            ci_source = grabowski_merge_guard.REPOSITORY_POLICY_CI_SOURCE
+            ci_source = checks.get("source", grabowski_merge_guard.REPOSITORY_POLICY_CI_SOURCE)
             ci_binding = {
                 "base_sha": audit["base_sha"],
                 "binding_sha256": checks.get("binding_sha256"),
             }
+            if ci_source == grabowski_merge_guard.REPOSITORY_LOCAL_VALIDATION_CI_SOURCE:
+                ci_binding["local_validation_task_id"] = checks.get("local_validation_task_id")
+                ci_binding["github_required_check_count"] = 0
+    if (
+        "local_validation_task_id" in request
+        and ci_source != grabowski_merge_guard.REPOSITORY_LOCAL_VALIDATION_CI_SOURCE
+    ):
+        raise core.GripPreflightError("settlement_prepare_local_validation_route_not_eligible")
     count = checks.get("required_check_count")
     names = checks.get("required_check_names")
     if (

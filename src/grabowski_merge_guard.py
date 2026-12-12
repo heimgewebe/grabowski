@@ -3992,6 +3992,162 @@ def required_pr_checks_probe(
 REPOSITORY_POLICY_CI_SOURCE = "github repository policy check runs"
 
 
+# The local authority is intentionally narrower than the hosted-policy fallback.
+# Only this repository's unchanged protected-base policy authorizes it.
+REPOSITORY_LOCAL_VALIDATION_CI_SOURCE = "repository policy local make validate"
+_LOCAL_VALIDATION_TASK_ID = re.compile(r"[a-f0-9]{24}\Z")
+_INFRA_LOCAL_GATE = (
+    "- Ohne grünes lokales `make validate` auf dem exakten finalen Head kein Merge.\n"
+    "- Vor dem Merge muss der vollständige Diff headgebunden geprüft und als Hash-Artefakt belegt sein.\n"
+    "- GitHub-Workflowzustände sind im privaten `infra`-Repo nicht mergeautoritativ. Ein wegen privatem Repo, Billing oder Spending-Limit nicht gestarteter Workflow wird dokumentiert, blockiert einen lokal vollständig belegten Merge aber nicht.\n"
+    "- Jeder Merge muss gegen den erwarteten Head geschützt und anschließend auf `main` zurückgelesen werden."
+)
+_LOCAL_VALIDATE_ARGV = ("make", "validate")
+# py_compile explicitly writes cache files even with PYTHONDONTWRITEBYTECODE.
+# This one fixed cache location changes neither targets nor validation flags.
+_LOCAL_VALIDATE_CACHE_ARGV = (
+    "make", "validate", "PYTHONPYCACHEPREFIX=/tmp/grabowski-validation-pycache",
+)
+
+
+def _infra_local_validation_policy_blob(
+    repo_path: Path, *, repo_slug: str, base_sha: str, head_sha: str,
+) -> str | None:
+    """Recognize only the explicit, unchanged, protected-base Infra gate."""
+    if repo_slug != "heimgewebe/infra":
+        return None
+    import grabowski_self_review_producer as producer
+
+    def blob_at(revision: str) -> str:
+        entry = producer._read_command(
+            repo_path, ["ls-tree", "-z", revision, "--", "AGENTS.md"],
+        )
+        match = re.fullmatch(rb"100644 blob ([0-9a-f]{40})\tAGENTS\.md\x00", entry)
+        if match is None:
+            raise ValueError("local validation policy is not a regular Git blob")
+        return match.group(1).decode("ascii")
+
+    try:
+        base_blob = blob_at(base_sha)
+        text = producer._read_command(repo_path, ["cat-file", "blob", base_blob]).decode("utf-8")
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None
+    sections = re.findall(r"(?m)^## Patch- und Merge-Gate\n([\s\S]*?)(?=\n## |\Z)", text)
+    if len(sections) != 1 or sections[0].strip() != _INFRA_LOCAL_GATE:
+        return None
+    if blob_at(head_sha) != base_blob:
+        raise ValueError("local validation policy changed in PR")
+    return base_blob
+
+
+def _trusted_local_validation_interpreter(executable: str) -> bool:
+    import grabowski_self_review_execution as provenance
+
+    if provenance._PYTHON_NIX.fullmatch(executable) is None:
+        return False
+    metadata = Path(executable).stat()
+    return metadata.st_uid == 0 and not metadata.st_mode & 0o022
+
+
+def _local_validation_task_evidence(
+    repo_path: Path, *, repo_slug: str, base_sha: str, head_sha: str,
+    head_branch: str, task_id: str,
+) -> dict[str, Any]:
+    """Reuse the server-owned native test role and its terminal provenance.
+
+    A task id is a selector, not evidence. The immutable role invocation,
+    exact current source binding, create-only receipt and server-owned
+    lifecycle result must all agree. Never import code from the tested PR.
+    """
+    import grabowski_agent_role as role
+    import grabowski_self_review_execution as provenance
+    import grabowski_self_review_producer as producer
+
+    if not isinstance(task_id, str) or _LOCAL_VALIDATION_TASK_ID.fullmatch(task_id) is None:
+        raise ValueError("local validation task id invalid")
+    row = producer._task_row(producer.TASK_DB, task_id)
+    argv = json.loads(row["argv_json"])
+    if (
+        not isinstance(argv, list) or len(argv) < 22
+        or any(type(arg) is not str for arg in argv)
+        or not _trusted_local_validation_interpreter(argv[0])
+        or argv[1:5] != ["-I", "-B", "-m", "grabowski_agent_role"]
+    ):
+        raise ValueError("local validation task is not a trusted isolated native role")
+    worktree = Path(row["cwd"])
+    real, observed_repo = producer._managed_repository_identity(
+        worktree, expected_repo=repo_slug,
+    )
+    if real != worktree or observed_repo != repo_slug:
+        raise ValueError("local validation checkout identity changed")
+    canonical, canonical_repo = merge_guard_repository_identity(real)
+    if canonical != repo_path or canonical_repo != repo_slug:
+        raise ValueError("local validation repository mismatch")
+    if producer._read_command(real, ["symbolic-ref", "--short", "HEAD"]).decode().strip() != head_branch:
+        raise ValueError("local validation branch mismatch")
+    observed_head, diff, dirty = role.current_binding(real, base_sha)
+    if observed_head != head_sha or dirty is not False:
+        raise ValueError("local validation checkout is not the exact clean head")
+    # Never accept a current index which hides tracked source changes.
+    entries = producer._read_command(real, ["ls-files", "-v", "-z"])
+    if any(not entry.startswith(b"H ") for entry in entries.split(b"\0") if entry):
+        raise ValueError("local validation checkout has hidden index entries")
+    tree = producer._read_command(real, ["rev-parse", f"{head_sha}^{{tree}}"]).decode().strip()
+    canonical_tree = producer._read_command(
+        repo_path, ["rev-parse", f"{head_sha}^{{tree}}"],
+    ).decode().strip()
+    if _SHA40_RE.fullmatch(tree) is None or tree != canonical_tree:
+        raise ValueError("local validation source tree mismatch")
+    prefix = [
+        argv[0], "-I", "-B", "-m", "grabowski_agent_role",
+        "--role", "tests", "--repository", str(real),
+        "--expected-head", head_sha, "--expected-base-head", base_sha,
+        "--expected-diff-sha256", diff, "--expected-dirty", "false", "--output",
+    ]
+    if argv[:len(prefix)] != prefix or len(argv) <= len(prefix) + 2:
+        raise ValueError("local validation native role binding mismatch")
+    output = Path(argv[len(prefix)])
+    root = Path.home() / ".local/state/grabowski/local-validation"
+    if (
+        not output.is_absolute() or output.parent != root
+        or output.resolve(strict=True) != output or output.suffix != ".json"
+        or not re.fullmatch(r"[a-f0-9]{32,64}\.json", output.name)
+    ):
+        raise ValueError("local validation receipt path invalid")
+    command = argv[len(prefix) + 2:]
+    if argv[len(prefix) + 1] != "--" or tuple(command) not in (
+        _LOCAL_VALIDATE_ARGV, _LOCAL_VALIDATE_CACHE_ARGV,
+    ):
+        raise ValueError("local validation must run the full make validate target")
+    origin = producer._candidate_task_evidence(task_id, row["argv_sha256"], real)
+    receipt = provenance._read_private_json(output)
+    digest = receipt.get("receipt_sha256")
+    expected = {
+        "schema_version": 1, "role": "tests",
+        "expected_head": head_sha, "expected_base_head": base_sha,
+        "expected_diff_sha256": diff, "expected_dirty": False,
+        "head_before": head_sha, "head_after": head_sha, "diff_after": diff,
+        "worktree_dirty_after": False, "argv_sha256": role.digest(command),
+        "sandbox": role.SANDBOX_LABEL, "returncode": 0,
+    }
+    if (
+        not isinstance(digest, str) or digest != role.digest({
+            key: value for key, value in receipt.items() if key != "receipt_sha256"
+        })
+        or type(receipt.get("returncode")) is not int
+        or any(receipt.get(key) != value for key, value in expected.items())
+        or receipt.get("error") is not None
+    ):
+        raise ValueError("local validation native receipt invalid")
+    if role.current_binding(real, base_sha) != (head_sha, diff, False):
+        raise ValueError("local validation checkout changed during verification")
+    return {
+        "task_id": task_id, "task_argv_sha256": row["argv_sha256"],
+        "lifecycle_receipt_sha256": origin["outcome"]["receipt_sha256"],
+        "test_receipt_sha256": digest, "tree_sha": tree, "role_diff_sha256": diff,
+    }
+
+
 def _repository_policy_expected_checks(
     repo_path: Path, *, repo_slug: str, base_sha: str, head_sha: str,
 ) -> tuple[str, ...]:
@@ -4120,6 +4276,7 @@ def repository_policy_ci_probe(
     merge_state: str,
     base_update_guard: dict[str, Any] | None,
     required_checks: dict[str, Any],
+    local_validation_task_id: str | None = None,
 ) -> dict[str, Any]:
     """Prove non-server-enforced CI only on the existing private CAS route.
 
@@ -4169,6 +4326,46 @@ def repository_policy_ci_probe(
         or required_checks.get("required_check_names") != []
     ):
         return block("repository_policy_ci_route_not_eligible")
+
+    # A real protected-base policy can require local rather than hosted CI.
+    # This never runs for repositories with actual required GitHub checks.
+    try:
+        local_policy = _infra_local_validation_policy_blob(
+            repo_path, repo_slug=repo_slug, base_sha=base_sha, head_sha=head_sha,
+        )
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return block("repository_local_validation_policy_drift")
+    if local_validation_task_id is not None or local_policy is not None:
+        probe["source"] = REPOSITORY_LOCAL_VALIDATION_CI_SOURCE
+        if local_policy is None or base_branch != "main":
+            return block("repository_local_validation_policy_not_authorized")
+        if (
+            not isinstance(local_validation_task_id, str)
+            or _LOCAL_VALIDATION_TASK_ID.fullmatch(local_validation_task_id) is None
+        ):
+            return block("repository_local_validation_task_required")
+        try:
+            local_evidence = _local_validation_task_evidence(
+                repo_path, repo_slug=repo_slug, base_sha=base_sha, head_sha=head_sha,
+                head_branch=head_branch, task_id=local_validation_task_id,
+            )
+        except (OSError, RuntimeError, TypeError, ValueError, KeyError, subprocess.SubprocessError):
+            return block("repository_local_validation_evidence_invalid")
+        binding = {
+            "repository": repo_slug, "pull_request": pr_number,
+            "base_branch": base_branch, "base_sha": base_sha,
+            "head_branch": head_branch, "head_sha": head_sha,
+            "policy_blob": local_policy, "local_validation": local_evidence,
+            "github_required_check_count": 0,
+        }
+        probe.update({
+            "status": "green", "required_check_count": 1,
+            "required_check_names": ["local make validate"],
+            "github_required_check_count": 0,
+            "binding_sha256": _sha256_json(binding), "binding": binding,
+            "local_validation_task_id": local_validation_task_id,
+        })
+        return probe
 
     try:
         names = _repository_policy_expected_checks(
@@ -6999,39 +7196,72 @@ class CaptainMergeGuardRunner:
         self.receipt["dispatch_base_update_guard"] = base_update_guard_evidence
         errors.extend(base_update_guard_errors)
         ci = self.parameters.get("ci_evidence")
+        local_policy = None
+        if (
+            not errors and isinstance(base_update_guard, dict)
+            and base_update_guard.get("mode") == "exact_base_git_cas"
+            and bindings["repository"] == "heimgewebe/infra"
+        ):
+            try:
+                local_policy = _infra_local_validation_policy_blob(
+                    self.repo_path, repo_slug=str(bindings["repository"]),
+                    base_sha=str(bindings["base_sha"]), head_sha=str(bindings["head_sha"]),
+                )
+            except (OSError, RuntimeError, TypeError, ValueError):
+                errors.append("merge_guard_dispatch_local_validation_policy_drift")
         if (
             not errors
             and isinstance(ci, dict)
-            and ci.get("source") == REPOSITORY_POLICY_CI_SOURCE
+            and (
+                local_policy is not None
+                or ci.get("source") in (
+                    REPOSITORY_POLICY_CI_SOURCE, REPOSITORY_LOCAL_VALIDATION_CI_SOURCE,
+                )
+            )
         ):
             required = required_pr_checks_probe(
                 self.repo_path, self.github_runner,
                 repo_slug=str(bindings["repository"]),
                 pr_number=int(bindings["pull_request"]),
             )
-            observed_ci = repository_policy_ci_probe(
-                self.repo_path, self.github_runner,
-                repo_slug=str(bindings["repository"]),
-                pr_number=int(bindings["pull_request"]),
-                base_branch=str(bindings["base_branch"]),
-                base_sha=str(bindings["base_sha"]),
-                head_branch=str(bindings["head_branch"]),
-                head_sha=str(bindings["head_sha"]),
-                is_cross_repository=viewed.get("isCrossRepository"),
-                merge_state=dispatch_merge_state,
-                base_update_guard=base_update_guard,
-                required_checks=required,
-            )
-            self.receipt["dispatch_repository_policy_ci"] = observed_ci
             if (
-                observed_ci.get("status") != "green"
-                or observed_ci.get("binding_sha256") != ci.get("binding_sha256")
-                or observed_ci.get("required_check_names") != ci.get("required_check_names")
-                or observed_ci.get("required_check_count") != ci.get("required_check_count")
-                or ci.get("base_sha") != bindings["base_sha"]
-                or ci.get("head_sha") != bindings["head_sha"]
+                local_policy is not None
+                and ci.get("source") not in (
+                    REPOSITORY_POLICY_CI_SOURCE, REPOSITORY_LOCAL_VALIDATION_CI_SOURCE,
+                )
+                and required.get("status") == "green"
+                and type(required.get("required_check_count")) is int
+                and required["required_check_count"] > 0
             ):
-                errors.append("merge_guard_dispatch_repository_policy_ci_not_exact_green")
+                # A nonempty actual required-check set remains authoritative.
+                self.receipt["dispatch_required_checks_probe"] = required
+            else:
+                observed_ci = repository_policy_ci_probe(
+                    self.repo_path, self.github_runner,
+                    repo_slug=str(bindings["repository"]),
+                    pr_number=int(bindings["pull_request"]),
+                    base_branch=str(bindings["base_branch"]),
+                    base_sha=str(bindings["base_sha"]),
+                    head_branch=str(bindings["head_branch"]),
+                    head_sha=str(bindings["head_sha"]),
+                    is_cross_repository=viewed.get("isCrossRepository"),
+                    merge_state=dispatch_merge_state,
+                    base_update_guard=base_update_guard,
+                    required_checks=required,
+                    **({"local_validation_task_id": ci.get("local_validation_task_id")}
+                       if ci.get("source") == REPOSITORY_LOCAL_VALIDATION_CI_SOURCE else {}),
+                )
+                self.receipt["dispatch_repository_policy_ci"] = observed_ci
+                if (
+                    observed_ci.get("status") != "green"
+                    or observed_ci.get("source") != ci.get("source")
+                    or observed_ci.get("binding_sha256") != ci.get("binding_sha256")
+                    or observed_ci.get("required_check_names") != ci.get("required_check_names")
+                    or observed_ci.get("required_check_count") != ci.get("required_check_count")
+                    or ci.get("base_sha") != bindings["base_sha"]
+                    or ci.get("head_sha") != bindings["head_sha"]
+                ):
+                    errors.append("merge_guard_dispatch_repository_policy_ci_not_exact_green")
         if not errors:
             errors.extend(
                 self._revalidate_codex_review(bindings, phase="dispatch")
@@ -7475,7 +7705,9 @@ class CaptainMergeGuardRunner:
                     ci = self.parameters.get("ci_evidence")
                     if (
                         isinstance(ci, dict)
-                        and ci.get("source") == REPOSITORY_POLICY_CI_SOURCE
+                        and ci.get("source") in (
+                            REPOSITORY_POLICY_CI_SOURCE, REPOSITORY_LOCAL_VALIDATION_CI_SOURCE,
+                        )
                     ):
                         final_errors = self._revalidate_dispatch_bindings(bindings)
                         if final_errors:
