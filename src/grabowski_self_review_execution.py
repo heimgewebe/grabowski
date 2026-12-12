@@ -12,6 +12,10 @@ from __future__ import annotations
 
 import hashlib
 import ctypes
+import base64
+import binascii
+from contextvars import ContextVar
+from functools import wraps
 from datetime import datetime, timezone
 import fcntl
 import json
@@ -285,6 +289,89 @@ def _trusted_ssh_keygen() -> str:
     raise ReviewExecutionRejected("trusted OpenSSH signature verifier missing")
 
 
+# One synchronous verification decision may revisit the same signed records.
+# Only successful cryptographic checks are shared; all record/coverage/REJECT
+# checks and trust-path admission still execute on every read.
+_signature_decision: ContextVar[set[tuple[Any, ...]] | None] = ContextVar(
+    "self_review_signature_decision", default=None,
+)
+
+
+def _scoped_signature_verification(function: Callable[..., Any]) -> Callable[..., Any]:
+    @wraps(function)
+    def scoped(*args: Any, **kwargs: Any) -> Any:
+        if _signature_decision.get() is not None:
+            return function(*args, **kwargs)
+        token = _signature_decision.set(set())
+        try:
+            return function(*args, **kwargs)
+        finally:
+            _signature_decision.reset(token)
+    return scoped
+
+
+def _signature_file_identity(st: os.stat_result) -> tuple[int, ...]:
+    return (
+        st.st_dev, st.st_ino, st.st_mode, st.st_nlink, st.st_uid,
+        st.st_gid, st.st_size, st.st_mtime_ns, st.st_ctime_ns,
+    )
+
+
+def _cacheable_signers(path: Path) -> tuple[bytes, tuple[int, ...]] | None:
+    """Snapshot only timeless plain Ed25519 signer rules.
+
+    Certificate authorities, validity windows and unfamiliar options retain
+    the existing fresh verifier path. No new trust authority is introduced.
+    """
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    try:
+        st = os.fstat(fd)
+        if (
+            not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
+            or stat.S_IMODE(st.st_mode) & 0o022 or not 0 < st.st_size <= 65536
+        ):
+            return None
+        raw = bytearray()
+        while len(raw) <= st.st_size:
+            chunk = os.read(fd, st.st_size + 1 - len(raw))
+            if not chunk:
+                break
+            raw.extend(chunk)
+        identity = _signature_file_identity(st)
+        if (
+            len(raw) != st.st_size
+            or identity != _signature_file_identity(os.fstat(fd))
+            or identity != _signature_file_identity(path.lstat())
+        ):
+            raise ReviewExecutionRejected("signer allowlist changed during verification")
+    finally:
+        os.close(fd)
+    data = bytes(raw)
+    rule = (
+        re.escape(PRINCIPAL.encode("ascii"))
+        + rb'[ \t]+(?:namespaces="' + re.escape(NAMESPACE.encode("ascii"))
+        + rb'"[ \t]+)?ssh-ed25519[ \t]+[A-Za-z0-9+/]+={0,2}(?:[ \t]+[^\r\n]*)?'
+    )
+    lines = [line.strip() for line in data.splitlines() if line.strip() and not line.lstrip().startswith(b"#")]
+    if not lines or any(re.fullmatch(rule, line) is None for line in lines):
+        return None
+    return data, identity
+
+
+def _plain_ed25519_sshsig(signature: bytes) -> bool:
+    # SSHSIG v1 wire header followed by the 51-byte plain Ed25519 public
+    # key blob. Certificate public keys must always use the fresh path.
+    lines = signature.splitlines()
+    if len(lines) < 3 or lines[-1] != b"-----END SSH SIGNATURE-----":
+        return False
+    try:
+        raw = base64.b64decode(b"".join(lines[1:-1]), validate=True)
+    except (ValueError, binascii.Error):
+        return False
+    prefix = b"SSHSIG\x00\x00\x00\x01\x00\x00\x003\x00\x00\x00\x0bssh-ed25519\x00\x00\x00 "
+    return raw.startswith(prefix) and len(raw) >= len(prefix) + 32
+
+
 def _check_signature(material: bytes, signature: bytes, signers: Path) -> None:
     # Pass the already-validated pinned bytes through an inherited private FD:
     # ssh-keygen never reopens an attacker-changeable signature pathname.
@@ -292,27 +379,65 @@ def _check_signature(material: bytes, signature: bytes, signers: Path) -> None:
         raise ReviewExecutionRejected("self-review signature format invalid")
     if not hasattr(os, "memfd_create"):
         raise ReviewExecutionRejected("immutable signature descriptor unavailable")
+    verifier = _trusted_ssh_keygen()
+    cache = _signature_decision.get()
+    key = None
+    snapshot = None
+    verifier_identity = None
+    if cache is not None and _plain_ed25519_sshsig(signature):
+        snapshot = _cacheable_signers(signers)
+        if snapshot is not None:
+            raw, identity = snapshot
+            verifier_identity = _signature_file_identity(Path(verifier).stat())
+            key = (
+                hashlib.sha256(material).digest(), hashlib.sha256(signature).digest(),
+                str(signers), hashlib.sha256(raw).digest(), identity,
+                verifier, verifier_identity, PRINCIPAL, NAMESPACE,
+            )
+            if key in cache:
+                return
     fd = os.memfd_create("grabowski-selfreview-sig", flags=0)
+    trust_fd = None
     try:
         os.write(fd, signature)
         os.lseek(fd, 0, os.SEEK_SET)
+        trust_arg = str(signers)
+        pass_fds = (fd,)
+        if snapshot is not None:
+            # Verify against the exact allowlist bytes used for this key, not
+            # a pathname that can be rebound between fingerprint and verify.
+            trust_fd = os.memfd_create("grabowski-selfreview-signers", flags=0)
+            with os.fdopen(os.dup(trust_fd), "wb") as stream:
+                stream.write(snapshot[0])
+            os.lseek(trust_fd, 0, os.SEEK_SET)
+            trust_arg = f"/proc/self/fd/{trust_fd}"
+            pass_fds = (fd, trust_fd)
         try:
             result = subprocess.run(
                 [
-                    _trusted_ssh_keygen(), "-Y", "verify", "-f", str(signers),
+                    verifier, "-Y", "verify", "-f", trust_arg,
                     "-I", PRINCIPAL, "-n", NAMESPACE,
                     "-s", f"/proc/self/fd/{fd}",
                 ],
                 input=material, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                pass_fds=(fd,), timeout=10, check=False,
+                pass_fds=pass_fds, timeout=10, check=False,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise ReviewExecutionRejected("self-review signature verifier unavailable") from exc
         if result.returncode != 0:
             raise ReviewExecutionRejected("self-review signature not authentic")
+        if key is not None and cache is not None:
+            if (
+                snapshot != _cacheable_signers(signers)
+                or verifier != _trusted_ssh_keygen()
+                or verifier_identity != _signature_file_identity(Path(verifier).stat())
+            ):
+                raise ReviewExecutionRejected("signature trust binding changed during verification")
+            cache.add(key)
     finally:
+        if trust_fd is not None:
+            os.close(trust_fd)
         os.close(fd)
-
 
 
 # A method is defined by an immutable entrypoint/argv shape, not by
@@ -3254,6 +3379,7 @@ def _verified_first_party_coverage_reuse(
     }
 
 
+@_scoped_signature_verification
 def verified_first_party_semantic_review_passes(
     binding: dict[str, Any], *, repository: Path | None,
     root: Path = FIRST_PARTY_REVIEW_ROOT,
@@ -4151,6 +4277,7 @@ def _verify(
         os.close(root_fd)
 
 
+@_scoped_signature_verification
 def review_receipt_errors(
     audit: Any, *,
     _receipts: Path = RECEIPT_ROOT,
