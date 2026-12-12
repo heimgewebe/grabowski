@@ -1457,7 +1457,8 @@ def _effective_pool(
     if ((reset is not None and reset <= now)
             or (verified is not None and not 0 <= (now - verified).total_seconds() <= ttl)):
         pool.pop("remaining_ratio", None)
-        pool.pop("reset_at", None)
+        if status != "exhausted":
+            pool.pop("reset_at", None)
         if status in {"available", "constrained"}:
             status = "unknown"
     pool["status"] = status
@@ -2811,8 +2812,13 @@ def _quota_view(pool: dict[str, Any], receipt: Any, *, current: bool) -> dict[st
         "verified_at": pool.get("verified_at"), "max_age_seconds": ttl,
         "source": "router_state" if valid else None, "limiting_window": None,
         "reserve_floor": pool.get("reserve_floor"), "cost_mode": pool.get("cost_mode"),
-        "status": pool.get("status") if valid or pool.get("status") == "blocked" else "unknown",
+        "status": pool.get("status") if valid or pool.get("status") in {
+            "blocked", "cooldown", "exhausted"
+        } else "unknown",
+        "cooldown_until": pool.get("cooldown_until") if pool.get("status") == "cooldown" else None,
     }
+    if pool.get("status") == "exhausted" and reset is not None and reset > now:
+        data["reset_at"] = pool["reset_at"]
     if valid and isinstance(receipt, dict):
         stamp = _parse_time(receipt.get("observed_at"))
         if (stamp is not None and 0 <= (now - stamp).total_seconds() <= ttl

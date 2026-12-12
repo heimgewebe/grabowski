@@ -446,6 +446,26 @@ class CodingAgentRouterTests(unittest.TestCase):
             self.assertEqual(pool["quota_status"], "unknown")
             self.assertNotIn("remaining_ratio", router._effective_pool("openai-agentic", self.catalog, self.state))
 
+    def test_stale_measurement_retains_active_restrictions_until_their_boundary(self) -> None:
+        now = datetime.now(timezone.utc)
+        for status, boundary in (("cooldown", "cooldown_until"), ("exhausted", "reset_at")):
+            with self.subTest(status=status):
+                future = (now + timedelta(hours=1)).isoformat()
+                record = {"status": status, "remaining_ratio": 0.9, boundary: future,
+                          "verified_at": (now - timedelta(hours=3)).isoformat()}
+                self.state["pools"]["openai-agentic"] = record
+                self._write_state()
+                pool = router.grabowski_coding_agent_catalog()["quota_pool_runtime"]["openai-agentic"]
+                self.assertIsNone(pool["remaining_ratio"])
+                self.assertEqual(pool["status"], status)
+                self.assertEqual(pool[boundary], future)
+                self.assertFalse(router._pool_gate("openai-agentic", self.catalog, self.state, critical=False)[0])
+                record[boundary] = (now - timedelta(minutes=1)).isoformat()
+                self._write_state()
+                expired = router.grabowski_coding_agent_catalog()["quota_pool_runtime"]["openai-agentic"]
+                self.assertEqual(expired["status"], "unknown")
+                self.assertIsNone(expired["remaining_ratio"])
+
     def test_shared_direct_and_parent_pools_are_not_independent_reserve(self) -> None:
         def route(pool):
             return {"route": pool, "quota_pools": [pool],

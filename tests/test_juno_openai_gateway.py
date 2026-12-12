@@ -797,9 +797,11 @@ class JunoRuntimeLauncherUnittest(unittest.TestCase):
         service, environment = launcher._command(
             "serve", python=python, site=site
         )
-        probe, probe_environment = launcher._command(
-            "probe", python=python, site=site
-        )
+        from unittest import mock
+        with mock.patch.object(Path, "is_file", return_value=True):
+            probe, probe_environment = launcher._command(
+                "probe", python=python, site=site
+            )
         self.assertEqual(service[0], str(python))
         self.assertEqual(probe, [
             str(python), "-I", "-B",
@@ -810,6 +812,16 @@ class JunoRuntimeLauncherUnittest(unittest.TestCase):
         self.assertEqual(probe_environment["PYTHONPATH"], str(site))
         self.assertIn(".nix-profile/bin", environment["PATH"])
         self.assertIn("--token-file", service)
+
+    def test_gateway_only_probe_preserves_metadata_when_router_install_incomplete(self) -> None:
+        from unittest import mock
+        for missing in ("coding_agent_probe_scheduler.py", "agent-route",
+                        "coding-agent-probe-scheduler-router.sha256"):
+            with self.subTest(missing=missing), mock.patch.object(
+                Path, "is_file", lambda path: path.name != missing
+            ):
+                argv, _ = launcher._command("probe", python=Path("/example/python"), site=Path("/example"))
+                self.assertEqual(argv, ["/example/python", "-m", "grabowski_coding_agent_router_cli", "probe"])
 
     def test_router_cli_reports_its_own_runtime_resolution_failure(self) -> None:
         from unittest import mock
