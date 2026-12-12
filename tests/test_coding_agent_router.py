@@ -425,6 +425,60 @@ class CodingAgentRouterTests(unittest.TestCase):
         self.assertEqual(health["source"], "environment-override")
         self.assertIn("plan-mode route must be review_only", health["error"])
 
+    def test_remaining_expires_without_changing_catalog_identity(self) -> None:
+        before = router.grabowski_coding_agent_catalog()
+        now = datetime.now(timezone.utc)
+        record = {"status": "available", "remaining_ratio": 0.63,
+                  "verified_at": now.isoformat(),
+                  "reset_at": (now + timedelta(hours=2)).isoformat()}
+        self.state["pools"]["openai-agentic"] = record
+        self._write_state()
+        fresh = router.grabowski_coding_agent_catalog()
+        self.assertEqual(before["validation"]["catalog_sha256"], fresh["validation"]["catalog_sha256"])
+        self.assertEqual(fresh["quota_pool_runtime"]["openai-agentic"]["remaining_ratio"], 0.63)
+        for key, delta in (("reset_at", -1), ("verified_at", -7200), ("verified_at", 300)):
+            self.state["pools"]["openai-agentic"] = {
+                **record, key: (now + timedelta(seconds=delta)).isoformat()
+            }
+            self._write_state()
+            pool = router.grabowski_coding_agent_catalog()["quota_pool_runtime"]["openai-agentic"]
+            self.assertIsNone(pool["remaining_ratio"])
+            self.assertEqual(pool["quota_status"], "unknown")
+            self.assertNotIn("remaining_ratio", router._effective_pool("openai-agentic", self.catalog, self.state))
+
+    def test_stale_measurement_retains_active_restrictions_until_their_boundary(self) -> None:
+        now = datetime.now(timezone.utc)
+        for status, boundary in (("cooldown", "cooldown_until"), ("exhausted", "reset_at")):
+            with self.subTest(status=status):
+                future = (now + timedelta(hours=1)).isoformat()
+                record = {"status": status, "remaining_ratio": 0.9, boundary: future,
+                          "verified_at": (now - timedelta(hours=3)).isoformat()}
+                self.state["pools"]["openai-agentic"] = record
+                self._write_state()
+                pool = router.grabowski_coding_agent_catalog()["quota_pool_runtime"]["openai-agentic"]
+                self.assertIsNone(pool["remaining_ratio"])
+                self.assertEqual(pool["status"], status)
+                self.assertEqual(pool[boundary], future)
+                self.assertFalse(router._pool_gate("openai-agentic", self.catalog, self.state, critical=False)[0])
+                record[boundary] = (now - timedelta(minutes=1)).isoformat()
+                self._write_state()
+                expired = router.grabowski_coding_agent_catalog()["quota_pool_runtime"]["openai-agentic"]
+                self.assertEqual(expired["status"], "unknown")
+                self.assertIsNone(expired["remaining_ratio"])
+
+    def test_shared_direct_and_parent_pools_are_not_independent_reserve(self) -> None:
+        def route(pool):
+            return {"route": pool, "quota_pools": [pool],
+                    "execution_eligible_if_separately_authorized": True}
+        for a, b in (("claude-pro", "claude-pro"), ("antigravity-claude", "antigravity-gemini")):
+            view = router._review_capacity(self.catalog, route(a), [route(b)])
+            self.assertFalse(view["has_separate_capacity"])
+            self.assertTrue(view["fallbacks"][0]["shared_pools"])
+            self.assertIsNone(view["review_received"])
+        self.assertTrue(router._review_capacity(
+            self.catalog, route("claude-pro"), [route("openai-agentic")]
+        )["has_separate_capacity"])
+
     def test_catalog_route_health_projects_current_native_admission(self) -> None:
         providers = self.state["catalog"]["providers"]
         providers["codex"]["review_model_inventory"] = {

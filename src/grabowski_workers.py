@@ -8623,10 +8623,10 @@ def grabowski_browser_worker_semantic(
     )
 
 
-@mcp.tool(name="grabowski_browser_worker_status", annotations=READ_ONLY)
+@mcp.tool(name="grabowski_browser_worker_status", annotations=MUTATING)
 def grabowski_browser_worker_status(worker_id: str) -> dict[str, Any]:
     """Observe one isolated browser worker and release terminal leases."""
-    operator._require_operator_capability("browser_worker")
+    operator._require_operator_mutation("browser_worker")
     return worker_status(worker_id, expected_kind="browser")
 
 
@@ -8669,10 +8669,10 @@ def grabowski_gui_worker_start(
     return result
 
 
-@mcp.tool(name="grabowski_gui_worker_status", annotations=READ_ONLY)
+@mcp.tool(name="grabowski_gui_worker_status", annotations=MUTATING)
 def grabowski_gui_worker_status(worker_id: str) -> dict[str, Any]:
     """Observe one isolated GUI worker and release terminal leases."""
-    operator._require_operator_capability("gui_worker")
+    operator._require_operator_mutation("gui_worker")
     return worker_status(worker_id, expected_kind="gui")
 
 

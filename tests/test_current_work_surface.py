@@ -1073,6 +1073,20 @@ class CurrentWorkSurfaceTests(unittest.TestCase):
                 [REPOSITORY, "/home/alex/repos/../repos/grabowski"]
             )
 
+    def test_multi_repository_observation_shares_the_projection_bound(self) -> None:
+        def inventory(repository, **kwargs):
+            count = min(kwargs["max_worktrees"], 2 if repository == "small" else 1000)
+            return {"repository": repository, "worktrees": [{}] * count,
+                    "truncated": repository != "small", "omitted_worktree_count": 1000 - count}
+        checkouts = SimpleNamespace(checkout_inventory=inventory,
+                                    _strict_inventory_readonly_scope=nullcontext)
+        errors = []
+        with patch.object(surface, "_module", return_value=checkouts):
+            data = surface._checkout_payloads(["large", "small", "large2"], errors)
+        self.assertEqual(sum(len(row["worktrees"]) for row in data), surface.current_work.MAX_WORKTREES)
+        self.assertEqual([row["repository"] for row in errors], ["large", "large2"])
+        self.assertTrue(all(row["error"] == "CheckoutObservationPartial" for row in errors))
+
     def test_checkout_source_uses_bounded_observation_contract(self) -> None:
         seen: dict[str, object] = {}
 

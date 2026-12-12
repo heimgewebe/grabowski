@@ -914,6 +914,7 @@ class AgentBootstrapTests(unittest.TestCase):
         self.assertEqual(policy["max_budget_usd"], 0)
         self.assertFalse(policy["paid_execution_authorized"])
         self.assertTrue(policy["no_additional_review_gate"])
+        self.assertIn("smallest missing observation", module.NATIVE_LANE_ADVICE["instructions"])
         self.assertTrue(policy["continue_primary_work_on_unavailability"])
         self.assertIn("automatic_detection_in_every_external_thread",
                       policy["does_not_establish"])

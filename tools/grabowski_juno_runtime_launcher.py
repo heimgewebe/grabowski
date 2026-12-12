@@ -87,7 +87,18 @@ def _command(
         )
         argv = [str(python), "-I", "-B", "-c", bootstrap, str(site), *route_args]
     elif mode == "probe":
-        argv = [str(python), "-m", "grabowski_coding_agent_router_cli", "probe"]
+        # One timer. The installed scheduler verifies the router pin, runs
+        # the CLI probe and reconciles metadata without model invocations.
+        scheduler = home / ".local/libexec/grabowski/coding_agent_probe_scheduler.py"
+        router = home / "bin/agent-route"
+        pin = home / ".config/grabowski/coding-agent-probe-scheduler-router.sha256"
+        if all(item.is_file() for item in (scheduler, router, pin)):
+            argv = [str(python), "-I", "-B", str(scheduler), "--overall-timeout-seconds", "75"]
+        else:
+            # Gateway-only hosts retain their catalog probe. Never retry
+            # after a scheduler failure or an invalid digest.
+            print("quota scheduler dependencies missing, using catalog probe only", file=sys.stderr)
+            argv = [str(python), "-m", "grabowski_coding_agent_router_cli", "probe"]
     else:
         gateway = home / ".local/libexec/grabowski" / SERVICE_SCRIPT
         argv = [str(python), str(gateway), "--host", "127.0.0.1",

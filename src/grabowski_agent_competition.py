@@ -371,11 +371,17 @@ def _route_budget_contract(
         raise AgentCompetitionError(
             "zero-marginal catalog route requires max_budget_usd=0"
         )
+    if hard_limit_required:
+        raise AgentCompetitionError(
+            f"{provider}: hard_limit_required=true, requested_max_usd=0, "
+            "hard_limit=false. Catalog zero marginal cost does not prove a "
+            "provider-enforced zero budget. No inference started."
+        )
     return {
         "requested_max_usd": 0.0,
         "enforcement": "catalog_zero_marginal_cost",
         "hard_limit": False,
-        "hard_limit_required": False,
+        "hard_limit_required": hard_limit_required,
         "timeout_is_not_budget": True,
         "paid_execution_authorized": False,
         "cost_basis": "catalog-zero-marginal-route",
@@ -2863,8 +2869,13 @@ def grabowski_agent_competition_status(competition_id: str) -> dict[str, Any]:
 
 def _candidate_summary(receipt: dict[str, Any]) -> dict[str, Any]:
     candidate = receipt["candidate"]
+    route = receipt.get("route_contract") or {}
     return {
         "competition_id": receipt["competition_id"],
+        "route_evidence": {
+            key: route.get(key) for key in
+            ("route_id", "model", "quota_pools", "catalog_sha256", "route_contract_sha256")
+        },
         "provider": receipt["provider"],
         "mode": receipt["mode"],
         "approach_id": candidate["approach_id"],
@@ -3011,6 +3022,27 @@ def grabowski_agent_competition_compare(competition_ids: list[str]) -> dict[str,
         "task_sha256": receipts[0]["task_sha256"],
         "candidate_count": len(candidates),
         "candidates": candidates,
+        "countercheck": {
+            "authority": "advisory_only",
+            "expected_head": receipts[0]["expected_head"],
+            "task_sha256": receipts[0]["task_sha256"],
+            "receipt_sha256": [item["receipt_sha256"] for item in candidates],
+            "shared_declared_pools": (
+                sorted(set.intersection(*(set(item["route_evidence"]["quota_pools"]) for item in candidates)))
+                if all(item["route_evidence"]["quota_pools"] for item in candidates) else None
+            ),
+            "independence_verified": False,
+            "discriminating_test_candidates": sorted(set.symmetric_difference(*test_sets)),
+            "unshared_invariants": sorted(set.symmetric_difference(*invariant_sets)),
+            "next_action": "choose_minimal_discriminating_check" if (
+                divergent_paths or risk_sets[0] != risk_sets[1] or test_sets[0] != test_sets[1]
+                or invariant_sets[0] != invariant_sets[1]
+                or candidates[0]["assumptions"] != candidates[1]["assumptions"]
+                or candidates[0]["tradeoffs"] != candidates[1]["tradeoffs"]
+            ) else "check_shared_assumptions_against_independent_evidence",
+            "decision": None,
+            "candidate_text_is_executable": False,
+        },
         "pairwise_contrasts": pairwise,
         "consensus": {
             "changed_paths": shared_paths,

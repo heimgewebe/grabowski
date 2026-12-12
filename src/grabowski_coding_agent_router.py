@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+import re
 from pathlib import Path
 import stat
 import sys
@@ -1447,6 +1448,19 @@ def _effective_pool(
         and boundary <= _utc_now()
     ):
         status = "unknown"
+    # A reset ends the observation, it does not replenish observed credit.
+    # Do not silently relax a block or a cooldown when dropping stale ratios.
+    now = _utc_now()
+    reset = _parse_time(pool.get("reset_at"))
+    verified = _parse_time(pool.get("verified_at"))
+    ttl = min(CATALOG_FRESHNESS_SECONDS, int(pool.get("freshness_seconds", CATALOG_FRESHNESS_SECONDS)))
+    if ((reset is not None and reset <= now)
+            or (verified is not None and not 0 <= (now - verified).total_seconds() <= ttl)):
+        pool.pop("remaining_ratio", None)
+        if status != "exhausted":
+            pool.pop("reset_at", None)
+        if status in {"available", "constrained"}:
+            status = "unknown"
     pool["status"] = status
     return pool
 
@@ -2764,6 +2778,83 @@ def _catalog_route_health(
         return result("degraded", "invalid route-bound provider or quota metadata")
 
 
+def _quota_receipt(state: dict[str, Any]) -> dict[str, Any]:
+    """Optional provenance only. Never grant capacity from the scheduler receipt."""
+    try:
+        receipt = _read_json_object(
+            _state_path().with_name("probe-scheduler-receipt.json"),
+            label="quota metadata", max_bytes=256 * 1024, required=False,
+        )
+    except (OSError, CodingAgentRouterError):
+        return {}
+    if (not state.get("catalog", {}).get("catalog_probe_sha256")
+            or receipt.get("kind") != "coding-agent-probe-scheduler-receipt"
+            or receipt.get("status") != "ok"
+            or receipt.get("catalog_sha256") != state.get("catalog_sha256")
+            or receipt.get("catalog_probe_sha256") != state.get("catalog", {}).get("catalog_probe_sha256")
+            or not isinstance(receipt.get("quota_observations"), dict)):
+        return {}
+    return receipt["quota_observations"]
+
+
+def _quota_view(pool: dict[str, Any], receipt: Any, *, current: bool) -> dict[str, Any]:
+    now = _utc_now()
+    verified = _parse_time(pool.get("verified_at"))
+    reset = _parse_time(pool.get("reset_at"))
+    ttl = min(CATALOG_FRESHNESS_SECONDS, int(pool.get("freshness_seconds", CATALOG_FRESHNESS_SECONDS)))
+    valid = (current and not pool.get("_state_error") and verified is not None
+             and 0 <= (now - verified).total_seconds() <= ttl
+             and (reset is None or reset > now))
+    ratio = pool.get("remaining_ratio") if valid else None
+    data = {
+        "quota_status": "measured" if ratio is not None else "unknown",
+        "remaining_ratio": ratio, "reset_at": pool.get("reset_at") if valid else None,
+        "verified_at": pool.get("verified_at"), "max_age_seconds": ttl,
+        "source": "router_state" if valid else None, "limiting_window": None,
+        "reserve_floor": pool.get("reserve_floor"), "cost_mode": pool.get("cost_mode"),
+        "status": pool.get("status") if valid or pool.get("status") in {
+            "blocked", "cooldown", "exhausted"
+        } else "unknown",
+        "cooldown_until": pool.get("cooldown_until") if pool.get("status") == "cooldown" else None,
+    }
+    if pool.get("status") == "exhausted" and reset is not None and reset > now:
+        data["reset_at"] = pool["reset_at"]
+    if valid and isinstance(receipt, dict):
+        stamp = _parse_time(receipt.get("observed_at"))
+        if (stamp is not None and 0 <= (now - stamp).total_seconds() <= ttl
+                and stamp <= verified and receipt.get("remaining_ratio") == ratio
+                and receipt.get("reset_at") == data["reset_at"]):
+            data["observed_at"] = receipt["observed_at"]
+            for key in ("source", "limiting_window", "reason"):
+                item = receipt.get(key)
+                if isinstance(item, str) and re.fullmatch(r"[a-zA-Z0-9._-]{1,96}", item):
+                    data[key] = item
+    return data
+
+
+def _review_capacity(catalog, selected, alternatives):
+    """Count substitution paths separately from model diversity or returned evidence."""
+    def pools(item):
+        return set(_route_quota_pools(item, catalog)) if item and item.get("quota_pools") else set()
+
+    primary = pools(selected)
+    fallback = []
+    for item in alternatives:
+        other = pools(item)
+        fallback.append({
+            "route": item["route"],
+            "shared_pools": sorted(primary & other),
+            "separate_capacity": bool(primary and other and primary.isdisjoint(other)
+                                      and item.get("execution_eligible_if_separately_authorized") is True),
+        })
+    return {
+        "basis": "catalog_plan_only",
+        "selected_pools": sorted(primary), "fallbacks": fallback,
+        "has_separate_capacity": any(item["separate_capacity"] for item in fallback),
+        "review_received": None,
+    }
+
+
 @mcp.tool(name="grabowski_coding_agent_catalog", annotations=READ_ONLY)
 def grabowski_coding_agent_catalog(include_disabled: bool = False) -> dict[str, Any]:
     """Read the validated canonical coding-model, harness, route and quota inventory."""
@@ -2870,6 +2961,7 @@ def grabowski_coding_agent_catalog(include_disabled: bool = False) -> dict[str, 
         ],
     }
     inventory_sha256 = _canonical_sha256(body)
+    observations = _quota_receipt(state) if current else {}
     quota_pool_runtime: dict[str, dict[str, Any]] = {}
     for pool_id in sorted(catalog["quota_pools"]):
         effective = _effective_pool(pool_id, catalog, runtime_state)
@@ -2886,6 +2978,9 @@ def grabowski_coding_agent_catalog(include_disabled: bool = False) -> dict[str, 
             )
             if key in effective
         }
+        quota_pool_runtime[pool_id].update(_quota_view(
+            effective, observations.get(pool_id), current=current
+        ))
     return {
         **body,
         "inventory_sha256": inventory_sha256,
@@ -3303,6 +3398,7 @@ def canonical_execution_route(
         "work_acquire_tool": "grabowski_work_acquire",
         "reviewers": reviewers,
         "review_fallbacks": review_fallbacks,
+        "review_capacity": _review_capacity(catalog, selected_reviewer, review_fallbacks),
         "review_status": review_status,
         "review_state_error_type": review_state_error_type,
         "review_gap": review_gap_value,

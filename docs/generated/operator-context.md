@@ -219,11 +219,11 @@ All expected tools are declared and classified; no orphan declarations or profil
 | `grabowski_browser_worker_start` | browser-worker | no | high | Start an agent-owned browser with a loopback-only debugging endpoint. |
 | `grabowski_browser_worker_stored_form_action` | browser-worker | no | high | Use browser-managed stored form data on one exact local-device origin without returning field contents. |
 | `grabowski_browser_worker_semantic` | browser-worker | no | high | Observe or act through snapshot-bound semantic browser handles, including explicitly audited network navigation, with bounded Accessibility labels and no raw browser locators. |
-| `grabowski_browser_worker_status` | browser-worker | yes | low | Observe one isolated browser worker and reconcile terminal leases. |
+| `grabowski_browser_worker_status` | browser-worker | no | low | Observe one isolated browser worker and reconcile terminal leases. |
 | `grabowski_browser_worker_stop` | browser-worker | no | medium | Stop one isolated browser worker and clean ephemeral state. |
 | `grabowski_browser_worker_list` | browser-worker | yes | low | List current or historical browser workers with fresh read-only active observation. |
 | `grabowski_gui_worker_start` | gui-worker | no | high | Start an argv-only GUI worker on an isolated Xvfb display. |
-| `grabowski_gui_worker_status` | gui-worker | yes | low | Observe one isolated GUI worker and reconcile terminal leases. |
+| `grabowski_gui_worker_status` | gui-worker | no | low | Observe one isolated GUI worker and reconcile terminal leases. |
 | `grabowski_gui_worker_stop` | gui-worker | no | medium | Stop one isolated GUI worker and clean ephemeral XDG state. |
 | `grabowski_gui_worker_list` | gui-worker | yes | low | List current or historical GUI workers with fresh read-only active observation. |
 | `grabowski_agent_workspace_create` | agent-workspace | no | high | Create one explicitly requested advisory contrast workspace while ChatGPT/Grabowski remains the authoritative writer. |

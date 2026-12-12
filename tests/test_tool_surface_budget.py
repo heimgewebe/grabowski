@@ -184,13 +184,19 @@ class ToolSurfaceBudgetTests(unittest.TestCase):
                 "grabowski_task_logs",
                 "grabowski_task_reconcile_check",
                 "grabowski_resource_list",
+                "grabowski_agent_competition_status",
+                "grabowski_agent_workspace_observe",
+                "grabowski_agent_workspace_optimize",
+                "grabowski_agent_workspace_status",
+                "grabowski_browser_worker_status",
+                "grabowski_gui_worker_status",
             },
         )
         self.assertEqual(
             self.contract["baseline"]["tool_semantics_sha256"],
             budget.BASELINE_TOOL_SEMANTICS_SHA256,
         )
-        self.assertEqual(budget.validate_repository()["accepted_semantic_correction_count"], 5)
+        self.assertEqual(budget.validate_repository()["accepted_semantic_correction_count"], 11)
         self.assertTrue(self._validate(copy.deepcopy(self.contract))["valid"])
 
     def test_semantic_correction_never_allows_unreviewed_or_weaker_contract(self) -> None:
@@ -212,6 +218,63 @@ class ToolSurfaceBudgetTests(unittest.TestCase):
         altered_category["accepted_semantic_corrections"][name]["tool_contract"]["category"] = "secret"
         self.assertIn("current projection drift", self._validate(altered_category)["errors"][0])
 
+
+    def test_read_effect_corrections_are_exact_and_not_authority_downgrades(self) -> None:
+        baseline = {item["tool"]: item for item in self.contract["baseline"]["tools"]}
+        amendments = self.contract["accepted_semantic_corrections"]
+        for name in sorted(budget.READ_ONLY_EFFECT_CORRECTION_TOOLS):
+            with self.subTest(tool=name):
+                historical = baseline[name]
+                correction = amendments[name]
+                self.assertEqual(historical["effects"], ["task-state-refresh"])
+                current = correction["tool_contract"]
+                self.assertEqual(current, {**historical, "effects": []})
+                self.assertEqual(
+                    budget._validate_semantic_correction(name, correction, historical, current),
+                    current,
+                )
+                for changed in (
+                    {**current, "effects": ["remote-read"]},
+                    {**current, "risk_class": "high"},
+                    {**current, "read_only": False, "authority_class": "mutation"},
+                ):
+                    with self.assertRaises(budget.ToolSurfaceBudgetError):
+                        budget._validate_semantic_correction(
+                            name, {**correction, "tool_contract": changed}, historical, changed,
+                        )
+                with self.assertRaisesRegex(budget.ToolSurfaceBudgetError, "missing evidence"):
+                    budget._validate_semantic_correction(
+                        name, {**correction, "evidence_refs": []}, historical, current,
+                    )
+        name = "grabowski_agent_workspace_status"
+        historical = {**baseline[name], "tool": "grabowski_unrelated_read"}
+        current = {**historical, "effects": []}
+        correction = {
+            **amendments[name],
+            "original_semantics_sha256": budget._sha256(historical),
+            "tool_contract": current,
+        }
+        with self.assertRaisesRegex(budget.ToolSurfaceBudgetError, "strengthen read boundary"):
+            budget._validate_semantic_correction(historical["tool"], correction, historical, current)
+
+    def test_worker_status_corrections_retain_effects_and_require_mutation(self) -> None:
+        baseline = {item["tool"]: item for item in self.contract["baseline"]["tools"]}
+        for name in ("grabowski_browser_worker_status", "grabowski_gui_worker_status"):
+            with self.subTest(tool=name):
+                historical = baseline[name]
+                correction = self.contract["accepted_semantic_corrections"][name]
+                current = correction["tool_contract"]
+                self.assertEqual(
+                    current, {**historical, "read_only": False, "authority_class": "mutation"},
+                )
+                for changed in (
+                    {**current, "effects": []},
+                    {**current, "read_only": True, "authority_class": "read"},
+                ):
+                    with self.assertRaises(budget.ToolSurfaceBudgetError):
+                        budget._validate_semantic_correction(
+                            name, {**correction, "tool_contract": changed}, historical, changed,
+                        )
 
     def test_semantic_drift_of_existing_tool_is_rejected(self) -> None:
         capabilities = copy.deepcopy(self.capabilities)
