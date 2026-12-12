@@ -421,13 +421,24 @@ def _validate_addition(name: str, value: Any, capability: Mapping[str, Any]) -> 
     return projected
 
 
+# These historical read declarations named a state refresh that the current
+# implementation no longer performs.  This is an exact metadata correction,
+# not a general permission to remove effects or downgrade mutation authority.
+READ_ONLY_EFFECT_CORRECTION_TOOLS = frozenset({
+    "grabowski_agent_competition_status",
+    "grabowski_agent_workspace_observe",
+    "grabowski_agent_workspace_optimize",
+    "grabowski_agent_workspace_status",
+})
+
+
 def _validate_semantic_correction(
     name: str,
     value: Any,
     historical: Mapping[str, Any],
     current: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Preserve historical proof; allow only explicitly evidenced stricter effects."""
+    """Preserve historical proof and narrowly evidenced effect corrections."""
     if not isinstance(value, dict) or set(value) != {
         "original_semantics_sha256", "tool_contract", "rationale", "evidence_refs"
     }:
@@ -436,20 +447,31 @@ def _validate_semantic_correction(
         raise ToolSurfaceBudgetError(f"semantic correction history mismatch: {name}")
     if value["tool_contract"] != current:
         raise ToolSurfaceBudgetError(f"semantic correction current projection drift: {name}")
-    if (
-        historical.get("read_only") is not True
-        or historical.get("authority_class") != "read"
-        or current.get("read_only") is not False
-        or current.get("authority_class") != "mutation"
-    ):
-        raise ToolSurfaceBudgetError(f"semantic correction must strengthen read boundary: {name}")
     for field in ("tool", "category", "risk_class", "reversibility"):
         if current.get(field) != historical.get(field):
             raise ToolSurfaceBudgetError(f"semantic correction changes unrelated field {field}: {name}")
-    old_effects = set(historical.get("effects", []))
-    new_effects = set(current.get("effects", []))
-    if not new_effects or not old_effects <= new_effects:
-        raise ToolSurfaceBudgetError(f"semantic correction must preserve all existing effects: {name}")
+    exact_read_effect_correction = (
+        name in READ_ONLY_EFFECT_CORRECTION_TOOLS
+        and historical.get("tool") == name
+        and historical.get("category") == "agent-workspace"
+        and historical.get("risk_class") == "low"
+        and historical.get("read_only") is True
+        and historical.get("authority_class") == "read"
+        and historical.get("effects") == ["task-state-refresh"]
+        and current == {**historical, "effects": []}
+    )
+    if not exact_read_effect_correction:
+        if (
+            historical.get("read_only") is not True
+            or historical.get("authority_class") != "read"
+            or current.get("read_only") is not False
+            or current.get("authority_class") != "mutation"
+        ):
+            raise ToolSurfaceBudgetError(f"semantic correction must strengthen read boundary: {name}")
+        old_effects = set(historical.get("effects", []))
+        new_effects = set(current.get("effects", []))
+        if not new_effects or not old_effects <= new_effects:
+            raise ToolSurfaceBudgetError(f"semantic correction must preserve all existing effects: {name}")
     _text(value["rationale"], label=f"{name}.semantic correction rationale", minimum=24)
     refs = _string_list(value["evidence_refs"], label=f"{name}.semantic correction evidence", maximum=8)
     if not refs:
@@ -561,7 +583,7 @@ def validate_contract(
             if name not in baseline_tools:
                 raise ToolSurfaceBudgetError(f"only baseline tools may be retired: {name}")
             _validate_retirement(name, value)
-        if len(corrections_raw) > 8:
+        if len(corrections_raw) > 8 + len(READ_ONLY_EFFECT_CORRECTION_TOOLS):
             raise ToolSurfaceBudgetError("semantic corrections exceed bounded review limit")
         corrections: dict[str, dict[str, Any]] = {}
         for name, value in sorted(corrections_raw.items()):
@@ -572,6 +594,11 @@ def validate_contract(
             corrections[name] = _validate_semantic_correction(
                 name, value, baseline_tools[name], capabilities[name]
             )
+
+        # Keep the original bound for authority-changing corrections; the
+        # exact four metadata-only exceptions cannot consume or expand it.
+        if sum(item["authority_class"] == "mutation" for item in corrections.values()) > 8:
+            raise ToolSurfaceBudgetError("semantic corrections exceed bounded review limit")
 
         expected_current = (set(baseline_tools) - set(retirements_raw)) | set(additions)
         actual_current = set(runtime_tools)
