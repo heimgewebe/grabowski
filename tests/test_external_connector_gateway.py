@@ -385,6 +385,135 @@ class ExternalConnectorGatewayTests(unittest.TestCase):
         self.assertTrue(loaded["enforced"])
         self.assertEqual(loaded["allowed_tools"], ["grabowski_status"])
 
+    def test_gateway_credential_paths_are_principal_bound(self) -> None:
+        root = gateway.DEFAULT_POLICY_FILE.parent.parent
+        for principal in ("maulwurf-x", "muse-operator"):
+            with self.subTest(principal=principal):
+                policy = root / "transport-connectors" / f"{principal}.tools.json"
+                external = root / "external-connectors" / f"{principal}.token"
+                internal = policy.parent / f"{principal}.token"
+                params = dict(
+                    connector_id=principal,
+                    policy_path=policy,
+                    external_path=external,
+                    internal_path=internal,
+                )
+                gateway._validate_credential_paths(**params)
+                for wrong in (
+                    {"internal_path": policy.parent / "primary.token"},
+                    {"external_path": external.with_name("primary.token")},
+                    {"external_path": internal},
+                    {"internal_path": external},
+                    {
+                        "policy_path": Path("/foreign/transport-connectors") / policy.name,
+                        "internal_path": Path("/foreign/transport-connectors") / internal.name,
+                        "external_path": Path("/foreign/external-connectors") / external.name,
+                    },
+                ):
+                    with self.assertRaisesRegex(
+                        gateway.GatewayConfigurationError, "match connector identity"
+                    ):
+                        gateway._validate_credential_paths(**{**params, **wrong})
+
+    def test_muse_operator_mode_requires_explicit_enforced_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "transport-connectors"
+            root.mkdir(mode=0o700)
+            marker = root / "require-tool-policy"
+            marker.write_text("required-v1", encoding="ascii")
+            marker.chmod(0o600)
+            principal = "muse-operator"
+            initial = {
+                "schema_version": 2,
+                "connector_id": principal,
+                "mode": "allowlist",
+                "allowed_tools": ["grabowski_status", "grabowski_task_start"],
+                "read_only_only": False,
+                "gateway_tools": [],
+            }
+
+            def install(value: dict) -> Path:
+                target = root / f"{value['connector_id']}.tools.json"
+                target.write_text(json.dumps(value), encoding="utf-8")
+                target.chmod(0o600)
+                return target
+
+            path = install(initial)
+            with self.assertRaisesRegex(
+                gateway.GatewayConfigurationError, "enforced read-only allowlist"
+            ):
+                gateway._load_gateway_policy(path, principal)
+            self.assertEqual(
+                gateway._load_gateway_policy(path, principal, operator_mode=True),
+                {**initial, "enforced": True},
+            )
+            for variant in (
+                {**initial, "connector_id": "primary"},
+                {**initial, "connector_id": "maulwurf-x"},
+                {**initial, "mode": "unrestricted", "allowed_tools": []},
+                {**initial, "read_only_only": True},
+                {**initial, "gateway_tools": ["maulwurfx_propose_finding"]},
+            ):
+                with self.subTest(variant=variant):
+                    candidate = install(variant)
+                    with self.assertRaises(gateway.GatewayConfigurationError):
+                        gateway._load_gateway_policy(
+                            candidate, variant["connector_id"], operator_mode=True
+                        )
+            install({**initial, "read_only_only": True})
+            self.assertTrue(gateway._load_gateway_policy(path, principal)["read_only_only"])
+            install(initial)
+            marker.unlink()
+            with self.assertRaises(gateway.GatewayConfigurationError):
+                gateway._load_gateway_policy(path, principal, operator_mode=True)
+
+    def test_muse_route_does_not_inherit_grok_oauth_or_unlisted_tools(self) -> None:
+        try:
+            import httpx
+            import starlette  # noqa: F401
+        except ModuleNotFoundError:
+            self.skipTest("gateway runtime dependencies are not installed")
+
+        def app_for(principal: str):
+            return gateway.build_app(
+                connector_id=principal,
+                external_token=self.EXTERNAL,
+                internal_token=self.INTERNAL,
+                allowed_tools=["grabowski_status"],
+                upstream="http://127.0.0.1:18183/mcp",
+            )
+
+        grok = app_for("maulwurf-x")
+        self.assertIn("/oauth/authorize", {route.path for route in grok.routes})
+        self.assertIn("/oauth/token", {route.path for route in grok.routes})
+        muse = app_for("muse-operator")
+        self.assertNotIn("/oauth/authorize", {route.path for route in muse.routes})
+        self.assertNotIn("/oauth/token", {route.path for route in muse.routes})
+
+        async def exercise() -> None:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=muse), base_url="http://127.0.0.1"
+            ) as client:
+                body = {
+                    "jsonrpc": "2.0",
+                    "id": 17,
+                    "method": "tools/call",
+                    "params": {"name": "unlisted_fixture", "arguments": {}},
+                }
+                response = await client.post("/mcp", json=body)
+                self.assertEqual(response.status_code, 401)
+                response = await client.post(
+                    "/mcp", json=body,
+                    headers={"Authorization": f"Bearer {self.EXTERNAL}"},
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertIn("error", response.json())
+                self.assertEqual(response.json()["id"], 17)
+                response = await client.get("/oauth/authorize")
+                self.assertEqual(response.status_code, 404)
+
+        asyncio.run(exercise())
+
     def test_gateway_method_surface_excludes_future_unscoped_capabilities(self) -> None:
         self.assertEqual(
             gateway.ALLOWED_JSON_RPC_METHODS,

@@ -27,6 +27,7 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18184
 DEFAULT_UPSTREAM = "http://127.0.0.1:18183/mcp"
 DEFAULT_CONNECTOR_ID = "maulwurf-x"
+MUSE_OPERATOR_CONNECTOR_ID = "muse-operator"
 DEFAULT_INTERNAL_TOKEN_FILE = (
     Path.home() / ".local/state/grabowski/transport-connectors/maulwurf-x.token"
 )
@@ -141,14 +142,46 @@ def _read_gateway_token(path: Path) -> str:
         raise GatewayConfigurationError(str(exc)) from exc
 
 
-def _load_gateway_policy(path: Path, connector_id: str) -> dict[str, Any]:
+def _validate_credential_paths(
+    *, connector_id: str, policy_path: Path, external_path: Path, internal_path: Path
+) -> None:
+    """Bind both gateway credentials to the declared principal."""
+    if re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,63}", connector_id) is None:
+        raise GatewayConfigurationError("gateway connector id is invalid")
+    expected_name = f"{connector_id}.token"
+    if (
+        policy_path != DEFAULT_POLICY_FILE.parent / (
+            f"{connector_id}{grabowski_connector_policy.POLICY_SUFFIX}"
+        )
+        or internal_path != DEFAULT_INTERNAL_TOKEN_FILE.parent / expected_name
+        or external_path != DEFAULT_EXTERNAL_TOKEN_FILE.parent / expected_name
+    ):
+        raise GatewayConfigurationError("gateway credentials do not match connector identity")
+
+
+def _load_gateway_policy(
+    path: Path, connector_id: str, *, operator_mode: bool = False
+) -> dict[str, Any]:
     if path.name != f"{connector_id}{grabowski_connector_policy.POLICY_SUFFIX}":
         raise GatewayConfigurationError("gateway policy filename does not match connector")
     try:
         policy = grabowski_connector_policy.load_policy(path.parent, connector_id)
     except grabowski_connector_policy.ConnectorPolicyError as exc:
         raise GatewayConfigurationError(str(exc)) from exc
-    if (
+    if operator_mode:
+        if (
+            connector_id != MUSE_OPERATOR_CONNECTOR_ID
+            or policy.get("enforced") is not True
+            or policy.get("mode") != "allowlist"
+            or policy.get("schema_version") != 2
+            or policy.get("read_only_only") is not False
+            or policy.get("gateway_tools") != []
+        ):
+            raise GatewayConfigurationError(
+                "operator mode requires the separately enrolled Muse principal "
+                "with an enforced schema-2 operator allowlist and no local gateway tools"
+            )
+    elif (
         policy.get("enforced") is not True
         or policy.get("mode") != "allowlist"
         or policy.get("read_only_only") is not True
@@ -1680,14 +1713,19 @@ def build_app(
         finding_root=finding_root,
         deployment_manifest=deployment_manifest,
     )
-    return Starlette(
-        routes=[
-            Route("/_grabowski/external-connector", gateway.health, methods=["GET"]),
-            Route("/oauth/authorize", gateway.oauth_authorize, methods=["GET"]),
-            Route("/oauth/token", gateway.oauth_token, methods=["POST"]),
-            Route("/mcp", gateway.proxy, methods=["GET", "POST", "DELETE"]),
-        ]
-    )
+    routes = [
+        Route("/_grabowski/external-connector", gateway.health, methods=["GET"]),
+        Route("/mcp", gateway.proxy, methods=["GET", "POST", "DELETE"]),
+    ]
+    # The existing OAuth flow is Grok-specific; do not guess another client's contract.
+    if connector_id == DEFAULT_CONNECTOR_ID:
+        routes.extend(
+            [
+                Route("/oauth/authorize", gateway.oauth_authorize, methods=["GET"]),
+                Route("/oauth/token", gateway.oauth_token, methods=["POST"]),
+            ]
+        )
+    return Starlette(routes=routes)
 
 
 def _parse_args() -> argparse.Namespace:
@@ -1701,6 +1739,11 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--external-token-file", default=str(DEFAULT_EXTERNAL_TOKEN_FILE))
     parser.add_argument("--internal-token-file", default=str(DEFAULT_INTERNAL_TOKEN_FILE))
     parser.add_argument("--tool-policy-file", default=str(DEFAULT_POLICY_FILE))
+    parser.add_argument(
+        "--operator-mode",
+        action="store_true",
+        help="Require the explicitly provisioned separate Muse operator allowlist.",
+    )
     return parser.parse_args()
 
 
@@ -1712,16 +1755,20 @@ def main() -> None:
         raise SystemExit("external connector gateway must bind to 127.0.0.1")
     if not 1024 <= args.port <= 65535:
         raise SystemExit("external connector gateway port is invalid")
-    external_token = _read_gateway_token(
-        Path(args.external_token_file).expanduser()
-    )
-    internal_token = _read_gateway_token(
-        Path(args.internal_token_file).expanduser()
+    external_path = Path(args.external_token_file).expanduser()
+    internal_path = Path(args.internal_token_file).expanduser()
+    policy_path = Path(args.tool_policy_file).expanduser()
+    _validate_credential_paths(
+        connector_id=args.connector_id,
+        policy_path=policy_path,
+        external_path=external_path,
+        internal_path=internal_path,
     )
     policy = _load_gateway_policy(
-        Path(args.tool_policy_file).expanduser(),
-        args.connector_id,
+        policy_path, args.connector_id, operator_mode=args.operator_mode
     )
+    external_token = _read_gateway_token(external_path)
+    internal_token = _read_gateway_token(internal_path)
     app = build_app(
         connector_id=args.connector_id,
         external_token=external_token,
