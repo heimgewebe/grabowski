@@ -183,6 +183,40 @@ Intake-Schritt. Erweiterungen der Lese- oder Schreiboberfläche erfolgen ebenfal
 nur als eigener Policy-Schritt mit engeren Argumentgrenzen statt durch bloßes
 Ergänzen von Toolnamen.
 
+## Separater Muse-Operator (vorbereiteter Transportvertrag)
+
+Der persönliche Muse ist ein weiterer Client der kanonischen Grabowski-Runtime,
+keine zweite Ausführungsautorität. Für den separat enrollten Principal
+`muse-operator` gibt es eine explizite Startoption `--operator-mode`.
+Ohne diese Option bleibt die Read-only-Anforderung bestehen; für Maulwurf X
+ändert sich nichts.
+
+Der Operator-Modus verlangt eine private, erzwungene Schema-2-Policy mit
+`mode=allowlist`, `read_only_only=false` und leerer Liste `gateway_tools`.
+Er übernimmt ausschließlich ausdrücklich freigegebene reguläre Tools.
+Keine automatische Freigabe sämtlicher Tools, keine Vererbung aus `primary`,
+kein lokaler Proposal-Sink und keine Ausnahme von der autoritativen Operator-,
+Effekt-, Kosten-, Lease-, Review- oder Secret-Prüfung. Primäridentitätsgebundene
+Eigentümerfunktionen (Boot-Promotion, authentifizierte First-party-Reviews)
+bleiben unverändert.
+
+Der Gateway-Start bindet Policy und beide Credential-Dateien an den
+deklarierten Principal unter dem kanonischen Zustandsroot
+`~/.local/state/grabowski/`: `transport-connectors/<principal>.token`
+neben dessen Policy und `external-connectors/<principal>.token` im
+separaten Schwesterverzeichnis. Gleichnamige Fremdroots sind nicht zulässig.
+Private-File-Prüfungen und getrennte Credential-Inhalte bleiben verpflichtend.
+Die Grok-spezifischen OAuth-Endpunkte werden ausschließlich für Maulwurf X
+bereitgestellt; keine geratenen Muse-Callback-URLs.
+
+Vor produktiver Freigabe muss der persönliche Muse-Client (nicht Muse Code)
+seinen tatsächlichen Remote-MCP- und Auth-Vertrag nachweisen. Nur der reguläre
+lokale Enrollment-Pfad darf getrennte Credentials provisionieren. Zuerst lesende
+reale Client-Abnahme, danach explizite Operator-Allowlist und reguläre
+Arbeitsoperation mit Principal-Audit. Getrennten Widerruf sowie unveränderte
+Eigentümer-Recovery nachweisen. Keine öffentliche Operator-Freigabe allein
+aufgrund erfolgreicher lokaler Tests.
+
 ## Fail-closed-Aktivierung
 
 Die Aktivierung muss in dieser Reihenfolge erfolgen:
