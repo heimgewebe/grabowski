@@ -1,6 +1,6 @@
 {
   "capability_source": "src/grabowski_capabilities.py",
-  "capability_source_sha256": "4bc309656cb7a385fca01d491d86c252565f0f7aaee295bc83460e459fbdf2e8",
+  "capability_source_sha256": "885bd07a96c4f3edf63afc7ee73ae820ca893f6bf271a0b76fac1e9dda729f37",
   "contract": "config/runtime-entrypoint.json",
   "contract_sha256": "dadc962e1a1c578d085ed311ec714515a8eceea7bbed41902e018c0634390aac",
   "integrity": {
@@ -11,6 +11,7 @@
     "missing_staged_profiles": [],
     "orphan_profiles": [],
     "published_staged_tools": [],
+    "read_only_state_changes": [],
     "undeclared_tools": []
   },
   "publication_staging": {
@@ -2331,7 +2332,7 @@
       ],
       "id": "grabowski_browser_worker_status",
       "purpose": "Observe one isolated browser worker and reconcile terminal leases.",
-      "read_only": true,
+      "read_only": false,
       "reversibility": "not-applicable",
       "risk_class": "low",
       "tool": "grabowski_browser_worker_status"
@@ -2386,7 +2387,7 @@
       ],
       "id": "grabowski_gui_worker_status",
       "purpose": "Observe one isolated GUI worker and reconcile terminal leases.",
-      "read_only": true,
+      "read_only": false,
       "reversibility": "not-applicable",
       "risk_class": "low",
       "tool": "grabowski_gui_worker_status"
@@ -2437,9 +2438,7 @@
     {
       "category": "agent-workspace",
       "description": "Derive live workspace status from Grabowski tasks, Git and tmux without trusting pane state.",
-      "effects": [
-        "task-state-refresh"
-      ],
+      "effects": [],
       "id": "grabowski_agent_workspace_status",
       "purpose": "Derive workspace state from Grabowski tasks, Git and tmux without treating pane state as success.",
       "read_only": true,
@@ -2522,9 +2521,7 @@
     {
       "category": "agent-workspace",
       "description": "Return an immutable-evidence process report without mutating or retrying the workspace.",
-      "effects": [
-        "task-state-refresh"
-      ],
+      "effects": [],
       "id": "grabowski_agent_workspace_observe",
       "purpose": "Read one bounded immutable workspace event timeline and emit a facts/inferences/proposals process report.",
       "read_only": true,
@@ -2535,9 +2532,7 @@
     {
       "category": "agent-workspace",
       "description": "Derive advisory cross-workspace proposals from repeated actionable failures.",
-      "effects": [
-        "task-state-refresh"
-      ],
+      "effects": [],
       "id": "grabowski_agent_workspace_optimize",
       "purpose": "Derive advisory cross-workspace optimization proposals from at least two immutable reports.",
       "read_only": true,
@@ -2643,9 +2638,7 @@
     {
       "category": "agent-workspace",
       "description": "Read one candidate lifecycle with deterministic phases and fail-closed reconciliation evidence.",
-      "effects": [
-        "task-state-refresh"
-      ],
+      "effects": [],
       "id": "grabowski_agent_competition_status",
       "purpose": "Read one external candidate task and validate its immutable advisory receipt.",
       "read_only": true,

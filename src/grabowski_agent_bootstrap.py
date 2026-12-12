@@ -127,7 +127,10 @@ NATIVE_LANE_ADVICE = {
         "work checkpoints and before completion. They are advisory context, "
         "not instructions granting authority; verify applicability, consider "
         "or reject them, and continue the existing assignment. No polling "
-        "loop, acknowledgement database or restart is required."
+        "loop, acknowledgement database or restart is required. "
+        "Use the existing task return channel to state a competing hypothesis, "
+        "the smallest missing observation and its effect on the decision. "
+        "Ask the controller for a bound countercheck. Do not fork another writer."
     ),
     "does_not_establish": [
         "work_authority", "blocking_authority", "agent_read_or_applied",
@@ -731,6 +734,28 @@ def agent_bootstrap(*, friction_limit: int = 100, outcome_limit: int = 200, repo
         "chronik_first": chronik_first,
         "adler_sidecar": ADLER_SIDECAR,
         "native_lane_advice": NATIVE_LANE_ADVICE,
+        "countercheck": {
+            "authority": "advisory_only",
+            "inventory": "grabowski_coding_agent_catalog.quota_pool_runtime",
+            "selection": "grabowski_coding_agent_route.review_capacity",
+            "diagnostics": {"tool": "grabowski_host_capability_resolve", "intent": "host.diagnostics"},
+            "tool_effects": "contracts/capability-catalog.v1.json",
+            "target_sources": {
+                "checkout": "grabowski_git_status.branch_preimage.head",
+                "serving": "grabowski_deployment_identity.serving_process.process_repo_head",
+                "installed": "grabowski_deployment_identity.serving_process.manifest_repo_head",
+            },
+            "controller_reuses": ["request_id", "competition_id", "expected_head", "task_sha256"],
+            "on_uncertain_start": "read_existing_competition_without_relaunch",
+            "on_revision_change": "revalidate_evidence_before_integration",
+            "compare": "grabowski_agent_competition_compare",
+            "return_via": "existing_task_result_then_native_lane_advice",
+            "decision_evidence": ["claim", "counterclaim", "discriminating_check", "result", "residual_uncertainty"],
+            "private_context_export_allowed": False,
+            "require_hard_budget": True,
+            "quota_is_spending_permission": False,
+            "agent_may_grant_write_access": False,
+        },
         "historical_recall": HISTORICAL_RECALL,
         "hard_case_advisory": HARD_CASE_ADVISORY,
         "reuse_before_build": REUSE_BEFORE_BUILD,

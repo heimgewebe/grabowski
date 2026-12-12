@@ -87,7 +87,10 @@ def _command(
         )
         argv = [str(python), "-I", "-B", "-c", bootstrap, str(site), *route_args]
     elif mode == "probe":
-        argv = [str(python), "-m", "grabowski_coding_agent_router_cli", "probe"]
+        # One timer. The installed scheduler verifies the router pin, runs
+        # the CLI probe and reconciles metadata without model invocations.
+        scheduler = home / ".local/libexec/grabowski/coding_agent_probe_scheduler.py"
+        argv = [str(python), "-I", "-B", str(scheduler), "--overall-timeout-seconds", "75"]
     else:
         gateway = home / ".local/libexec/grabowski" / SERVICE_SCRIPT
         argv = [str(python), str(gateway), "--host", "127.0.0.1",

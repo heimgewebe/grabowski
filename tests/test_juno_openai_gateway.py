@@ -801,8 +801,10 @@ class JunoRuntimeLauncherUnittest(unittest.TestCase):
             "probe", python=python, site=site
         )
         self.assertEqual(service[0], str(python))
-        self.assertEqual(probe[:4], [
-            str(python), "-m", "grabowski_coding_agent_router_cli", "probe"
+        self.assertEqual(probe, [
+            str(python), "-I", "-B",
+            str(Path.home() / ".local/libexec/grabowski/coding_agent_probe_scheduler.py"),
+            "--overall-timeout-seconds", "75",
         ])
         self.assertEqual(environment["PYTHONPATH"], str(site))
         self.assertEqual(probe_environment["PYTHONPATH"], str(site))

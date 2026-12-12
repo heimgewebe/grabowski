@@ -1619,6 +1619,12 @@ class AgentCompetitionTests(unittest.TestCase):
             tests=["unit test", "right test"],
         )
         result = competition.grabowski_agent_competition_compare([first["competition_id"], second["competition_id"]])
+        decision = result["countercheck"]
+        self.assertEqual(decision["expected_head"], self.head)
+        self.assertEqual(decision["discriminating_test_candidates"], ["left test", "right test"])
+        self.assertIsNone(decision["shared_declared_pools"])
+        self.assertIsNone(decision["decision"])
+        self.assertFalse(decision["candidate_text_is_executable"])
         self.assertEqual(result["consensus"]["changed_paths"], ["src/sample.py"])
         self.assertEqual(result["divergence"]["changed_paths"], ["tests/test_sample.py"])
         self.assertFalse(result["winner_selected"])
@@ -1652,6 +1658,23 @@ class AgentCompetitionTests(unittest.TestCase):
         start.assert_not_called()
 
 
+    def test_catalog_cost_does_not_override_required_hard_limit(self) -> None:
+        contract = self._route_contract("codex-sol-high")
+        with (
+            mock.patch.object(competition.coding_router, "advisory_route_execution_contract",
+                              return_value=contract),
+            mock.patch.object(competition.tasks, "grabowski_task_start") as start,
+            self.assertRaisesRegex(competition.AgentCompetitionError, "hard_limit_required=true"),
+        ):
+            competition.grabowski_agent_competition_start(
+                request_id="zero-hard", provider="codex", mode="contrast",
+                repository=str(self.repo), expected_head=self.head, task="Contrast sample",
+                allowed_paths=["src"], context_paths=["src/sample.py"],
+                max_budget_usd=0, route_id="codex-sol-high", require_hard_budget=True,
+                paid_execution_authorized=False,
+            )
+        start.assert_not_called()
+
     def test_route_bound_codex_start_uses_zero_budget_and_schema3(self) -> None:
         contract = self._route_contract("codex-sol-high")
         with (
@@ -1677,6 +1700,7 @@ class AgentCompetitionTests(unittest.TestCase):
                 context_paths=["src/sample.py"],
                 timeout_seconds=120,
                 max_budget_usd=0,
+                require_hard_budget=False,
                 route_id="codex-sol-high",
             )
         packet = competition._validated_packet(result["competition_id"])
@@ -1718,6 +1742,7 @@ class AgentCompetitionTests(unittest.TestCase):
                 context_paths=["src/sample.py"],
                 timeout_seconds=120,
                 max_budget_usd=0,
+                require_hard_budget=False,
                 route_id="codex-sol-high",
             )
         self._write_receipt(started["competition_id"], changed_paths=[], risks=[], tests=[])
@@ -1753,6 +1778,7 @@ class AgentCompetitionTests(unittest.TestCase):
                 context_paths=["src/sample.py"],
                 timeout_seconds=120,
                 max_budget_usd=0,
+                require_hard_budget=False,
                 route_id="codex-sol-high",
             )
         self._write_receipt(
@@ -1792,6 +1818,7 @@ class AgentCompetitionTests(unittest.TestCase):
                 context_paths=["src/sample.py"],
                 timeout_seconds=120,
                 max_budget_usd=0,
+                require_hard_budget=False,
                 route_id="codex-sol-high",
             )
         receipt = self._write_receipt(
@@ -1833,6 +1860,7 @@ class AgentCompetitionTests(unittest.TestCase):
                 context_paths=["src/sample.py"],
                 timeout_seconds=120,
                 max_budget_usd=0,
+                require_hard_budget=False,
                 route_id="antigravity-gemini-flash-medium",
             )
         self._write_receipt(
@@ -1872,6 +1900,7 @@ class AgentCompetitionTests(unittest.TestCase):
                 context_paths=["src/sample.py"],
                 timeout_seconds=120,
                 max_budget_usd=0,
+                require_hard_budget=False,
                 route_id=route_id,
             )
         self._write_receipt(
