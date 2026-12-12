@@ -1202,6 +1202,7 @@ def seal_review(
     )
 
 
+@provenance._scoped_signature_verification
 def _seal_first_party_review(
     plan: dict[str, Any], *, signers: Path, receipts: Path,
     first_party_root: Path, repository: Path,
