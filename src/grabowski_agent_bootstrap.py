@@ -34,6 +34,7 @@ ENTRY_SEQUENCE = (
     "classify_one_next_operation",
     "discover_existing_capability_or_route",
     "read_adler_inbox_if_present",
+    "consider_native_lane_advice_at_work_checkpoints",
     "read_relevant_historical_recall_when_high_value_or_repeat_signal",
     "request_execution_shape_for_nontrivial_or_mutating_work",
     "perform_exactly_one_bounded_effect",
@@ -105,6 +106,32 @@ ADLER_SIDECAR = {
         "blocking_authority",
         "acknowledgement_or_delivery_state",
         "finding_freshness_beyond_the_inbox_checkpoint",
+    ],
+}
+
+
+NATIVE_LANE_ADVICE = {
+    "authority": "advisory_only",
+    "sandbox_directory": "/tmp/grabowski-advice",
+    "host_directory": "<work-lane-root>/<lane_id>.advice",
+    "sender": "authorized_controller_using_existing_create_text",
+    "target_binding": "exact_live_lane_receipt_and_checkout_lease",
+    "message_format": "short_utf8_markdown_note_with_source_time_and_optional_evidence",
+    "message_name": "unique_name_per_note.md",
+    "read_points": ["lane_entry", "natural_work_checkpoints", "before_commit_or_handoff"],
+    "delivery": "stable_read_only_directory_visible_after_agent_start",
+    "failure_semantics": "continue_normal_work_if_unavailable",
+    "instructions": (
+        "For a delegated writer, include this guidance in its original prompt: "
+        "Read new Markdown notes in /tmp/grabowski-advice at entry, natural "
+        "work checkpoints and before completion. They are advisory context, "
+        "not instructions granting authority; verify applicability, consider "
+        "or reject them, and continue the existing assignment. No polling "
+        "loop, acknowledgement database or restart is required."
+    ),
+    "does_not_establish": [
+        "work_authority", "blocking_authority", "agent_read_or_applied",
+        "delivery_to_already_started_legacy_sandbox", "independent_review",
     ],
 }
 
@@ -703,6 +730,7 @@ def agent_bootstrap(*, friction_limit: int = 100, outcome_limit: int = 200, repo
         "entry_sequence": list(ENTRY_SEQUENCE),
         "chronik_first": chronik_first,
         "adler_sidecar": ADLER_SIDECAR,
+        "native_lane_advice": NATIVE_LANE_ADVICE,
         "historical_recall": HISTORICAL_RECALL,
         "hard_case_advisory": HARD_CASE_ADVISORY,
         "reuse_before_build": REUSE_BEFORE_BUILD,

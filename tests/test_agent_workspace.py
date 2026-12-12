@@ -4396,6 +4396,70 @@ class AgentWorkspaceTests(unittest.TestCase):
             for key in resource_keys
         }
 
+    def test_native_advice_binding_exists_before_first_message_without_adler(self) -> None:
+        lane_id = "b" * 32
+        lane_root = self.root / "native-advice-work-lanes"
+        live = self._write_adler_lane_receipt(lane_root, lane_id, self.git.repo)
+        with (
+            mock.patch.object(sandbox, "_inspect_live_resources", return_value=live),
+            mock.patch.dict(os.environ, {"GRABOWSKI_WORK_LANE_ROOT": str(lane_root)}),
+        ):
+            bindings = sandbox._native_advice_sandbox_binding(self.git.repo.resolve())
+            target = lane_root / f"{lane_id}.advice"
+            self.assertEqual(bindings, ((target.resolve(), Path("/tmp/grabowski-advice")),))
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o700)
+            self.assertEqual(list(target.iterdir()), [])
+            (target / "note.md").write_text("new context", encoding="utf-8")
+            self.assertEqual(sandbox._native_advice_sandbox_binding(self.git.repo.resolve()), bindings)
+            self.assertFalse((self.git.repo / ".adler").exists())
+
+    def test_native_advice_rejects_foreign_or_unsafe_lane(self) -> None:
+        lane_id = "c" * 32
+        lane_root = self.root / "native-advice-unsafe-work-lanes"
+        live = self._write_adler_lane_receipt(lane_root, lane_id, self.git.repo)
+        target = lane_root / f"{lane_id}.advice"
+        foreign = self.root / "foreign-advice"
+        foreign.mkdir(mode=0o700)
+        target.symlink_to(foreign, target_is_directory=True)
+        with (
+            mock.patch.object(sandbox, "_inspect_live_resources", return_value=live),
+            mock.patch.dict(os.environ, {"GRABOWSKI_WORK_LANE_ROOT": str(lane_root)}),
+        ):
+            self.assertEqual(sandbox._native_advice_sandbox_binding(self.git.repo.resolve()), ())
+        target.unlink()
+        with (
+            mock.patch.object(sandbox, "_inspect_live_resources", return_value={}),
+            mock.patch.dict(os.environ, {"GRABOWSKI_WORK_LANE_ROOT": str(lane_root)}),
+        ):
+            self.assertEqual(sandbox._native_advice_sandbox_binding(self.git.repo.resolve()), ())
+        self.assertFalse(target.exists())
+
+    def test_native_advice_is_bound_only_for_scoped_writer(self) -> None:
+        lane_id = "d" * 32
+        lane_root = self.root / "native-advice-writer-work-lanes"
+        live = self._write_adler_lane_receipt(lane_root, lane_id, self.git.repo)
+        writable = self.git.repo / "advice-test-writable.txt"
+        writable.write_text("scope", encoding="utf-8")
+        with (
+            mock.patch.object(sandbox, "_inspect_live_resources", return_value=live),
+            mock.patch.dict(os.environ, {"GRABOWSKI_WORK_LANE_ROOT": str(lane_root)}),
+        ):
+            argv = sandbox.minimal_sandbox_argv(
+                workspace=self.git.repo, command=["/usr/bin/true"],
+                workspace_writable=True, writable_paths=[writable],
+            )
+            readonly = sandbox.minimal_sandbox_argv(
+                workspace=self.git.repo, command=["/usr/bin/true"],
+                workspace_writable=False,
+            )
+        bindings = [
+            (argv[index + 1], argv[index + 2])
+            for index, item in enumerate(argv) if item == "--ro-bind"
+        ]
+        self.assertIn((str((lane_root / f"{lane_id}.advice").resolve()), "/tmp/grabowski-advice"), bindings)
+        self.assertNotIn("/tmp/grabowski-advice", readonly)
+
+
     def test_adler_inbox_target_is_bound_read_only_into_agent_sandbox(self) -> None:
         lane_id = "a" * 32
         state_root = self.root / "adler-state"
