@@ -36,6 +36,11 @@ release/repository/unit leases, and binds a stable operation identity to the
 old/new commit pair. The worker revalidates the actual systemd-user task,
 admission, grant, leases and preimage; generic task argv cannot synthesize
 the admission. A changed evidence reference cannot authorize a duplicate.
+TaskStore lookup and the native mutation lock are admitted before access.
+An operation identity without the server-owned launch marker is a
+reconciliation conflict, never a reusable task or launch authority.
+The seven leases use the existing `service:user-systemd:<unit>` namespace
+so the typed unit mutations and uncertainty fences exclude overlap.
 
 All supported current writers must hold the existing writer/compaction flock
 and the native release leases. The worker stages under its task-specific
@@ -44,8 +49,12 @@ renameat2 NOREPLACE. The link transition uses EXCHANGE under that fence,
 retains and checks the displaced inode, and never discards an unexpected
 foreign entry. A noncooperating same-UID actor is outside the fence's guarantee:
 foreign observations require reconciliation, not a blind retry. Only
-confirmed task-owned timer stop generations may be restored. Pending jobs and
-consumer quiescence are verified at the transition edge. The first possible
+confirmed task-owned timer stop generations may be restored. After durable
+intent capture, exact timer generation, unit identity, leases and pending
+jobs are checked again. The native blocking systemd anchor-job identity and
+the changed monotonic generation must match that dispatch; a successful
+no-op stop does not establish ownership. Pending jobs and consumer
+quiescence are verified at the transition edge. The first possible
 timer start ends automatic release rollback; thereafter reconcile the actual
 consumer/ledger state without repeating an uncertain timer effect.
 

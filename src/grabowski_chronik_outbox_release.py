@@ -110,7 +110,7 @@ def parameters_checked(parameters: dict[str, str]) -> dict[str, str]:
 
 def keys() -> list[str]:
     return sorted(["repo:" + str(REPO), "path:" + str(ROOT / "current"),
-                   "path:" + str(ROOT / "releases"), *("service:" + u for u in UNITS)])
+                   "path:" + str(ROOT / "releases"), *("service:user-systemd:" + u for u in UNITS)])
 
 
 def plan(parameters: dict[str, str] | None) -> dict[str, Any]:
@@ -638,22 +638,55 @@ def admission_for_task(argv: list[str], *, host: str, cwd: str | None,
             "preimage_sha256": digest(image), "grant": image["grant"]}
 
 
+def existing_release(tasks: Any, operator: Any, p: dict[str, str],
+                     operation_sha256: str) -> dict[str, Any] | None:
+    """Only under the existing TaskStore mutation lock and durable-job gate."""
+    from grabowski_command_identity import argv_sha256
+    prior = tasks._latest_task_for_operation_identity(operation_sha256)
+    if prior is None:
+        return None
+    launcher = json.loads(prior.get("launcher_json") or "{}")
+    marker = launcher.get("chronik_release_admission")
+    require(isinstance(marker, dict) and marker.get("schema_version") == 1
+            and marker.get("kind") == "grabowski.chronik_release_admission",
+            "operation identity occupied without native release admission; reconcile")
+    argv = json.loads(prior["argv_json"])
+    require(isinstance(argv, list) and len(argv) == 6 and argv[1:3] == ["-I", "-B"]
+            and Path(argv[3]).name == "grabowski_chronik_outbox_release.py"
+            and argv[-2] == "--apply" and argv_sha256(argv) == prior["argv_sha256"],
+            "existing release argv mismatch; reconcile")
+    image = json.loads(argv[-1])
+    require(identity(parameters_checked(image["parameters"])) == identity(p)
+            and marker["argv_sha256"] == prior["argv_sha256"]
+            and marker["preimage_sha256"] == digest(image)
+            and marker["grant"] == image["grant"]
+            and marker["resource_keys"] == keys()
+            and sorted(json.loads(prior["resource_keys_json"])) == keys()
+            and prior["host"] == "heim-pc" and prior["resume_policy"] == "never",
+            "existing release native admission drift; reconcile")
+    operator._require_operator_mutation("durable_job", host="heim-pc", path=str(HOME),
+                                        task_id=str(prior["task_id"]), owner_id=prior.get("lease_owner_id"))
+    return {"operation": OPERATION, "status": "existing-task",
+            "task": tasks.grabowski_task_status(str(prior["task_id"])),
+            "readback": {"current": current(), "timers": timer_intent()},
+            "does_not_establish": ["production acceptance", "retry authority", "cleanup authority"]}
+
+
 def run(operator: Any, parameters: dict[str, str]) -> dict[str, Any]:
     """Only invoked after the native operation ingress has admitted the owner."""
-    import grabowski_tasks as tasks
     p = parameters_checked(parameters)
     grant()
     operator._require_operator_mutation("terminal_execute", host="heim-pc", path=str(HOME))
-    # Stable identity, independent of dynamic preimages or the retry time.
+    # TaskStore lookup and its existing mutation lock may initialize or repair
+    # state. Admit the actual durable-job effect before either is opened.
+    operator._require_operator_mutation("durable_job", host="heim-pc", path=str(HOME))
+    import grabowski_tasks as tasks
     normalized = tasks._normalize_task_operation_identity(identity(p), cwd=str(HOME))
-    prior = tasks._latest_task_for_operation_identity(normalized["operation_identity_sha256"])
-    if prior is not None:
-        operator._require_operator_mutation("durable_job", host="heim-pc", path=str(HOME),
-                                            task_id=str(prior["task_id"]), owner_id=prior.get("lease_owner_id"))
-        return {"operation": OPERATION, "status": "existing-task",
-                "task": tasks.grabowski_task_status(str(prior["task_id"])),
-                "readback": {"current": current(), "timers": timer_intent()},
-                "does_not_establish": ["production acceptance", "retry authority", "cleanup authority"]}
+    operation_sha256 = normalized["operation_identity_sha256"]
+    with tasks._task_mutation_lock():
+        prior = existing_release(tasks, operator, p, operation_sha256)
+        if prior is not None:
+            return prior
     if p["expected_current"] == p["target_revision"]:
         require(current()["target"] == "releases/" + p["target_revision"], "unexpected active release")
         return {"operation": OPERATION, "status": "no-change", "task_started": False}
@@ -661,14 +694,19 @@ def run(operator: Any, parameters: dict[str, str]) -> dict[str, Any]:
     for key in keys():
         operator._require_operator_mutation("resource_lease", host="heim-pc",
                                            path=key[5:] if key.startswith("path:") else None)
-    # The existing TaskStore persists this entire non-secret preimage as argv,
-    # before dispatch. It owns admission, deduplication, output and terminalization.
-    result = tasks.grabowski_task_start(
-        host="heim-pc", cwd=str(HOME), argv=task_argv(image), runtime_seconds=600,
-        resource_keys=keys(), resume_policy="never", operation_identity=identity(p),
-        chronik_outbox=True, chronik_operation="deploy", chronik_component="chronik-outbox-runtime",
-        chronik_bureau_task_id=BUREAU_TASK, _chronik_release_authorized=True,
-    )
+    # Release the global lock during read-only preflight. Recheck under the
+    # same reentrant native lock used by task_start to exclude a racing generic
+    # identity claimant. No unadmitted predecessor is adopted or overwritten.
+    with tasks._task_mutation_lock():
+        prior = existing_release(tasks, operator, p, operation_sha256)
+        if prior is not None:
+            return prior
+        result = tasks.grabowski_task_start(
+            host="heim-pc", cwd=str(HOME), argv=task_argv(image), runtime_seconds=600,
+            resource_keys=keys(), resume_policy="never", operation_identity=identity(p),
+            chronik_outbox=True, chronik_operation="deploy", chronik_component="chronik-outbox-runtime",
+            chronik_bureau_task_id=BUREAU_TASK, _chronik_release_authorized=True,
+        )
     return {"operation": OPERATION, "status": "task-dispatched",
             "launch_preimage_sha256": digest(image), "task": result["task"],
             "does_not_establish": ["activation completion", "production acceptance"]}
@@ -857,6 +895,57 @@ def timer_policy(intent: dict[str, Any]) -> dict[str, Any]:
             for u, state in intent.items()}
 
 
+def timer_effect(image: dict[str, Any], name: str, action: str,
+                 before: dict[str, str], task_id: str,
+                 exposure: dict[str, bool] | None = None) -> tuple[dict[str, str], dict[str, Any]]:
+    """One native synchronous job, with a generation bound to its dispatch."""
+    require(name in TIMERS and action in {"stop", "start"}, "invalid timer transition")
+    binding = task_binding(image)
+    require(unit_hashes() == image["units"] and name not in pending_jobs()
+            and timer_intent()[name] == before, "timer preimage or pending job changed")
+    emit("timer-" + action + "-intent", durable_task_id=task_id, unit=name,
+         before=before, binding=binding)
+    # Durable capture can block. Recheck immediately afterwards, including
+    # leases, exact unit identity and generation before dispatch.
+    task_binding(image)
+    require(unit_hashes() == image["units"] and name not in pending_jobs()
+            and timer_intent()[name] == before, "timer generation changed after durable intent")
+    lower = time.monotonic_ns() // 1000
+    if action == "start":
+        require(exposure is not None, "missing exposure boundary")
+        exposure["possible"] = True
+    # --show-transaction exposes the native anchor job identity. The default
+    # blocking call waits for completion. Never replace an unrelated job.
+    outcome = subprocess.run(
+        ["systemctl", "--user", "--no-ask-password", "--job-mode=fail",
+         "--show-transaction", action, name],
+        cwd=HOME, env={**os.environ, "LC_ALL": "C", "SYSTEMD_COLORS": "0"},
+        capture_output=True, timeout=20,
+    )
+    require(outcome.returncode == 0, "native timer job failed or uncertain")
+    output = (outcome.stdout + b"\n" + outcome.stderr).decode("utf-8", "replace")
+    matches = re.findall(r"^Enqueued anchor job ([1-9][0-9]*) "
+                         + re.escape(name + "/" + action) + r"\.$", output, re.MULTILINE)
+    require(len(matches) == 1, "native timer anchor job not established")
+    observed = timer_intent()[name]
+    upper = time.monotonic_ns() // 1000
+    wanted = "inactive" if action == "stop" else "active"
+    entered = ("InactiveEnterTimestampMonotonic" if action == "stop"
+               else "ActiveEnterTimestampMonotonic")
+    opposite = ("ActiveEnterTimestampMonotonic" if action == "stop"
+                else "InactiveEnterTimestampMonotonic")
+    require(observed["ActiveState"] == wanted and observed["UnitFileState"] == before["UnitFileState"]
+            and observed[opposite] == before[opposite]
+            and int(before[entered]) < int(observed[entered])
+            and lower <= int(observed[entered]) <= upper
+            and name not in pending_jobs() and unit_hashes() == image["units"],
+            "timer job generation not attributable; reconcile")
+    task_binding(image)
+    return observed, {"job_id": int(matches[0]), "action": action,
+                      "dispatch_monotonic_us": lower, "readback_monotonic_us": upper,
+                      "returncode": 0}
+
+
 def pause_timers(image: dict[str, Any], stopped: dict[str, Any], task_id: str) -> None:
     intent = image["timer_intent"]
     for name in TIMERS:
@@ -867,15 +956,9 @@ def pause_timers(image: dict[str, Any], stopped: dict[str, Any], task_id: str) -
         require(actual == intent[name], "timer preimage changed")
         if actual["ActiveState"] == "inactive":
             continue
-        emit("timer-stop-intent", durable_task_id=task_id, unit=name, before=actual,
-             binding=binding)
-        command("systemctl", "--user", "stop", name)
-        observed = timer_intent()[name]
-        require(observed["ActiveState"] == "inactive"
-                and observed["UnitFileState"] == actual["UnitFileState"],
-                "timer stop ownership not established")
+        observed, job = timer_effect(image, name, "stop", actual, task_id)
+        emit("timer-stopped", durable_task_id=task_id, unit=name, stopped=observed, job=job)
         stopped[name] = observed
-        emit("timer-stopped", durable_task_id=task_id, unit=name, stopped=observed)
     wait_consumers()
     require(quiescent(states(TIMERS), TIMERS) and not pending_jobs(),
             "timer quiescence not established")
@@ -887,21 +970,11 @@ def restore_timers(image: dict[str, Any], stopped: dict[str, Any],
     for name in TIMERS:
         if name not in stopped:
             continue
-        binding = task_binding(image)
-        require(unit_hashes() == image["units"] and name not in pending_jobs(),
-                "unit or pending timer job changed before restoration")
         require(timer_intent()[name] == stopped[name], "owned timer stop generation changed")
-        emit("timer-start-intent", durable_task_id=task_id, unit=name,
-             stopped=stopped[name], binding=binding)
-        # Once a start request can be issued, a consumer may use the active
-        # release even when systemctl ultimately reports failure. No automatic
-        # release rollback or repeat of an uncertain timer transition.
-        exposure["possible"] = True
-        command("systemctl", "--user", "start", name)
-        actual = timer_intent()[name]
+        actual, job = timer_effect(image, name, "start", stopped[name], task_id, exposure)
         require(timer_policy({name: actual}) == timer_policy({name: intent[name]}),
                 "owned timer restoration incomplete")
-        emit("timer-restored", durable_task_id=task_id, unit=name, actual=actual)
+        emit("timer-restored", durable_task_id=task_id, unit=name, actual=actual, job=job)
         del stopped[name]
     require(timer_policy(timer_intent()) == timer_policy(intent), "timer state restoration incomplete")
 

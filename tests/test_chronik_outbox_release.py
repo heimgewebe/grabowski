@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 import fcntl
 import hashlib
 import io
@@ -53,6 +54,8 @@ class ChronikReleaseTests(unittest.TestCase):
         assert p["operation"] == release.OPERATION
         assert len(p["resource_keys"]) == 7
         assert "path:/home/alex/.local/lib/chronik/current" in p["resource_keys"]
+        assert set(k for k in p["resource_keys"] if k.startswith("service:")) == {
+            "service:user-systemd:" + name for name in release.UNITS}
         for change in ({"argv": ["sh"]}, {"target_revision": "main"}, {"expected_current": "../other"}):
             with self.assertRaises(release.ReleaseError):
                 release.plan(params(**change))
@@ -219,6 +222,7 @@ class ChronikReleaseTests(unittest.TestCase):
             calls.append(kw)
             return {"task": {"task_id": "f" * 24, "state": "running"}}
         stub = SimpleNamespace(
+            _task_mutation_lock=nullcontext,
             _normalize_task_operation_identity=lambda identity, **_: {"operation_identity_sha256": release.digest(identity)},
             _latest_task_for_operation_identity=lambda _: prior,
             grabowski_task_status=lambda task_id: {"task_id": task_id, "state": "failed"},
@@ -249,11 +253,60 @@ class ChronikReleaseTests(unittest.TestCase):
         assert call["chronik_bureau_task_id"] == release.BUREAU_TASK
 
 
+    def admitted_prior(self):
+        from grabowski_command_identity import argv_sha256
+        image = {"parameters": params(), "grant": {"revision": 5}}
+        argv = release.task_argv(image)
+        marker = {"schema_version": 1, "kind": "grabowski.chronik_release_admission",
+                  "argv_sha256": argv_sha256(argv), "resource_keys": release.keys(),
+                  "preimage_sha256": release.digest(image), "grant": image["grant"]}
+        return {"task_id": "f" * 24, "host": "heim-pc", "resume_policy": "never",
+                "argv_json": release.canonical(argv), "argv_sha256": argv_sha256(argv),
+                "resource_keys_json": release.canonical(release.keys()),
+                "launcher_json": release.canonical({"chronik_release_admission": marker})}
+
+
     def test_native_existing_failed_task_is_read_back_not_reexecuted(self):
-        calls = self.task_api(prior={"task_id": "f" * 24})
+        calls = self.task_api(prior=self.admitted_prior())
         self.patch_attr(release, "preimage", lambda _: self.fail("unexpected new preflight"))
         operator = SimpleNamespace(_require_operator_mutation=lambda *a, **k: None)
         assert release.run(operator, params())["status"] == "existing-task"
+        assert calls == []
+
+
+    def test_taskstore_gate_precedes_lookup_and_lock(self):
+        calls = self.task_api()
+        stub = sys.modules["grabowski_tasks"]
+        self.patch_attr(stub, "_task_mutation_lock", lambda: self.fail("unauthorized TaskStore lock"))
+        self.patch_attr(stub, "_latest_task_for_operation_identity",
+                        lambda _: self.fail("unauthorized TaskStore lookup"))
+        def gate(capability, **kwargs):
+            if capability == "durable_job":
+                raise PermissionError("fixture durable job denied")
+        with self.assertRaisesRegex(PermissionError, "durable job denied"):
+            release.run(SimpleNamespace(_require_operator_mutation=gate), params())
+        assert calls == []
+
+
+    def test_unadmitted_identity_match_is_not_reused_or_dispatched(self):
+        calls = self.task_api(prior={"task_id": "f" * 24, "launcher_json": "{}"})
+        stub = sys.modules["grabowski_tasks"]
+        self.patch_attr(stub, "grabowski_task_status", lambda _: self.fail("unadmitted status refresh"))
+        operator = SimpleNamespace(_require_operator_mutation=lambda *a, **k: None)
+        with self.assertRaisesRegex(release.ReleaseError, "without native release admission"):
+            release.run(operator, params())
+        assert calls == []
+
+
+    def test_identity_claim_between_preflight_and_dispatch_is_reconciled(self):
+        calls = self.task_api()
+        stub = sys.modules["grabowski_tasks"]
+        observations = iter([None, {"task_id": "f" * 24, "launcher_json": "{}"}])
+        self.patch_attr(stub, "_latest_task_for_operation_identity", lambda _: next(observations))
+        self.patch_attr(release, "preimage", lambda _: ({"parameters": params()}, b"", {}, {}))
+        operator = SimpleNamespace(_require_operator_mutation=lambda *a, **k: None)
+        with self.assertRaisesRegex(release.ReleaseError, "without native release admission"):
+            release.run(operator, params())
         assert calls == []
 
 
@@ -549,3 +602,71 @@ class ChronikReleaseTests(unittest.TestCase):
         self.patch_attr(release, "command", lambda *a, **k: self.fail("foreign timer started"))
         with self.assertRaisesRegex(release.ReleaseError, "generation changed"):
             release.restore_timers(image, stopped, {"possible": False}, "f" * 24)
+
+    def timer_fixture(self):
+        name = release.TIMERS[0]
+        active = {"ActiveState": "active", "UnitFileState": "enabled",
+                  "ActiveEnterTimestampMonotonic": "40", "InactiveEnterTimestampMonotonic": "20"}
+        inactive = {**active, "ActiveState": "inactive", "InactiveEnterTimestampMonotonic": "105"}
+        image = {"units": {}, "timer_intent": {name: active}}
+        self.patch_attr(release, "task_binding", lambda _: {"task_id": "f" * 24})
+        self.patch_attr(release, "unit_hashes", lambda: {})
+        self.patch_attr(release, "pending_jobs", lambda: [])
+        return name, active, inactive, image
+
+
+    def test_timer_drift_while_durable_stop_intent_waits_does_not_dispatch(self):
+        name, active, inactive, image = self.timer_fixture()
+        observed = {name: active}
+        self.patch_attr(release, "timer_intent", lambda: observed)
+        self.patch_attr(release, "emit", lambda *a, **k: observed.update({name: inactive}))
+        self.patch_attr(release.subprocess, "run", lambda *a, **k: self.fail("foreign timer stop"))
+        with self.assertRaisesRegex(release.ReleaseError, "after durable intent"):
+            release.timer_effect(image, name, "stop", active, "f" * 24)
+
+
+    def test_timer_start_drift_while_durable_intent_waits_does_not_dispatch(self):
+        name, active, inactive, image = self.timer_fixture()
+        observed = {name: inactive}
+        self.patch_attr(release, "timer_intent", lambda: observed)
+        self.patch_attr(release, "emit", lambda *a, **k: observed.update({name: active}))
+        self.patch_attr(release.subprocess, "run", lambda *a, **k: self.fail("foreign timer start"))
+        exposure = {"possible": False}
+        with self.assertRaisesRegex(release.ReleaseError, "after durable intent"):
+            release.timer_effect(image, name, "start", inactive, "f" * 24, exposure)
+        assert not exposure["possible"]
+
+
+    def test_native_timer_job_and_new_generation_are_bound(self):
+        name, active, inactive, image = self.timer_fixture()
+        observed = {name: active}
+        self.patch_attr(release, "timer_intent", lambda: observed)
+        self.patch_attr(release, "emit", lambda *a, **k: None)
+        clock = iter([100000, 110000])
+        self.patch_attr(release.time, "monotonic_ns", lambda: next(clock))
+        def run(argv, **kwargs):
+            assert argv[-2:] == ["stop", name]
+            assert "--show-transaction" in argv and "--job-mode=fail" in argv
+            observed[name] = inactive
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=(
+                "Enqueued anchor job 17 " + name + "/stop.\n").encode())
+        self.patch_attr(release.subprocess, "run", run)
+        after, job = release.timer_effect(image, name, "stop", active, "f" * 24)
+        assert after == inactive and job["job_id"] == 17
+        assert job["dispatch_monotonic_us"] == 100 and job["readback_monotonic_us"] == 110
+
+
+    def test_successful_noop_stop_cannot_claim_foreign_inactive_generation(self):
+        name, active, inactive, image = self.timer_fixture()
+        observed = {name: active}
+        self.patch_attr(release, "timer_intent", lambda: observed)
+        self.patch_attr(release, "emit", lambda *a, **k: None)
+        clock = iter([100000, 110000])
+        self.patch_attr(release.time, "monotonic_ns", lambda: next(clock))
+        def run(argv, **kwargs):
+            observed[name] = {**inactive, "InactiveEnterTimestampMonotonic": "90"}
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=(
+                "Enqueued anchor job 17 " + name + "/stop.\n").encode())
+        self.patch_attr(release.subprocess, "run", run)
+        with self.assertRaisesRegex(release.ReleaseError, "not attributable"):
+            release.timer_effect(image, name, "stop", active, "f" * 24)
