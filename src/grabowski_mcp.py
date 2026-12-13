@@ -15692,6 +15692,36 @@ def _grip_run_core(
                 "error_class": type(exc).__name__,
                 "does_not_establish": ["convergence_gate_result_audit_completion"],
             }
+    # Reuse the existing Chronik outbox only at an explicitly mutation-enabled
+    # assessment or an already-audited completed-obligation gate attempt.
+    # A missing capture is a historical evidence gap, never a new close gate
+    # and never a reason to retry a potentially completed effect.
+    if allow_mutation and (
+        name == "convergence-assess"
+        or (name == "operator-obligation-close"
+            and dispatch_parameters.get("outcome") == "completed"
+            and result.get("gate_audit", {}).get("status") == "complete")
+    ):
+        import grabowski_chronik
+
+        try:
+            gate_record = None
+            audit_sha = None
+            if name == "operator-obligation-close":
+                gate_record = _operator_obligation_gate_result_record(
+                    dispatch_parameters, result,
+                    attempt_audit_sha256=gate_attempt_audit_sha256,
+                )
+                audit_sha = result["gate_audit"]["result_audit_sha256"]
+            result["convergence_history"] = grabowski_chronik.capture_convergence_knowledge(
+                result, outbox_root=grabowski_chronik.state_root() / "grabowski" / "chronik-outbox",
+                host=platform.node(), gate_record=gate_record, gate_audit_sha256=audit_sha,
+            )
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            result["convergence_history"] = {
+                "classification": "capture_missing_or_invalid",
+                "error_class": type(exc).__name__, "ledger_verified": False,
+            }
     if name == "captain-run" and allow_mutation and captain_actor_identity is not None and captain_intent_audit is not None:
         try:
             completion = _captain_audit_completion(

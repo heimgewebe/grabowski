@@ -1709,6 +1709,57 @@ class OperatorV2RuntimeTests(unittest.TestCase):
             result["gate_audit"]["does_not_establish"],
         )
 
+    def test_convergence_history_preserves_readonly_and_captures_authorized_effects(self) -> None:
+        allowed = {"allowed": True, "session_profile": {"profile": "test"}}
+        inner = {"status": "passed", "receipt": {"status": "passed"},
+                 "output": {}}
+        with (
+            patch.object(grabowski_mcp, "_require_capability"),
+            patch.object(grabowski_mcp, "_require_mutations_enabled"),
+            patch.object(grabowski_mcp, "_session_grip_policy_decision",
+                         return_value=allowed),
+            patch.object(grabowski_mcp.grabowski_grips, "grip_run",
+                         side_effect=lambda *a, **k: dict(inner)),
+            patch("grabowski_chronik.capture_convergence_knowledge",
+                  return_value={"classification": "queued_unverified",
+                                "ledger_verified": False}) as capture,
+        ):
+            readonly = grabowski_mcp._grip_run_core(
+                "convergence-assess", {}, allow_mutation=False)
+            self.assertNotIn("convergence_history", readonly)
+            capture.assert_not_called()
+            recorded = grabowski_mcp._grip_run_core(
+                "convergence-assess", {}, allow_mutation=True)
+            self.assertEqual("queued_unverified",
+                             recorded["convergence_history"]["classification"])
+            capture.assert_called_once()
+
+    def test_gate_history_failure_never_changes_completed_effect(self) -> None:
+        allowed = {"allowed": True, "session_profile": {"profile": "test"}}
+        with (
+            patch.object(grabowski_mcp, "_require_mutations_enabled"),
+            patch.object(grabowski_mcp, "_session_grip_policy_decision",
+                         return_value=allowed),
+            patch.object(grabowski_mcp.grabowski_grips, "grip_run",
+                         return_value=self._gate_audit_close_result()),
+            patch.object(grabowski_mcp, "_append_audit_with_digest",
+                         side_effect=["a" * 64, "b" * 64]),
+            patch("grabowski_chronik.capture_convergence_knowledge",
+                  side_effect=OSError("outbox unavailable")) as capture,
+        ):
+            result = grabowski_mcp._grip_run_core(
+                "operator-obligation-close", self._gate_audit_parameters(),
+                allow_mutation=True)
+        capture.assert_called_once()
+        self.assertEqual("b" * 64, capture.call_args.kwargs["gate_audit_sha256"])
+        self.assertEqual("pass", capture.call_args.kwargs["gate_record"]
+                         ["convergence_gate_outcome"])
+        self.assertEqual("passed", result["status"])
+        self.assertEqual("complete", result["gate_audit"]["status"])
+        self.assertEqual("capture_missing_or_invalid",
+                         result["convergence_history"]["classification"])
+        self.assertFalse(result["convergence_history"]["ledger_verified"])
+
     def test_grip_core_uses_per_grip_capability_without_terminal_leakage(self) -> None:
         allowed = {
             "allowed": True,
