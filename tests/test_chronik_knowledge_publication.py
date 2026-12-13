@@ -469,6 +469,40 @@ class PublicationSchemaTests(unittest.TestCase):
         self.assertEqual(chronik.knowledge_uncertainty_identity(audit),
                          (emitted["event_id"], emitted["record_sha256"]))
 
+    def test_publication_optional_hashes_are_not_projection_schema_errors(self):
+        import grabowski_audit_query as audit_query
+
+        for payload, ledger in ((None, None), ("a" * 64, None),
+                                ("a" * 64, "b" * 64)):
+            with self.subTest(payload=payload, ledger=ledger):
+                record = {
+                    "operation": "chronik-knowledge-publication",
+                    "knowledge_record_sha256": payload,
+                    "knowledge_ledger_sha256": ledger,
+                }
+                projected, omitted = audit_query._project_record(record)
+                self.assertEqual(omitted, [])
+                for field, value in (
+                    ("knowledge_record_sha256", payload),
+                    ("knowledge_ledger_sha256", ledger),
+                ):
+                    if value is None:
+                        self.assertNotIn(field, projected)
+                    else:
+                        self.assertEqual(projected[field], value)
+
+        for value in ("invalid", 0, False):
+            with self.subTest(malformed=value):
+                _, omitted = audit_query._project_record({
+                    "operation": "chronik-knowledge-publication",
+                    "knowledge_record_sha256": value,
+                })
+                self.assertEqual(omitted, ["knowledge_record_sha256"])
+        _, omitted = audit_query._project_record({
+            "operation": "other", "knowledge_record_sha256": None,
+        })
+        self.assertEqual(omitted, ["knowledge_record_sha256"])
+
     def test_mutation_gate_precedes_publication(self):
         import grabowski_tasks as tasks
         with (

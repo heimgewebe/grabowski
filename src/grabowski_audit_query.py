@@ -336,6 +336,14 @@ def _project_record(record: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
             continue
         value = record[key]
         if key in _SHA256_RECORD_FIELDS:
+            # Publication receipts legitimately lack a payload or ledger digest
+            # before capture or committed readback. Null is not malformed evidence.
+            if (
+                value is None
+                and record.get("operation") == "chronik-knowledge-publication"
+                and key in {"knowledge_record_sha256", "knowledge_ledger_sha256"}
+            ):
+                continue
             if (
                 isinstance(value, str)
                 and len(value) == 64
