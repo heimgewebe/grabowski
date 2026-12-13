@@ -2414,6 +2414,154 @@ class WorktreeEnsureTests(unittest.TestCase):
                 self.assertFalse(acquire._terminal_lane_resource_observation(prior)[2])
                 self.assertEqual("ready", invoke(successor)["state"])
 
+    def test_native_handoff_materializes_missing_exact_successor_object(self) -> None:
+        for case in ("normal", "drift_before", "reply_lost", "crash", "absent_first", "drift_after", "expired"):
+            with self.subTest(case=case), self.native_same_checkout_fixture(
+                descendant_at_closeout=True, advance=True, remote_only=True,
+                variant=f"missing-object-{case}", source_kind="github_issue",
+            ) as (acquire, params, prior, successor, invoke, ensure, publication):
+                target = Path(params["target_path"])
+                head = successor["base_head"]
+                previous = prior["terminal_closeout"]["published_pr"]["head_sha"]
+                historical = prior["terminal_closeout"]["published_pr"]["published_head_sha"]
+                receipt = acquire._state_root() / f"{prior['lane_id']}.json"
+                before = receipt.read_bytes()
+                remote = self.root / f"remote-missing-object-{case}.git"
+                self._git(self.repo, "init", "--bare", str(remote))
+                self._git(self.repo, "push", str(remote), f"{head}:refs/heads/{params['branch']}")
+                if case == "drift_before":
+                    self._git(remote, "update-ref", f"refs/heads/{params['branch']}", historical)
+                # The test provider has the real object, but the original
+                # repository has not fetched the published successor yet.
+                loose = self.repo / ".git" / "objects" / head[:2] / head[2:]
+                self.assertTrue(loose.is_file())
+                loose.unlink()
+                missing = subprocess.run(
+                    ["git", "-C", str(self.repo), "cat-file", "-t", head],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertNotEqual(0, missing.returncode)
+                refs_before = self._git(self.repo, "for-each-ref", "--format=%(objectname) %(refname)").stdout
+                fetches = []
+                lane_id = acquire._normalize(successor)["lane_id"]
+                pending_path = acquire._state_root() / f"{lane_id}.json"
+
+                def fixture_transport(repo, argv):
+                    # Only transport identity is supplied by the isolated
+                    # local fixture. Git really fetches the missing object.
+                    if "fetch" in argv:
+                        fetches.append(argv)
+                        journal = acquire._read_state(pending_path)
+                        self.assertEqual("CHECKOUT_OBJECT_IMPORT_PENDING", journal["error_class"])
+                        self.assertEqual("outcome_unknown", journal["state"])
+                        self.assertIsNone(journal["effect_observed"])
+                        self.assertIsNone(journal.get("authority"))
+                        self.assertEqual("pending", journal["object_import"]["state"])
+                        self.assertEqual(head, journal["object_import"]["target_head"])
+                        self.assertEqual(len(fetches), journal["object_import"]["attempt_count"])
+                        self.assertEqual(
+                            journal["checkout_handoff"]["handoff_sha256"],
+                            journal["object_import"]["handoff_sha256"],
+                        )
+                        self.assertEqual(head, argv[-1])
+                        self.assertIn("--no-write-fetch-head", argv)
+                        self.assertIn("--refmap=", argv)
+                        if case == "absent_first" and len(fetches) == 1:
+                            return {"returncode": 1, "timed_out": True, "stdout": "", "stderr": ""}
+                    result = subprocess.run(
+                        ["git", "-C", str(repo), *argv],
+                        capture_output=True, text=True, check=False,
+                    )
+                    if "fetch" in argv:
+                        self.assertEqual(0, result.returncode, result.stderr)
+                        self.assertEqual(
+                            refs_before,
+                            self._git(self.repo, "for-each-ref", "--format=%(objectname) %(refname)").stdout,
+                        )
+                        self.assertEqual(previous, self._git(target, "rev-parse", "HEAD").stdout.strip())
+                        self.assertEqual(before, receipt.read_bytes())
+                        if len(fetches) == 1:
+                            if case == "crash":
+                                raise SystemExit("lost fetch reply")
+                            if case in {"reply_lost", "expired"}:
+                                return {"returncode": 1, "timed_out": True, "stdout": "", "stderr": ""}
+                            if case == "drift_after":
+                                self._git(remote, "update-ref", f"refs/heads/{params['branch']}", historical)
+                    return {"returncode": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
+
+                fixture_git_read = acquire._git_runner
+
+                def actual_remote_read(repo, argv, **kwargs):
+                    if argv[0] == "ls-remote":
+                        # Observe the real changed branch in both publication
+                        # admission and pinned object transport, not just fetch.
+                        result = subprocess.run(
+                            ["git", "-C", str(repo), "ls-remote", "--exit-code", "--refs",
+                             str(remote), f"refs/heads/{params['branch']}"],
+                            capture_output=True, text=True, check=False,
+                        )
+                        return {"returncode": result.returncode, "stdout": result.stdout,
+                                "stderr": result.stderr}
+                    return fixture_git_read(repo, argv, **kwargs)
+
+                with patch.object(
+                    grips, "_validate_remote_materialization_target", return_value=str(remote),
+                ), patch.object(grips, "_default_command_runner", side_effect=fixture_transport), patch.object(
+                    acquire, "_git_runner", side_effect=actual_remote_read,
+                ):
+                    if case == "crash":
+                        with self.assertRaisesRegex(SystemExit, "lost fetch reply"):
+                            invoke(successor)
+                        result = acquire._read_state(pending_path)
+                    else:
+                        result = invoke(successor)
+                    if case not in {"normal", "drift_before"}:
+                        self.assertEqual("outcome_unknown", result["state"], result)
+                        self.assertEqual("CHECKOUT_OBJECT_IMPORT_PENDING", result["error_class"])
+                        self.assertIsNone(result["effect_observed"])
+                        self.assertIsNone(result.get("compensation"))
+                        self.assertTrue(acquire._terminal_lane_resource_observation(result)[2])
+                        self.assertEqual(previous, self._git(target, "rev-parse", "HEAD").stdout.strip())
+                        self.assertEqual(before, receipt.read_bytes())
+                        intent = result["checkout_handoff"]
+                        if case == "drift_after":
+                            denied = invoke(successor)
+                            self.assertEqual("outcome_unknown", denied["state"], denied)
+                            self.assertEqual("target_present", denied["object_import"]["last_readback"])
+                            self.assertEqual(1, len(fetches))
+                            self.assertIsNone(denied.get("authority"))
+                            self._git(remote, "update-ref", f"refs/heads/{params['branch']}", head)
+                        if case == "expired":
+                            expiry = max(row["expires_at_unix"] for row in result["lease_receipt"]["leases"])
+                            with patch.object(acquire.time, "time", return_value=expiry + 1):
+                                result = invoke(successor)
+                            self.assertTrue(result["interrupted_ensure_recovery"]["fresh_lease_authority"])
+                        else:
+                            result = invoke(successor)
+                        self.assertEqual(intent, result["checkout_handoff"])
+                        self.assertEqual("verified", result["object_import"]["state"])
+                        self.assertEqual(
+                            "exact_commit_present_and_bound", result["object_import"]["last_readback"],
+                        )
+                self.assertEqual(before, receipt.read_bytes())
+                self.assertFalse(acquire._terminal_lane_resource_observation(prior)[2])
+                if case == "drift_before":
+                    self.assertEqual("blocked", result["state"], result)
+                    self.assertEqual([], fetches)
+                    self.assertFalse(result["effect_observed"])
+                    self.assertFalse(acquire._terminal_lane_resource_observation(result)[2])
+                    self.assertEqual(previous, self._git(target, "rev-parse", "HEAD").stdout.strip())
+                else:
+                    self.assertEqual("ready", result["state"], result.get("error"))
+                    self.assertEqual(2 if case == "absent_first" else 1, len(fetches))
+                    self.assertEqual("verified", result["object_import"]["state"])
+                    self.assertEqual(head, result["checkout_handoff"]["publication"]["head_sha"])
+                    self.assertEqual(head, self._git(target, "rev-parse", "HEAD").stdout.strip())
+                    self.assertEqual("", self._git(target, "status", "--porcelain").stdout)
+                    replay = invoke(successor)
+                    self.assertEqual("ready", replay["state"])
+                    self.assertEqual(result["object_import"], replay["object_import"])
+
     def test_native_handoff_rejects_unproven_closeout_ancestry(self) -> None:
         with self.native_same_checkout_fixture(
             descendant_at_closeout=True, variant="descendant-proof-failure",
