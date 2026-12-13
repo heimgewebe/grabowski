@@ -3630,6 +3630,8 @@ class OperatorContractTests(unittest.TestCase):
             ["api", "graphql", "-f", "query=mutation { createCommitOnBranch(input:{}) { commit { oid } } }"],
             ["-R", "heimgewebe/bureau", "api", "-X", "PATCH", "repos/heimgewebe/bureau/git/refs/heads/feat/work"],
             ["api", "repos/heimgewebe/bureau/contents/tests/test_scope.py", "-f", "message=fix"],
+            ["api", "-X", "PATCH", "repos/{owner}/{repo}/git/refs/heads/{branch}"],
+            ["api", "repos/{owner}/bureau/contents/tests/test_scope.py", "-f", "message=fix"],
         ]
         for argv in cases:
             with self.subTest(argv=argv), patch.object(operator, "_run") as run:
@@ -3644,6 +3646,7 @@ class OperatorContractTests(unittest.TestCase):
             ["api", "graphql", "-f", "query=mutation { resolveReviewThread(input:{}) { thread { id } } }"],
             ["api", "repos/heimgewebe/bureau/git/refs/heads/feat/work"],
             ["api", "--method", "GET", "repos/heimgewebe/bureau/contents/tests/test_scope.py", "-f", "ref=main"],
+            ["api", "--method", "GET", "repos/{owner}/{repo}/contents/tests/test_scope.py", "-f", "ref=main"],
             ["pr", "view", "2535"],
         ):
             self.assertIsNone(operator.merge_authority.github_source_write_bypass_reason(argv))

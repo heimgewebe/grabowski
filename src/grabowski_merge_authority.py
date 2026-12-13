@@ -55,7 +55,9 @@ def direct_merge_bypass_reason(argv: Any) -> str | None:
     return github_merge_bypass_reason(argv[1:])
 
 _REST_SOURCE_WRITE_RE = re.compile(
-    r"repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/(?:contents(?:/[^?]*)?|git/(?:refs|ref)(?:/[^?]*)?)(?:\?.*)?\Z"
+    # gh api expands repository placeholders before dispatch. Match repository
+    # path segments rather than assuming they are already literal names.
+    r"repos/[^/?#]+/[^/?#]+/(?:contents(?:/[^?]*)?|git/(?:refs|ref)(?:/[^?]*)?)(?:\?.*)?\Z"
 )
 _GRAPHQL_SOURCE_WRITE_RE = re.compile(r"\b(?:createCommitOnBranch|createRef|updateRef|deleteRef)\b")
 
