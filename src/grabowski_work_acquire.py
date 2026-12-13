@@ -445,6 +445,206 @@ def _published_pr_controller_record(record: dict[str, Any]) -> bool:
     )
 
 
+def controller_publication_lane(checkout: Path) -> str | None:
+    """Resolve the current native direct-controller owner, not a caller hint."""
+    checkout = checkout.resolve(strict=True)
+    if not os.path.lexists(checkout / ".git"):
+        return None
+    common = checkouts._git_common_dir(checkout)
+    binding = checkouts._strict_lifecycle_binding(checkouts._checkout_key(common, checkout))
+    if binding is None:
+        return None
+    owner = binding.get("owner_id")
+    if not isinstance(owner, str) or not owner.startswith("lane:"):
+        return None
+    lane_id = owner.removeprefix("lane:")
+    if re.fullmatch(r"[0-9a-f]{32}", lane_id) is None:
+        raise RuntimeError("source publication checkout owner is invalid")
+    record = _read_state(_state_root() / f"{lane_id}.json")
+    if record is None or record.get("lane_id") != lane_id:
+        raise RuntimeError("source publication checkout owner receipt missing")
+    # Scoped-writer Candidate adoption has its existing distinct, deferred
+    # controller publication contract. Never reclassify it as a direct lane.
+    return lane_id if _published_pr_controller_record(record) else None
+
+
+def _pending_source_publication(record: dict[str, Any]) -> dict[str, Any] | None:
+    value = record.get("source_publication")
+    if value is None:
+        return None
+    if (
+        not isinstance(value, dict)
+        or value.get("kind") != "grabowski.work_lane_source_publication"
+        or value.get("schema_version") != 1
+        or value.get("lane_id") != record.get("lane_id")
+        or value.get("inputs_sha256") != record.get("inputs_sha256")
+        or value.get("state") not in {"pending", "verified", "verified_by_closeout", "original_ref_observed"}
+    ):
+        raise RuntimeError("source publication journal binding is invalid")
+    return value if value["state"] == "pending" else None
+
+
+def _source_publication_remote_head(repo: Path, branch: str, remote: str) -> str | None:
+    # The readback is a remote operation, just like the native push.
+    # Reuse its trusted Git and hardened SSH transport, including recovery.
+    from grabowski_grips import _default_command_runner
+
+    ref = f"refs/heads/{branch}"
+    result = _default_command_runner(repo, ["ls-remote", "--refs", remote, ref])
+    fields = str(result.get("stdout") or "").split()
+    if (result.get("returncode") != 0 or result.get("timed_out") is True
+            or result.get("stdout_truncated") is True):
+        raise RuntimeError("source publication remote readback unavailable")
+    if not fields:
+        return None
+    if len(fields) != 2 or fields[1] != ref or SHA40_RE.fullmatch(fields[0]) is None:
+        raise RuntimeError("source publication remote readback ambiguous")
+    return fields[0]
+
+
+def _source_publication_checkout(
+    record: dict[str, Any], checkout: Path, branch: str, head: str,
+) -> dict[str, Any]:
+    inputs = record["inputs"]
+    if (
+        record.get("state") != "ready"
+        or record.get("inputs_sha256") != _sha(inputs)
+        or inputs.get("target_path") != str(checkout)
+        or inputs.get("branch") != branch
+        or _terminal_closeout_assessment(record) is not None
+        or _terminal_closeout_pending_assessment(record) is not None
+        or not _published_pr_controller_record(record)
+        or controller_publication_lane(checkout) != record["lane_id"]
+    ):
+        raise RuntimeError("source publication requires the current nonterminal controller lane")
+    top, common, observed = checkouts._worktree_for_path(Path(inputs["repo"]), checkout)
+    checkouts._require_expected(observed, head, branch)
+    checkouts._require_clean_linked(observed)
+    checkouts._require_no_blockers(checkouts._linked_checkout_coordination(
+        checkout, top, common, branch=branch, include_processes=True,
+        include_tasks=True, include_resources=True,
+        ignored_lease_owner_ids=[inputs["lease_owner_id"]],
+    ))
+    physical = _terminal_checkout_physical_identity(record)
+    if physical is None:
+        raise RuntimeError("source publication lacks managed physical checkout identity")
+    return physical
+
+
+def _source_publication_leases(record: dict[str, Any], *, minimum_remaining: int) -> list[dict[str, Any]]:
+    inputs = record["inputs"]
+    owner = inputs["lease_owner_id"]
+    original = (record.get("lease_receipt") or {}).get("leases") or []
+    keys = inputs["resource_keys"]
+    if sorted(row["resource_key"] for row in original) != keys:
+        raise RuntimeError("source publication original lease scope is incomplete")
+    current = resources.inspect_resources(keys)
+    now = int(time.time())
+    snapshots = []
+    for row in sorted(original, key=lambda item: item["resource_key"]):
+        observed = current.get(row["resource_key"])
+        if (
+            observed is None or observed.get("owner_id") != owner
+            or not _same_handoff_lease_generation(
+                _lease_snapshot(row, owner_id=owner), _lease_snapshot(observed, owner_id=owner),
+            )
+            or observed["expires_at_unix"] <= now + minimum_remaining
+        ):
+            raise RuntimeError("source publication lease generation is absent, expired or changed")
+        snapshots.append(_lease_snapshot(observed, owner_id=owner))
+    return snapshots
+
+
+def serialize_controller_branch_publication(
+    checkout: Path, branch: str, head: str, remote: str,
+    publish: Callable[..., dict[str, Any]],
+) -> dict[str, Any]:
+    """Serialize direct source publication against the existing native lane closeout.
+
+    The existing lane receipt is the write-ahead record. A lost response
+    preserves the exact attempted ref and owner. No separate authority or
+    publication queue is created. Native Candidate publication is unchanged.
+    """
+    checkout = checkout.resolve(strict=True)
+    lane_id = controller_publication_lane(checkout)
+    if lane_id is None:
+        return publish()
+    if remote != "origin":
+        raise RuntimeError("managed controller publication requires its native origin")
+    with _lane_lock(lane_id) as receipt_path:
+        record = _read_state(receipt_path)
+        if record is None:
+            raise RuntimeError("source publication lane receipt missing")
+        physical = _source_publication_checkout(record, checkout, branch, head)
+        # Native Git publication commands are bounded to 30s each. Retain
+        # enough of the original lease generation for the bounded effect.
+        minimum_remaining = 240
+        leases = _source_publication_leases(record, minimum_remaining=0)
+        now = int(time.time())
+        if any(row["expires_at_unix"] <= now + minimum_remaining for row in leases):
+            # Short but live lanes are legitimate. Renew only their existing
+            # owner-bound generation before journaling or dispatching a push.
+            by_key = {row["resource_key"]: row for row in leases}
+            inputs = record["inputs"]
+            for group in _resource_acquisition_plan(inputs["resource_keys"]):
+                keys = [key for key in group["resource_keys"]
+                        if by_key[key]["expires_at_unix"] <= now + minimum_remaining]
+                if not keys:
+                    continue
+                if group["contract_group"] == "bureau":
+                    keys = group["resource_keys"]
+                resources.renew_resources(
+                    inputs["lease_owner_id"], keys,
+                    ttl_seconds=max(inputs["ttl_seconds"], minimum_remaining + 60),
+                    expected_leases=[by_key[key] for key in keys],
+                )
+            leases = _source_publication_leases(record, minimum_remaining=minimum_remaining)
+        previous = _pending_source_publication(record)
+        remote_head = _source_publication_remote_head(checkout, branch, remote)
+        identity = {
+            "branch": branch, "head": head, "remote": remote,
+            "physical_identity_sha256": physical["physical_identity_sha256"],
+        }
+        skip_push = remote_head == head
+        if previous is not None:
+            if any(previous.get(k) != v for k, v in identity.items()):
+                raise RuntimeError("pending source publication requires its exact original target")
+            if remote_head == head:
+                skip_push = True
+            elif remote_head != previous.get("before_remote_head"):
+                raise RuntimeError("pending source publication remote outcome drifted")
+            # A matching original ref plus a quiet, exact checkout permits
+            # another journaled non-forced push, not a guessed absent effect.
+        intent = {
+            "schema_version": 1, "kind": "grabowski.work_lane_source_publication",
+            "state": "pending", "lane_id": lane_id,
+            "inputs_sha256": record["inputs_sha256"], **identity,
+            "before_remote_head": previous["before_remote_head"] if previous else remote_head,
+            "previous_receipt_sha256": record["receipt_sha256"],
+            "lease_snapshot_sha256": _sha(leases),
+            "attempt_count": (previous["attempt_count"] + (not skip_push)) if previous else 1,
+            "started_at_unix": int(time.time()),
+        }
+        record = _write_state(receipt_path, {**record, "source_publication": intent})
+        result = publish(managed=True, skip_push=skip_push)
+        # No exception can clear the durable pending intent before exact
+        # publication, local identity and owner readback.
+        if (result.get("head") != head or result.get("remote_head") != head
+                or result.get("branch") != branch or result.get("remote") != remote):
+            raise RuntimeError("source publication result differs from the durable intent")
+        after = _source_publication_checkout(record, checkout, branch, head)
+        if (after["physical_identity_sha256"] != physical["physical_identity_sha256"]
+                or _source_publication_leases(record, minimum_remaining=0) != leases):
+            raise RuntimeError("source publication checkout or lease readback drifted")
+        _write_state(receipt_path, {
+            **record, "source_publication": {
+                **intent, "state": "verified", "observed_remote_head": head,
+                "readback_at_unix": int(time.time()),
+            },
+        })
+        return result
+
+
 def _published_pr_receipt_binding(
     record: dict[str, Any],
     assessment: dict[str, Any],
@@ -1482,12 +1682,28 @@ def _persist_terminal_closeout_impl(
         if record is None or record.get("lane_id") != lane_id:
             raise RuntimeError("work-lane receipt is missing or bound to another lane")
 
+        pending_publication = _pending_source_publication(record)
+        if pending_publication is not None and _published_pr is None:
+            raise RuntimeError("pending source publication requires native publication readback before closeout")
         if _published_pr is not None:
             validated = lane_closeout.validate_terminal_assessment(
                 _observe_published_pr_closeout(record, **_published_pr)
             )
             if validated.get("lane_id") != lane_id:
                 raise RuntimeError("published PR closeout assessment is bound to another lane")
+            if pending_publication is not None:
+                # The native observation already proved exact local head,
+                # actual remote publication, liveness and descendant ancestry.
+                if (pending_publication["head"] != validated["terminal_head_sha"]
+                        or pending_publication["branch"] != record["inputs"]["branch"]):
+                    raise RuntimeError("native closeout cannot settle a different source publication")
+                record = _write_state(receipt_path, {
+                    **record, "source_publication": {
+                        **pending_publication, "state": "verified_by_closeout",
+                        "observed_remote_head": validated.get("published_head_sha", validated["terminal_head_sha"]),
+                        "readback_at_unix": int(time.time()),
+                    },
+                })
             expected_receipt_sha256 = record["receipt_sha256"]
 
         publication_binding = (
@@ -5594,6 +5810,41 @@ def acquire_work(
                 "historical_receipt_sha256": existing["receipt_sha256"],
                 "durable_receipt_path": str(receipt_path), "replayed": True,
             }
+        if existing is not None and (pending_publication := _pending_source_publication(existing)) is not None:
+            try:
+                checkout = Path(inputs["target_path"])
+                physical = _source_publication_checkout(
+                    existing, checkout, pending_publication["branch"], pending_publication["head"],
+                )
+                if physical["physical_identity_sha256"] != pending_publication["physical_identity_sha256"]:
+                    raise RuntimeError("source publication physical checkout changed")
+                observed = _source_publication_remote_head(
+                    checkout, pending_publication["branch"], pending_publication["remote"],
+                )
+                if observed == pending_publication["head"]:
+                    publication_state = "verified"
+                elif observed == pending_publication["before_remote_head"]:
+                    publication_state = "original_ref_observed"
+                else:
+                    raise RuntimeError("source publication remote outcome drifted")
+                # This is readback, not a replay of the effect and not proof
+                # that no objects were transferred. Normal admission below
+                # independently re-establishes the current writer leases.
+                existing = _write_state(receipt_path, {
+                    **existing, "source_publication": {
+                        **pending_publication, "state": publication_state,
+                        "observed_remote_head": observed, "readback_at_unix": int(time.time()),
+                    },
+                })
+            except Exception as exc:
+                return {
+                    **{k: v for k, v in existing.items() if k != "receipt_sha256"},
+                    "state": "outcome_unknown", "decision": "HARD_BLOCK",
+                    "authority": None, "next_action": "reconcile_source_publication",
+                    "historical_receipt_sha256": existing["receipt_sha256"],
+                    "durable_receipt_path": str(receipt_path), "replayed": True,
+                    "recovery_blocker": f"{type(exc).__name__}: {str(exc)[:512]}",
+                }
         predecessor = _same_checkout_predecessor(inputs)
         if predecessor is not None:
             lifecycle_source = {"kind": "work_lane", "id": lane_id}
@@ -5731,6 +5982,8 @@ def acquire_work(
             "created_at_unix": existing.get("created_at_unix", int(time.time())) if existing else int(time.time()),
             "updated_at_unix": int(time.time()),
             **({"checkout_handoff": prior_handoff} if prior_handoff is not None else {}),
+            **({"source_publication": existing["source_publication"]}
+               if existing is not None and "source_publication" in existing else {}),
             **({"object_import": existing["object_import"]}
                if prior_handoff is not None and isinstance(existing.get("object_import"), dict)
                else {}),

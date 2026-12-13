@@ -2562,6 +2562,196 @@ class WorktreeEnsureTests(unittest.TestCase):
                     self.assertEqual("ready", replay["state"])
                     self.assertEqual(result["object_import"], replay["object_import"])
 
+    def test_native_source_publication_serializes_existing_lane_and_recovers_lost_reply(self) -> None:
+        import threading
+
+        with self.native_same_checkout_fixture(
+            variant="source-publication-journal", source_kind="github_issue",
+        ) as (acquire, params, prior, successor, invoke, ensure, publication):
+            target = Path(params["target_path"])
+            ready = invoke(successor)
+            self.assertEqual("ready", ready["state"], ready)
+            lane_id = ready["lane_id"]
+            path = acquire._state_root() / f"{lane_id}.json"
+            old_path = acquire._state_root() / f"{prior['lane_id']}.json"
+            historical = old_path.read_bytes()
+            (target / "README.md").write_text("exact new source publication\\n")
+            self._git(target, "add", "README.md")
+            self._git(target, "commit", "-m", "exact new publication")
+            head = self._git(target, "rev-parse", "HEAD").stdout.strip()
+            remote_head = successor["base_head"]
+            calls = []
+            completed = threading.Event()
+            entered = threading.Event()
+            observed = []
+
+            def compete():
+                entered.set()
+                with acquire._lane_lock(lane_id) as receipt_path:
+                    observed.append(acquire._read_state(receipt_path)["source_publication"]["state"])
+                completed.set()
+
+            def publish(*, managed=False, skip_push=False):
+                nonlocal remote_head
+                self.assertTrue(managed)
+                journal = acquire._read_state(path)["source_publication"]
+                self.assertEqual("pending", journal["state"])
+                self.assertEqual(head, journal["head"])
+                self.assertEqual(lane_id, journal["lane_id"])
+                calls.append(skip_push)
+                if not skip_push:
+                    thread = threading.Thread(target=compete, daemon=True)
+                    thread.start()
+                    self.assertTrue(entered.wait(2))
+                    self.assertFalse(completed.wait(0.1))
+                    remote_head = head
+                    raise RuntimeError("lost remote publication reply")
+                return {"head": head, "remote_head": remote_head,
+                        "branch": params["branch"], "remote": "origin"}
+
+            with patch.object(acquire, "_source_publication_remote_head", side_effect=lambda *a: remote_head):
+                with self.assertRaisesRegex(RuntimeError, "lost remote publication reply"):
+                    acquire.serialize_controller_branch_publication(target, params["branch"], head, "origin", publish)
+                self.assertTrue(completed.wait(5))
+                self.assertEqual(["pending"], observed)
+                pending = acquire._read_state(path)
+                self.assertEqual("pending", pending["source_publication"]["state"])
+                self.assertEqual(ready["lease_receipt"], pending["lease_receipt"])
+                self.assertEqual(head, remote_head)
+                result = acquire.serialize_controller_branch_publication(target, params["branch"], head, "origin", publish)
+                self.assertEqual(head, result["remote_head"])
+                final = acquire._read_state(path)
+                self.assertEqual("verified", final["source_publication"]["state"])
+                self.assertEqual([False, True], calls)
+                self.assertEqual(historical, old_path.read_bytes())
+
+    def test_native_managed_branch_publish_exact_object_and_closeout_readback(self) -> None:
+        for lost_reply in (False, True):
+            with self.subTest(lost_reply=lost_reply), self.native_same_checkout_fixture(
+                variant=f"native-publish-{lost_reply}", source_kind="github_issue",
+            ) as (acquire, params, prior, successor, invoke, ensure, publication):
+                target = Path(params["target_path"])
+                ready = invoke({**successor, "ttl_seconds": 3600 if lost_reply else 120})
+                self.assertEqual("ready", ready["state"], ready)
+                lane_id = ready["lane_id"]
+                lane_path = acquire._state_root() / f"{lane_id}.json"
+                bare = self.root / f"native-publish-{lost_reply}.git"
+                self._git(self.repo, "init", "--bare", str(bare))
+                # The shared fixture can retain an origin stanza after a
+                # failed subcase. Set the exact local fixture URL and fetch
+                # refspec instead of relying on remote listing semantics.
+                self._git(self.repo, "config", "--local", "--replace-all", "remote.origin.url", str(bare))
+                self._git(self.repo, "config", "--local", "--replace-all",
+                          "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
+                branch = params["branch"]
+                self._git(target, "push", "origin", f"HEAD:refs/heads/{branch}")
+                (target / "README.md").write_text("exact new commit")
+                self._git(target, "add", "README.md")
+                self._git(target, "commit", "-m", "bound source")
+                head = self._git(target, "rev-parse", "HEAD").stdout.strip()
+                pushes = []
+
+                def real_git(repo, argv, **kwargs):
+                    result = subprocess.run(
+                        ["git", "-C", str(repo), *argv], capture_output=True,
+                        text=True, check=False,
+                    )
+                    if "push" in argv:
+                        pushes.append(argv)
+                        journal = acquire._read_state(lane_path)["source_publication"]
+                        self.assertEqual("pending", journal["state"])
+                        self.assertEqual(head, journal["head"])
+                        self.assertEqual(f"{head}:refs/heads/{branch}", argv[-1])
+                        self.assertEqual(0, result.returncode, result.stderr)
+                        if lost_reply:
+                            return {"returncode": 124, "stdout": "", "stderr": "lost reply"}
+                    # Match the native Grip runner wire contract, which
+                    # strips trailing newlines before checkout orientation.
+                    return {"returncode": result.returncode, "stdout": result.stdout.rstrip("\n"),
+                            "stderr": result.stderr.rstrip("\n")}
+
+                def pr_read(repo, *, pr_number, branch, head, required_state, require_ready_same_repo=False):
+                    self.assertEqual(42, pr_number)
+                    return {"repository": "test/repo", "pr_number": pr_number, "state": required_state,
+                            "head_ref_name": branch, "head_sha": head}
+
+                with patch.object(grips, "_validate_branch_publish_remote_target", return_value=None), patch.object(
+                    acquire, "_git_runner", side_effect=real_git,
+                ), patch.object(grips, "_default_command_runner", side_effect=real_git), patch.object(
+                    acquire, "_github_pr_exact_head", side_effect=pr_read,
+                ):
+                    result = grips.run_grip(
+                        "branch-publish",
+                        {"repo": str(target), "branch": branch, "expected_head": head},
+                        allow_mutation=True, command_runner=real_git,
+                    )
+                    self.assertEqual(1, len(pushes), result.get("output"))
+                    self.assertEqual(head, self._git(bare, "rev-parse", f"refs/heads/{branch}").stdout.strip())
+                    after = acquire._read_state(lane_path)
+                    before_leases = [acquire._lease_snapshot(row, owner_id=ready["inputs"]["lease_owner_id"])
+                                     for row in ready["lease_receipt"]["leases"]]
+                    before_leases.sort(key=lambda row: row["resource_key"])
+                    current_leases = acquire._source_publication_leases(after, minimum_remaining=0)
+                    self.assertEqual(len(before_leases), len(current_leases))
+                    for before, current in zip(before_leases, current_leases):
+                        self.assertTrue(acquire._same_handoff_lease_generation(before, current))
+                        if lost_reply:
+                            self.assertEqual(before, current)
+                        else:
+                            self.assertGreater(current["expires_at_unix"], before["expires_at_unix"])
+                    if lost_reply:
+                        self.assertNotEqual("passed", result["receipt"]["status"])
+                        self.assertEqual("pending", after["source_publication"]["state"])
+                    else:
+                        self.assertEqual("passed", result["receipt"]["status"], result["output"])
+                        self.assertEqual("verified", after["source_publication"]["state"])
+                        self.assertEqual(f"origin/{branch}", result["output"]["upstream"])
+                    terminal = acquire._persist_terminal_closeout_impl(
+                        lane_id, None, expected_receipt_sha256=None,
+                        _published_pr={"expected_inputs": ready["inputs"], "pr_number": 42, "pr_origin": "updated"},
+                    )
+                    self.assertEqual("pr_updated", terminal["terminal_closeout"]["closeout_state"])
+                    self.assertEqual("verified_by_closeout" if lost_reply else "verified",
+                                     terminal["source_publication"]["state"])
+                    self.assertFalse(acquire._terminal_lane_resource_observation(terminal)[2])
+                    self.assertEqual(1, len(pushes))
+                self._git(self.repo, "remote", "remove", "origin")
+
+    def test_native_source_publication_readback_uses_hardened_transport(self) -> None:
+        import grabowski_work_acquire as acquire
+
+        ref = "refs/heads/feature"
+        completed = types.SimpleNamespace(returncode=0, stdout=f"{self.head}\t{ref}\n", stderr="")
+        with (
+            patch.object(grips.grabowski_git_ssh, "trusted_git_cli_path", return_value="/trusted/git"),
+            patch.object(grips.grabowski_git_ssh, "hardened_git_ssh_command", return_value="/trusted/ssh -F /dev/null"),
+            patch.object(grips.subprocess, "run", return_value=completed) as run,
+            patch.dict(os.environ, {"GIT_SSH_COMMAND": "/tmp/untrusted-shim"}),
+        ):
+            self.assertEqual(self.head, acquire._source_publication_remote_head(self.repo, "feature", "origin"))
+        self.assertEqual(run.call_args.args[0][0], "/trusted/git")
+        self.assertEqual(run.call_args.args[0][-4:], ["ls-remote", "--refs", "origin", ref])
+        self.assertEqual(run.call_args.kwargs["env"]["GIT_SSH_COMMAND"], "/trusted/ssh -F /dev/null")
+        self.assertEqual(run.call_args.kwargs["env"]["GIT_ALLOW_PROTOCOL"], "ssh")
+
+    def test_native_source_publication_refuses_retired_controller(self) -> None:
+        with self.native_same_checkout_fixture(
+            variant="source-publication-terminal", source_kind="github_issue",
+        ) as (acquire, params, prior, successor, invoke, ensure, publication):
+            target = Path(params["target_path"])
+            head = prior["terminal_closeout"]["published_pr"]["head_sha"]
+            path = acquire._state_root() / f"{prior['lane_id']}.json"
+            historical = path.read_bytes()
+            with patch.object(acquire, "_source_publication_remote_head") as remote:
+                with self.assertRaisesRegex(RuntimeError, "nonterminal controller lane"):
+                    acquire.serialize_controller_branch_publication(
+                        target, params["branch"], head, "origin",
+                        lambda **kw: self.fail("terminal writer published"),
+                    )
+                remote.assert_not_called()
+            self.assertEqual(historical, path.read_bytes())
+            self.assertFalse(acquire._terminal_lane_resource_observation(prior)[2])
+
     def test_native_handoff_rejects_unproven_closeout_ancestry(self) -> None:
         with self.native_same_checkout_fixture(
             descendant_at_closeout=True, variant="descendant-proof-failure",
