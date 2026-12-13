@@ -2128,11 +2128,172 @@ def _observe_staged_boot_under_lease(
     return observation
 
 
+# The scheduled client is a trigger, not an owner credential. The previous
+# Approved closure must already contain the exact immutable opt-in. A testboot
+# cannot grant itself persistent-promotion authority.
+_AUTO_PROMOTION_POLICY_PATH = "etc/heim-pc/native-day2-auto-promotion-v1.json"
+_AUTO_PROMOTION_POLICY = {
+    "kind": "heim_pc.native_day2_auto_promotion",
+    "schema_version": 1,
+    "target": "host:heim-pc",
+    "enabled": True,
+}
+
+
+def _auto_promotion_policy_digest(closure: str) -> str | None:
+    if not _HEIM_CLOSURE.fullmatch(closure):
+        raise PermissionError("automatic promotion policy closure invalid")
+    path = Path(closure) / _AUTO_PROMOTION_POLICY_PATH
+    try:
+        resolved = path.resolve(strict=True)
+    except FileNotFoundError:
+        if os.path.lexists(path):
+            raise PermissionError("automatic promotion policy link invalid")
+        return None
+    if not resolved.is_relative_to(Path("/nix/store")):
+        raise PermissionError("automatic promotion policy outside immutable store")
+    info = resolved.stat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+            or info.st_mode & 0o222 or info.st_size > 1024):
+        raise PermissionError("automatic promotion policy is not root-owned immutable data")
+    raw = _read(resolved)
+    if raw.strip() != _canonical_bytes(_AUTO_PROMOTION_POLICY):
+        raise PermissionError("automatic promotion policy invalid")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _automatic_promotion_admission(live: dict[str, str]) -> dict[str, Any]:
+    if (_live_boot_identity() != live or live["booted"] == live["approved"]
+            or live["booted"] == live["recovery"]
+            or live["current"] != live["booted"] or live["profile"] != live["booted"]):
+        raise PermissionError("automatic promotion requires exact staged testboot")
+    approved = _auto_promotion_policy_digest(live["approved"])
+    tested = _auto_promotion_policy_digest(live["booted"])
+    if approved is None or tested is None:
+        raise PermissionError("automatic promotion requires previously Approved owner opt-in")
+    return {"admission_kind": "approved-native-owner-policy",
+            "target": "host:heim-pc", "boot_id": live["boot_id"],
+            "approved_closure": live["approved"], "tested_closure": live["booted"],
+            "approved_policy_sha256": approved, "tested_policy_sha256": tested}
+
+
+def _promotion_observation_path(receipts: Path, boot_id: str) -> Path:
+    if not isinstance(boot_id, str) or not _BOOT_ID.fullmatch(boot_id):
+        raise ValueError("invalid automatic promotion boot identity")
+    return receipts / ("promotion-observation-" + boot_id + ".json")
+
+
+def _automatic_promotion_observed(receipts: Path, live: dict[str, str]) -> bool:
+    # This is a local copy of already validated native evidence, never authority
+    # to promote or select another target. The app executor still checks the
+    # native boot state independently. Missing copy means reconcile, not replay.
+    path = _promotion_observation_path(receipts, live["boot_id"])
+    if not os.path.lexists(path):
+        return False
+    copy = _json_bytes(_read(path))
+    execution_id = copy.get("execution_receipt_sha256")
+    observed = copy.get("observation")
+    if (set(copy) != {"execution_receipt_sha256", "observation"}
+            or not isinstance(execution_id, str) or not _SHA.fullmatch(execution_id)
+            or not isinstance(observed, dict)):
+        raise RuntimeError("automatic promotion observation copy invalid")
+    receipt = _json_bytes(_read(receipts / ("promotion-" + execution_id + ".json")))
+    locator = _json_bytes(_read(_promotion_locator_path(receipts, live["boot_id"])))
+    expected = locator.get("expected_result")
+    state = observed.get("boot_state")
+    if (not isinstance(expected, dict) or not isinstance(state, dict)
+            or receipt.get("receipt_sha256") != execution_id
+            or _canonical_digest({k: v for k, v in receipt.items() if k != "receipt_sha256"}) != execution_id
+            or any(receipt.get(k) != v for k, v in expected.items())
+            or observed.get("receipt_sha256") != _canonical_digest(
+                {k: v for k, v in observed.items() if k != "receipt_sha256"})
+            or observed.get("kind") != "heim_pc.nixos_approved_promotion_observation_v1"
+            or observed.get("result") != "observed"
+            or observed.get("promotion_receipt_sha256") != _canonical_digest(receipt)
+            or observed.get("plan_sha256") != receipt.get("plan_sha256")
+            or observed.get("observed_boot_id") != live["boot_id"]
+            or observed.get("target") != "host:heim-pc"
+            or observed.get("system_closure") != live["booted"]
+            or state != receipt.get("boot_state_after")
+            or any(state.get(k) != live["booted"] for k in ("current", "booted", "profile", "approved"))
+            or state.get("recovery") != live["recovery"] or state.get("oneshot") is not None
+            or not state.get("approved_entry")
+            or state.get("default") != state.get("approved_entry")
+            or state.get("loader_default") != state.get("approved_entry")):
+        raise RuntimeError("automatic promotion observation does not bind current boot")
+    return True
+
+
+def _postboot_alert(live: dict[str, str], status: str, *, error_type: str | None = None) -> None:
+    # One bounded alert per boot/status, through the existing outbox. A pending
+    # resource or warm-up is not an incident; no new timer or retry ledger.
+    try:
+        import grabowski_alert_outbox as alerts
+        fields = {"operation": "native-day2-postboot", "status": status}
+        if error_type is not None:
+            fields["error_type"] = error_type
+        alerts.enqueue_and_schedule(
+            event_class="blocked_operation", producer="native-day2",
+            correlation_key=live["boot_id"],
+            deduplication_key=status + ":" + (error_type or "none"),
+            subject="heim-pc", fields=fields)
+    except Exception:
+        # Notification failure does not alter promotion authority/evidence.
+        return
+
+
+def _automatic_postboot_promotion(operator: Any, privileged: Any,
+                                  live: dict[str, str]) -> dict[str, Any] | None:
+    invocation_started = False
+    try:
+        approved = _auto_promotion_policy_digest(live["approved"])
+        tested = _auto_promotion_policy_digest(live["booted"])
+        if approved is None and tested is None:
+            return None  # preserve legacy/manual releases
+        if live["booted"] == live["approved"]:
+            receipts = operator.HOME / ".local/state/heim-pc/managed-builds/native-nix/receipts"
+            if not os.path.lexists(_promotion_locator_path(receipts, live["boot_id"])):
+                return None  # ordinary Approved boot, no promotion work
+            if _automatic_promotion_observed(receipts, live):
+                return None
+            # The original effect may have succeeded before the result reached
+            # the client. The existing locator admits readback only.
+        elif approved is None:
+            return {"status": "day2_owner_bootstrap_required", "effect_started": False}
+        elif tested is None:
+            # Opting out of persistent promotion must not disable the
+            # independent, already guarded application reconciliation.
+            return None
+        if privileged is None:
+            raise PermissionError("automatic postboot executor unavailable")
+        invocation_started = True
+        outcome = promote(operator, privileged, {"confirmation": _PROMOTE_CONFIRMATION},
+                          automatic_policy=True, expected_boot_id=live["boot_id"])
+        if (outcome.get("success") is True
+                and outcome.get("promotion_effect_confirmed") is True
+                and outcome.get("lease_release_verified") is True):
+            return {"status": "day2_promotion_completed", "promotion": outcome,
+                    "effect_started": outcome.get("effect_started")}
+        status = outcome.get("status", "promotion_unconfirmed")
+        if status != "resources_busy":
+            _postboot_alert(live, status, error_type=outcome.get("error_type"))
+        return {"status": "day2_promotion_waiting" if status == "resources_busy"
+                else "day2_promotion_blocked", "promotion": outcome,
+                "effect_started": outcome.get("effect_started")}
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError) as exc:
+        _postboot_alert(live, "day2_postboot_evidence_invalid", error_type=type(exc).__name__)
+        return {"status": "day2_promotion_blocked",
+                "effect_started": None if invocation_started else False,
+                "reconciliation_required": invocation_started,
+                "error_type": type(exc).__name__}
+
+
 def _promote_authenticated_testboot(
     operator: Any, privileged: Any, repo: Path, receipts: Path,
     live: dict[str, str], owner: str, snapshots: list[dict[str, Any]],
     require_lease: Callable[[], None],
-    admit: Callable[[], dict[str, Any]],
+    admit: Callable[[], dict[str, Any]] | None,
+    *, automatic_policy: bool = False,
 ) -> dict[str, Any]:
     """Bind the owner-authorized named operation to independently observed facts.
 
@@ -2141,13 +2302,21 @@ def _promote_authenticated_testboot(
     exact request binding, not a credential and not a grant derived from its
     own digest. The root-owned broker and executor keep their existing checks.
     """
-    admission = admit()
-    if (not isinstance(admission, dict)
-            or admission.get("connector_id") != "primary"
-            or admission.get("read_only_only") is not False
-            or admission.get("policy_enforced") is not True
-            or admission.get("policy_mode") not in {"unrestricted", "allowlist"}):
-        raise PermissionError("authenticated primary promotion admission with enforced policy required")
+    if automatic_policy:
+        if admit is not None:
+            raise PermissionError("automatic admission cannot substitute a connector principal")
+        admit = lambda: _automatic_promotion_admission(live)
+        admission = admit()
+    else:
+        if admit is None:
+            raise PermissionError("authenticated primary promotion admission required")
+        admission = admit()
+        if (not isinstance(admission, dict)
+                or admission.get("connector_id") != "primary"
+                or admission.get("read_only_only") is not False
+                or admission.get("policy_enforced") is not True
+                or admission.get("policy_mode") not in {"unrestricted", "allowlist"}):
+            raise PermissionError("authenticated primary promotion admission with enforced policy required")
     require_lease()
     if (live["current"] != live["booted"] or live["profile"] != live["booted"]
             or live["approved"] == live["booted"]):
@@ -2216,7 +2385,10 @@ def _promote_authenticated_testboot(
     base._append_audit({
         "timestamp_unix": int(now.timestamp()),
         "operation": "native-day2-promotion-admission",
-        "connector_id": admission["connector_id"], "target": "host:heim-pc",
+        **({"admission_kind": "approved-native-owner-policy",
+            "owner_policy_admission_sha256": _canonical_digest(admission)}
+           if automatic_policy else {"connector_id": admission["connector_id"]}),
+        "target": "host:heim-pc",
         "boot_id": live["boot_id"], "authority_sha256": digest,
         "functional_acceptance_sha256": _canonical_digest(acceptance),
     })
@@ -2229,7 +2401,14 @@ def _promote_authenticated_testboot(
 
 
 def promote(operator: Any, privileged: Any, parameters: dict[str, str] | None,
-            *, admit_new_promotion: Callable[[], dict[str, Any]] | None = None) -> dict[str, Any]:
+            *, admit_new_promotion: Callable[[], dict[str, Any]] | None = None,
+            automatic_policy: bool = False, expected_boot_id: str | None = None) -> dict[str, Any]:
+    # Only the internal scheduled app reconciler selects automatic_policy.
+    # No public promotion parameter accepts a policy, principal or target.
+    if automatic_policy and (admit_new_promotion is not None
+                             or not isinstance(expected_boot_id, str)
+                             or not _BOOT_ID.fullmatch(expected_boot_id)):
+        raise PermissionError("automatic promotion requires exact internal boot binding")
     promotion_plan(parameters)
     if not parameters or "confirmation" not in parameters:
         raise ValueError("explicit promotion or readback intent required")
@@ -2273,6 +2452,8 @@ def promote(operator: Any, privileged: Any, parameters: dict[str, str] | None,
     try:
         require_lease()
         live = _live_boot_identity()
+        if automatic_policy and live["boot_id"] != expected_boot_id:
+            raise RuntimeError("automatic promotion boot changed before lease")
         locator_path = _promotion_locator_path(receipts, live["boot_id"])
         if os.path.lexists(locator_path):
             # A prior request on the same boot always takes the readback path,
@@ -2282,7 +2463,7 @@ def promote(operator: Any, privileged: Any, parameters: dict[str, str] | None,
         elif confirmation == _RECONCILE_CONFIRMATION or live["booted"] == live["approved"]:
             result = {"status": "already_approved" if live["booted"] == live["approved"] else "promotion_locator_required",
                       "success": False, "effect_started": False}
-        elif admit_new_promotion is None:
+        elif admit_new_promotion is None and not automatic_policy:
             # A local/direct invocation and caller intent alone are not the
             # authenticated, purpose-bound primary-operator admission.
             result = {"status": "independent_promotion_authority_required",
@@ -2292,13 +2473,20 @@ def promote(operator: Any, privileged: Any, parameters: dict[str, str] | None,
         else:
             result = _promote_authenticated_testboot(
                 operator, privileged, repo, receipts, live, owner, snapshots,
-                require_lease, admit_new_promotion)
+                require_lease, admit_new_promotion, automatic_policy=automatic_policy)
         if result.get("success") is True and result.get("promotion_receipt"):
             try:
                 current = _live_boot_identity()
                 result["promotion_observation"] = _observe_promoted_state(
                     operator, privileged, repo, result["promotion_receipt"], current, require_lease)
                 result["post_promotion_functional_acceptance"] = _functional_promotion_acceptance(current)
+                if automatic_policy and result.get("promotion_receipt_persisted") is True:
+                    require_lease()
+                    _publish_exact(_promotion_observation_path(receipts, current["boot_id"]),
+                                   _canonical_bytes({
+                                       "execution_receipt_sha256": result["promotion_receipt"]["receipt_sha256"],
+                                       "observation": result["promotion_observation"],
+                                   }))
                 result["promotion_effect_confirmed"] = True
                 result["status"] = ("promotion_observed" if result.get("promotion_receipt_persisted") is True
                                     else "promotion_receipt_persistence_required")
@@ -2637,7 +2825,8 @@ def _app_staged_release_supported(live: dict[str, str]) -> bool:
                  or re.search(rb"\bnative-testboot\b", outcome.stdout) is not None))
 
 
-def app_release(operator: Any, parameters: dict[str, str] | None) -> dict[str, Any]:
+def app_release(operator: Any, parameters: dict[str, str] | None,
+                *, privileged: Any = None) -> dict[str, Any]:
     retry_reason = _app_retry_reason(parameters)
     automatic = parameters == {"automatic": "true"}
     operator._require_operator_mutation("power_execute", host="heim-pc")
@@ -2655,6 +2844,10 @@ def app_release(operator: Any, parameters: dict[str, str] | None) -> dict[str, A
             or (live["booted"] != live["approved"]
                 and (live["profile"] != live["booted"] or live["booted"] == live["recovery"]))):
         return result("release_reconciliation_required", effect_started=False)
+    if automatic:
+        postboot = _automatic_postboot_promotion(operator, privileged, live)
+        if postboot is not None:
+            return result(postboot["status"], **{k: v for k, v in postboot.items() if k != "status"})
     manager = _app_release_manager(live, automatic=automatic)
     if manager["ActiveState"] in ("activating", "active", "deactivating", "reloading"):
         return result("release_pending", manager=manager)

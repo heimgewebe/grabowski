@@ -1954,6 +1954,10 @@ def grabowski_operation_run(operation: str,
         return native_receipt.promote(operator, privileged, parameters)
     if operation == NATIVE_APP_RELEASE_OPERATION:
         import grabowski_native_receipt as native_receipt
+        if parameters == {"automatic": "true"}:
+            # Existing scheduled reconciliation is only a wake-up. The native
+            # domain operation independently checks immutable owner opt-in.
+            return native_receipt.app_release(operator, parameters, privileged=privileged)
         return native_receipt.app_release(operator, parameters)
     if operation == NATIVE_CHRONIK_RELEASE_OPERATION:
         import grabowski_chronik_outbox_release as chronik_release
