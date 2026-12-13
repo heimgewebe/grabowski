@@ -2248,7 +2248,9 @@ class NativeAppReleaseTests(unittest.TestCase):
 
     def run_release(self, *, target=OTHER, live=None, manager=None, package=None, task_state="running",
                     drift=False, checkout=True, sync_conflict=False, staged_supported=False, boot_drift=False,
-                    parameters=None, hold=None, hold_drift=False):
+                    parameters=None, hold=None, hold_drift=False, desired=None,
+                    observer_available=True, serving=None, realized=None, observation_error=False):
+        desired = desired or (self.profile if target == REV else self.package)
         profile = Mock()
         profile.resolve.return_value = self.profile
         with ExitStack() as stack:
@@ -2266,6 +2268,11 @@ class NativeAppReleaseTests(unittest.TestCase):
                 hold_observer.side_effect = [None, {"selected": 2, "forward": [3]}]
             stack.enter_context(patch.object(native, "_app_package_release", return_value=self.release))
             stack.enter_context(patch.object(native, "_functional_promotion_acceptance", return_value=self.acceptance))
+            stack.enter_context(patch.object(native, "_app_serving_package", return_value=serving or self.profile))
+            stack.enter_context(patch.object(native, "_app_desired_package",
+                return_value=(desired, "deriver") if observer_available else None,
+                side_effect=RuntimeError("observation failed") if observation_error else None))
+            stack.enter_context(patch.object(native, "_app_realized_desired_package", return_value=realized))
             stack.enter_context(patch.object(native, "_protected_revision", return_value=REV))
             stack.enter_context(patch.object(native, "_checkout_matches", return_value=checkout))
             sync = stack.enter_context(patch.object(native, "_sync_checkout", return_value={"status": "blocked"},
@@ -2294,6 +2301,108 @@ class NativeAppReleaseTests(unittest.TestCase):
             self.assertEqual("release_pending", result["status"])
             self.assertFalse(result["success"])
             task.assert_not_called()
+
+    def test_native_app_same_source_different_package_requires_exact_convergence(self):
+        desired = Path("/nix/store/" + "c" * 32 + "-grabowski-operator-" + REV[:8])
+        result, planner, task, _ = self.run_release(target=REV, desired=desired)
+        self.assertEqual("build_pending", result["status"])
+        self.assertEqual(desired, planner.call_args.args[-1])
+        self.assertFalse(result["success"])
+        result, _, task, _ = self.run_release(target=REV, desired=desired, package=desired)
+        self.assertEqual("release_pending", result["status"])
+        self.assertEqual(["host:heim-pc"], task.call_args.kwargs["keys"])
+        result, _, task, _ = self.run_release(target=REV, desired=desired, package=self.profile)
+        self.assertEqual("build_reconciliation_required", result["status"])
+        self.assertEqual("desired_package_realization_unverified", result["reason_code"])
+        task.assert_not_called()
+
+    def test_native_app_missing_observer_or_wrong_serving_path_does_not_dispatch(self):
+        for options, status, reason in (
+                ({"observer_available": False}, "staged_system_executor_required", "native_package_observer_required"),
+                ({"observation_error": True}, "release_reconciliation_required", "desired_package_observation_required"),
+                ({"serving": self.package}, "native_profile_runtime_mismatch", None)):
+            with self.subTest(options=options):
+                result, planner, task, sync = self.run_release(target=REV, **options)
+                self.assertEqual(status, result["status"])
+                self.assertEqual(reason, result.get("reason_code"))
+                self.assertFalse(result["success"])
+                planner.assert_not_called()
+                task.assert_not_called()
+                sync.assert_not_called()
+
+    def test_native_app_reuses_exact_already_realized_output_without_build_or_sync(self):
+        result, planner, task, sync = self.run_release(realized=self.package, checkout=False)
+        self.assertEqual("release_pending", result["status"])
+        planner.assert_not_called()
+        sync.assert_not_called()
+        task.assert_called_once()
+        self.assertEqual(["host:heim-pc"], task.call_args.kwargs["keys"])
+        self.state.mkdir(parents=True)
+        (self.state / "active.json").write_text("{}")
+        result, planner, task, _ = self.run_release(realized=self.package)
+        self.assertEqual("build_pending", result["status"])
+        planner.assert_called_once()
+        self.assertFalse(task.call_args.kwargs["start_allowed"])
+        self.assertEqual(["build"], task.call_args.kwargs["argv"])
+        result, planner, task, _ = self.run_release(realized=self.package, task_state=None)
+        self.assertEqual("build_reconciliation_required", result["status"])
+        self.assertFalse(task.call_args.kwargs["start_allowed"])
+
+    def test_native_app_realized_output_requires_exact_deriver_and_ultimate_store_proof(self):
+        drv = "/nix/store/" + "d" * 32 + "-grabowski-operator-" + OTHER[:8] + ".drv"
+        row = {"deriver": drv, "ultimate": True}
+        with patch.object(Path, "lstat", return_value=Mock(st_mode=0o40555, st_uid=0)), \
+             patch.object(native.subprocess, "run") as run, \
+             patch.object(native, "_app_package_release", return_value={"source_revision": OTHER}):
+            for observed in (None, {}, {"deriver": drv, "ultimate": False},
+                             {"deriver": drv, "ultimate": 1}, {"deriver": "/other.drv", "ultimate": True}):
+                run.return_value = Mock(returncode=0, stdout=raw({str(self.package): observed}))
+                with self.subTest(observed=observed), self.assertRaisesRegex(RuntimeError, "identity mismatch"):
+                    native._app_realized_desired_package(self.live, self.package, drv, OTHER)
+            run.return_value = Mock(returncode=0, stdout=raw({str(self.package): row}))
+            self.assertEqual(self.package, native._app_realized_desired_package(self.live, self.package, drv, OTHER))
+            self.assertIn("path-info", run.call_args.args[0])
+            self.assertNotIn("build", run.call_args.args[0])
+        with patch.object(Path, "lstat", side_effect=FileNotFoundError), \
+             patch.object(native.subprocess, "run") as run:
+            self.assertIsNone(native._app_realized_desired_package(self.live, self.package, drv, OTHER))
+            run.assert_not_called()
+
+    def test_native_app_build_plan_binds_desired_output_without_rekeying_receipts(self):
+        desired = self.package
+        plan = dict(self.plan, kind="heim_pc.native_nix_build_plan", source_revision=REV,
+                    source_ref="refs/heads/main", repository_root=str(self.repo),
+                    target="grabowski-operator-pinned", operator_revision=OTHER,
+                    expected_operator_package=str(desired),
+                    receipt=str(self.state/"receipts"/(IDENTITY+".json")),
+                    out_link=str(self.state/"roots"/IDENTITY))
+        with patch.object(native.subprocess, "run", return_value=Mock(returncode=0, stdout=raw(plan))) as run:
+            argv, result = native._app_build_plan(self.repo, REV, OTHER, desired)
+            self.assertEqual(["--expected-operator-package", str(desired)], argv[-2:])
+            self.assertEqual([*argv, "--dry-run"], run.call_args.args[0])
+            self.assertEqual(IDENTITY, result["identity_sha256"])
+            run.return_value.stdout = raw(dict(plan, expected_operator_package=str(self.profile)))
+            with self.assertRaisesRegex(RuntimeError, "plan drifted"):
+                native._app_build_plan(self.repo, REV, OTHER, desired)
+
+    def test_native_app_desired_observation_cache_binds_immutable_runner_and_revision(self):
+        native._app_observe_desired.cache_clear()
+        self.addCleanup(native._app_observe_desired.cache_clear)
+        d = {"schema_version": 1, "kind": "heim_pc.native_app_desired_package",
+             "operator_revision": OTHER, "package_path": str(self.package),
+             "deriver": "/nix/store/" + "d" * 32 + "-grabowski-operator-" + OTHER[:8] + ".drv",
+             "activation_authorized": False}
+        with patch.object(native.subprocess, "run", return_value=Mock(returncode=0, stdout=raw(d))) as run:
+            first = native._app_observe_desired("/nix/store/observer-a", OTHER)
+            self.assertEqual((self.package, d["deriver"]), first)
+            self.assertEqual(first, native._app_observe_desired("/nix/store/observer-a", OTHER))
+            self.assertEqual(run.call_count, 1)
+            native._app_observe_desired("/nix/store/observer-b", OTHER)
+            self.assertEqual(run.call_count, 2)
+            for _ in range(2):
+                with self.assertRaisesRegex(RuntimeError, "identity mismatch"):
+                    native._app_observe_desired("/nix/store/observer-a", REV)
+            self.assertEqual(run.call_count, 4)  # failed observations are not cached
 
     def test_native_app_release_requires_reconciled_boot_and_existing_authority(self):
         result, planner, task, _ = self.run_release(live=dict(self.live, current="different"))
@@ -2560,6 +2669,9 @@ class NativeAppReleaseTests(unittest.TestCase):
         receipt_path.write_bytes(raw(receipt))
         with patch.object(native, "_app_package_release", return_value=release):
             self.assertEqual(package, native._app_build_package(plan))
+            self.assertEqual(package, native._app_build_package(dict(plan, expected_operator_package=str(package))))
+            with self.assertRaisesRegex(RuntimeError, "package mismatch"):
+                native._app_build_package(dict(plan, expected_operator_package="/nix/store/different"))
             for key, value in (("activation_authorized", True), ("operator_revision", REV),
                                ("identity_sha256", "0"*64)):
                 receipt_path.write_bytes(raw(dict(receipt, **{key: value})))
