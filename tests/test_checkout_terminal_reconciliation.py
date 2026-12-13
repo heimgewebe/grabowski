@@ -796,6 +796,51 @@ class CheckoutTerminalReconciliationTests(unittest.TestCase):
         )
         self.assertEqual("already_applied", replay["status"])
 
+    def test_merged_retained_descendant_missing_followup_preserves_receipt_chain(self):
+        key, owner, _, head, lane_path, _, _, _ = self._merged_retained_descendant_fixture()
+        original = lane_path.read_bytes()
+        first_preview = reconciliation.preview(key)
+        self.assertTrue(first_preview["safe_to_apply"], first_preview["blockers"])
+        first = reconciliation.apply(
+            key, owner, first_preview["preview_sha256"],
+            first_preview["preview_created_at_unix"], reconciliation.CONFIRMATION,
+        )["receipt"]
+        self._git("worktree", "remove", str(self.checkout))
+        second_preview = reconciliation.preview(key)
+        self.assertTrue(second_preview["safe_to_apply"], second_preview["blockers"])
+        second = reconciliation.apply(
+            key, owner, second_preview["preview_sha256"],
+            second_preview["preview_created_at_unix"], reconciliation.CONFIRMATION,
+        )["receipt"]
+        self.assertEqual("missing_external", second["reconciliation_mode"])
+        self.assertEqual("externally_terminal_missing", second["binding_after"]["phase"])
+        self.assertEqual(head, second["binding_after"]["expected_head"])
+        self.assertEqual(head, second["retention_after"]["expected_head"])
+        self.assertEqual(first, second["supersedes_reconciliation_receipt"])
+        self.assertEqual(self.head, second["source_evidence"]["terminal_head_sha"])
+        self.assertEqual(original, lane_path.read_bytes())
+
+    def test_merged_retained_descendant_missing_followup_denies_unproven_head(self):
+        key, owner, _, head, lane_path, _, _, _ = self._merged_retained_descendant_fixture()
+        original = lane_path.read_bytes()
+        first_preview = reconciliation.preview(key)
+        self.assertTrue(first_preview["safe_to_apply"], first_preview["blockers"])
+        reconciliation.apply(
+            key, owner, first_preview["preview_sha256"],
+            first_preview["preview_created_at_unix"], reconciliation.CONFIRMATION,
+        )
+        self._git("worktree", "remove", str(self.checkout))
+        tree = self._git("rev-parse", f"{head}^{{tree}}").stdout.strip()
+        later = self._git(
+            "commit-tree", tree, "-p", head, "-m", "unproven later branch advance"
+        ).stdout.strip()
+        self._git("update-ref", "refs/heads/topic", later)
+        preview = reconciliation.preview(key)
+        self.assertFalse(preview["safe_to_apply"])
+        self.assertIn("work-lane-head-after-terminal-closeout", preview["blockers"])
+        self.assertEqual(head, reconciliation._snapshot(key)["binding"]["expected_head"])
+        self.assertEqual(original, lane_path.read_bytes())
+
     def test_merged_retained_descendant_denies_open_cross_repo_and_reused_branch(self):
         key, _, _, _, _, _, _, payload = self._merged_retained_descendant_fixture()
         original = dict(payload)

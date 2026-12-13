@@ -1300,6 +1300,46 @@ def _merged_retained_descendant(
     }
 
 
+def _merged_retained_missing_followup(
+    snapshot: dict[str, Any],
+    source_evidence: dict[str, Any],
+    checkout: dict[str, Any],
+    predecessor: dict[str, Any] | None,
+) -> bool:
+    """Reuse only the exact persisted merged-head proof after external absence.
+
+    _record verifies the predecessor digest before it can reach this path.
+    Do not infer publication from a new descendant, or update the historical
+    lane's terminal head. The existing receipt chain and CAS bind the proof.
+    """
+    if not isinstance(predecessor, dict):
+        return False
+    proof = predecessor.get("merged_terminal_descendant")
+    if not isinstance(proof, dict) or proof.get("kind") != "merged_retained_descendant":
+        return False
+    publication = proof.get("merged_publication")
+    binding = snapshot["binding"]
+    head = binding["expected_head"]
+    return (
+        _reconciliation_mode(predecessor) == "present_retained"
+        and isinstance(publication, dict)
+        and publication.get("head_sha") == head
+        and predecessor.get("branch_head_rebind") == {
+            "relation": "descendant",
+            "from_head": source_evidence.get("terminal_head_sha"),
+            "to_head": head,
+        }
+        and predecessor.get("binding_after") == binding
+        and predecessor.get("retention_after") == snapshot["retention"]
+        and predecessor.get("source_evidence") == source_evidence
+        and proof.get("historical_lane_receipt_sha256") == source_evidence.get("lane_receipt_sha256")
+        and checkout.get("mode") == "missing"
+        and checkout.get("branch_head_relation") == "exact"
+        and checkout.get("branch_head") == head
+        and not checkout.get("blockers")
+    )
+
+
 def _preview_state(
     checkout_key: str, *, ignore_lease_owner: str | None = None
 ) -> dict[str, Any]:
@@ -1389,6 +1429,12 @@ def _preview_state(
         _merged_retained_descendant(snapshot, source_evidence, checkout, coordination)
         if existing is None and not blockers and recovery is None else None
     )
+    merged_missing_followup = (
+        not blockers
+        and _merged_retained_missing_followup(
+            snapshot, source_evidence, checkout, superseded_receipt
+        )
+    )
     if checkout.get("mode") == "present":
         if binding["phase"] != "active" and merged_descendant is None:
             blockers.append("present-checkout-not-active")
@@ -1426,7 +1472,11 @@ def _preview_state(
                 or checkouts.GIT_OBJECT_RE.fullmatch(terminal_head) is None
             ):
                 blockers.append("work-lane-terminal-head-invalid")
-            elif checkout.get("branch_head") != terminal_head and merged_descendant is None:
+            elif (
+                checkout.get("branch_head") != terminal_head
+                and merged_descendant is None
+                and not merged_missing_followup
+            ):
                 blockers.append("work-lane-head-after-terminal-closeout")
     if coordination["blocking"]:
         blockers.append("active-coordination")
@@ -1441,6 +1491,7 @@ def _preview_state(
         "retention_sha256": snapshot["retention_sha256"],
         "identity_catchup": snapshot["identity_catchup"],
         **({"merged_terminal_descendant": merged_descendant} if merged_descendant is not None else {}),
+        **({"merged_terminal_missing_followup": True} if merged_missing_followup else {}),
         **({"legacy_retention_recovery": recovery} if recovery is not None else {}),
         "source_evidence": source_evidence,
         **(
@@ -1577,7 +1628,10 @@ def apply(
         and binding_source.get("kind") == "thread_focus"
         else nullcontext()
     )
-    if planned.get("merged_terminal_descendant") is not None:
+    if (
+        planned.get("merged_terminal_descendant") is not None
+        or planned.get("merged_terminal_missing_followup") is True
+    ):
         import grabowski_work_acquire as work_acquire
 
         source_lock = work_acquire._lane_lock(binding_source["id"])
