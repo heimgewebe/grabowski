@@ -3566,6 +3566,10 @@
         "source": "src/grabowski_operations.py"
       },
       {
+        "module": "grabowski_chronik_outbox_release",
+        "source": "src/grabowski_chronik_outbox_release.py"
+      },
+      {
         "module": "grabowski_native_receipt",
         "source": "src/grabowski_native_receipt.py"
       },
@@ -3835,7 +3839,7 @@
     },
     "runtime_contract": {
       "path": "config/runtime-entrypoint.json",
-      "sha256": "dadc962e1a1c578d085ed311ec714515a8eceea7bbed41902e018c0634390aac"
+      "sha256": "e2431ad8e387fa31f51eff48cb60b7f27e834e17009bc495d002581d0c74fec3"
     },
     "runtime_source_digest_contract": "mcp-tool-surface-v1",
     "runtime_sources": {
@@ -3872,6 +3876,7 @@
       "src/grabowski_checkouts.py": "b765e63544a072a0b0ab24d1f7a06670173642f44c45356783492cbdbf52a4f8",
       "src/grabowski_chronik.py": "68785720fc9dac258b493011f99d5568ef1ca5543e21eee853e6d8e6c1616c17",
       "src/grabowski_chronik_full_search.py": "6dbf23eff07d04b6e602ff8f440eb7ff4bc64cc3258e68d1cd16221c983e3688",
+      "src/grabowski_chronik_outbox_release.py": "4a781c2a548e854e4d4d53c8d747fb41dccd3a2f625ffc3b2a82ec77332d1382",
       "src/grabowski_client_snapshot.py": "777d9aa6d4bd964e7fdbb923d82586d186f9e0340e51b8e4b1140cae1e863eec",
       "src/grabowski_codex_preflight.py": "3a90bb4ba8118f178b3ae5ed517d2a18c1eff36f985fbf2a4ac2bc3dc5f27b76",
       "src/grabowski_coding_agent_catalog_data.py": "2e9b3163bf93f58f5c2848813e51d1cf0f13c59dc071eb678a11657c4bb645a2",
