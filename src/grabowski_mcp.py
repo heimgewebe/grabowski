@@ -168,8 +168,8 @@ AGENT_INSTRUCTION_RULES: tuple[tuple[str, str], ...] = (
     (
         "selective-repoground-retrieval",
         "Git first: code/diffs/pins/history/cross-repo; no RepoGround "
-        "preflight. Published S1/snapshot/gaps: optional revision-pinned "
-        "RepoGround read; check manifest/artifact/pack/evidence SHA. "
+        "preflight. Optional revision-pinned RepoGround read: history only; "
+        "check manifest/artifact/pack/evidence SHA. "
         "No bundle=unknown; historical!=live; S1!=runtime; Git fallback."
     ),
 )
@@ -10734,8 +10734,8 @@ def _repoground_agent_freshness_admission_error(
         "freshness_reason": freshness.get("reason"),
         "expected_commits": list(expected),
         "bundle_commit": bundle_commit,
-        "route": "targeted_build_or_live_fallback",
-        "targeted_build_recommended": True,
+        "route": "live_fallback",
+        "targeted_build_recommended": False,
         "live_fallback_allowed": True,
         "mutation_boundary": {
             "writes": [],

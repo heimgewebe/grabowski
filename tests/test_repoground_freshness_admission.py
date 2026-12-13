@@ -93,6 +93,7 @@ def test_agent_freshness_admission_accepts_only_exact() -> None:
 
     nonexact = [
         (_freshness("stale", "stale_head"), "stale_context_refused"),
+        (_freshness("publication_unavailable", "unknown"), "publication_unavailable"),
         (
             _freshness("dirty_overlay", "fresh_dirty_unverified"),
             "dirty_context_refused",
@@ -115,7 +116,9 @@ def test_agent_freshness_admission_accepts_only_exact() -> None:
         assert result is not None
         assert result["available"] is False
         assert result["reason"] == expected_reason
-        assert result["route"] == "targeted_build_or_live_fallback"
+        assert result["route"] == "live_fallback"
+        assert result["targeted_build_recommended"] is False
+        assert result["live_fallback_allowed"] is True
         assert result["mutation_boundary"] == {
             "writes": [],
             "read_paths_do_not_refresh": True,
