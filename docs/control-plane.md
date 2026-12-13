@@ -4,6 +4,49 @@
 
 Diese Stufe ergänzt den bestehenden MCP-Vertrag, ohne einen neuen Connector-Snapshot vorauszusetzen. Die vorhandene Fähigkeit `terminal_execute` ruft dafür typisierte lokale CLIs auf.
 
+
+### Durable local Chronik outbox release transactions
+
+The existing owner-delegated Chronik Runbook #321 scope has a bounded native
+operation `native-chronik-outbox-release`. It accepts only the expected active
+commit, target protected-main commit, compatible tested revision, existing
+native compatibility task ID and its lifecycle receipt digest. The task must
+be completed and bound through the existing operation identity to purpose
+`chronik-outbox-compatibility`, the tested revision, its Git export SHA256,
+and scope SHA256 of canonical JSON with the current interpreter identity and
+scope `chronik-outbox-local-runtime`. The receipt is not a substitute for
+semantic compatibility review. A docs-only successor may reuse the same proof. It reads the existing revocable
+grant from the authoritative Bureau TaskSpec; it does not create another grant,
+task registry, receipt store, scheduler or service. The operation must not be
+used to replay a historical rollout for the sake of evidence.
+
+Use `grabowski_operation_plan` for the effect boundary and
+`grabowski_operation_run` with that exact input for a genuinely necessary
+future local release change. The authenticated primary operator, protected
+source and current owner grant must still be valid. Native TaskStore launch
+admission persists the non-secret preimage as the exact task argv, owns the
+existing seven release/repository/unit leases, and binds one stable operation
+identity to the old/new commit pair. The task worker checks its actual
+systemd-user unit, native launch record, leases and preimage before effects.
+A changed evidence reference cannot launch a duplicate transaction. A prior
+failed or unknown task is observed/reconciled, not automatically repeated.
+
+Read the returned task ID through the existing `grabowski_task_status` and
+`grabowski_task_logs` lifecycle. Actual preflight, switch, rollback and
+post-state observations use the existing private managed task output with
+runtime-generated timestamps; native terminalization supplies the terminal
+receipt. Do not copy synchronous terminal results into a second receipt file.
+This is task-local operational evidence, not tamper-proof attestation against
+an arbitrary same-UID actor. A lost or interrupted effect remains uncertain
+until authoritative readback. The original source, unit files, interpreter,
+ledger and retained release are not modified; only the authorized release
+directory, current link and temporarily coordinated timer states may change.
+The prior release remains the conditional rollback target. Final production
+acceptance still requires an actual normal capture/import/get and independently
+authenticated Bureau evidence. A task exit, isolated test or no-change result
+does not establish that acceptance.
+
+
 ## Fleet
 
 Die Registry liegt unter `~/.config/grabowski/fleet.json`; das versionierte Beispiel ist `config/fleet.example.json`.
