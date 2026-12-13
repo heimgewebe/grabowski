@@ -8,6 +8,8 @@ No separate receipts, scheduler, service installation or ledger writes.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import ctypes
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import io
@@ -21,6 +23,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 from typing import Any
 
@@ -217,13 +220,16 @@ def source(p: dict[str, str]) -> dict[str, Any]:
     # to another commit, only documentation-only differences may reuse it.
     compatible = p["compatible_revision"]
     git("merge-base", "--is-ancestor", compatible, target)
-    differences = git("diff", "--name-only", "-z", compatible, target).decode().split("\x00")
-    require(all(not name or name.startswith("docs/") or name == "AGENTS.md"
-                for name in differences), "compatibility proof is for different runtime code")
+    # Compare both complete exported runtime inventories, not rename-sensitive
+    # destination names. Only docs and AGENTS.md are excluded from runtime.
+    _, tested = archive(compatible)
+    _, proposed = archive(target)
+    require(runtime_manifest(tested) == runtime_manifest(proposed),
+            "compatibility proof is for different runtime code")
     return {"target": target, "protected": True, "rules_sha256": digest(rules),
             "checked_head": head, "merged_pr": merged_pr, "checks": checks,
             "tree": git("rev-parse", target + "^{tree}").decode().strip(),
-            "compatibility_reference": p["compatibility_evidence_sha256"],
+            "compatibility_reference": p.get("compatibility_evidence_sha256"),
             "compatible_revision": compatible}
 
 
@@ -240,6 +246,11 @@ def archive(revision: str) -> tuple[bytes, dict[str, dict[str, Any]]]:
                 result[m.name] = {"sha256": sha(t.extractfile(m).read()), "executable": bool(m.mode & 0o111)}
     require(result, "empty export")
     return raw, result
+
+
+def runtime_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
+    return {name: value for name, value in manifest.items()
+            if name != "AGENTS.md" and not name.startswith("docs/")}
 
 
 def hash_file(path: Path) -> dict[str, Any]:
@@ -282,7 +293,8 @@ def unit_hashes() -> dict[str, Any]:
 
 def states(names: tuple[str, ...]) -> dict[str, dict[str, str]]:
     raw = command("systemctl", "--user", "show", *names, "-p",
-                  "Id,ActiveState,SubState,UnitFileState,MainPID,FragmentPath", "--no-pager").decode()
+                  "Id,ActiveState,SubState,UnitFileState,MainPID,FragmentPath,"
+                  "ActiveEnterTimestampMonotonic,InactiveEnterTimestampMonotonic", "--no-pager").decode()
     rows = [dict(line.split("=", 1) for line in chunk.splitlines() if "=" in line)
             for chunk in raw.strip().split("\n\n")]
     result = {x["Id"]: x for x in rows if "Id" in x}
@@ -294,15 +306,15 @@ def states(names: tuple[str, ...]) -> dict[str, dict[str, str]]:
 
 
 def timer_intent() -> dict[str, dict[str, str]]:
-    result = {name: {k: row[k] for k in ("ActiveState", "UnitFileState")}
+    result = {name: {k: row[k] for k in ("ActiveState", "UnitFileState",
+                  "ActiveEnterTimestampMonotonic", "InactiveEnterTimestampMonotonic")}
               for name, row in states(TIMERS).items()}
     require(all(row["ActiveState"] in {"active", "inactive"} for row in result.values()),
             "unstable timer state")
     return result
 
 
-def current() -> dict[str, Any]:
-    link = ROOT / "current"
+def link_state(link: Path) -> dict[str, Any]:
     info = link.lstat()
     value = os.readlink(link)
     require(stat.S_ISLNK(info.st_mode) and info.st_uid == os.getuid()
@@ -311,41 +323,268 @@ def current() -> dict[str, Any]:
             "mtime_ns": info.st_mtime_ns, "ctime_ns": info.st_ctime_ns}
 
 
-def interpreter() -> str:
-    return str((ROOT / "runtime-python/bin/python3").resolve(strict=True))
+def current() -> dict[str, Any]:
+    return link_state(ROOT / "current")
+
+
+def immutable_build_file(path: Path) -> dict[str, str]:
+    resolved = path.resolve(strict=True)
+    metadata = resolved.stat()
+    require(resolved.is_relative_to(Path("/nix/store"))
+            and stat.S_ISREG(metadata.st_mode) and metadata.st_uid == 0
+            and not metadata.st_mode & 0o222, "interpreter build file is not immutable")
+    return {"path": str(resolved), "sha256": sha(resolved.read_bytes())}
+
+
+def interpreter() -> dict[str, Any]:
+    executable = ROOT / "runtime-python/bin/python3"
+    binary = immutable_build_file(executable)
+    config = ROOT / "runtime-python/pyvenv.cfg"
+    return {"entrypoint": str(executable), "resolved": binary["path"],
+            "binary_sha256": binary["sha256"],
+            "venv_config": immutable_build_file(config) if config.exists() else None}
+
+
+def module_sha256() -> str:
+    return sha(Path(__file__).resolve(strict=True).read_bytes())
+
+
+def compatibility_argv(revision: str, archive_sha256: str, interpreter_sha256: str) -> list[str]:
+    return [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--compatibility",
+            revision, archive_sha256, interpreter_sha256]
+
+
+def compatibility_identity(revision: str, export_sha256: str, build: dict[str, Any]) -> dict[str, str]:
+    return {"purpose": "chronik-outbox-compatibility", "repository_head": revision,
+            "source_fingerprint_sha256": export_sha256,
+            "scope_sha256": digest({"interpreter": build, "scope": "chronik-outbox-local-runtime"})}
+
+
+def compatibility(revision: str, export_sha256: str, interpreter_sha256: str) -> None:
+    """Actual isolated CLI integration, never a production acceptance.
+
+    Run the canonical importer and compactor against a private temporary data
+    root using the existing installed interpreter. No service or release change.
+    """
+    require(SHA40.fullmatch(revision) and SHA256.fullmatch(export_sha256)
+            and SHA256.fullmatch(interpreter_sha256), "invalid compatibility input")
+    reviewed = source({"target_revision": revision, "compatible_revision": revision})
+    raw, files = archive(revision)
+    build = interpreter()
+    require(sha(raw) == export_sha256 and digest(build) == interpreter_sha256,
+            "compatibility source/interpreter drift")
+    with tempfile.TemporaryDirectory(prefix="chronik-compatibility-") as directory:
+        root = Path(directory)
+        export = root / "export"
+        export.mkdir()
+        with tarfile.open(fileobj=io.BytesIO(raw)) as t:
+            t.extractall(export, filter="data")
+        verify_export(export, files, exact=True)
+        state = root / "state"
+        data = state / "chronik/data"
+        data.mkdir(parents=True)
+        outbox = state / "grabowski/chronik-outbox"
+        outbox.mkdir(parents=True)
+        receipts = state / "chronik/import-receipts"
+        receipts.mkdir()
+        record = {"record_key": "isolated-local-outbox-compatibility",
+                  "ts": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                  "source": {"system": "heimgewebe/grabowski", "component": "operator-knowledge"},
+                  "subject": {"repo": "heimgewebe/chronik", "component": "compatibility"},
+                  "knowledge_type": "observation", "epistemic_status": "observed",
+                  "statement": "Isolated compatibility fixture: Secret-, Netzwerk- and Rollback terms.",
+                  "evidence_refs": ["git:" + revision]}
+        record_path = root / "record.json"
+        record_path.write_text(canonical(record), encoding="utf-8")
+        env = {"HOME": str(root), "PATH": "/run/current-system/sw/bin", "LANG": "C.UTF-8",
+               "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1"}
+        def cli(tool: str, *args: str) -> dict[str, Any]:
+            argv = [build["entrypoint"], "-B", str(export / "tools" / tool), *args]
+            result = subprocess.run(argv, cwd=export, env=env, capture_output=True, timeout=90)
+            require(result.returncode == 0, "isolated Chronik CLI failed: " + tool)
+            return json.loads(result.stdout)
+        capture = cli("knowledge_ledger.py", "--data-dir", str(data), "--outbox-root",
+                      str(outbox), "capture", "--record", str(record_path))
+        imported = cli("coding_memory.py", "--data-dir", str(data), "import-outbox",
+                       "--outbox-root", str(state), "--receipt-dir", str(receipts),
+                       "--output-mode", "summary")
+        got = cli("knowledge_ledger.py", "--data-dir", str(data), "get",
+                  "--event-id", capture["event_id"])
+        require(got.get("found") is True
+                and got.get("ledger_snapshot", {}).get("integrity_valid") is True
+                and all(got["event"].get(k) == v for k, v in record.items()),
+                "isolated literal readback failed")
+        compacted = cli("coding_memory.py", "--data-dir", str(data), "compact-outbox",
+                        "--outbox-root", str(state), "--receipt-dir", str(receipts),
+                        "--grace-seconds", "86400", "--max-sources", "256",
+                        "--max-bytes", "67108864", "--apply")
+        require(interpreter() == build, "interpreter changed during compatibility")
+        emit("isolated-compatibility", revision=revision, export_sha256=export_sha256,
+             interpreter=build, executor_sha256=module_sha256(),
+             source=reviewed, capture_sha256=digest(capture), import_sha256=digest(imported),
+             get_sha256=digest(got), compact_sha256=digest(compacted),
+             result="passed", production_acceptance=False)
+
+
+def task_output_path(task_id: str, attempt: int = 1) -> Path:
+    require(re.fullmatch(r"[0-9a-f]{24}", task_id) and attempt == 1, "invalid managed task identity")
+    return STATE / "grabowski/task-output" / (".grabowski-task-output-" + task_id + "-a1") / "stdout.log"
+
+
+def open_task_output(task_id: str):
+    path = task_output_path(task_id)
+    for directory in (path.parent, path.parent.parent):
+        st = directory.lstat()
+        require(stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid()
+                and not st.st_mode & 0o077, "unsafe managed task output directory")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    st = os.fstat(fd)
+    if not (stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid() and st.st_nlink == 1
+            and not st.st_mode & 0o077 and st.st_size <= 8 * 1024 * 1024):
+        os.close(fd)
+        raise ReleaseError("unsafe managed task stdout")
+    return fd
+
+
+def immutable_worker(path: str) -> bool:
+    source = Path(path).resolve(strict=True)
+    metadata = source.stat()
+    return (source.is_relative_to(Path("/nix/store")) and stat.S_ISREG(metadata.st_mode)
+            and metadata.st_uid == 0 and not metadata.st_mode & 0o022
+            and source.name == Path(__file__).name and sha(source.read_bytes()) == module_sha256())
+
+
+def retained_observations(record: dict[str, Any], launcher: dict[str, Any]) -> dict[str, Any] | None:
+    """Project only the fixed native worker's bounded non-secret observations.
+
+    Called by TaskStore at terminalization, before output retention can remove
+    stdout. Missing or partial output is recorded honestly and never blocks
+    lease release or manufactures acceptance.
+    """
+    from grabowski_command_identity import argv_sha256
+    argv = json.loads(record["argv_json"])
+    admission = launcher.get("chronik_release_admission")
+    mode = None
+    if isinstance(admission, dict) and admission.get("kind") == "grabowski.chronik_release_admission":
+        mode = "release"
+    elif (len(argv) == 8 and argv[1:3] == ["-I", "-B"] and argv[4] == "--compatibility"
+          and Path(argv[3]).name == "grabowski_chronik_outbox_release.py"
+          and SHA40.fullmatch(argv[5]) and SHA256.fullmatch(argv[6]) and SHA256.fullmatch(argv[7])):
+        # Do not project candidate worktree tests or caller-chosen arbitrary
+        # executable output into authoritative native compatibility evidence.
+        if immutable_worker(argv[3]):
+            mode = "compatibility"
+    if mode is None:
+        return None
+    result = {"schema_version": 1, "kind": "grabowski.chronik_release_terminal_evidence",
+              "mode": mode, "host": record["host"], "task_id": record["task_id"],
+              "argv": argv, "argv_sha256": record["argv_sha256"], "admission": admission,
+              "operation_identity": launcher.get("operation_identity"),
+              "status": "unavailable", "observations": []}
+    try:
+        require(argv_sha256(argv) == record["argv_sha256"]
+                and record["host"] == "heim-pc" and int(record["attempt"]) == 1
+                and launcher.get("task_output_managed_from_attempt") == 1,
+                "native terminal observation identity mismatch")
+        if mode == "release":
+            require(admission.get("argv_sha256") == record["argv_sha256"]
+                    and admission.get("preimage_sha256") == digest(json.loads(argv[-1])),
+                    "native terminal admission mismatch")
+        with os.fdopen(open_task_output(record["task_id"]), "rb") as f:
+            raw = f.read(256 * 1024 + 1)
+        require(len(raw) <= 256 * 1024, "native observation budget exceeded")
+        result["stdout_sha256"] = sha(raw)
+        allowed = {"preflight", "stage-intent", "stage-publish-intent", "staged",
+                   "timer-stop-intent", "timer-stopped", "before-switch",
+                   "link-exchange-intent", "link-exchanged", "foreign-preimage-preserved",
+                   "foreign-preimage-restored", "rollback", "switch-verified",
+                   "timer-start-intent", "timer-restored", "activated", "failure",
+                   "reconcile-required", "failed-or-reconcile", "isolated-compatibility"}
+        valid = raw.endswith(b"\n")
+        for line in raw.splitlines():
+            try:
+                item = json.loads(line)
+                if (not isinstance(item, dict) or item.get("schema_version") != 1
+                    or item.get("kind") != "grabowski.chronik_release_task_observation"
+                    or item.get("phase") not in allowed
+                    or type(item.get("observed_at_unix_ns")) is not int):
+                    valid = False
+                    continue
+                result["observations"].append(item)
+            except (ValueError, TypeError):
+                valid = False
+        result["status"] = "captured" if valid and result["observations"] else "partial"
+    except (OSError, ValueError, TypeError, ReleaseError) as exc:
+        result["error_type"] = type(exc).__name__
+    return result
+
+
+def compatibility_receipt(task_id: str, expected_digest: str) -> dict[str, Any]:
+    require(re.fullmatch(r"[0-9a-f]{24}", task_id) and SHA256.fullmatch(expected_digest),
+            "invalid native compatibility receipt identity")
+    for suffix in (".json", ".lifecycle.json"):
+        path = STATE / "grabowski/tasks.outcomes" / (task_id + suffix)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except FileNotFoundError:
+            continue
+        with os.fdopen(fd, "rb") as f:
+            st = os.fstat(f.fileno())
+            require(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid()
+                    and st.st_nlink == 1 and not st.st_mode & 0o077
+                    and st.st_size <= 1024 * 1024, "unsafe native lifecycle receipt")
+            receipt = json.load(f)
+        require(receipt.get("receipt_sha256") == digest({
+            k: v for k, v in receipt.items() if k != "receipt_sha256"}),
+            "native lifecycle receipt integrity mismatch")
+        if receipt["receipt_sha256"] == expected_digest:
+            require(receipt.get("schema_version") == 2
+                    and receipt.get("kind") == "grabowski_task_lifecycle_receipt"
+                    and receipt.get("task_id") == task_id and receipt.get("attempt") == 1
+                    and receipt.get("state") == "completed"
+                    and receipt.get("observation_sha256") == digest(receipt.get("observation", {})),
+                    "native compatibility receipt not established")
+            return receipt
+    raise ReleaseError("existing native compatibility receipt not established")
 
 
 def compatibility_binding(p: dict[str, str]) -> dict[str, Any]:
-    """Bind the existing native test receipt; semantic review is still required.
-
-    A test task for an exact compatible revision uses the existing operation
-    identity purpose chronik-outbox-compatibility, its actual export SHA256 as
-    source fingerprint, and scope_sha256=digest({"interpreter": interpreter(),
-    "scope": "chronik-outbox-local-runtime"}). No separate registry is involved.
-    A later compatible docs-only revision reuses that task unchanged.
-    """
-    with db(STATE / "grabowski/tasks.sqlite3") as c:
-        row = c.execute(
-            "SELECT task_id,host,state,argv_sha256,launcher_json,terminalization_sha256,"
-            "lifecycle_receipt_sha256 FROM tasks WHERE task_id=?", (p["compatibility_task_id"],)
-        ).fetchone()
-    require(row is not None and row["host"] == "heim-pc" and row["state"] == "completed"
-            and SHA256.fullmatch(row["terminalization_sha256"] or "")
-            and row["lifecycle_receipt_sha256"] == p["compatibility_evidence_sha256"],
-            "existing native compatibility receipt not established")
-    launch = json.loads(row["launcher_json"])
-    binding = launch.get("operation_identity") or {}
+    from grabowski_command_identity import argv_sha256
+    receipt = compatibility_receipt(p["compatibility_task_id"], p["compatibility_evidence_sha256"])
+    retained = receipt["observation"].get("chronik_release_terminal_evidence") or {}
+    require(retained.get("kind") == "grabowski.chronik_release_terminal_evidence"
+            and retained.get("mode") == "compatibility" and retained.get("status") == "captured"
+            and retained.get("task_id") == receipt["task_id"] and retained.get("host") == "heim-pc"
+            and retained.get("argv_sha256") == receipt.get("argv_sha256")
+            and len(retained.get("observations", [])) == 1,
+            "native actual compatibility result missing or drifted")
+    binding = retained.get("operation_identity") or {}
     compatible_raw, _ = archive(p["compatible_revision"])
-    require(binding.get("purpose") == "chronik-outbox-compatibility"
-            and binding.get("repository_head") == p["compatible_revision"]
-            and binding.get("source_fingerprint_sha256") == sha(compatible_raw)
-            and binding.get("scope_sha256") == digest({
-                "interpreter": interpreter(), "scope": "chronik-outbox-local-runtime"}),
+    build = interpreter()
+    fingerprint = sha(compatible_raw)
+    expected_identity = compatibility_identity(p["compatible_revision"], fingerprint, build)
+    require(all(binding.get(k) == v for k, v in expected_identity.items()),
             "compatibility receipt source/interpreter binding mismatch")
-    return {"task_id": row["task_id"], "argv_sha256": row["argv_sha256"],
-            "terminalization_sha256": row["terminalization_sha256"],
-            "lifecycle_receipt_sha256": row["lifecycle_receipt_sha256"],
-            "operation_identity": binding}
+    argv = retained.get("argv")
+    expected = compatibility_argv(p["compatible_revision"], fingerprint, digest(build))
+    require(isinstance(argv, list) and len(argv) == len(expected)
+            and argv[1:3] == expected[1:3] and argv[4:] == expected[4:]
+            and Path(argv[0]).resolve() == Path(expected[0]).resolve()
+            and immutable_worker(argv[3]) and argv_sha256(argv) == receipt["argv_sha256"],
+            "compatibility invocation is not the fixed approved worker")
+    proof = retained["observations"][0]
+    require(proof.get("kind") == "grabowski.chronik_release_task_observation"
+            and proof.get("phase") == "isolated-compatibility"
+            and proof.get("result") == "passed" and proof.get("production_acceptance") is False
+            and proof.get("revision") == p["compatible_revision"]
+            and proof.get("export_sha256") == fingerprint and proof.get("interpreter") == build
+            and proof.get("executor_sha256") == module_sha256()
+            and all(SHA256.fullmatch(proof.get(k, "")) for k in (
+                "capture_sha256", "import_sha256", "get_sha256", "compact_sha256")),
+            "native actual compatibility result missing or drifted")
+    return {"task_id": receipt["task_id"], "argv_sha256": receipt["argv_sha256"],
+            "lifecycle_receipt_sha256": receipt["receipt_sha256"],
+            "operation_identity": binding, "proof_sha256": digest(proof)}
 
 
 def preimage(p: dict[str, str]) -> tuple[dict[str, Any], bytes, dict[str, Any], dict[str, Any]]:
@@ -378,26 +617,47 @@ def identity(p: dict[str, str]) -> dict[str, str]:
 
 
 def task_argv(image: dict[str, Any]) -> list[str]:
-    return [sys.executable, "-B", "-m", "grabowski_chronik_outbox_release",
+    return [sys.executable, "-I", "-B", str(Path(__file__).resolve()),
             "--apply", canonical(image)]
+
+
+def admission_for_task(argv: list[str], *, host: str, cwd: str | None,
+                       resource_keys: list[str] | None, resume_policy: str,
+                       operation_identity: dict[str, Any] | None) -> dict[str, Any]:
+    from grabowski_command_identity import argv_sha256
+    require(len(argv) == 6 and argv[-2] == "--apply", "invalid native release worker")
+    image = json.loads(argv[-1])
+    expected = task_argv(image)
+    require(argv[1:] == expected[1:] and Path(argv[0]).resolve() == Path(expected[0]).resolve()
+            and host == "heim-pc" and cwd == str(HOME)
+            and resource_keys == keys() and resume_policy == "never"
+            and operation_identity == identity(parameters_checked(image["parameters"]))
+            and grant() == image["grant"], "native release launch scope or grant drift")
+    return {"schema_version": 1, "kind": "grabowski.chronik_release_admission",
+            "argv_sha256": argv_sha256(argv), "resource_keys": keys(),
+            "preimage_sha256": digest(image), "grant": image["grant"]}
 
 
 def run(operator: Any, parameters: dict[str, str]) -> dict[str, Any]:
     """Only invoked after the native operation ingress has admitted the owner."""
     import grabowski_tasks as tasks
     p = parameters_checked(parameters)
+    grant()
+    operator._require_operator_mutation("terminal_execute", host="heim-pc", path=str(HOME))
     # Stable identity, independent of dynamic preimages or the retry time.
     normalized = tasks._normalize_task_operation_identity(identity(p), cwd=str(HOME))
     prior = tasks._latest_task_for_operation_identity(normalized["operation_identity_sha256"])
     if prior is not None:
+        operator._require_operator_mutation("durable_job", host="heim-pc", path=str(HOME),
+                                            task_id=str(prior["task_id"]), owner_id=prior.get("lease_owner_id"))
         return {"operation": OPERATION, "status": "existing-task",
                 "task": tasks.grabowski_task_status(str(prior["task_id"])),
-                "does_not_establish": ["production acceptance", "retry authority"]}
+                "readback": {"current": current(), "timers": timer_intent()},
+                "does_not_establish": ["production acceptance", "retry authority", "cleanup authority"]}
     if p["expected_current"] == p["target_revision"]:
         require(current()["target"] == "releases/" + p["target_revision"], "unexpected active release")
         return {"operation": OPERATION, "status": "no-change", "task_started": False}
     image, _, _, _ = preimage(p)
-    operator._require_operator_mutation("terminal_execute", host="heim-pc", path=str(HOME))
     for key in keys():
         operator._require_operator_mutation("resource_lease", host="heim-pc",
                                            path=key[5:] if key.startswith("path:") else None)
@@ -407,7 +667,7 @@ def run(operator: Any, parameters: dict[str, str]) -> dict[str, Any]:
         host="heim-pc", cwd=str(HOME), argv=task_argv(image), runtime_seconds=600,
         resource_keys=keys(), resume_policy="never", operation_identity=identity(p),
         chronik_outbox=True, chronik_operation="deploy", chronik_component="chronik-outbox-runtime",
-        chronik_bureau_task_id=BUREAU_TASK,
+        chronik_bureau_task_id=BUREAU_TASK, _chronik_release_authorized=True,
     )
     return {"operation": OPERATION, "status": "task-dispatched",
             "launch_preimage_sha256": digest(image), "task": result["task"],
@@ -431,6 +691,11 @@ def task_binding(image: dict[str, Any]) -> dict[str, Any]:
             and Path(argv[0]).resolve() == Path(sys.executable).resolve()
             and argv_sha256(argv) == row["argv_sha256"], "native task argv binding mismatch")
     launcher = json.loads(row["launcher_json"])
+    expected_admission = admission_for_task(argv, host=row["host"], cwd=row["cwd"],
+        resource_keys=sorted(json.loads(row["resource_keys_json"])),
+        resume_policy=row["resume_policy"], operation_identity=identity(image["parameters"]))
+    require(launcher.get("chronik_release_admission") == expected_admission,
+            "server-owned native release admission absent")
     require(launcher.get("task_output_managed_from_attempt") == 1
             and all(launcher.get("operation_identity", {}).get(k) == v
                     for k, v in identity(image["parameters"]).items()),
@@ -445,12 +710,8 @@ def task_binding(image: dict[str, Any]) -> dict[str, Any]:
     require([x["resource_key"] for x in leases] == keys()
             and all(x["expires_at_unix"] > time.time() + 30 for x in leases), "native leases missing or expiring")
     require(grant() == image["grant"], "standing grant changed after launch")
-    return {"task_id": task_id, "unit": unit, "argv_sha256": row["argv_sha256"], "leases": leases}
-
-
-def emit(phase: str, **facts: Any) -> None:
-    print(canonical({"schema_version": 1, "kind": "grabowski.chronik_release_task_observation",
-                     "phase": phase, "observed_at_unix_ns": time.time_ns(), **facts}), flush=True)
+    return {"task_id": task_id, "unit": unit, "argv_sha256": row["argv_sha256"],
+            "admission": expected_admission, "leases": leases}
 
 
 def fsync_dir(path: Path) -> None:
@@ -461,37 +722,116 @@ def fsync_dir(path: Path) -> None:
         os.close(fd)
 
 
-def stage(image: dict[str, Any], raw: bytes, files: dict[str, Any]) -> Path:
-    target = ROOT / "releases" / image["parameters"]["target_revision"]
-    # Exclusive directory creation; never replace an unexpected existing directory.
-    target.mkdir()
+def sync_observation(task_id: str, raw: bytes) -> None:
+    """Acknowledge the exact line in the existing capture file before effects.
+
+    The native capture process owns stdout.log. The worker does not create,
+    append or replace a receipt file. It waits for the captured bytes and
+    fsyncs that same open descriptor and directory, or refuses the effect.
+    """
+    deadline = time.monotonic() + 5
+    with os.fdopen(open_task_output(task_id), "rb") as f:
+        while True:
+            payload = os.pread(f.fileno(), 8 * 1024 * 1024 + 1, 0)
+            require(len(payload) <= 8 * 1024 * 1024, "managed output size exceeded")
+            if raw in payload.splitlines(keepends=True):
+                os.fsync(f.fileno())
+                st = os.fstat(f.fileno())
+                path = task_output_path(task_id)
+                observed = path.lstat()
+                require((st.st_dev, st.st_ino) == (observed.st_dev, observed.st_ino),
+                        "managed output identity changed")
+                fsync_dir(path.parent)
+                fsync_dir(path.parent.parent)
+                return
+            require(time.monotonic() < deadline, "native observation not durably captured")
+            time.sleep(0.02)
+
+
+def emit(phase: str, *, durable_task_id: str | None = None, **facts: Any) -> None:
+    line = canonical({"schema_version": 1, "kind": "grabowski.chronik_release_task_observation",
+                      "phase": phase, "observed_at_unix_ns": time.time_ns(), **facts})
+    print(line, flush=True)
+    if durable_task_id is not None:
+        sync_observation(durable_task_id, (line + "\n").encode("utf-8"))
+
+
+def rename_linux(source: Path, target: Path, flags: int) -> None:
+    # Linux native renameat2: NOREPLACE for the new release directory;
+    # EXCHANGE for the symlink transaction, preserving the displaced entry.
+    # No unsafe fallback to unconditional replace on unsupported filesystems.
+    fn = ctypes.CDLL(None, use_errno=True).renameat2
+    fn.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    fn.restype = ctypes.c_int
+    if fn(-100, os.fsencode(source), -100, os.fsencode(target), flags) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
+def entry_identity(path: Path) -> dict[str, int]:
+    st = path.lstat()
+    return {"device": st.st_dev, "inode": st.st_ino, "type": stat.S_IFMT(st.st_mode)}
+
+
+def stage(image: dict[str, Any], raw: bytes, files: dict[str, Any], task_id: str) -> Path:
+    parent = ROOT / "releases"
+    target = parent / image["parameters"]["target_revision"]
+    staging = parent / (".stage-" + task_id)
+    require(not os.path.lexists(target) and not os.path.lexists(staging),
+            "candidate or staging path already present; reconcile original task")
+    emit("stage-intent", durable_task_id=task_id, staging=str(staging), target=str(target),
+         archive_sha256=sha(raw))
+    staging.mkdir(mode=stat.S_IMODE((ROOT / image["current"]["target"]).stat().st_mode))
     with tarfile.open(fileobj=io.BytesIO(raw)) as t:
-        t.extractall(target, filter="data")
-    verify_export(target, files, exact=True)
+        t.extractall(staging, filter="data")
+    verify_export(staging, files, exact=True)
     for name in files:
-        fd = os.open(target / name, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(staging / name, os.O_RDONLY | os.O_NOFOLLOW)
         try:
             os.fsync(fd)
         finally:
             os.close(fd)
-    for folder in sorted({(target / name).parent for name in files}, key=lambda x: -len(x.parts)):
+    for folder in sorted({p for p in staging.rglob("*") if p.is_dir()},
+                         key=lambda x: -len(x.parts)):
         fsync_dir(folder)
-    fsync_dir(target)
-    fsync_dir(target.parent)
+    fsync_dir(staging)
+    staged = entry_identity(staging)
+    emit("stage-publish-intent", durable_task_id=task_id, staging=str(staging),
+         target=str(target), identity=staged)
+    rename_linux(staging, target, 1)
+    fsync_dir(parent)
+    require(entry_identity(target) == staged, "staged release identity changed")
+    emit("staged", durable_task_id=task_id, target=str(target), identity=staged,
+         archive_sha256=sha(raw), files=len(files))
     return target
+
+
+def pending_jobs() -> list[str]:
+    raw = command("systemctl", "--user", "list-jobs", "--no-legend", "--plain", "--no-pager").decode()
+    return [fields[1] for line in raw.splitlines() if len(fields := line.split()) >= 2
+            and fields[0].isdigit() and fields[1] in UNITS]
+
+
+def quiescent(rows: dict[str, dict[str, str]], names: tuple[str, ...]) -> bool:
+    return set(rows) == set(names) and all(row.get("ActiveState") == "inactive"
+        and (name not in SERVICES or row.get("MainPID") == "0")
+        for name, row in rows.items())
 
 
 def wait_consumers() -> None:
     deadline = time.monotonic() + 25
     while True:
-        rows = states(SERVICES)
-        if all(r.get("ActiveState") == "inactive" and r.get("MainPID") == "0" for r in rows.values()):
+        if quiescent(states(SERVICES), SERVICES) and not pending_jobs():
             return
         require(time.monotonic() < deadline, "consumer did not finish naturally")
         time.sleep(0.2)
 
 
-def direct_cli_pids() -> list[int]:
+def scoped_consumer_pids() -> list[int]:
+    # Only process directory/executable identities, never arbitrary argv,
+    # environment or open credential files. Supported operators use the
+    # existing writer lock and resource leases; arbitrary out-of-band same-UID
+    # execution is not proven absent by this bounded observation.
     found = []
     for p in Path("/proc").iterdir():
         if not p.name.isdigit() or int(p.name) == os.getpid():
@@ -499,16 +839,9 @@ def direct_cli_pids() -> list[int]:
         try:
             if p.stat().st_uid != os.getuid():
                 continue
-            args = (p / "cmdline").read_bytes().split(b"\x00")
-            cwd = (p / "cwd").resolve(strict=True)
-            for raw in args:
-                arg = Path(os.fsdecode(raw))
-                if arg.name not in {"coding_memory.py", "knowledge_ledger.py", "identity_index_boot_recovery.py"}:
-                    continue
-                path = (arg if arg.is_absolute() else cwd / arg).resolve()
-                if path.is_relative_to(ROOT) or path.is_relative_to(REPO):
-                    found.append(int(p.name))
-                    break
+            paths = ((p / name).resolve(strict=True) for name in ("cwd", "exe"))
+            if any(path.is_relative_to(ROOT) or path.is_relative_to(REPO) for path in paths):
+                found.append(int(p.name))
         except (FileNotFoundError, ProcessLookupError, PermissionError):
             continue
     return found
@@ -519,29 +852,58 @@ def ledgers() -> dict[str, Any]:
             for name in ("agent.ledger.jsonl", "knowledge.ledger.jsonl")}
 
 
-def pause_timers(intent: dict[str, Any]) -> None:
-    actual = timer_intent()
-    require(all(actual[u]["UnitFileState"] == intent[u]["UnitFileState"]
-                and (intent[u]["ActiveState"] == "active" or actual[u]["ActiveState"] == "inactive")
-                for u in TIMERS), "timer policy or inactive timer changed")
-    active = tuple(u for u in TIMERS if actual[u]["ActiveState"] == "active")
-    if active:
-        command("systemctl", "--user", "stop", *active)
-    require(all(r["ActiveState"] == "inactive" for r in states(TIMERS).values()),
-            "timer quiescence not established")
+def timer_policy(intent: dict[str, Any]) -> dict[str, Any]:
+    return {u: {k: v for k, v in state.items() if k in {"ActiveState", "UnitFileState"}}
+            for u, state in intent.items()}
+
+
+def pause_timers(image: dict[str, Any], stopped: dict[str, Any], task_id: str) -> None:
+    intent = image["timer_intent"]
+    for name in TIMERS:
+        binding = task_binding(image)
+        require(unit_hashes() == image["units"] and name not in pending_jobs(),
+                "unit or pending timer job changed before timer stop")
+        actual = timer_intent()[name]
+        require(actual == intent[name], "timer preimage changed")
+        if actual["ActiveState"] == "inactive":
+            continue
+        emit("timer-stop-intent", durable_task_id=task_id, unit=name, before=actual,
+             binding=binding)
+        command("systemctl", "--user", "stop", name)
+        observed = timer_intent()[name]
+        require(observed["ActiveState"] == "inactive"
+                and observed["UnitFileState"] == actual["UnitFileState"],
+                "timer stop ownership not established")
+        stopped[name] = observed
+        emit("timer-stopped", durable_task_id=task_id, unit=name, stopped=observed)
     wait_consumers()
+    require(quiescent(states(TIMERS), TIMERS) and not pending_jobs(),
+            "timer quiescence not established")
 
 
-def restore_timers(intent: dict[str, Any]) -> None:
-    actual = timer_intent()
-    require(all(actual[u]["UnitFileState"] == intent[u]["UnitFileState"]
-                and (intent[u]["ActiveState"] == "active" or actual[u]["ActiveState"] == "inactive")
-                for u in TIMERS), "timer policy changed; reconcile instead of overwriting")
-    active = tuple(u for u in TIMERS if intent[u]["ActiveState"] == "active"
-                   and actual[u]["ActiveState"] == "inactive")
-    if active:
-        command("systemctl", "--user", "start", *active)
-    require(timer_intent() == intent, "timer state restoration incomplete")
+def restore_timers(image: dict[str, Any], stopped: dict[str, Any],
+                   exposure: dict[str, bool], task_id: str) -> None:
+    intent = image["timer_intent"]
+    for name in TIMERS:
+        if name not in stopped:
+            continue
+        binding = task_binding(image)
+        require(unit_hashes() == image["units"] and name not in pending_jobs(),
+                "unit or pending timer job changed before restoration")
+        require(timer_intent()[name] == stopped[name], "owned timer stop generation changed")
+        emit("timer-start-intent", durable_task_id=task_id, unit=name,
+             stopped=stopped[name], binding=binding)
+        # Once a start request can be issued, a consumer may use the active
+        # release even when systemctl ultimately reports failure. No automatic
+        # release rollback or repeat of an uncertain timer transition.
+        exposure["possible"] = True
+        command("systemctl", "--user", "start", name)
+        actual = timer_intent()[name]
+        require(timer_policy({name: actual}) == timer_policy({name: intent[name]}),
+                "owned timer restoration incomplete")
+        emit("timer-restored", durable_task_id=task_id, unit=name, actual=actual)
+        del stopped[name]
+    require(timer_policy(timer_intent()) == timer_policy(intent), "timer state restoration incomplete")
 
 
 def lock_identity() -> dict[str, int]:
@@ -553,16 +915,22 @@ def lock_identity() -> dict[str, int]:
     return {"device": st.st_dev, "inode": st.st_ino}
 
 
+def verify_fence(fd: int, expected: dict[str, int]) -> None:
+    st = os.fstat(fd)
+    require(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid()
+            and st.st_nlink == 1 and stat.S_IMODE(st.st_mode) == 0o600
+            and {"device": st.st_dev, "inode": st.st_ino} == expected == lock_identity(),
+            "existing writer fence changed")
+    # Same held open-file description. A different cooperating writer cannot
+    # obtain this existing flock. All supported current writers use it.
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 def lock_fd(expected: dict[str, int]) -> int:
     path = STATE / "grabowski/chronik-outbox/.writer-compaction.lock"
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
-        st = os.fstat(fd)
-        require(stat.S_ISREG(st.st_mode) and st.st_uid == os.getuid()
-                and st.st_nlink == 1 and stat.S_IMODE(st.st_mode) == 0o600
-                and {"device": st.st_dev, "inode": st.st_ino} == expected == lock_identity(),
-                "existing writer lock identity changed")
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        verify_fence(fd, expected)
         return fd
     except BaseException:
         os.close(fd)
@@ -574,124 +942,173 @@ def link_identity(value: dict[str, Any]) -> dict[str, Any]:
 
 
 def replace_current(expected: dict[str, Any], target: str, task_id: str,
-                    attempt: dict[str, Any]) -> dict[str, Any]:
+                    attempt: dict[str, Any], *, fd: int, fence: dict[str, int],
+                    phase: str, guard: Any) -> dict[str, Any]:
+    verify_fence(fd, fence)
     require(current() == expected, "current preimage changed")
-    temp = ROOT / "releases" / (".current-" + task_id)
+    temp = ROOT / "releases" / (".current-" + task_id + "-" + phase)
     os.symlink(target, temp)
-    info = temp.lstat()
-    candidate = {"target": target, "device": info.st_dev, "inode": info.st_ino}
-    # The candidate identity remains available if a post-replace read/fsync
-    # fails. It is not authority to replace any other observed link.
-    attempt["candidate"] = candidate
+    candidate = link_state(temp)
+    attempt["candidate"] = link_identity(candidate)
+    attempt["temporary_link"] = str(temp)
+    emit("link-exchange-intent", durable_task_id=task_id, phase_name=phase,
+         expected=expected, candidate=candidate, temporary_link=str(temp))
+    # Revalidate the actual quiescence, leases and fence at the effect edge.
+    guard()
+    verify_fence(fd, fence)
+    require(current() == expected, "current preimage changed before switch")
+    rename_linux(temp, ROOT / "current", 2)
+    fsync_dir(ROOT)
+    fsync_dir(temp.parent)
+    observed = current()
+    displaced = entry_identity(temp)
+    require(link_identity(observed) == attempt["candidate"], "current readback mismatch")
+    attempt["postimage"] = observed
     try:
-        require(current() == expected, "current preimage changed before switch")
-        os.replace(temp, ROOT / "current")
-        observed = current()
-        require(link_identity(observed) == candidate, "current readback mismatch")
-        attempt["postimage"] = observed
+        matches = link_identity(link_state(temp)) == link_identity(expected)
+    except (OSError, ReleaseError):
+        matches = False
+    if not matches:
+        # EXCHANGE never destroys a foreign entry, even for an out-of-band
+        # writer violating the shared fence. Restore only the exact displaced
+        # entry while the new link is still ours; otherwise preserve both.
+        emit("foreign-preimage-preserved", durable_task_id=task_id,
+             displaced=displaced, temporary_link=str(temp))
+        guard()
+        verify_fence(fd, fence)
+        require(current() == observed and entry_identity(temp) == displaced,
+                "foreign preimage changed; preserve both entries for reconciliation")
+        rename_linux(temp, ROOT / "current", 2)
         fsync_dir(ROOT)
-        return observed
-    finally:
-        # Only the temporary link this attempt created, not a release.
-        if temp.is_symlink():
-            st = temp.lstat()
-            if {"target": os.readlink(temp), "device": st.st_dev, "inode": st.st_ino} == candidate:
-                temp.unlink()
+        fsync_dir(temp.parent)
+        require(entry_identity(ROOT / "current") == displaced,
+                "foreign preimage restoration uncertain")
+        emit("foreign-preimage-restored", durable_task_id=task_id, displaced=displaced)
+        raise ReleaseError("foreign current preimage; release not accepted")
+    emit("link-exchanged", durable_task_id=task_id, phase_name=phase,
+         current=observed, displaced=displaced, temporary_link=str(temp))
+    # Only the exact displaced old link, not its release directory.
+    require(link_identity(link_state(temp)) == link_identity(expected), "displaced link drifted")
+    temp.unlink()
+    fsync_dir(temp.parent)
+    return observed
 
 
-def verify_quiescent(image: dict[str, Any]) -> dict[str, Any]:
+def verify_quiescent(image: dict[str, Any], fd: int) -> dict[str, Any]:
+    verify_fence(fd, image["writer_lock"])
+    binding = task_binding(image)
     require(unit_hashes() == image["units"] and interpreter() == image["interpreter"],
             "unit/interpreter drift")
-    require(lock_identity() == image["writer_lock"], "writer lock drift")
-    require(not direct_cli_pids(), "direct CLI activity overlaps release")
-    require(all(r["ActiveState"] == "inactive" for r in states(TIMERS).values()),
-            "timer quiescence lost")
-    require(all(r["ActiveState"] == "inactive" and r["MainPID"] == "0"
-                for r in states(SERVICES).values()), "consumer quiescence lost")
-    return task_binding(image)
+    require(not scoped_consumer_pids(), "scoped consumer activity overlaps release")
+    timers, consumers = states(TIMERS), states(SERVICES)
+    require(quiescent(timers, TIMERS) and quiescent(consumers, SERVICES)
+            and not pending_jobs(), "timer or consumer quiescence lost")
+    return {**binding, "timer_states": timers, "consumer_states": consumers}
 
 
 def apply(image: dict[str, Any]) -> None:
     p = parameters_checked(image["parameters"])
     binding = task_binding(image)
+    task_id = binding["task_id"]
     observed, raw, files, oldfiles = preimage(p)
     require(observed == image, "launch preimage changed")
-    emit("preflight", binding=binding, preimage=image, preimage_sha256=digest(image))
-    target = stage(image, raw, files)
-    emit("staged", target=str(target), archive_sha256=sha(raw), files=len(files))
-    intent = image["timer_intent"]
+    emit("preflight", durable_task_id=task_id, binding=binding, preimage=image,
+         preimage_sha256=digest(image))
+    target = stage(image, raw, files, task_id)
     attempt: dict[str, Any] = {}
+    stopped: dict[str, Any] = {}
+    exposure = {"possible": False}
+    ledger_before = None
+    switched = None
     fd = None
-    coordinated = False
     try:
-        require(timer_intent() == intent and unit_hashes() == image["units"]
+        require(timer_intent() == image["timer_intent"] and unit_hashes() == image["units"]
                 and current() == image["current"], "pre-coordination drift")
-        task_binding(image)
-        coordinated = True
-        pause_timers(intent)
+        pause_timers(image, stopped, task_id)
         fd = lock_fd(image["writer_lock"])
-        binding = verify_quiescent(image)
+        binding = verify_quiescent(image, fd)
         require(current() == image["current"], "current preimage changed")
         branch = gh("repos/heimgewebe/chronik/branches/main")
         require(branch.get("protected") is True and branch["commit"]["sha"] == p["target_revision"],
                 "protected source changed before switch")
         ledger_before = ledgers()
-        # Revalidate the actual task/consumer identity after the potentially
-        # longer read, at the exact edge before the symlink effect.
-        binding = verify_quiescent(image)
+        binding = verify_quiescent(image, fd)
         require(current() == image["current"], "current preimage changed before switch")
-        emit("before-switch", binding=binding, current=image["current"], units=image["units"],
-             consumers=states(SERVICES), timers=states(TIMERS), ledger=ledger_before,
-             writer_lock=image["writer_lock"])
+        emit("before-switch", durable_task_id=task_id, binding=binding, current=image["current"],
+             units=image["units"], ledger=ledger_before, writer_lock=image["writer_lock"])
         switched = replace_current(image["current"], "releases/" + p["target_revision"],
-                                   binding["task_id"], attempt)
+            task_id, attempt, fd=fd, fence=image["writer_lock"], phase="activate",
+            guard=lambda: verify_quiescent(image, fd))
         verify_export(target, files, exact=True)
         verify_export(ROOT / image["current"]["target"], oldfiles)
         require(unit_hashes() == image["units"] and interpreter() == image["interpreter"],
                 "unit/interpreter drift after switch")
         require(ledgers() == ledger_before, "ledger changed across local switch")
-        emit("switch-verified", current=switched, ledger=ledger_before,
+        emit("switch-verified", durable_task_id=task_id, current=switched, ledger=ledger_before,
              archive_sha256=sha(raw), files=len(files))
         os.close(fd)
         fd = None
-        require(unit_hashes() == image["units"], "unit drift before timer restoration")
-        restore_timers(intent)
+        restore_timers(image, stopped, exposure, task_id)
         require(current() == switched and unit_hashes() == image["units"]
                 and interpreter() == image["interpreter"], "final release readback mismatch")
     except BaseException as exc:
-        emit("failure", error_type=type(exc).__name__,
-             reason=str(exc) if isinstance(exc, ReleaseError) else "native execution error")
+        # No blind rollback after any timer-start request or foreign change.
+        # If the existing output is unavailable, emit may itself fail; never
+        # proceed with an unjournaled compensating effect.
+        emit("failure", durable_task_id=task_id, error_type=type(exc).__name__,
+             reason=str(exc) if isinstance(exc, ReleaseError) else "native execution error",
+             consumer_exposure_possible=exposure["possible"], confirmed_stops=stopped)
+        safe_restore = False
         try:
-            if "candidate" in attempt:
+            if exposure["possible"]:
+                emit("reconcile-required", durable_task_id=task_id,
+                     reason="consumer exposure possible; no automatic rollback or repeated timer start")
+            else:
                 live = current()
-                if (link_identity(live) == attempt["candidate"]
-                        and ("postimage" not in attempt or live == attempt["postimage"])):
-                    # For post-restoration failures, quiesce again only within
-                    # the original timer scope. Never kill a running consumer.
-                    if fd is None:
-                        pause_timers(intent)
-                        fd = lock_fd(image["writer_lock"])
-                    binding = verify_quiescent(image)
-                    require(current() == live, "foreign current change before rollback")
+                if live == image["current"]:
+                    safe_restore = True
+                elif ("candidate" in attempt and link_identity(live) == attempt["candidate"]
+                      and ("postimage" not in attempt or live == attempt["postimage"])
+                      and fd is not None and ledger_before is not None and ledgers() == ledger_before):
+                    verify_quiescent(image, fd)
                     verify_export(ROOT / image["current"]["target"], oldfiles)
-                    restored = replace_current(live, image["current"]["target"], binding["task_id"], {})
-                    emit("rollback", current=restored)
-                elif live != image["current"]:
-                    emit("reconcile-required", reason="foreign current identity; no rollback attempted")
+                    restored = replace_current(live, image["current"]["target"], task_id, {},
+                        fd=fd, fence=image["writer_lock"], phase="rollback",
+                        guard=lambda: verify_quiescent(image, fd))
+                    emit("rollback", durable_task_id=task_id, current=restored)
+                    safe_restore = True
+                else:
+                    emit("reconcile-required", durable_task_id=task_id,
+                         reason="uncertain or foreign effect; preserve observed state")
         finally:
             if fd is not None:
                 os.close(fd)
-            if coordinated:
-                require(unit_hashes() == image["units"], "unit drift; do not restore foreign configuration")
-                restore_timers(intent)
+                fd = None
+        if safe_restore:
+            restore_timers(image, stopped, exposure, task_id)
         raise
-    emit("activated", current=switched, timers=timer_intent(), units=image["units"],
-         interpreter=image["interpreter"], rollback_target=image["current"]["target"],
+    finally:
+        if fd is not None:
+            os.close(fd)
+    emit("activated", durable_task_id=task_id, current=switched, timers=timer_intent(),
+         units=image["units"], interpreter=image["interpreter"],
+         rollback_target=image["current"]["target"],
          functional_acceptance="pending_regular_import_and_get")
 
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    # The fixed immutable script is invoked with -I; use its own package
+    # directory for the existing native command-identity module, never cwd.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    if len(args) == 4 and args[0] == "--compatibility":
+        try:
+            compatibility(*args[1:])
+        except Exception as exc:
+            print("isolated compatibility failed: " + (str(exc) if isinstance(exc, ReleaseError)
+                  else type(exc).__name__), file=sys.stderr)
+            return 1
+        return 0
     if len(args) != 2 or args[0] != "--apply":
         return 2
     def interrupted(signum: int, _frame: Any) -> None:

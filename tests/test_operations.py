@@ -52,6 +52,38 @@ class FakeSocket:
         return b""
 
 
+class NativeChronikReleaseAdmissionTests(unittest.TestCase):
+    def test_only_authenticated_primary_can_dispatch_typed_release(self):
+        import grabowski_chronik_outbox_release as release
+        p = {"expected_current": "1" * 40, "target_revision": "2" * 40,
+             "compatible_revision": "2" * 40, "compatibility_evidence_sha256": "a" * 64,
+             "compatibility_task_id": "b" * 24}
+        ctx = object()
+        good = {"connector_id": "primary", "read_only_only": False,
+                "policy_mode": "unrestricted", "policy_enforced": True}
+        for principal in (None, {}, {**good, "connector_id": "secondary"},
+                          {**good, "read_only_only": True}, {**good, "policy_enforced": False}):
+            with (
+                self.subTest(principal=principal),
+                patch.object(operations.base, "_transport_authorize_connector_tool", return_value=principal),
+                patch.object(operations.operator, "_trusted_owner_mode", return_value=True),
+                patch.object(release, "run") as run,
+            ):
+                with self.assertRaises(PermissionError):
+                    operations.grabowski_operation_run(release.OPERATION, p, ctx)
+                run.assert_not_called()
+        with (
+            patch.object(operations.base, "_transport_authorize_connector_tool", return_value=good) as admit,
+            patch.object(operations.operator, "_trusted_owner_mode", return_value=True),
+            patch.object(release, "run", return_value={"status": "task-dispatched"}) as run,
+        ):
+            self.assertEqual(operations.grabowski_operation_run(release.OPERATION, p, ctx),
+                             {"status": "task-dispatched"})
+            admit.assert_called_once_with(ctx, "grabowski_operation_run",
+                                         {"operation": release.OPERATION, "parameters": p})
+            run.assert_called_once_with(operations.operator, p)
+
+
 class NativePromotionAdmissionTests(unittest.TestCase):
     def test_primary_admission_uses_actual_context_and_existing_policy(self):
         ctx = object()
@@ -500,6 +532,7 @@ class BackupNtfsOperationTests(unittest.TestCase):
                         operations.NATIVE_DAY2_OBSERVE_OPERATION,
                         operations.NATIVE_DAY2_PROMOTE_OPERATION,
                         operations.NATIVE_APP_RELEASE_OPERATION,
+                        operations.NATIVE_CHRONIK_RELEASE_OPERATION,
                     },
                     set(missing["operations"]),
                 )
