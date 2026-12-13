@@ -134,6 +134,103 @@ class AntigravitySandboxTests(unittest.TestCase):
             home_index = argv.index("HOME")
             self.assertEqual(argv[home_index + 1], "/tmp")
 
+    def test_immutable_nix_package_preserves_read_only_auth_binding(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            _, auth_root, token, settings = self._fixture(root)
+            store = root / "nix" / "store"
+            package = store / ("0" * 32 + "-agy")
+            executable = package / "bin" / "agy"
+            executable.parent.mkdir(parents=True)
+            executable.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            executable.chmod(0o555)
+            package.chmod(0o555)
+            executable.parent.chmod(0o555)
+            real_lstat = Path.lstat
+            real_access = os.access
+
+            def package_lstat(path: Path):
+                info = real_lstat(path)
+                if path.is_relative_to(package):
+                    return mock.Mock(st_mode=info.st_mode, st_uid=0)
+                return info
+
+            def package_access(path, mode):
+                if Path(path).is_relative_to(package) and mode == os.W_OK:
+                    return False
+                return real_access(path, mode)
+
+            try:
+                with (
+                    mock.patch.object(sandbox, "_NIX_STORE", store),
+                    mock.patch.object(sandbox, "_trusted_nix_store", return_value=store),
+                    mock.patch.object(Path, "lstat", package_lstat),
+                    mock.patch.object(os, "access", package_access),
+                ):
+                    prepared = self._prepare(executable, auth_root, ["agy", "--version"])
+                    self.assertEqual(prepared.extra_read_only, (
+                        (executable, sandbox.ANTIGRAVITY_SANDBOX_EXECUTABLE),
+                        (token, sandbox.ANTIGRAVITY_SANDBOX_CONFIG_DIR / token.name),
+                        (settings, sandbox.ANTIGRAVITY_SANDBOX_CONFIG_DIR / settings.name),
+                    ))
+                    self.assertEqual(prepared.extra_read_write, ())
+                    self.assertEqual(prepared.command, (
+                        str(sandbox.ANTIGRAVITY_SANDBOX_EXECUTABLE), "--version",
+                    ))
+                    # Every component, not only the final executable, is
+                    # checked.  A writable parent or ACL fails closed.
+                    for candidate in (package, executable.parent, executable):
+                        with self.subTest(candidate=candidate):
+                            candidate.chmod(0o755)
+                            try:
+                                with self.assertRaisesRegex(
+                                    sandbox.AgentSandboxError, "root-owned and immutable"
+                                ):
+                                    self._prepare(executable, auth_root, ["agy", "--version"])
+                            finally:
+                                candidate.chmod(0o555)
+                    with mock.patch.object(
+                        sandbox, "_trusted_nix_store", return_value=None
+                    ):
+                        with self.assertRaisesRegex(sandbox.AgentSandboxError, "trusted Nix store"):
+                            self._prepare(executable, auth_root, ["agy", "--version"])
+                    with mock.patch.object(
+                        os, "access",
+                        side_effect=lambda path, mode: True if (
+                            Path(path) == executable.parent and mode == os.W_OK
+                        ) else package_access(path, mode),
+                    ):
+                        with self.assertRaisesRegex(sandbox.AgentSandboxError, "immutable"):
+                            self._prepare(executable, auth_root, ["agy", "--version"])
+                    with mock.patch.object(
+                        Path, "lstat", new=lambda path: (
+                            mock.Mock(st_mode=stat.S_IFDIR | 0o555, st_uid=1000)
+                            if path == package else package_lstat(path)
+                        )
+                    ):
+                        with self.assertRaisesRegex(sandbox.AgentSandboxError, "immutable"):
+                            self._prepare(executable, auth_root, ["agy", "--version"])
+            finally:
+                package.chmod(0o755)
+                executable.parent.chmod(0o755)
+
+    def test_nix_exception_does_not_admit_other_root_owned_binaries(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            executable, _, _, _ = self._fixture(root)
+            with (
+                mock.patch.object(sandbox, "_resolved_executable", return_value=executable),
+                mock.patch.object(Path, "stat", return_value=mock.Mock(
+                    st_uid=0, st_mode=stat.S_IFREG | 0o555
+                )),
+                mock.patch.object(os, "getuid", return_value=1000),
+            ):
+                with self.assertRaisesRegex(sandbox.AgentSandboxError, "owner-controlled"):
+                    sandbox._owner_controlled_executable(
+                        str(executable), "Antigravity executable",
+                        allow_immutable_nix_package=True,
+                    )
+
     def test_non_prompt_command_preserves_arguments(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             executable, auth_root, _token, _settings = self._fixture(Path(directory))

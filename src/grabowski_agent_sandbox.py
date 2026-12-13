@@ -260,8 +260,43 @@ def _resolved_executable(value: str, field: str) -> Path:
     return resolved
 
 
-def _owner_controlled_executable(value: str, field: str) -> Path:
+def _owner_controlled_executable(
+    value: str, field: str, *, allow_immutable_nix_package: bool = False,
+) -> Path:
     resolved = _resolved_executable(value, field)
+    if allow_immutable_nix_package and resolved.is_relative_to(_NIX_STORE):
+        # The sandbox already mounts the independently checked fixed store
+        # read-only.  Nix's realized binaries belong to root, not the user.
+        # Admit only a canonical, immutable package path, never arbitrary
+        # root-owned executables or a caller-writable store descendant.
+        store = _trusted_nix_store()
+        if store is None or store != _NIX_STORE:
+            raise AgentSandboxError(f"{field} requires a trusted Nix store")
+        parts = resolved.relative_to(store).parts
+        digest, separator, name = parts[0].partition("-") if parts else ("", "", "")
+        if (
+            len(parts) < 2 or not separator or not name or len(digest) != 32
+            or any(c not in "0123456789abcdfghijklmnpqrsvwxyz" for c in digest)
+        ):
+            raise AgentSandboxError(f"{field} requires an exact Nix package path")
+        candidate = store
+        for index, part in enumerate(parts):
+            candidate = candidate / part
+            try:
+                metadata = candidate.lstat()
+                caller_can_write = os.access(candidate, os.W_OK)
+            except OSError as exc:
+                raise AgentSandboxError(f"{field} Nix package path is not safely inspectable") from exc
+            expected_type = stat.S_ISREG if index == len(parts) - 1 else stat.S_ISDIR
+            if (
+                not expected_type(metadata.st_mode) or metadata.st_uid != 0
+                or stat.S_IMODE(metadata.st_mode) & 0o222
+                or caller_can_write
+            ):
+                raise AgentSandboxError(
+                    f"{field} Nix package path must be root-owned and immutable"
+                )
+        return resolved
     metadata = resolved.stat()
     if metadata.st_uid != os.getuid() or stat.S_IMODE(metadata.st_mode) & 0o022:
         raise AgentSandboxError(
@@ -416,7 +451,8 @@ def prepare_external_agent_command(
         antigravity_command = _antigravity_command_for_headless_execution(command)
         executable_override = os.environ.get("GRABOWSKI_ANTIGRAVITY_BIN")
         executable = _owner_controlled_executable(
-            executable_override or command[0], "Antigravity executable"
+            executable_override or command[0], "Antigravity executable",
+            allow_immutable_nix_package=True,
         )
         auth_root = Path(
             os.environ.get(
