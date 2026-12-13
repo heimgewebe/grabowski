@@ -923,8 +923,11 @@ def terminal_knowledge_capture_status(record: dict[str, Any], state: str) -> dic
     event = build_terminal_knowledge(record, state)
     if event is None:
         return {"classification": "not_required"}
-    path = (state_root(record) / "grabowski" / "chronik-outbox" /
-            "knowledge" / (event["event_id"][7:] + ".json"))
+    return _knowledge_capture_status(state_root(record) / "grabowski" / "chronik-outbox", event)
+
+
+def _knowledge_capture_status(root: Path, event: dict[str, Any]) -> dict[str, Any]:
+    path = root / "knowledge" / (event["event_id"][7:] + ".json")
     try:
         loaded = _read_regular_file(
             path, maximum=16385, label="terminal knowledge", allow_missing=True
@@ -962,7 +965,10 @@ def capture_terminal_knowledge(record: dict[str, Any], state: str) -> dict[str, 
     event = build_terminal_knowledge(record, state)
     if event is None:
         return {"classification": "not_required"}
-    root = state_root(record) / "grabowski" / "chronik-outbox"
+    return _capture_knowledge_event(state_root(record) / "grabowski" / "chronik-outbox", event)
+
+
+def _capture_knowledge_event(root: Path, event: dict[str, Any]) -> dict[str, Any]:
     path = root / "knowledge" / (event["event_id"][7:] + ".json")
     raw = _canonical_bytes(event) + b"\n"
     with _writer_compaction_lock(root):
@@ -991,7 +997,7 @@ def capture_terminal_knowledge(record: dict[str, Any], state: str) -> dict[str, 
                     raise ValueError("knowledge identity conflict or incomplete source")
                 os.fsync(handle.fileno())
             _fsync_knowledge_directory_chain(path.parent)
-            status = terminal_knowledge_capture_status(record, state)
+            status = _knowledge_capture_status(root, event)
             if status["classification"] != "queued_unverified":
                 raise ValueError("knowledge identity conflict or incomplete source")
             return {**status, "new": False}
@@ -1000,10 +1006,119 @@ def capture_terminal_knowledge(record: dict[str, Any], state: str) -> dict[str, 
             handle.flush()
             os.fsync(handle.fileno())
         _fsync_knowledge_directory_chain(path.parent)
-    status = terminal_knowledge_capture_status(record, state)
+    status = _knowledge_capture_status(root, event)
     if status["classification"] != "queued_unverified":
         raise ValueError("knowledge source readback failed")
     return {**status, "new": True}
+
+
+def capture_convergence_knowledge(
+    result: dict[str, Any], *, outbox_root: Path, host: str,
+    gate_record: dict[str, Any] | None = None, gate_audit_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Capture a real, receipt-bound assessment or audited closure decision.
+
+    Only server-owned effect paths call this function. Diagnostic read-only
+    assessments remain read-only. No raw request, paths, claims or user text
+    enter the existing semantic knowledge ledger.
+    """
+    receipt = result.get("receipt")
+    output = result.get("output")
+    if not isinstance(receipt, dict) or not isinstance(output, dict):
+        raise ValueError("convergence result receipt missing")
+    digest = result.get("receipt_sha256")
+    if (
+        not _valid_sha256(digest)
+        or receipt.get("receipt_sha256") != digest
+        or _sha256_bytes(_canonical_bytes({
+            key: value for key, value in receipt.items() if key != "receipt_sha256"
+        })) != digest
+        or receipt.get("output_sha256") != _sha256_bytes(_canonical_bytes(output))
+        or receipt.get("status") != result.get("status")
+    ):
+        raise ValueError("convergence receipt binding invalid")
+    timestamp = receipt.get("ended_at")
+    if not isinstance(timestamp, str) or not timestamp or len(timestamp) > 40:
+        raise ValueError("convergence receipt timestamp invalid")
+    if not isinstance(host, str) or not _KNOWLEDGE_REF.fullmatch(host) or "/" in host:
+        raise ValueError("convergence producer host invalid")
+    grip = receipt.get("grip")
+    if not isinstance(grip, dict):
+        raise ValueError("convergence grip identity missing")
+    refs = [f"grabowski-grip-receipt:{digest}", f"sha256:{receipt['output_sha256']}"]
+    if gate_record is None:
+        if gate_audit_sha256 is not None or grip.get("name") != "convergence-assess":
+            raise ValueError("unexpected convergence assessment origin")
+        assessment = output.get("assessment")
+        if not isinstance(assessment, dict):
+            # A preflight/transport failure is not an evaluated assessment.
+            return {"classification": "not_required", "ledger_verified": False}
+        status = assessment.get("status")
+        if (
+            output.get("kind") != "grabowski.convergence_assessment"
+            or status not in {
+                "terminally_closed", "transition_allowed", "evidence_missing",
+                "conflicting_evidence", "source_stale", "blocked",
+            }
+            or output.get("closure_allowed") is not (status == "terminally_closed")
+            or output.get("decision") != (
+                "allow_closure" if status == "terminally_closed" else "block_closure"
+            )
+            or result.get("status") != (
+                "passed" if status == "terminally_closed" else "blocked"
+            )
+            or not _valid_sha256(output.get("request_sha256"))
+            or not _valid_sha256(assessment.get("profile_sha256"))
+            or not isinstance(output.get("protocol_head"), str)
+            or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", output["protocol_head"])
+        ):
+            raise ValueError("convergence assessment identity or outcome invalid")
+        component = "convergence-assess"
+        record_key = f"convergence-assess:{digest}"
+        statement = f"Convergence assessment returned {status}; supplied evidence only, not a system completion."
+        refs.extend((
+            f"sha256:{output['request_sha256']}",
+            f"sha256:{assessment['profile_sha256']}",
+            f"git:heimgewebe/konvergenzregelkreis@{output['protocol_head']}",
+        ))
+    else:
+        if (
+            grip.get("name") != "operator-obligation-close"
+            or not _valid_sha256(gate_audit_sha256)
+            or gate_record.get("operation") != "operator-obligation-convergence-gate-result"
+            or gate_record.get("grip_receipt_sha256") != digest
+        ):
+            raise ValueError("convergence gate audit identity invalid")
+        if gate_record.get("requested_outcome") != "completed":
+            return {"classification": "not_required", "ledger_verified": False}
+        outcome = gate_record.get("convergence_gate_outcome")
+        if outcome not in {
+            "pass", "blocked", "pending", "not_applicable",
+            "explicit_non_systemic", "explicit_non_systemic_bypass",
+        }:
+            raise ValueError("unknown convergence gate outcome")
+        component = "operator-obligation-convergence-gate-result"
+        record_key = f"convergence-gate:{gate_audit_sha256}"
+        statement = f"Operator obligation convergence gate returned {outcome}; audited close decision, not a standalone assessment."
+        refs.append(f"grabowski-audit:{gate_audit_sha256}")
+        for key in ("convergence_receipt_sha256", "close_file_sha256"):
+            value = gate_record.get(key)
+            if value is not None:
+                if not _valid_sha256(value):
+                    raise ValueError("invalid convergence gate evidence digest")
+                refs.append(f"sha256:{value}")
+    source = {"system": "heimgewebe/grabowski", "component": component}
+    event = {
+        "schema_version": "chronik-knowledge-event.v1",
+        "event_id": "sha256:" + _sha256_bytes(_canonical_bytes([source, record_key])),
+        "record_key": record_key, "kind": "knowledge.insight.published.v1",
+        "ts": timestamp, "source": source,
+        "subject": {"host": host, "component": "convergence-assess"},
+        "knowledge_type": "operation", "epistemic_status": "observed",
+        "statement": statement, "evidence_refs": list(dict.fromkeys(refs)),
+        "relations": [],
+    }
+    return _capture_knowledge_event(outbox_root, event)
 
 
 def record_task_state_safely(record: dict[str, Any], state: str) -> dict[str, Any]:
