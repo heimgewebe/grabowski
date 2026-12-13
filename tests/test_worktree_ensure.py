@@ -2414,6 +2414,76 @@ class WorktreeEnsureTests(unittest.TestCase):
                 self.assertFalse(acquire._terminal_lane_resource_observation(prior)[2])
                 self.assertEqual("ready", invoke(successor)["state"])
 
+    def test_native_handoff_materializes_missing_exact_successor_object(self) -> None:
+        for drift in (False, True):
+            with self.subTest(drift=drift), self.native_same_checkout_fixture(
+                descendant_at_closeout=True, advance=True, remote_only=True,
+                variant=f"missing-object-{drift}", source_kind="github_issue",
+            ) as (acquire, params, prior, successor, invoke, ensure, publication):
+                target = Path(params["target_path"])
+                head = successor["base_head"]
+                previous = prior["terminal_closeout"]["published_pr"]["head_sha"]
+                historical = prior["terminal_closeout"]["published_pr"]["published_head_sha"]
+                receipt = acquire._state_root() / f"{prior['lane_id']}.json"
+                before = receipt.read_bytes()
+                remote = self.root / f"remote-missing-object-{drift}.git"
+                self._git(self.repo, "init", "--bare", str(remote))
+                self._git(self.repo, "push", str(remote), f"{head}:refs/heads/{params['branch']}")
+                if drift:
+                    self._git(remote, "update-ref", f"refs/heads/{params['branch']}", historical)
+                # The test provider has the real object, but the original
+                # repository has not fetched the published successor yet.
+                loose = self.repo / ".git" / "objects" / head[:2] / head[2:]
+                self.assertTrue(loose.is_file())
+                loose.unlink()
+                missing = subprocess.run(
+                    ["git", "-C", str(self.repo), "cat-file", "-t", head],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertNotEqual(0, missing.returncode)
+                refs_before = self._git(self.repo, "for-each-ref", "--format=%(objectname) %(refname)").stdout
+                fetches = []
+
+                def fixture_transport(repo, argv):
+                    # Only transport identity is supplied by the isolated
+                    # local fixture. Git really fetches the missing object.
+                    result = subprocess.run(
+                        ["git", "-C", str(repo), *argv],
+                        capture_output=True, text=True, check=False,
+                    )
+                    if "fetch" in argv:
+                        fetches.append(argv)
+                        self.assertEqual(head, argv[-1])
+                        self.assertIn("--no-write-fetch-head", argv)
+                        self.assertIn("--refmap=", argv)
+                        self.assertEqual(
+                            refs_before,
+                            self._git(self.repo, "for-each-ref", "--format=%(objectname) %(refname)").stdout,
+                        )
+                        self.assertEqual(previous, self._git(target, "rev-parse", "HEAD").stdout.strip())
+                        self.assertEqual(before, receipt.read_bytes())
+                    return {"returncode": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
+
+                with patch.object(
+                    grips, "_validate_remote_materialization_target", return_value=str(remote),
+                ), patch.object(grips, "_default_command_runner", side_effect=fixture_transport):
+                    result = invoke(successor)
+                self.assertEqual(before, receipt.read_bytes())
+                self.assertFalse(acquire._terminal_lane_resource_observation(prior)[2])
+                if drift:
+                    self.assertEqual("blocked", result["state"], result)
+                    self.assertEqual([], fetches)
+                    self.assertFalse(result["effect_observed"])
+                    self.assertFalse(acquire._terminal_lane_resource_observation(result)[2])
+                    self.assertEqual(previous, self._git(target, "rev-parse", "HEAD").stdout.strip())
+                else:
+                    self.assertEqual("ready", result["state"], result.get("error"))
+                    self.assertEqual(1, len(fetches))
+                    self.assertEqual(head, result["checkout_handoff"]["publication"]["head_sha"])
+                    self.assertEqual(head, self._git(target, "rev-parse", "HEAD").stdout.strip())
+                    self.assertEqual("", self._git(target, "status", "--porcelain").stdout)
+                    self.assertEqual("ready", invoke(successor)["state"])
+
     def test_native_handoff_rejects_unproven_closeout_ancestry(self) -> None:
         with self.native_same_checkout_fixture(
             descendant_at_closeout=True, variant="descendant-proof-failure",

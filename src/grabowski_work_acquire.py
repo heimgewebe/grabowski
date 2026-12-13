@@ -4379,6 +4379,7 @@ def _same_checkout_local_preimage(
     prior: dict[str, Any], inputs: dict[str, Any],
     evidence: dict[str, Any], generation: dict[str, Any] | None, *,
     allow_published_predecessor: bool = False,
+    defer_missing_successor_ancestry: bool = False,
 ) -> dict[str, Any]:
     assessment = _terminal_closeout_assessment(prior)
     bound = prior.get("inputs") or {}
@@ -4415,6 +4416,10 @@ def _same_checkout_local_preimage(
             (terminal_head, historical_head), (historical_head, head),
         ):
             if ancestor == descendant:
+                continue
+            # Only the object-import preflight may defer the missing final
+            # link. Every identity CAS still proves the complete ancestry.
+            if defer_missing_successor_ancestry and descendant == head:
                 continue
             proof = _git_runner(
                 Path(inputs["repo"]),
@@ -4518,12 +4523,86 @@ def _same_checkout_local_preimage(
     }
 
 
+def _require_same_checkout_import_leases(
+    connection: sqlite3.Connection, inputs: dict[str, Any], acquired: dict[str, Any],
+) -> None:
+    owner = inputs["lease_owner_id"]
+    snapshots = acquired.get("leases") or []
+    if (
+        acquired.get("owner_id") != owner
+        or sorted(row["resource_key"] for row in snapshots) != inputs["resource_keys"]
+    ):
+        raise RuntimeError("same-checkout object import requires exact successor lease scope")
+    now = int(time.time())
+    live = connection.execute(
+        "SELECT * FROM leases WHERE owner_id=? AND expires_at_unix>? ORDER BY resource_key",
+        (owner, now),
+    ).fetchall()
+    if [row["resource_key"] for row in live] != inputs["resource_keys"]:
+        raise RuntimeError("same-checkout object import successor owner scope drifted")
+    for snapshot, current in zip(sorted(snapshots, key=lambda row: row["resource_key"]), live):
+        observed = resources._public(current)
+        if (
+            not _same_handoff_lease_generation(
+                _lease_snapshot(snapshot, owner_id=owner), _lease_snapshot(observed, owner_id=owner),
+            )
+            or observed["expires_at_unix"] <= now + SUCCESSOR_HANDOFF_MIN_LEASE_REMAINING_SECONDS
+        ):
+            raise RuntimeError("same-checkout object import successor lease generation drifted")
+
+
+def _import_same_checkout_successor_object(inputs: dict[str, Any]) -> None:
+    """Import only an exact already observed PR head, never refs or a worktree."""
+    # Share the existing native SSH-target validation and pinning contract.
+    import grabowski_grips as grips
+
+    repo = Path(inputs["repo"])
+    branch, head = inputs["branch"], inputs["base_head"]
+    if branch in {"main", "master"}:
+        raise RuntimeError("same-checkout object import requires a non-protected PR branch")
+    receipt: dict[str, Any] = {"checks": []}
+    runner = grips._default_command_runner
+    remote = grips._validate_remote_materialization_target(repo, "origin", receipt, runner)
+    shallow = runner(repo, ["rev-parse", "--is-shallow-repository"])
+    if shallow.get("returncode") != 0 or str(shallow.get("stdout", "")).strip() != "false":
+        raise RuntimeError("same-checkout object import requires a non-shallow repository")
+    if grips._remote_materialization_head(
+        repo, remote, branch, receipt, runner, "remote_head_before", head,
+    ) != head:
+        raise RuntimeError("same-checkout object import remote head drifted")
+    pinned, config = grips._remote_materialization_pinned_target(remote)
+    fetch = runner(repo, [
+        "-c", config,
+        "-c", "protocol.ext.allow=never",
+        "-c", "fetch.writeCommitGraph=false",
+        "-c", "gc.auto=0",
+        "-c", "maintenance.auto=false",
+        "fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+        "--no-prune", "--refmap=", "--upload-pack=git-upload-pack", pinned, head,
+    ])
+    if fetch.get("returncode") != 0 or fetch.get("timed_out") is True:
+        raise RuntimeError("same-checkout exact object import failed")
+    observed = _git_runner(repo, ["--no-replace-objects", "cat-file", "-t", head])
+    if (
+        observed.get("returncode") != 0
+        or observed.get("timed_out") is True
+        or observed.get("stdout_truncated") is True
+        or str(observed.get("stdout", "")).strip() != "commit"
+    ):
+        raise RuntimeError("same-checkout exact successor commit was not materialized")
+    if grips._remote_materialization_head(
+        repo, remote, branch, receipt, runner, "remote_head_after_import", head,
+        effect_started=True,
+    ) != head:
+        raise RuntimeError("same-checkout object import remote head changed during fetch")
+
+
 def _derive_same_checkout_handoff(
     inputs: dict[str, Any], prior: dict[str, Any], acquired: dict[str, Any],
 ) -> dict[str, Any]:
     from grabowski_checkout_identity import _load_evidence, _current_generation
     key = checkouts._checkout_key(checkouts._git_common_dir(Path(inputs["repo"])), Path(inputs["target_path"]))
-    def observe():
+    def observe(*, defer_missing_successor_ancestry=False):
         connection = checkouts._readonly_connection(checkouts.CHECKOUT_DB)
         if connection is None:
             raise RuntimeError("same-checkout handoff lacks checkout identity database")
@@ -4533,11 +4612,46 @@ def _derive_same_checkout_handoff(
                 prior, inputs, _load_evidence(connection, key, checkouts._now()),
                 _current_generation(connection, key),
                 allow_published_predecessor=True,
+                defer_missing_successor_ancestry=defer_missing_successor_ancestry,
             )
-    before = observe()
+
     assessment = _terminal_closeout_assessment(prior)
-    publication = _handoff_publication(prior, assessment, successor_head=inputs["base_head"])
-    after = observe()
+    head = inputs["base_head"]
+    object_type = _git_runner(
+        Path(inputs["repo"]), ["--no-replace-objects", "cat-file", "-t", head],
+    )
+    if object_type.get("timed_out") is True or object_type.get("stdout_truncated") is True:
+        raise RuntimeError("same-checkout successor object observation failed")
+    if object_type.get("returncode") == 0:
+        if str(object_type.get("stdout", "")).strip() != "commit":
+            raise RuntimeError("same-checkout successor object is not a commit")
+        before = observe()
+        publication = _handoff_publication(prior, assessment, successor_head=head)
+        after = observe()
+    else:
+        if (
+            object_type.get("returncode") not in {1, 128}
+            or not isinstance(assessment, dict)
+            or not isinstance(prior.get("terminal_closeout", {}).get("published_pr"), dict)
+            or head == assessment["terminal_head_sha"]
+        ):
+            raise RuntimeError("same-checkout object import requires native descendant publication")
+        # acquire_work already holds the successor lane lock. Use the same
+        # checkout/resource writer barrier as the native checkout advance.
+        # The predecessor stays terminal and no ref or worktree is changed.
+        with checkouts._operation_lock(), closing(resources._database()) as resource_guard:
+            resource_guard.execute("BEGIN IMMEDIATE")
+            _require_same_checkout_import_leases(resource_guard, inputs, acquired)
+            before = observe(defer_missing_successor_ancestry=True)
+            publication = _handoff_publication(prior, assessment, successor_head=head)
+            if _read_state(_state_root() / f"{prior['lane_id']}.json") != prior:
+                raise RuntimeError("same-checkout object import predecessor receipt drifted")
+            _import_same_checkout_successor_object(inputs)
+            _require_same_checkout_import_leases(resource_guard, inputs, acquired)
+            # Do not defer either ancestry link for the final preimage.
+            after = observe()
+            if publication != _handoff_publication(prior, assessment, successor_head=head):
+                raise RuntimeError("same-checkout object import publication drifted")
     if before != after or _read_state(_state_root() / f"{prior['lane_id']}.json") != prior:
         raise RuntimeError("same-checkout handoff preimage changed during publication readback")
     material = {
