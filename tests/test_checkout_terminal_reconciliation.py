@@ -656,6 +656,314 @@ class CheckoutTerminalReconciliationTests(unittest.TestCase):
             "work-lane-head-after-terminal-closeout", preview["blockers"]
         )
 
+    def _merged_retained_descendant_fixture(self):
+        """Real Git/SQLite, native lane receipt; mock only GitHub and audit lookup."""
+        import grabowski_physical_checkout as physical_checkout
+
+        lane_id = "a" * 32
+        owner = f"lane:{lane_id}"
+        binding = self._present_binding(source_id=lane_id)
+        key = str(binding["checkout_key"])
+        with checkouts._database() as connection:
+            for table in ("lifecycle_bindings", "retention"):
+                connection.execute(
+                    f"UPDATE {table} SET owner_id=? WHERE checkout_key=?", (owner, key),
+                )
+            connection.commit()
+        binding = checkouts._mark_checkout_completed_retained(
+            checkout_key=key, owner_id=owner, expected_head=self.head, expected_branch="topic",
+        )
+        physical = physical_checkout.capture_physical_checkout_identity(self.checkout)
+        inputs = {
+            "lane_id": lane_id, "lease_owner_id": owner,
+            "repo": str(self.repo), "target_path": str(self.checkout),
+            "branch": "topic", "base_head": self.head,
+            "source": {"kind": "direct-user", "id": "merged-descendant-fixture"},
+            "scoped_writer": None,
+        }
+        now = int(time.time())
+        assessment = lane_closeout.assess(
+            lane_closeout.LaneCloseoutObservation(
+                lane_id=lane_id, repository=str(self.repo), workspace=str(self.checkout),
+                branch="topic", base_revision=self.head, writer_state="completed",
+                task_active=False, process_active=False, lease_active=True, git_dirty=False,
+                head_sha=self.head, remote_head_sha=self.head, ahead_commits=0, behind_commits=0,
+                pr_number=364, pr_state="open", pr_head_sha=self.head, pr_origin="opened",
+            ), observed_at_unix=now,
+        )
+        record = {
+            "kind": work_acquire.LANE_KIND, "schema_version": work_acquire.SCHEMA_VERSION,
+            "lane_id": lane_id, "state": "ready", "created_at_unix": now - 1,
+            "inputs": inputs, "inputs_sha256": work_acquire._sha(inputs),
+            "lifecycle_source": binding["source"],
+            "worktree_receipt": {"lifecycle": {
+                "checkout_key": key, "owner_id": owner, "source": binding["source"],
+            }},
+        }
+        publication = work_acquire._published_pr_receipt_binding(
+            record, assessment, pr_number=364, pr_origin="opened",
+        )
+        record["terminal_closeout"] = {
+            "schema_version": 1, "kind": "grabowski.work_lane_terminal_closeout",
+            "closeout_state": assessment["closeout_state"],
+            "assessment_sha256": assessment["assessment_sha256"],
+            "expected_receipt_sha256": "e" * 64, "assessment": assessment,
+            "published_pr": publication, "checkout_physical_identity": physical,
+        }
+        state_root = self.root / "lanes"
+        state_root.mkdir()
+        state_patch = patch.object(work_acquire, "_state_root", return_value=state_root)
+        state_patch.start()
+        self.addCleanup(state_patch.stop)
+        lane_path = state_root / f"{lane_id}.json"
+        work_acquire._write_state(lane_path, record)
+        audit_patch = patch.object(
+            work_acquire, "_find_terminal_closeout_audit", return_value="f" * 64,
+        )
+        audit_patch.start()
+        self.addCleanup(audit_patch.stop)
+        (self.checkout / "later.txt").write_text("later\n", encoding="utf-8")
+        self._git("add", "later.txt", cwd=self.checkout)
+        self._git("commit", "-m", "published successor", cwd=self.checkout)
+        new_head = self._git("rev-parse", "HEAD", cwd=self.checkout).stdout.strip()
+        self._git("remote", "add", "origin", "https://github.com/example/repo.git")
+        remote = {
+            "remote_secured": True, "remote_secured_relation": "exact_merged_pull_head",
+            "remote_secured_head": new_head,
+            "remote_secured_refs": ["github:example/repo:refs/pull/364/head"], "error": None,
+        }
+        remote_patch = patch.object(checkouts, "_remote_secured_observation", return_value=remote)
+        remote_mock = remote_patch.start()
+        self.addCleanup(remote_patch.stop)
+        fallback_patch = patch.object(
+            checkouts, "_github_pull_ref_secured_observation", return_value=remote,
+        )
+        fallback_mock = fallback_patch.start()
+        self.addCleanup(fallback_patch.stop)
+        payload = {
+            "number": 364, "state": "MERGED", "headRefName": "topic",
+            "headRefOid": new_head, "isCrossRepository": False, "isDraft": False,
+        }
+        original_runner = work_acquire.operator._run
+
+        def run_command(argv, *args, **kwargs):
+            if argv[:3] == ["gh", "pr", "view"]:
+                self.assertEqual("364", argv[3])
+                self.assertEqual("example/repo", argv[5])
+                return {
+                    "returncode": 0, "stdout": json.dumps(payload),
+                    "timed_out": False, "stdout_truncated": False,
+                }
+            return original_runner(argv, *args, **kwargs)
+
+        runner_patch = patch.object(work_acquire.operator, "_run", side_effect=run_command)
+        runner_patch.start()
+        self.addCleanup(runner_patch.stop)
+        return key, owner, binding, new_head, lane_path, remote_mock, fallback_mock, payload
+
+    def test_merged_retained_descendant_reconciles_identity_without_rewriting_history(self):
+        key, owner, before, head, lane_path, _, _, _ = self._merged_retained_descendant_fixture()
+        original = lane_path.read_bytes()
+        retention_before = checkouts._retention_records([key])[key]
+        preview = reconciliation.preview(key)
+        self.assertTrue(preview["safe_to_apply"], preview["blockers"])
+        self.assertEqual(364, preview["merged_terminal_descendant"]["merged_publication"]["pr_number"])
+        result = reconciliation.apply(
+            key, owner, preview["preview_sha256"], preview["preview_created_at_unix"],
+            reconciliation.CONFIRMATION,
+        )
+        receipt = result["receipt"]
+        self.assertEqual("applied", result["status"])
+        self.assertEqual("completed_retained", receipt["binding_after"]["phase"])
+        self.assertEqual(head, receipt["binding_after"]["expected_head"])
+        self.assertEqual(head, receipt["retention_after"]["expected_head"])
+        self.assertEqual(before["terminal_at_unix"], receipt["binding_after"]["terminal_at_unix"])
+        self.assertEqual(
+            retention_before["retention_until_unix"], receipt["retention_after"]["retention_until_unix"],
+        )
+        self.assertEqual(owner, receipt["binding_after"]["owner_id"])
+        self.assertEqual(self.head, receipt["source_evidence"]["terminal_head_sha"])
+        self.assertEqual(original, lane_path.read_bytes())
+        self.assertEqual(preview["merged_terminal_descendant"], receipt["merged_terminal_descendant"])
+        self.assertEqual(
+            ["merged_terminal_identity_reconciled", "terminal_head_rebind"], receipt["effects"],
+        )
+        self.assertEqual(head, self._git("rev-parse", "HEAD", cwd=self.checkout).stdout.strip())
+        self.assertTrue(self.checkout.is_dir())
+        replay = reconciliation.apply(
+            key, owner, preview["preview_sha256"], preview["preview_created_at_unix"],
+            reconciliation.CONFIRMATION,
+        )
+        self.assertEqual("already_applied", replay["status"])
+
+    def test_merged_retained_descendant_missing_followup_preserves_receipt_chain(self):
+        key, owner, _, head, lane_path, _, _, _ = self._merged_retained_descendant_fixture()
+        original = lane_path.read_bytes()
+        first_preview = reconciliation.preview(key)
+        self.assertTrue(first_preview["safe_to_apply"], first_preview["blockers"])
+        first = reconciliation.apply(
+            key, owner, first_preview["preview_sha256"],
+            first_preview["preview_created_at_unix"], reconciliation.CONFIRMATION,
+        )["receipt"]
+        self._git("worktree", "remove", str(self.checkout))
+        second_preview = reconciliation.preview(key)
+        self.assertTrue(second_preview["safe_to_apply"], second_preview["blockers"])
+        second = reconciliation.apply(
+            key, owner, second_preview["preview_sha256"],
+            second_preview["preview_created_at_unix"], reconciliation.CONFIRMATION,
+        )["receipt"]
+        self.assertEqual("missing_external", second["reconciliation_mode"])
+        self.assertEqual("externally_terminal_missing", second["binding_after"]["phase"])
+        self.assertEqual(head, second["binding_after"]["expected_head"])
+        self.assertEqual(head, second["retention_after"]["expected_head"])
+        self.assertEqual(first, second["supersedes_reconciliation_receipt"])
+        self.assertEqual(self.head, second["source_evidence"]["terminal_head_sha"])
+        self.assertEqual(original, lane_path.read_bytes())
+
+    def test_merged_retained_descendant_missing_followup_uses_current_handoff_owner(self):
+        key, owner, _, head, lane_path, _, _, _ = self._merged_retained_descendant_fixture()
+        original = lane_path.read_bytes()
+        first_preview = reconciliation.preview(key)
+        self.assertTrue(first_preview["safe_to_apply"], first_preview["blockers"])
+        first = reconciliation.apply(
+            key, owner, first_preview["preview_sha256"],
+            first_preview["preview_created_at_unix"], reconciliation.CONFIRMATION,
+        )["receipt"]
+        target_owner = "owner-b"
+        # Same fixture boundary as the existing completed-retained handoff test:
+        # represent an already reassigned retention row, then use native handoff.
+        with checkouts._database() as connection:
+            connection.execute(
+                "UPDATE retention SET owner_id=?, updated_at_unix=updated_at_unix+1 "
+                "WHERE checkout_key=?",
+                (target_owner, key),
+            )
+            connection.commit()
+        handoff_preview = checkouts.checkout_owner_handoff_preview(
+            str(self.repo), str(self.checkout), owner, target_owner, target_owner,
+            head, "topic",
+        )
+        checkouts.checkout_owner_handoff_apply(
+            str(self.repo), str(self.checkout), owner, target_owner, target_owner,
+            head, "topic", handoff_preview["snapshot_sha256"],
+            handoff_preview["observed_at_unix"], handoff_preview["confirmation"],
+        )
+        self._git("worktree", "remove", str(self.checkout))
+        preview = reconciliation.preview(key)
+        self.assertTrue(preview["safe_to_apply"], preview["blockers"])
+        with self.assertRaises(PermissionError):
+            reconciliation.apply(
+                key, owner, preview["preview_sha256"],
+                preview["preview_created_at_unix"], reconciliation.CONFIRMATION,
+            )
+        second = reconciliation.apply(
+            key, target_owner, preview["preview_sha256"],
+            preview["preview_created_at_unix"], reconciliation.CONFIRMATION,
+        )["receipt"]
+        self.assertEqual(target_owner, second["binding_after"]["owner_id"])
+        self.assertEqual(target_owner, second["retention_after"]["owner_id"])
+        self.assertEqual("externally_terminal_missing", second["binding_after"]["phase"])
+        self.assertEqual(head, second["binding_after"]["expected_head"])
+        self.assertEqual(first, second["supersedes_reconciliation_receipt"])
+        self.assertEqual(original, lane_path.read_bytes())
+
+    def test_merged_retained_descendant_missing_followup_denies_unproven_head(self):
+        key, owner, _, head, lane_path, _, _, _ = self._merged_retained_descendant_fixture()
+        original = lane_path.read_bytes()
+        first_preview = reconciliation.preview(key)
+        self.assertTrue(first_preview["safe_to_apply"], first_preview["blockers"])
+        reconciliation.apply(
+            key, owner, first_preview["preview_sha256"],
+            first_preview["preview_created_at_unix"], reconciliation.CONFIRMATION,
+        )
+        self._git("worktree", "remove", str(self.checkout))
+        tree = self._git("rev-parse", f"{head}^{{tree}}").stdout.strip()
+        later = self._git(
+            "commit-tree", tree, "-p", head, "-m", "unproven later branch advance"
+        ).stdout.strip()
+        self._git("update-ref", "refs/heads/topic", later)
+        preview = reconciliation.preview(key)
+        self.assertFalse(preview["safe_to_apply"])
+        self.assertIn("work-lane-head-after-terminal-closeout", preview["blockers"])
+        self.assertEqual(head, reconciliation._snapshot(key)["binding"]["expected_head"])
+        self.assertEqual(original, lane_path.read_bytes())
+
+    def test_merged_retained_descendant_denies_open_cross_repo_and_reused_branch(self):
+        key, _, _, _, _, _, _, payload = self._merged_retained_descendant_fixture()
+        original = dict(payload)
+        for changes in (
+            {"state": "OPEN"}, {"state": "CLOSED"}, {"isCrossRepository": True},
+            {"headRefName": "other"}, {"headRefOid": self.head}, {"isDraft": True},
+        ):
+            with self.subTest(changes=changes):
+                payload.clear()
+                payload.update(original, **changes)
+                preview = reconciliation.preview(key)
+                self.assertFalse(preview["safe_to_apply"])
+                self.assertNotIn("merged_terminal_descendant", preview)
+                self.assertEqual(self.head, reconciliation._snapshot(key)["binding"]["expected_head"])
+
+    def test_merged_retained_descendant_denies_wrong_pull_ref_and_dirty_checkout(self):
+        key, _, _, head, _, remote_mock, fallback_mock, _ = self._merged_retained_descendant_fixture()
+        wrong = {
+            "remote_secured": True, "remote_secured_relation": "exact_merged_pull_head",
+            "remote_secured_head": head,
+            "remote_secured_refs": ["github:example/repo:refs/pull/999/head"], "error": None,
+        }
+        right = dict(remote_mock.return_value)
+        remote_mock.return_value = wrong
+        fallback_mock.return_value = wrong
+        self.assertFalse(reconciliation.preview(key)["safe_to_apply"])
+        remote_mock.return_value = right
+        fallback_mock.return_value = right
+        (self.checkout / "uncommitted.txt").write_text("preserve\n", encoding="utf-8")
+        preview = reconciliation.preview(key)
+        self.assertFalse(preview["safe_to_apply"])
+        self.assertIn("checkout-dirty", preview["blockers"])
+        self.assertEqual(self.head, reconciliation._snapshot(key)["binding"]["expected_head"])
+        self.assertTrue((self.checkout / "uncommitted.txt").exists())
+
+    def test_merged_retained_descendant_revalidates_publication_at_apply(self):
+        key, owner, _, _, lane_path, _, _, payload = self._merged_retained_descendant_fixture()
+        original = lane_path.read_bytes()
+        preview = reconciliation.preview(key)
+        self.assertTrue(preview["safe_to_apply"], preview["blockers"])
+        payload["headRefOid"] = self.head
+        with self.assertRaisesRegex(RuntimeError, "preview is stale"):
+            reconciliation.apply(
+                key, owner, preview["preview_sha256"], preview["preview_created_at_unix"],
+                reconciliation.CONFIRMATION,
+            )
+        self.assertEqual(original, lane_path.read_bytes())
+        self.assertEqual(self.head, reconciliation._snapshot(key)["binding"]["expected_head"])
+        self.assertEqual(self.head, reconciliation._snapshot(key)["retention"]["expected_head"])
+
+    def test_merged_retained_descendant_rejects_live_foreign_coordination(self):
+        key, _, _, _, _, _, _, _ = self._merged_retained_descendant_fixture()
+        checkouts.resources.acquire_resources(
+            "foreign-owner", [f"path:{self.checkout}"], purpose="foreign work", ttl_seconds=300,
+        )
+        preview = reconciliation.preview(key)
+        self.assertFalse(preview["safe_to_apply"])
+        self.assertIn("active-coordination", preview["blockers"])
+        self.assertEqual(self.head, reconciliation._snapshot(key)["binding"]["expected_head"])
+
+    def test_merged_retained_descendant_rejects_assume_unchanged(self):
+        key, _, _, _, _, _, _, _ = self._merged_retained_descendant_fixture()
+        self._git("update-index", "--assume-unchanged", "README.md", cwd=self.checkout)
+        (self.checkout / "README.md").write_text("hidden local work\n", encoding="utf-8")
+        self.assertEqual("", self._git("status", "--porcelain", cwd=self.checkout).stdout)
+        self.assertFalse(reconciliation.preview(key)["safe_to_apply"])
+        self.assertEqual(self.head, reconciliation._snapshot(key)["binding"]["expected_head"])
+
+    def test_merged_retained_descendant_rejects_skip_worktree(self):
+        key, _, _, _, _, _, _, _ = self._merged_retained_descendant_fixture()
+        self._git("update-index", "--skip-worktree", "README.md", cwd=self.checkout)
+        (self.checkout / "README.md").write_text("hidden local work\n", encoding="utf-8")
+        self.assertEqual("", self._git("status", "--porcelain", cwd=self.checkout).stdout)
+        self.assertFalse(reconciliation.preview(key)["safe_to_apply"])
+        self.assertEqual(self.head, reconciliation._snapshot(key)["binding"]["expected_head"])
+
     def test_present_work_lane_requires_release_readiness(self) -> None:
         binding = self._present_binding()
         evidence = self._terminal_source_evidence(binding)
