@@ -452,6 +452,11 @@ class AgentBootstrapTests(unittest.TestCase):
         self.assertEqual(contract["failure_semantics"], "local_reversible_work_may_continue")
         self.assertIn("read_adler_inbox_if_present", module.ENTRY_SEQUENCE)
         self.assertIn("blocking_authority", contract["does_not_establish"])
+        advice = capsule["native_lane_advice"]
+        self.assertEqual(advice["authority"], "advisory_only")
+        self.assertEqual(advice["sandbox_directory"], "/tmp/grabowski-advice")
+        self.assertIn("agent_read_or_applied", advice["does_not_establish"])
+        self.assertIn("consider_native_lane_advice_at_work_checkpoints", module.ENTRY_SEQUENCE)
 
     def test_chronik_first_returns_historical_receipt_for_exact_repository(self) -> None:
         module = self.load_module()
@@ -909,6 +914,7 @@ class AgentBootstrapTests(unittest.TestCase):
         self.assertEqual(policy["max_budget_usd"], 0)
         self.assertFalse(policy["paid_execution_authorized"])
         self.assertTrue(policy["no_additional_review_gate"])
+        self.assertIn("smallest missing observation", module.NATIVE_LANE_ADVICE["instructions"])
         self.assertTrue(policy["continue_primary_work_on_unavailability"])
         self.assertIn("automatic_detection_in_every_external_thread",
                       policy["does_not_establish"])

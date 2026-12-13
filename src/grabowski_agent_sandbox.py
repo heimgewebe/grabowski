@@ -1217,6 +1217,50 @@ def _authenticated_work_lane_target(worktree: Path, lane_id: str) -> bool:
     return _live_work_lane_checkout_binding(inputs, lane_id, target_path)
 
 
+def _native_advice_sandbox_binding(worktree: Path) -> tuple[tuple[Path, Path], ...]:
+    """Bind only the authenticated lane's stable advisory directory.
+
+    Directory identity remains stable while individual notes are created or
+    atomically replaced. Unlike a file bind, later notes become visible to an
+    already-running sandbox. No Adler service or pointer is required.
+    """
+    key = f"path:{worktree}"
+    lease = _inspect_live_resources([key]).get(key)
+    owner = lease.get("owner_id") if isinstance(lease, dict) else None
+    if not isinstance(owner, str) or not owner.startswith("lane:"):
+        return ()
+    lane_id = owner.removeprefix("lane:")
+    if len(lane_id) != 32 or any(ch not in "0123456789abcdef" for ch in lane_id):
+        return ()
+    if not _authenticated_work_lane_target(worktree, lane_id):
+        return ()
+    root = _grabowski_work_lane_root()
+    name = f"{lane_id}.advice"
+    try:
+        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        try:
+            root_info = os.fstat(root_fd)
+            if root_info.st_uid != os.getuid() or stat.S_IMODE(root_info.st_mode) & 0o077:
+                return ()
+            try:
+                os.mkdir(name, mode=0o700, dir_fd=root_fd)
+            except FileExistsError:
+                pass
+            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=root_fd)
+            try:
+                info = os.fstat(fd)
+                if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
+                    return ()
+            finally:
+                os.close(fd)
+        finally:
+            os.close(root_fd)
+        source = _safe_existing_path(root / name, "native lane advice", directory=True)
+    except (OSError, RuntimeError, AgentSandboxError):
+        return ()
+    return ((source, Path("/tmp/grabowski-advice")),)
+
+
 def _adler_inbox_sandbox_binding(worktree: Path) -> tuple[tuple[tuple[Path, Path], ...], tuple[Path, ...]]:
     """Expose only one exact worktree inbox target read-only when safely present.
 
@@ -1329,6 +1373,7 @@ def minimal_sandbox_argv(
     ):
         raise AgentSandboxError("workspace and git metadata may not shadow the read-only Nix store")
     adler_read_only, adler_directories = _adler_inbox_sandbox_binding(worktree)
+    native_advice = _native_advice_sandbox_binding(worktree) if workspace_writable else ()
     if workspace_writable and not writable:
         raise AgentSandboxError("writer sandbox requires at least one bounded writable path")
     if not workspace_writable and writable:
@@ -1402,7 +1447,7 @@ def minimal_sandbox_argv(
         seen_targets.add(str(common))
     if nix_elf_runtime is not None:
         seen_targets.update({"/lib64", "/lib64/ld-linux-x86-64.so.2"})
-    for source_value, target_value in (*adler_read_only, *extra_read_only):
+    for source_value, target_value in (*adler_read_only, *native_advice, *extra_read_only):
         source = _safe_existing_path(source_value, "extra_read_only source")
         if (
             not target_value.is_absolute()

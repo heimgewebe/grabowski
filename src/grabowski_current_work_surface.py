@@ -243,7 +243,14 @@ def _checkout_payloads(
 ) -> list[dict[str, Any]]:
     checkouts = _module("grabowski_checkouts")
     payloads: list[dict[str, Any]] = []
-    for repository in repositories:
+    # Bound the union before projection. Preserve single-repo behaviour.
+    # Rotate unused capacity forward, keeping space for every other repo.
+    remaining = current_work.MAX_WORKTREES
+    for index, repository in enumerate(repositories):
+        cap = CURRENT_WORK_CHECKOUT_MAX_WORKTREES
+        if len(repositories) > 1:
+            share = max(1, remaining // (len(repositories) - index))
+            cap = min(cap, share) if cap is not None else share
         try:
             # Public Current Work is READ_ONLY.  Direct internal inventory
             # uses WAL-aware SQLite readers that may create a missing SHM file;
@@ -258,8 +265,9 @@ def _checkout_payloads(
                     observation_budget_seconds=(
                         CURRENT_WORK_CHECKOUT_OBSERVATION_BUDGET_SECONDS
                     ),
-                    max_worktrees=CURRENT_WORK_CHECKOUT_MAX_WORKTREES,
+                    max_worktrees=cap,
                 )
+            remaining -= len(payload["worktrees"])
             payloads.append(payload)
             if payload.get("truncated") is True and errors is not None:
                 errors.append(

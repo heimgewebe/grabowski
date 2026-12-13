@@ -507,6 +507,12 @@ def build_documents() -> tuple[dict[str, Any], dict[str, Any], str]:
     staged_discovered = sorted(staged_unpublished & discovered_set)
     integrity = {
         **classification,
+        "read_only_state_changes": sorted(
+            record["tool"] for record in records
+            if record["read_only"] is True
+            and {"state-refresh", "task-state-refresh", "possible-lease-release",
+                 "lease-release", "state-change"} & set(record["effects"])
+        ),
         "missing_declarations": sorted(expected_set - discovered_set),
         "undeclared_tools": sorted(
             (discovered_set - expected_set) - staged_unpublished

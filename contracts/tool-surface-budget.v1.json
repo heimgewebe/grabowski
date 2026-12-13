@@ -3931,6 +3931,127 @@
         "src/grabowski_tasks.py:9688-9705",
         "https://github.com/heimgewebe/grabowski/pull/1409#discussion_r4296988440"
       ]
+    },
+    "grabowski_agent_workspace_status": {
+      "original_semantics_sha256": "60787f4c16deceb30c1617557f0101af9bc27489e56ff6a1166fb34be2eefed0",
+      "tool_contract": {
+        "tool": "grabowski_agent_workspace_status",
+        "category": "agent-workspace",
+        "authority_class": "read",
+        "risk_class": "low",
+        "read_only": true,
+        "effects": [],
+        "reversibility": "not-applicable"
+      },
+      "rationale": "Workspace status derives a local Git/tmux and read-only task observation via task_peek, rather than persisting task state or reconciling leases.",
+      "evidence_refs": [
+        "https://github.com/heimgewebe/grabowski/pull/2031",
+        "src/grabowski_agent_workspace.py:6928-6955",
+        "src/grabowski_tasks.py:8058-8098",
+        "tests/test_agent_workspace.py:1894"
+      ]
+    },
+    "grabowski_agent_workspace_observe": {
+      "original_semantics_sha256": "ceff36194076e6c9908d293bba6cfed68b9e00cdf57b143fcec350f9e114949c",
+      "tool_contract": {
+        "tool": "grabowski_agent_workspace_observe",
+        "category": "agent-workspace",
+        "authority_class": "read",
+        "risk_class": "low",
+        "read_only": true,
+        "effects": [],
+        "reversibility": "not-applicable"
+      },
+      "rationale": "The observer projects immutable workspace evidence without live status probes or state mutation; remove only the obsolete task-state-refresh effect.",
+      "evidence_refs": [
+        "https://github.com/heimgewebe/grabowski/pull/2031",
+        "src/grabowski_agent_workspace_observer.py:1045-1110",
+        "src/grabowski_agent_workspace_observer.py:1387-1400",
+        "tests/test_agent_workspace_observer.py:91-125"
+      ]
+    },
+    "grabowski_agent_workspace_optimize": {
+      "original_semantics_sha256": "c31df51a045095a77fccb87de0b7109200e3be711e39687187ae6ecc6e0f4240",
+      "tool_contract": {
+        "tool": "grabowski_agent_workspace_optimize",
+        "category": "agent-workspace",
+        "authority_class": "read",
+        "risk_class": "low",
+        "read_only": true,
+        "effects": [],
+        "reversibility": "not-applicable"
+      },
+      "rationale": "Cross-workspace optimization composes immutable observer reports and emits advisory proposals, without refreshing task state or authorizing execution.",
+      "evidence_refs": [
+        "https://github.com/heimgewebe/grabowski/pull/2031",
+        "src/grabowski_agent_workspace_observer.py:1401-1427",
+        "src/grabowski_agent_workspace_observer.py:1045-1110",
+        "tests/test_agent_workspace_observer.py:218-258"
+      ]
+    },
+    "grabowski_agent_competition_status": {
+      "original_semantics_sha256": "3b24c364b04aee14a3161e87ffccdacc1f761d41a2ba9e0169b4d6f69299c19f",
+      "tool_contract": {
+        "tool": "grabowski_agent_competition_status",
+        "category": "agent-workspace",
+        "authority_class": "read",
+        "risk_class": "low",
+        "read_only": true,
+        "effects": [],
+        "reversibility": "not-applicable"
+      },
+      "rationale": "Candidate status uses task_peek on both lifecycle paths and validates stored advisory receipts without persisting task state or cleaning stale state files.",
+      "evidence_refs": [
+        "https://github.com/heimgewebe/grabowski/pull/2031",
+        "src/grabowski_agent_competition.py:2750-2848",
+        "src/grabowski_tasks.py:8058-8098",
+        "tests/test_agent_competition.py:2572"
+      ]
+    },
+    "grabowski_browser_worker_status": {
+      "original_semantics_sha256": "8b6888ba692902456cdc026a9895e7873ef7c81e256244779380dfa2b34afca7",
+      "tool_contract": {
+        "tool": "grabowski_browser_worker_status",
+        "category": "browser-worker",
+        "authority_class": "mutation",
+        "risk_class": "low",
+        "read_only": false,
+        "effects": [
+          "possible-lease-release",
+          "state-refresh"
+        ],
+        "reversibility": "not-applicable"
+      },
+      "rationale": "Browser worker status can reconcile terminal state, release owned leases and clean private session artifacts; require the operator mutation gate before worker state access.",
+      "evidence_refs": [
+        "https://github.com/heimgewebe/grabowski/pull/2031",
+        "src/grabowski_workers.py:8122-8176",
+        "src/grabowski_workers.py:8626-8632",
+        "tests/test_workers.py:2540",
+        "tests/test_workers.py:3880"
+      ]
+    },
+    "grabowski_gui_worker_status": {
+      "original_semantics_sha256": "3c58441e8e5122207c76fbdde77a9ba66db9d87d4c459b92be2f0aaf6f46a030",
+      "tool_contract": {
+        "tool": "grabowski_gui_worker_status",
+        "category": "gui-worker",
+        "authority_class": "mutation",
+        "risk_class": "low",
+        "read_only": false,
+        "effects": [
+          "possible-lease-release",
+          "state-refresh"
+        ],
+        "reversibility": "not-applicable"
+      },
+      "rationale": "GUI worker status enters the same state-mutating terminal reconciliation path; require the operator mutation gate while retaining all historical effects.",
+      "evidence_refs": [
+        "https://github.com/heimgewebe/grabowski/pull/2031",
+        "src/grabowski_workers.py:8122-8176",
+        "src/grabowski_workers.py:8672-8678",
+        "tests/test_workers.py:3880"
+      ]
     }
   }
 }

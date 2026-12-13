@@ -1354,7 +1354,7 @@ TOOL_PROFILES.update(
             "category": "agent-workspace",
             "purpose": "Derive workspace state from Grabowski tasks, Git and tmux without treating pane state as success.",
             "risk_class": "low",
-            "effects": ["task-state-refresh"],
+            "effects": [],
             "reversibility": "not-applicable",
         },
         "grabowski_agent_workspace_attach": {
@@ -1408,14 +1408,14 @@ TOOL_PROFILES.update(
             "category": "agent-workspace",
             "purpose": "Read one bounded immutable workspace event timeline and emit a facts/inferences/proposals process report.",
             "risk_class": "low",
-            "effects": ["task-state-refresh"],
+            "effects": [],
             "reversibility": "not-applicable",
         },
         "grabowski_agent_workspace_optimize": {
             "category": "agent-workspace",
             "purpose": "Derive advisory cross-workspace optimization proposals from at least two immutable reports.",
             "risk_class": "low",
-            "effects": ["task-state-refresh"],
+            "effects": [],
             "reversibility": "not-applicable",
         },
         "grabowski_agent_workspace_cleanup_plan": {
@@ -1485,7 +1485,7 @@ TOOL_PROFILES.update(
             "category": "agent-workspace",
             "purpose": "Read one external candidate task and validate its immutable advisory receipt.",
             "risk_class": "low",
-            "effects": ["task-state-refresh"],
+            "effects": [],
             "reversibility": "not-applicable",
         },
         "grabowski_agent_competition_compare": {

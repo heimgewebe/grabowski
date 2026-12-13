@@ -226,6 +226,17 @@ Limit = Annotated[int, 5]
         by_tool = {item["tool"]: item for item in catalog["tools"]}
         self.assertIs(by_tool["grabowski_secret_use"]["read_only"], False)
 
+    def test_state_refresh_cannot_be_advertised_as_read_only(self) -> None:
+        catalog = json.loads(CATALOG.read_text(encoding="utf-8"))
+        self.assertEqual(catalog["integrity"]["read_only_state_changes"], [])
+        by_tool = {item["tool"]: item for item in catalog["tools"]}
+        for suffix in ("browser_worker_status", "gui_worker_status"):
+            self.assertIs(by_tool["grabowski_" + suffix]["read_only"], False)
+        for suffix in ("agent_workspace_status", "agent_workspace_observe",
+                       "agent_workspace_optimize", "agent_competition_status"):
+            self.assertIs(by_tool["grabowski_" + suffix]["read_only"], True)
+            self.assertEqual(by_tool["grabowski_" + suffix]["effects"], [])
+
     def test_host_capability_resolver_is_generated_as_read_only_knowledge(self) -> None:
         catalog = json.loads(CATALOG.read_text(encoding="utf-8"))
         by_tool = {item["tool"]: item for item in catalog["tools"]}

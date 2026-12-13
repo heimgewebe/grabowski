@@ -6,6 +6,7 @@ No new durable state: tasks own execution and the Heim-PC compiler owns receipts
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 import hashlib
 import json
 import os
@@ -2338,6 +2339,89 @@ def promote(operator: Any, privileged: Any, parameters: dict[str, str] | None,
 
 APP_RELEASE_OPERATION = "native-nix-app-release"
 _APP_PROFILE = Path("/nix/var/nix/profiles/grabowski-operator")
+_APP_PACKAGE = re.compile(r"/nix/store/[0-9a-z]{32}-grabowski-operator-[0-9a-f]{8}\Z")
+
+
+@lru_cache(maxsize=4)
+def _app_observe_desired(executable: str, target: str) -> tuple[Path, str]:
+    # The executable is the immutable system's fixed recipe observer. Only
+    # successful observations of an exact upstream revision are cached; a
+    # different system recipe or protected main cannot reuse this result.
+    outcome = subprocess.run(
+        [executable], cwd="/", env={"PATH": "/run/current-system/sw/bin",
+                                      "LANG": "C", "LC_ALL": "C"},
+        capture_output=True, timeout=120, check=False,
+    )
+    if outcome.returncode:
+        raise RuntimeError("native desired package observation failed")
+    value = _json_bytes(outcome.stdout)
+    package, deriver = value.get("package_path"), value.get("deriver")
+    if (type(value.get("schema_version")) is not int or value["schema_version"] != 1
+            or value.get("kind") != "heim_pc.native_app_desired_package"
+            or value.get("operator_revision") != target
+            or value.get("activation_authorized") is not False
+            or not isinstance(package, str) or not _APP_PACKAGE.fullmatch(package)
+            or not package.endswith("-" + target[:8])
+            or not isinstance(deriver, str)
+            or not re.fullmatch(r"/nix/store/[0-9a-z]{32}-grabowski-operator-"
+                                + target[:8] + r"\.drv", deriver)):
+        raise RuntimeError("native desired package identity mismatch")
+    return Path(package), deriver
+
+
+def _app_desired_package(live: dict[str, str], target: str) -> tuple[Path, str] | None:
+    executable = Path(live["booted"]) / "sw/bin/heim-pc-grabowski-package-observe"
+    try:
+        resolved = executable.resolve(strict=True)
+    except FileNotFoundError:
+        # A regular system release must adopt the new observation contract.
+        # Source equality is not a substitute, even on an older system.
+        return None
+    info = resolved.stat()
+    if (not resolved.is_relative_to(Path("/nix/store"))
+            or not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+            or info.st_mode & 0o022 or not info.st_mode & 0o111):
+        raise RuntimeError("native desired package observer is not immutable")
+    return _app_observe_desired(str(resolved), target)
+
+
+def _app_serving_package() -> Path | None:
+    # The immutable module actually executing this operation is physical
+    # evidence, unlike release_id which can be equal for different recipes.
+    module = Path(__file__).resolve(strict=True)
+    package = module.parents[3]
+    if (not _APP_PACKAGE.fullmatch(str(package))
+            or module != package / "lib/python3.12/site-packages/grabowski_native_receipt.py"):
+        return None
+    return package
+
+
+def _app_realized_desired_package(live: dict[str, str], desired: Path,
+                                  deriver: str, target: str) -> Path | None:
+    try:
+        info = desired.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+        raise RuntimeError("native realized package is not immutable")
+    # Day2 or a previous managed build may already have realized this exact
+    # output. Reuse it without another producer task or synthetic receipt.
+    # Root independently repeats its existing deriver/ultimate/ABI checks.
+    outcome = subprocess.run(
+        [str(Path(live["booted"]) / "sw/bin/nix"), "--store", "daemon",
+         "path-info", "--json", str(desired)],
+        cwd="/", env={"PATH": "/run/current-system/sw/bin",
+                      "HOME": str(Path.home()), "LANG": "C", "LC_ALL": "C"},
+        capture_output=True, timeout=30, check=False,
+    )
+    if outcome.returncode:
+        raise RuntimeError("native realized package observation failed")
+    row = _json_bytes(outcome.stdout).get(str(desired))
+    if (not isinstance(row, dict) or row.get("deriver") != deriver
+            or row.get("ultimate") is not True
+            or _app_package_release(desired)["source_revision"] != target):
+        raise RuntimeError("native realized package identity mismatch")
+    return desired
 
 
 def _app_retry_reason(parameters: dict[str, str] | None) -> str:
@@ -2360,8 +2444,8 @@ def app_release_plan(parameters: dict[str, str] | None) -> dict[str, Any]:
         "parameter_names": ["automatic (optional; true for scheduled convergence; incompatible with retry_reason)",
                             "retry_reason (optional; explicit retry of a known failed task after changed conditions)"],
         "effect": "application_release",
-        "steps": ["observe native serving profile and protected main",
-                  "reuse the existing exact managed operator build",
+        "steps": ["observe immutable native desired package and actual serving profile",
+                  "reuse the exact realized package or existing managed operator build",
                   "converge the existing root-owned release unit through a host-leased task",
                   "verify the live serving release and unchanged boot state"],
         "reboot": False,
@@ -2393,9 +2477,11 @@ def _app_package_release(path: Path) -> dict[str, Any]:
     return release
 
 
-def _app_build_plan(repo: Path, revision: str, target: str) -> tuple[list[str], dict[str, Any]]:
+def _app_build_plan(repo: Path, revision: str, target: str,
+                    desired: Path) -> tuple[list[str], dict[str, Any]]:
     argv = ["python3", "-B", "scripts/managed_build.py", "native-nix",
-            "--repo", str(repo), "--revision", revision, "--ref", "refs/heads/main", "--operator"]
+            "--repo", str(repo), "--revision", revision, "--ref", "refs/heads/main", "--operator",
+            "--expected-operator-package", str(desired)]
     outcome = subprocess.run([*argv, "--dry-run"], cwd=repo, env=_subprocess_environment(repo),
                              capture_output=True, timeout=60, check=False)
     if outcome.returncode not in (0, 3):
@@ -2407,6 +2493,7 @@ def _app_build_plan(repo: Path, revision: str, target: str) -> tuple[list[str], 
             or plan.get("source_revision") != revision or plan.get("source_ref") != "refs/heads/main"
             or plan.get("repository_root") != str(repo) or plan.get("target") != "grabowski-operator-pinned"
             or plan.get("operator_revision") != target
+            or plan.get("expected_operator_package") != str(desired)
             or not isinstance(identity, str) or not _SHA.fullmatch(identity)
             or plan.get("state_root") != str(state)
             or plan.get("receipt") != str(state / "receipts" / (identity + ".json"))
@@ -2441,6 +2528,8 @@ def _app_build_package(plan: dict[str, Any]) -> Path | None:
     package = Path(plan["out_link"]).resolve(strict=True)
     release = _app_package_release(package)
     if (closure.get("package_path") != str(package) or closure.get("release") != release
+            or ("expected_operator_package" in plan
+                and str(package) != plan["expected_operator_package"])
             or release["source_revision"] != plan["operator_revision"]
             or release["release_id"] != plan["operator_release_id"]
             or release.get("runtime_lock_sha256") != plan["operator_lock_sha256"]):
@@ -2578,9 +2667,21 @@ def app_release(operator: Any, parameters: dict[str, str] | None) -> dict[str, A
     release = _app_package_release(profile)
     acceptance = _functional_promotion_acceptance(live)
     if (acceptance["repo_head"] != release["source_revision"]
-            or acceptance["release_id"] != release["release_id"]):
+            or acceptance["release_id"] != release["release_id"]
+            or _app_serving_package() != profile):
         return result("native_profile_runtime_mismatch")
-    if release["source_revision"] == target:
+    try:
+        observation = _app_desired_package(live, target)
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return result("release_reconciliation_required", effect_started=False,
+                      reason_code="desired_package_observation_required")
+    if observation is None:
+        return result("staged_system_executor_required", effect_started=False,
+                      reason_code="native_package_observer_required")
+    desired, deriver = observation
+    if desired == profile:
+        if release["source_revision"] != target:
+            return result("native_profile_runtime_mismatch")
         if manager["ActiveState"] != "inactive" or manager["Result"] != "success":
             return result("release_reconciliation_required", manager=manager)
         if (_protected_app_revision(operator) != target or _live_boot_identity() != live
@@ -2599,33 +2700,46 @@ def app_release(operator: Any, parameters: dict[str, str] | None) -> dict[str, A
     revision = _protected_revision(operator)
     operator._require_operator_mutation("terminal_execute", path=str(repo), repo=str(repo), host="heim-pc")
     try:
-        if not _checkout_matches(operator, repo, revision):
-            # The existing protected-sync grip acquires the checkout/branch
-            # resources itself and rejects overlapping active build leases.
-            # Do not introduce a second lock or an unguarded Git write.
-            sync = _sync_checkout(repo, revision)
-            if sync.get("status") != "passed":
-                return result("checkout_sync_required", sync=sync)
-            _assert_source(operator, repo, revision)
-        argv, plan = _app_build_plan(repo, revision, target)
-        package = _app_build_package(plan)
+        fence = home / ".local/state/heim-pc/managed-builds/native-nix/active.json"
+        # A live managed build retains its existing task/readback contract.
+        # Do not adopt a newly visible output until its fence has cleared.
+        package = None
+        if not os.path.lexists(fence):
+            try:
+                package = _app_realized_desired_package(live, desired, deriver, target)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                return result("build_reconciliation_required", effect_started=False,
+                              reason_code="desired_package_realization_unverified")
         if package is None:
-            build = _app_task(operator, argv=argv, cwd=repo,
-                              keys=sorted(["path:" + str(repo), "path:" + plan["state_root"]]),
-                              revision=revision, fingerprint=plan["identity_sha256"],
-                              purpose="native operator package build", runtime_seconds=5700,
-                              start_allowed=not plan["blocked"] and not os.path.lexists(plan["active_fence"]),
-                              retry_reason=retry_reason)
-            if build is None:
-                return result("build_budget_blocked" if plan["blocked"] else "build_reconciliation_required")
-            if build["state"] in _ACTIVE:
-                return result("build_pending", task_id=build["task_id"])
-            if build["state"] != "completed":
-                return result("build_reconciliation_required", task_id=build["task_id"], task_state=build["state"])
+            if not _checkout_matches(operator, repo, revision):
+                # Existing protected-sync and native task ownership remain
+                # the only repository/build mutation paths.
+                sync = _sync_checkout(repo, revision)
+                if sync.get("status") != "passed":
+                    return result("checkout_sync_required", sync=sync)
+                _assert_source(operator, repo, revision)
+            argv, plan = _app_build_plan(repo, revision, target, desired)
             package = _app_build_package(plan)
             if package is None:
-                return result("build_receipt_required", task_id=build["task_id"])
-        if os.path.lexists(plan["active_fence"]):
+                build = _app_task(operator, argv=argv, cwd=repo,
+                                  keys=sorted(["path:" + str(repo), "path:" + plan["state_root"]]),
+                                  revision=revision, fingerprint=plan["identity_sha256"],
+                                  purpose="native operator package build", runtime_seconds=5700,
+                                  start_allowed=not plan["blocked"] and not os.path.lexists(plan["active_fence"]),
+                                  retry_reason=retry_reason)
+                if build is None:
+                    return result("build_budget_blocked" if plan["blocked"] else "build_reconciliation_required")
+                if build["state"] in _ACTIVE:
+                    return result("build_pending", task_id=build["task_id"])
+                if build["state"] != "completed":
+                    return result("build_reconciliation_required", task_id=build["task_id"], task_state=build["state"])
+                package = _app_build_package(plan)
+                if package is None:
+                    return result("build_receipt_required", task_id=build["task_id"])
+        if package != desired:
+            return result("build_reconciliation_required", effect_started=False,
+                          reason_code="desired_package_realization_unverified")
+        if os.path.lexists(fence):
             return result("build_reconciliation_required")
         # Exact upstream target and observed boot state must still match. The
         # root-owned unit independently resolves protected main and refuses an
