@@ -519,7 +519,8 @@ _COMPLETE_SIGNAL_FIELDS = frozenset({
     "receipt_sha256", "intent_record_sha256", "reconciliation_kind",
     "completed", "retention_effect_retried", "outcome_unknown",
     "launcher_outcome_unknown", "launcher_returncode", "recovery_required", "task_id",
-    "authoritative_unit", "unit",
+    "authoritative_unit", "unit", "event_id", "knowledge_record_sha256",
+    "status", "queued", "ledger_verified",
 })
 
 
@@ -2078,6 +2079,18 @@ def grabowski_audit_projection(
             "snapshot_sha256": full_snapshot.chain_content_sha256,
             "last_record_sha256": full_snapshot.last_record_sha256,
         }
+    def knowledge_publication_provider(event_id: str, digest: str) -> dict[str, Any]:
+        # Reuse the canonical publication reader and its existing sandbox. The
+        # signal engine calls this lazily, once per bounded eligible identity.
+        import grabowski_chronik as chronik
+        import grabowski_tasks as tasks
+
+        configuration = chronik.coding_memory_configuration()
+        return chronik.knowledge_publication_readback(
+            event_id, digest, configuration=configuration,
+            read_executor=tasks._chronik_read_only_executor(configuration),
+        )
+
     signal_projection = audit_signal.build_projection(
         signal_records,
         as_of_unix=as_of_unix,
@@ -2085,6 +2098,7 @@ def grabowski_audit_projection(
         audit_window_complete=signal_window_complete,
         runtime_status_provider=getattr(base, "grabowski_status", None),
         task_terminal_provider=task_terminal_provider,
+        knowledge_publication_provider=knowledge_publication_provider,
     )
     after = base._verify_audit_log(base.AUDIT_LOG)
     if not after.get("valid"):

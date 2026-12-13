@@ -15544,7 +15544,7 @@ def _chronik_target_selection(
 def grabowski_chronik_knowledge_publish(
     record_key: Annotated[str, Field(min_length=1, max_length=160)],
     ts: Annotated[str, Field(min_length=1, max_length=40)],
-    subject: dict[str, str | int],
+    subject: chronik.ChronikKnowledgeSubject,
     knowledge_type: Literal[
         "decision", "requirement", "root_cause", "repair", "refutation",
         "open_problem", "operation", "observation",
@@ -15592,7 +15592,9 @@ def grabowski_chronik_knowledge_publish(
         "timestamp_unix": _now(),
         "operation": "chronik-knowledge-publication",
         "event_id": receipt.get("event_id"),
-        "record_sha256": receipt.get("record_sha256"),
+        "knowledge_record_sha256": receipt.get("record_sha256"),
+        "knowledge_ledger_sha256": receipt.get("ledger_sha256"),
+        "validation_error": receipt.get("validation_error"),
         "status": receipt["status"],
         "queued": receipt["queued"],
         "ledger_verified": receipt["ledger_verified"],

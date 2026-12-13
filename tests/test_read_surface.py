@@ -3071,5 +3071,78 @@ class VerifiedRootbrokerPreclaimReaderTests(unittest.TestCase):
         self.assertEqual(len(selected), 1)
         self.assertEqual(selected[0][0]["launcher_returncode"], 1)
 
+class KnowledgePublicationSignalTests(unittest.TestCase):
+    @staticmethod
+    def publication(index=0):
+        from grabowski_chronik import _canonical_bytes, _sha256_bytes
+        event_id = "sha256:" + format(index + 1, "064x")
+        payload_sha = "b" * 64
+        unsigned = {"kind": "grabowski_chronik_knowledge_publication", "schema_version": 1,
+                    "ledger_verified": False, "queued": False, "outcome_unknown": True,
+                    "historical_only": True, "event_id": event_id,
+                    "record_sha256": payload_sha, "status": "capture_outcome_unknown"}
+        return {"operation": "chronik-knowledge-publication",
+                "event_id": event_id, "knowledge_record_sha256": payload_sha,
+                "record_sha256": "a" * 64, "status": "capture_outcome_unknown",
+                "ledger_verified": False, "queued": False, "outcome_unknown": True,
+                "receipt_sha256": _sha256_bytes(_canonical_bytes(unsigned))}
+
+    @staticmethod
+    def observe(event_id, digest, status="verified"):
+        return {"event_id": event_id, "knowledge_record_sha256": digest,
+                "status": status, "ledger_sha256": "c" * 64}
+
+    def projection(self, rows, provider):
+        now = 1_800_000_000
+        signal = read_surface.audit_signal
+        with patch.object(signal, "_audit_friction_signal_source", return_value={}):
+            result = signal.build_projection(
+                [(record, now - 1) for record in rows], as_of_unix=now,
+                audit_source_binding={"snapshot_sha256": "a" * 64},
+                knowledge_publication_provider=provider,
+            )
+        return next(item for item in result["signals"] if item["id"] == "uncertain_outcome")
+
+    def test_exact_receipt_and_native_readback_only(self):
+        record = self.publication()
+        legacy = {key: value for key, value in record.items()
+                  if key != "knowledge_record_sha256"}
+        tampered = {**record, "receipt_sha256": "d" * 64}
+        provider = Mock(side_effect=self.observe)
+        result = self.projection([record, record, legacy, tampered], provider)
+        self.assertEqual(result["count"], 2)
+        self.assertEqual(result["observed_count"], 4)
+        self.assertEqual(result["details"]["terminally_resolved_count"], 2)
+        provider.assert_called_once_with(record["event_id"], record["knowledge_record_sha256"])
+
+    def test_absence_conflict_and_mismatched_provider_remain_unresolved(self):
+        record = self.publication()
+        for status in ("absent", "conflict"):
+            with self.subTest(status=status):
+                result = self.projection([record], lambda *args: self.observe(*args, status=status))
+                self.assertEqual(result["count"], 1)
+                self.assertEqual(result["details"]["knowledge_publication_status"][status], 1)
+        result = self.projection([record], lambda event_id, digest:
+                                 self.observe(event_id, "e" * 64))
+        self.assertEqual(result["count"], 1)
+
+    def test_readback_budget_and_full_signal_reduction(self):
+        limit = read_surface.audit_signal.AUDIT_KNOWLEDGE_READBACK_LIMIT
+        rows = [self.publication(index) for index in range(limit + 2)]
+        provider = Mock(side_effect=self.observe)
+        result = self.projection(rows, provider)
+        self.assertEqual(provider.call_count, limit)
+        self.assertEqual(result["count"], 2)
+        now = 1_800_000_000
+        record = {**rows[0], "timestamp": datetime.fromtimestamp(now - 1, tz=timezone.utc).isoformat()}
+        raw = (json.dumps(record) + "\n").encode()
+        segment = types.SimpleNamespace(path=Path("/tmp/verified-knowledge-fixture.jsonl"),
+                                        records=1, captured_data=raw)
+        snap = types.SimpleNamespace(segments=(segment,), total_records=1)
+        selected = read_surface._audit_complete_signal_records(snap, as_of_unix=now)
+        self.assertEqual(selected[0][0]["knowledge_record_sha256"], record["knowledge_record_sha256"])
+        self.assertEqual(self.projection([selected[0][0]], self.observe)["count"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
