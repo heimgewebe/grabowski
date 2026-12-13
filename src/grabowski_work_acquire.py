@@ -4551,7 +4551,9 @@ def _require_same_checkout_import_leases(
             raise RuntimeError("same-checkout object import successor lease generation drifted")
 
 
-def _import_same_checkout_successor_object(inputs: dict[str, Any]) -> None:
+def _import_same_checkout_successor_object(
+    inputs: dict[str, Any], *, before_fetch: Callable[[], None],
+) -> None:
     """Import only an exact already observed PR head, never refs or a worktree."""
     # Share the existing native SSH-target validation and pinning contract.
     import grabowski_grips as grips
@@ -4571,6 +4573,9 @@ def _import_same_checkout_successor_object(inputs: dict[str, Any]) -> None:
     ) != head:
         raise RuntimeError("same-checkout object import remote head drifted")
     pinned, config = grips._remote_materialization_pinned_target(remote)
+    # The caller owns the successor lock and writer barrier. Persist intent
+    # after transport preflight, but before the first possible object write.
+    before_fetch()
     fetch = runner(repo, [
         "-c", config,
         "-c", "protocol.ext.allow=never",
@@ -4598,7 +4603,10 @@ def _import_same_checkout_successor_object(inputs: dict[str, Any]) -> None:
 
 
 def _derive_same_checkout_handoff(
-    inputs: dict[str, Any], prior: dict[str, Any], acquired: dict[str, Any],
+    inputs: dict[str, Any], prior: dict[str, Any], acquired: dict[str, Any], *,
+    record_import_intent: Callable[[dict[str, Any]], None] | None = None,
+    expected_handoff: dict[str, Any] | None = None,
+    record_import_readback: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     from grabowski_checkout_identity import _load_evidence, _current_generation
     key = checkouts._checkout_key(checkouts._git_common_dir(Path(inputs["repo"])), Path(inputs["target_path"]))
@@ -4617,36 +4625,70 @@ def _derive_same_checkout_handoff(
 
     assessment = _terminal_closeout_assessment(prior)
     head = inputs["base_head"]
-    object_type = _git_runner(
-        Path(inputs["repo"]), ["--no-replace-objects", "cat-file", "-t", head],
-    )
-    if object_type.get("timed_out") is True or object_type.get("stdout_truncated") is True:
-        raise RuntimeError("same-checkout successor object observation failed")
-    if object_type.get("returncode") == 0:
-        if str(object_type.get("stdout", "")).strip() != "commit":
-            raise RuntimeError("same-checkout successor object is not a commit")
+
+    def object_present() -> bool:
+        observed = _git_runner(
+            Path(inputs["repo"]), ["--no-replace-objects", "cat-file", "-t", head],
+        )
+        if observed.get("timed_out") is True or observed.get("stdout_truncated") is True:
+            raise RuntimeError("same-checkout successor object observation failed")
+        if observed.get("returncode") == 0:
+            if str(observed.get("stdout", "")).strip() != "commit":
+                raise RuntimeError("same-checkout successor object is not a commit")
+            return True
+        if observed.get("returncode") not in {1, 128}:
+            raise RuntimeError("same-checkout successor object observation failed")
+        return False
+
+    def materialize_intent(preimage, publication):
+        material = {
+            "schema_version": 1, "kind": "grabowski.same_checkout_handoff",
+            "predecessor_lane_id": prior["lane_id"],
+            "predecessor_receipt_sha256": prior["receipt_sha256"],
+            "successor_lane_id": inputs["lane_id"], "successor_inputs_sha256": _sha(inputs),
+            "successor_lease_snapshot_sha256": (
+                expected_handoff["successor_lease_snapshot_sha256"]
+                if expected_handoff is not None else _sha([
+                    _lease_snapshot(row, owner_id=inputs["lease_owner_id"])
+                    for row in sorted(acquired["leases"], key=lambda row: row["resource_key"])
+                ])
+            ),
+            "publication": publication, **preimage,
+        }
+        return {**material, "handoff_sha256": _sha(material)}
+
+    if expected_handoff is None and object_present():
         before = observe()
         publication = _handoff_publication(prior, assessment, successor_head=head)
         after = observe()
     else:
         if (
-            object_type.get("returncode") not in {1, 128}
-            or not isinstance(assessment, dict)
+            not isinstance(assessment, dict)
             or not isinstance(prior.get("terminal_closeout", {}).get("published_pr"), dict)
             or head == assessment["terminal_head_sha"]
+            or record_import_intent is None
         ):
             raise RuntimeError("same-checkout object import requires native descendant publication")
         # acquire_work already holds the successor lane lock. Use the same
         # checkout/resource writer barrier as the native checkout advance.
-        # The predecessor stays terminal and no ref or worktree is changed.
+        # A journaled import may be read back; it never reopens the predecessor.
         with checkouts._operation_lock(), closing(resources._database()) as resource_guard:
             resource_guard.execute("BEGIN IMMEDIATE")
             _require_same_checkout_import_leases(resource_guard, inputs, acquired)
-            before = observe(defer_missing_successor_ancestry=True)
+            present = object_present()
+            if record_import_readback is not None:
+                record_import_readback("target_present" if present else "target_absent")
+            before = observe(defer_missing_successor_ancestry=not present)
             publication = _handoff_publication(prior, assessment, successor_head=head)
             if _read_state(_state_root() / f"{prior['lane_id']}.json") != prior:
                 raise RuntimeError("same-checkout object import predecessor receipt drifted")
-            _import_same_checkout_successor_object(inputs)
+            intent = materialize_intent(before, publication)
+            if expected_handoff is not None and intent != expected_handoff:
+                raise RuntimeError("same-checkout object import intent drifted")
+            if not present:
+                _import_same_checkout_successor_object(
+                    inputs, before_fetch=lambda: record_import_intent(intent),
+                )
             _require_same_checkout_import_leases(resource_guard, inputs, acquired)
             # Do not defer either ancestry link for the final preimage.
             after = observe()
@@ -4654,18 +4696,10 @@ def _derive_same_checkout_handoff(
                 raise RuntimeError("same-checkout object import publication drifted")
     if before != after or _read_state(_state_root() / f"{prior['lane_id']}.json") != prior:
         raise RuntimeError("same-checkout handoff preimage changed during publication readback")
-    material = {
-        "schema_version": 1, "kind": "grabowski.same_checkout_handoff",
-        "predecessor_lane_id": prior["lane_id"],
-        "predecessor_receipt_sha256": prior["receipt_sha256"],
-        "successor_lane_id": inputs["lane_id"], "successor_inputs_sha256": _sha(inputs),
-        "successor_lease_snapshot_sha256": _sha([
-            _lease_snapshot(row, owner_id=inputs["lease_owner_id"])
-            for row in sorted(acquired["leases"], key=lambda row: row["resource_key"])
-        ]),
-        "publication": publication, **after,
-    }
-    return {**material, "handoff_sha256": _sha(material)}
+    result = materialize_intent(after, publication)
+    if expected_handoff is not None and result != expected_handoff:
+        raise RuntimeError("same-checkout object import readback differs from durable intent")
+    return result
 
 
 def _handoff_supersession(handoff: dict[str, Any]) -> dict[str, Any]:
@@ -4696,8 +4730,13 @@ def _same_handoff_lease_generation(before: dict[str, Any], after: dict[str, Any]
 
 def _same_checkout_handoff_journal(
     ensure_inputs: dict[str, Any], *, require_live_leases: bool = True,
+    allow_pending_import: bool = False,
 ) -> dict[str, Any]:
-    """Read the exact server-written successor intent, including live leases."""
+    """Read the exact server-written successor intent, including live leases.
+
+    Only the import recovery path may read a provisional handoff. Checkout
+    mutation and identity CAS continue to require CHECKOUT_HANDOFF_PENDING.
+    """
     owner = ensure_inputs["lease_owner_id"]
     lane_id = owner.removeprefix("lane:")
     if owner != f"lane:{lane_id}" or not re.fullmatch(r"[0-9a-f]{32}", lane_id):
@@ -4707,10 +4746,19 @@ def _same_checkout_handoff_journal(
         raise RuntimeError("same-checkout handoff journal is missing")
     handoff = record.get("checkout_handoff")
     inputs = record.get("inputs") or {}
+    pending_import = record.get("error_class") == "CHECKOUT_OBJECT_IMPORT_PENDING"
+    import_record = record.get("object_import") or {}
+    permitted_state = record.get("error_class") == "CHECKOUT_HANDOFF_PENDING" or (
+        allow_pending_import and pending_import
+        and isinstance(handoff, dict)
+        and import_record.get("state") == "pending"
+        and import_record.get("handoff_sha256") == handoff.get("handoff_sha256")
+        and import_record.get("target_head") == inputs.get("base_head")
+    )
     if (
         not isinstance(handoff, dict)
         or record.get("state") != "outcome_unknown"
-        or record.get("error_class") != "CHECKOUT_HANDOFF_PENDING"
+        or not permitted_state
         or not _direct_controller_record(record)
         or record.get("inputs_sha256") != _sha(inputs)
         or handoff.get("successor_inputs_sha256") != _sha(inputs)
@@ -5019,7 +5067,10 @@ def _recover_expired_handoff_leases(
     ensure_inputs = worktree_ensure._normalize_inputs(
         _ensure_parameters(inputs, lifecycle_source, existing["checkout_handoff"])
     )
-    handoff = _same_checkout_handoff_journal(ensure_inputs, require_live_leases=False)
+    pending_import = existing.get("error_class") == "CHECKOUT_OBJECT_IMPORT_PENDING"
+    handoff = _same_checkout_handoff_journal(
+        ensure_inputs, require_live_leases=False, allow_pending_import=pending_import,
+    )
     prior = _read_state(_state_root() / f"{handoff['predecessor_lane_id']}.json")
     if prior is None:
         raise RuntimeError("handoff predecessor missing")
@@ -5042,6 +5093,7 @@ def _recover_expired_handoff_leases(
                 prior, inputs, _load_evidence(connection, handoff["checkout_key"], checkouts._now()),
                 _current_generation(connection, handoff["checkout_key"]),
                 allow_published_predecessor="advance_from_head" in handoff,
+                defer_missing_successor_ancestry=pending_import,
             )
             if any(current[key] != handoff.get(key) for key in current):
                 raise RuntimeError("handoff recovery initial preimage drifted")
@@ -5089,6 +5141,64 @@ def _recover_expired_handoff_leases(
     })
 
 
+def _recover_pending_object_import(
+    existing: dict[str, Any], inputs: dict[str, Any],
+    lifecycle_source: dict[str, str], receipt_path: Path,
+) -> dict[str, Any]:
+    """Resolve the object-only effect before granting checkout CAS authority."""
+    handoff = _same_checkout_handoff_journal(
+        worktree_ensure._normalize_inputs(
+            _ensure_parameters(inputs, lifecycle_source, existing["checkout_handoff"])
+        ),
+        allow_pending_import=True,
+    )
+    prior = _read_state(_state_root() / f"{handoff['predecessor_lane_id']}.json")
+    if prior is None:
+        raise RuntimeError("same-checkout import predecessor is missing")
+    recovery = existing.get("handoff_recovery_lease")
+    acquired = recovery["lease_receipt"] if recovery is not None else existing["lease_receipt"]
+
+    def readback(outcome: str) -> None:
+        nonlocal existing
+        existing = _write_state(receipt_path, {
+            **existing, "object_import": {
+                **existing["object_import"], "last_readback": outcome,
+                "readback_at_unix": int(time.time()),
+            },
+        })
+
+    def record_intent(intent: dict[str, Any]) -> None:
+        nonlocal existing
+        if intent != handoff:
+            raise RuntimeError("same-checkout import retry intent differs")
+        # An absent exact target permits another *object-only* fetch after
+        # live owner/checkout/PR readback. It does not prove no objects changed.
+        previous = existing["object_import"]
+        if previous.get("last_readback") != "target_absent":
+            raise RuntimeError("same-checkout import retry lacks absent target readback")
+        existing = _write_state(receipt_path, {
+            **existing, "object_import": {
+                **previous, "attempt_count": previous["attempt_count"] + 1,
+                "last_fetch_intent_at_unix": int(time.time()),
+                "last_fetch_lease_receipt_sha256": _sha(acquired),
+            },
+        })
+
+    _derive_same_checkout_handoff(
+        inputs, prior, acquired, record_import_intent=record_intent,
+        expected_handoff=handoff, record_import_readback=readback,
+    )
+    return _write_state(receipt_path, {
+        **existing, "error_class": "CHECKOUT_HANDOFF_PENDING",
+        "error": None, "next_action": "reconcile_checkout_handoff",
+        "object_import": {
+            **existing["object_import"], "state": "verified",
+            "last_readback": "exact_commit_present_and_bound",
+            "readback_at_unix": int(time.time()),
+        },
+    })
+
+
 def _recover_interrupted_ensure(
     existing: dict[str, Any],
     inputs: dict[str, Any],
@@ -5122,7 +5232,10 @@ def _recover_interrupted_ensure(
     )
     if (
         (not (pending_absence or pending_denial) and (
-            existing.get("error_class") not in {"ResourceSchemaInventoryChanged", "CHECKOUT_HANDOFF_PENDING"}
+            existing.get("error_class") not in {
+                "ResourceSchemaInventoryChanged", "CHECKOUT_HANDOFF_PENDING",
+                "CHECKOUT_OBJECT_IMPORT_PENDING",
+            }
             or existing.get("effect_observed") is not None
             or existing.get("worktree_receipt") is not None
         ))
@@ -5151,7 +5264,8 @@ def _recover_interrupted_ensure(
 
         recovery_renewal_rows: dict[str, dict[str, Any]] = {}
         fresh_reentry = False
-        if existing.get("error_class") == "CHECKOUT_HANDOFF_PENDING":
+        pending_import = existing.get("error_class") == "CHECKOUT_OBJECT_IMPORT_PENDING"
+        if pending_import or existing.get("error_class") == "CHECKOUT_HANDOFF_PENDING":
             recovery = existing.get("handoff_recovery_lease")
             if recovery is not None and recovery.get("state") == "acquired":
                 snapshots = {
@@ -5223,6 +5337,8 @@ def _recover_interrupted_ensure(
 
         for key in snapshots:
             inspect_exact(key)
+        if pending_import:
+            existing = _recover_pending_object_import(existing, inputs, lifecycle_source, receipt_path)
         output = ensure_worktree_fn(
             _ensure_parameters(inputs, lifecycle_source, existing.get("checkout_handoff")), runner, inspect_exact,
             recover_existing_only=True,
@@ -5615,6 +5731,9 @@ def acquire_work(
             "created_at_unix": existing.get("created_at_unix", int(time.time())) if existing else int(time.time()),
             "updated_at_unix": int(time.time()),
             **({"checkout_handoff": prior_handoff} if prior_handoff is not None else {}),
+            **({"object_import": existing["object_import"]}
+               if prior_handoff is not None and isinstance(existing.get("object_import"), dict)
+               else {}),
             **(
                 {"writer_job": existing_writer_job}
                 if existing_writer_job is not None
@@ -5998,10 +6117,42 @@ def acquire_work(
 
         handoff = base_record.get("checkout_handoff")
         if predecessor is not None and continuation_preimage is None:
+            def record_import_intent(intent: dict[str, Any]) -> None:
+                _write_state(receipt_path, {
+                    **base_record, "state": "outcome_unknown", "decision": "HARD_BLOCK",
+                    "authority": None, "lease_receipt": acquired, **group_evidence,
+                    "checkout_handoff": intent,
+                    "object_import": {
+                        "state": "pending", "handoff_sha256": intent["handoff_sha256"],
+                        "target_head": inputs["base_head"], "attempt_count": 1,
+                        "last_fetch_intent_at_unix": int(time.time()),
+                        "last_fetch_lease_receipt_sha256": _sha(acquired),
+                        "last_readback": "target_absent",
+                    },
+                    "error_class": "CHECKOUT_OBJECT_IMPORT_PENDING", "effect_observed": None,
+                    "compensation": None, "next_action": "reconcile_checkout_object_import",
+                })
+
             try:
-                handoff = _derive_same_checkout_handoff(inputs, predecessor, acquired)
+                handoff = _derive_same_checkout_handoff(
+                    inputs, predecessor, acquired, record_import_intent=record_import_intent,
+                )
             except Exception as exc:
+                latest = _read_state(receipt_path)
+                if latest is not None and latest.get("error_class") == "CHECKOUT_OBJECT_IMPORT_PENDING":
+                    # No compensation or false no-effect claim after fetch intent.
+                    record = _write_state(receipt_path, {**latest, "error": str(exc)[:2048]})
+                    return {**record, "durable_receipt_path": str(receipt_path), "replayed": existing is not None}
                 return continuation_conflict(exc, None, error_class="CHECKOUT_HANDOFF_DENIED")
+            latest = _read_state(receipt_path)
+            if latest is not None and latest.get("error_class") == "CHECKOUT_OBJECT_IMPORT_PENDING":
+                if latest.get("checkout_handoff") != handoff:
+                    raise RuntimeError("same-checkout import readback differs from intent")
+                base_record["object_import"] = {
+                    **latest["object_import"], "state": "verified",
+                    "last_readback": "exact_commit_present_and_bound",
+                    "readback_at_unix": int(time.time()),
+                }
             base_record["checkout_handoff"] = handoff
             _write_state(receipt_path, {
                 **base_record, "state": "outcome_unknown", "decision": "HARD_BLOCK",
