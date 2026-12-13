@@ -485,8 +485,12 @@ def _pending_source_publication(record: dict[str, Any]) -> dict[str, Any] | None
 
 
 def _source_publication_remote_head(repo: Path, branch: str, remote: str) -> str | None:
+    # The readback is a remote operation, just like the native push.
+    # Reuse its trusted Git and hardened SSH transport, including recovery.
+    from grabowski_grips import _default_command_runner
+
     ref = f"refs/heads/{branch}"
-    result = _git_runner(repo, ["ls-remote", "--refs", remote, ref])
+    result = _default_command_runner(repo, ["ls-remote", "--refs", remote, ref])
     fields = str(result.get("stdout") or "").split()
     if (result.get("returncode") != 0 or result.get("timed_out") is True
             or result.get("stdout_truncated") is True):
@@ -574,7 +578,27 @@ def serialize_controller_branch_publication(
         physical = _source_publication_checkout(record, checkout, branch, head)
         # Native Git publication commands are bounded to 30s each. Retain
         # enough of the original lease generation for the bounded effect.
-        leases = _source_publication_leases(record, minimum_remaining=240)
+        minimum_remaining = 240
+        leases = _source_publication_leases(record, minimum_remaining=0)
+        now = int(time.time())
+        if any(row["expires_at_unix"] <= now + minimum_remaining for row in leases):
+            # Short but live lanes are legitimate. Renew only their existing
+            # owner-bound generation before journaling or dispatching a push.
+            by_key = {row["resource_key"]: row for row in leases}
+            inputs = record["inputs"]
+            for group in _resource_acquisition_plan(inputs["resource_keys"]):
+                keys = [key for key in group["resource_keys"]
+                        if by_key[key]["expires_at_unix"] <= now + minimum_remaining]
+                if not keys:
+                    continue
+                if group["contract_group"] == "bureau":
+                    keys = group["resource_keys"]
+                resources.renew_resources(
+                    inputs["lease_owner_id"], keys,
+                    ttl_seconds=max(inputs["ttl_seconds"], minimum_remaining + 60),
+                    expected_leases=[by_key[key] for key in keys],
+                )
+            leases = _source_publication_leases(record, minimum_remaining=minimum_remaining)
         previous = _pending_source_publication(record)
         remote_head = _source_publication_remote_head(checkout, branch, remote)
         identity = {

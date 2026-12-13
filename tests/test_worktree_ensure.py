@@ -2631,7 +2631,7 @@ class WorktreeEnsureTests(unittest.TestCase):
                 variant=f"native-publish-{lost_reply}", source_kind="github_issue",
             ) as (acquire, params, prior, successor, invoke, ensure, publication):
                 target = Path(params["target_path"])
-                ready = invoke(successor)
+                ready = invoke({**successor, "ttl_seconds": 3600 if lost_reply else 120})
                 self.assertEqual("ready", ready["state"], ready)
                 lane_id = ready["lane_id"]
                 lane_path = acquire._state_root() / f"{lane_id}.json"
@@ -2677,7 +2677,9 @@ class WorktreeEnsureTests(unittest.TestCase):
 
                 with patch.object(grips, "_validate_branch_publish_remote_target", return_value=None), patch.object(
                     acquire, "_git_runner", side_effect=real_git,
-                ), patch.object(acquire, "_github_pr_exact_head", side_effect=pr_read):
+                ), patch.object(grips, "_default_command_runner", side_effect=real_git), patch.object(
+                    acquire, "_github_pr_exact_head", side_effect=pr_read,
+                ):
                     result = grips.run_grip(
                         "branch-publish",
                         {"repo": str(target), "branch": branch, "expected_head": head},
@@ -2686,6 +2688,17 @@ class WorktreeEnsureTests(unittest.TestCase):
                     self.assertEqual(1, len(pushes), result.get("output"))
                     self.assertEqual(head, self._git(bare, "rev-parse", f"refs/heads/{branch}").stdout.strip())
                     after = acquire._read_state(lane_path)
+                    before_leases = [acquire._lease_snapshot(row, owner_id=ready["inputs"]["lease_owner_id"])
+                                     for row in ready["lease_receipt"]["leases"]]
+                    before_leases.sort(key=lambda row: row["resource_key"])
+                    current_leases = acquire._source_publication_leases(after, minimum_remaining=0)
+                    self.assertEqual(len(before_leases), len(current_leases))
+                    for before, current in zip(before_leases, current_leases):
+                        self.assertTrue(acquire._same_handoff_lease_generation(before, current))
+                        if lost_reply:
+                            self.assertEqual(before, current)
+                        else:
+                            self.assertGreater(current["expires_at_unix"], before["expires_at_unix"])
                     if lost_reply:
                         self.assertNotEqual("passed", result["receipt"]["status"])
                         self.assertEqual("pending", after["source_publication"]["state"])
@@ -2703,6 +2716,23 @@ class WorktreeEnsureTests(unittest.TestCase):
                     self.assertFalse(acquire._terminal_lane_resource_observation(terminal)[2])
                     self.assertEqual(1, len(pushes))
                 self._git(self.repo, "remote", "remove", "origin")
+
+    def test_native_source_publication_readback_uses_hardened_transport(self) -> None:
+        import grabowski_work_acquire as acquire
+
+        ref = "refs/heads/feature"
+        completed = types.SimpleNamespace(returncode=0, stdout=f"{self.head}\t{ref}\n", stderr="")
+        with (
+            patch.object(grips.grabowski_git_ssh, "trusted_git_cli_path", return_value="/trusted/git"),
+            patch.object(grips.grabowski_git_ssh, "hardened_git_ssh_command", return_value="/trusted/ssh -F /dev/null"),
+            patch.object(grips.subprocess, "run", return_value=completed) as run,
+            patch.dict(os.environ, {"GIT_SSH_COMMAND": "/tmp/untrusted-shim"}),
+        ):
+            self.assertEqual(self.head, acquire._source_publication_remote_head(self.repo, "feature", "origin"))
+        self.assertEqual(run.call_args.args[0][0], "/trusted/git")
+        self.assertEqual(run.call_args.args[0][-4:], ["ls-remote", "--refs", "origin", ref])
+        self.assertEqual(run.call_args.kwargs["env"]["GIT_SSH_COMMAND"], "/trusted/ssh -F /dev/null")
+        self.assertEqual(run.call_args.kwargs["env"]["GIT_ALLOW_PROTOCOL"], "ssh")
 
     def test_native_source_publication_refuses_retired_controller(self) -> None:
         with self.native_same_checkout_fixture(
