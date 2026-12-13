@@ -1137,6 +1137,153 @@ def _blocked_followup_capacity_release_ready(
         is not None
     )
 
+def _merged_retained_descendant(
+    snapshot: dict[str, Any],
+    source_evidence: dict[str, Any],
+    checkout: dict[str, Any],
+    coordination: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Bind a fresh merged PR head without rewriting the terminal lane receipt.
+
+    This is not a new lane, cleanup, archive, or publication authority. Reuse
+    the native publication and historical physical-identity verifiers. Only
+    the retained identity advances, under the existing reconciliation CAS.
+    """
+    binding = snapshot["binding"]
+    retention = snapshot["retention"]
+    source = binding.get("source")
+    lane_id = source.get("id") if isinstance(source, dict) else None
+    old_head = binding.get("expected_head")
+    new_head = checkout.get("branch_head")
+    if (
+        binding.get("phase") != "completed_retained"
+        or not isinstance(source, dict)
+        or source.get("kind") != "work_lane"
+        or not isinstance(lane_id, str)
+        or re.fullmatch(r"[0-9a-f]{32}", lane_id) is None
+        or binding.get("owner_id") != f"lane:{lane_id}"
+        or source_evidence.get("kind") != "work_lane"
+        or source_evidence.get("source_id") != lane_id
+        or source_evidence.get("terminal_state") not in {"pr_opened", "pr_updated"}
+        or source_evidence.get("terminal_head_sha") != old_head
+        or source_evidence.get("lease_release_ready") is not True
+        or type(binding.get("terminal_at_unix")) is not int
+        or binding.get("archived_at_unix") is not None
+        or snapshot["archive_count"]
+        or snapshot.get("identity_catchup") is not None
+        or not isinstance(retention, dict)
+        or retention.get("expected_head") != old_head
+        or retention.get("retention_until_unix") != binding.get("retention_until_unix")
+        or retention.get("purpose") != binding.get("purpose")
+        or checkout.get("mode") != "present"
+        or checkout.get("blockers")
+        or checkout.get("branch_head_relation") != "descendant"
+        or not isinstance(new_head, str)
+        or checkouts.GIT_OBJECT_RE.fullmatch(new_head) is None
+        or not isinstance(checkout.get("status"), dict)
+        or checkout["status"].get("dirty") is not False
+        or coordination.get("blocking") is not False
+    ):
+        return None
+
+    import grabowski_work_acquire as work_acquire
+    import grabowski_physical_checkout as physical_checkout
+
+    record = work_acquire._read_state(work_acquire._state_root() / f"{lane_id}.json")
+    if (
+        not isinstance(record, dict)
+        or record.get("lane_id") != lane_id
+        or record.get("receipt_sha256") != source_evidence.get("lane_receipt_sha256")
+        or record.get("lifecycle_source") != source
+    ):
+        return None
+    # The native verifier authenticates the historical publication against the
+    # original assessment; a PR number inferred from branch names is not enough.
+    assessment = work_acquire._terminal_closeout_assessment(record)
+    if (
+        not isinstance(assessment, dict)
+        or assessment.get("assessment_sha256") != source_evidence.get("assessment_sha256")
+        or assessment.get("terminal_head_sha") != old_head
+    ):
+        return None
+    wrapper = record["terminal_closeout"]
+    publication = wrapper.get("published_pr")
+    physical = wrapper.get("checkout_physical_identity")
+    lifecycle = (record.get("worktree_receipt") or {}).get("lifecycle")
+    if (
+        not isinstance(publication, dict)
+        or publication.get("repository") != binding["repo_path"]
+        or publication.get("checkout_path") != binding["checkout_path"]
+        or publication.get("branch") != binding["expected_branch"]
+        or publication.get("head_sha") != old_head
+        or not isinstance(physical, dict)
+        or not isinstance(lifecycle, dict)
+        or lifecycle.get("checkout_key") != binding["checkout_key"]
+        or lifecycle.get("owner_id") != binding["owner_id"]
+        or lifecycle.get("source") != source
+    ):
+        return None
+
+    repo = Path(binding["repo_path"])
+    for ancestor in {old_head, publication.get("published_head_sha", old_head)}:
+        # Do not let local Git replace refs manufacture ancestry.
+        proof = work_acquire._git_runner(
+            repo, ["--no-replace-objects", "merge-base", "--is-ancestor", ancestor, new_head],
+        )
+        if proof.get("returncode") != 0 or proof.get("timed_out") or proof.get("stdout_truncated"):
+            return None
+    observed_physical = physical_checkout.verify_physical_checkout_identity(
+        physical, allow_historical_device_remap=True
+    )
+    if (
+        observed_physical["root"]["path"] != binding["checkout_path"]
+        or observed_physical["common_dir"]["path"] != binding["repo_common_dir"]
+    ):
+        return None
+    # Use the same native PR identity check as the descendant handoff. Unlike
+    # that path, require MERGED and an unchanged head branch even after merge.
+    try:
+        merged = work_acquire._github_pr_exact_head(
+            repo, pr_number=publication["pr_number"],
+            branch=binding["expected_branch"], head=new_head,
+            required_state="MERGED", require_ready_same_repo=True,
+        )
+    except RuntimeError:
+        return None
+    if merged.get("head_ref_name") != binding["expected_branch"]:
+        return None
+    remote = checkout.get("remote_security")
+    exact_ref = f"github:{merged['repository']}:refs/pull/{publication['pr_number']}/head"
+    if (
+        not isinstance(remote, dict)
+        or remote.get("remote_secured_relation") != "exact_merged_pull_head"
+        or remote.get("remote_secured_head") != new_head
+        or remote.get("remote_secured_refs") != [exact_ref]
+    ):
+        # A local remote-tracking ref is not a native exact merged pull ref.
+        # Obtain the established live pull-ref proof if the fast path hid it.
+        remote = checkouts._github_pull_ref_secured_observation(
+            repo, branch=binding["expected_branch"], head=new_head,
+            timeout_seconds=checkouts.DEFAULT_GIT_READ_TIMEOUT_SECONDS,
+        )
+    if (
+        remote.get("remote_secured") is not True
+        or remote.get("remote_secured_relation") != "exact_merged_pull_head"
+        or remote.get("remote_secured_head") != new_head
+        or remote.get("remote_secured_refs") != [exact_ref]
+        or remote.get("error") is not None
+    ):
+        return None
+    return {
+        "kind": "merged_retained_descendant",
+        "historical_publication": publication,
+        "historical_lane_receipt_sha256": record["receipt_sha256"],
+        "physical_checkout": observed_physical,
+        "merged_publication": merged,
+        "remote_security": remote,
+    }
+
+
 def _preview_state(
     checkout_key: str, *, ignore_lease_owner: str | None = None
 ) -> dict[str, Any]:
@@ -1222,8 +1369,12 @@ def _preview_state(
         isinstance(source, dict) and source.get("kind") == "thread_focus"
     )
     blocked_followup_capacity_authority: dict[str, Any] | None = None
+    merged_descendant = (
+        _merged_retained_descendant(snapshot, source_evidence, checkout, coordination)
+        if existing is None and not blockers and recovery is None else None
+    )
     if checkout.get("mode") == "present":
-        if binding["phase"] != "active":
+        if binding["phase"] != "active" and merged_descendant is None:
             blockers.append("present-checkout-not-active")
         if source_is_work_lane:
             if source_evidence.get("lease_release_ready") is not True:
@@ -1259,7 +1410,7 @@ def _preview_state(
                 or checkouts.GIT_OBJECT_RE.fullmatch(terminal_head) is None
             ):
                 blockers.append("work-lane-terminal-head-invalid")
-            elif checkout.get("branch_head") != terminal_head:
+            elif checkout.get("branch_head") != terminal_head and merged_descendant is None:
                 blockers.append("work-lane-head-after-terminal-closeout")
     if coordination["blocking"]:
         blockers.append("active-coordination")
@@ -1273,6 +1424,7 @@ def _preview_state(
         "retention": snapshot["retention"],
         "retention_sha256": snapshot["retention_sha256"],
         "identity_catchup": snapshot["identity_catchup"],
+        **({"merged_terminal_descendant": merged_descendant} if merged_descendant is not None else {}),
         **({"legacy_retention_recovery": recovery} if recovery is not None else {}),
         "source_evidence": source_evidence,
         **(
@@ -1409,6 +1561,10 @@ def apply(
         and binding_source.get("kind") == "thread_focus"
         else nullcontext()
     )
+    if planned.get("merged_terminal_descendant") is not None:
+        import grabowski_work_acquire as work_acquire
+
+        source_lock = work_acquire._lane_lock(binding_source["id"])
     result: dict[str, Any] | None = None
     try:
         with source_lock, checkouts._operation_lock():
@@ -1645,9 +1801,22 @@ def apply(
                     and identity_catchup is None
                     else None
                 )
-                effects = ["lifecycle_phase_transition"]
-                if mode == "present":
-                    effects.append("active_capacity_release")
+                merged_descendant = planned.get("merged_terminal_descendant")
+                if merged_descendant is not None:
+                    if (
+                        binding_before["phase"] != "completed_retained"
+                        or target_phase != "completed_retained"
+                        or rebind_head != merged_descendant["merged_publication"]["head_sha"]
+                        or binding_after["terminal_at_unix"] != binding_before["terminal_at_unix"]
+                        or retention_after["retention_until_unix"] != retention_before["retention_until_unix"]
+                        or binding_after["owner_id"] != binding_before["owner_id"]
+                    ):
+                        raise RuntimeError("merged terminal descendant CAS drifted")
+                    effects = ["merged_terminal_identity_reconciled"]
+                else:
+                    effects = ["lifecycle_phase_transition"]
+                    if mode == "present":
+                        effects.append("active_capacity_release")
                 if recovery is not None:
                     effects.append("legacy_missing_retention_recovered")
                 if branch_head_rebind is not None:
@@ -1676,6 +1845,7 @@ def apply(
                     "retention_after_sha256": checkouts._sha256_json(retention_after),
                     **({"legacy_retention_recovery": recovery} if recovery is not None else {}),
                     "branch_head_rebind": branch_head_rebind,
+                    **({"merged_terminal_descendant": merged_descendant} if merged_descendant is not None else {}),
                     "identity_catchup": planned.get("identity_catchup"),
                     "review_evidence_manifest": checkout_observation.get("review_evidence"),
                     "review_evidence_snapshot": review_snapshot,
@@ -1765,6 +1935,13 @@ def apply(
             or readback["receipt"]["binding_after"]["phase"] != target_phase
         ):
             raise RuntimeError("terminal reconciliation post-state readback failed")
+        if receipt.get("merged_terminal_descendant") is not None:
+            observed = _snapshot(key)
+            if (
+                observed["binding_sha256"] != receipt["binding_after_sha256"]
+                or observed["retention_sha256"] != receipt["retention_after_sha256"]
+            ):
+                raise RuntimeError("merged terminal descendant identity readback failed")
         audit = {
             "timestamp_unix": applied_at,
             "operation": "checkout-binding-terminal-reconciliation",
