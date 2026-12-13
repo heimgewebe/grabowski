@@ -2605,11 +2605,6 @@ def _repo_orient_admit_repoground_context(
         status = "unknown"
         reason = "repoground_freshness_not_exact"
 
-    targeted_build_recommended = (
-        not dirty
-        and target_revision is not None
-        and source_status != "excluded"
-    )
     return {
         "available": False,
         "status": status,
@@ -2625,16 +2620,10 @@ def _repo_orient_admit_repoground_context(
         "source_status": source_status,
         "source_freshness_status": source_freshness,
         "fallback": {
-            "mode": (
-                "live_fallback"
-                if dirty or target_revision is None or source_status == "excluded"
-                else "targeted_build_or_live_fallback"
-            ),
-            "targeted_build_recommended": targeted_build_recommended,
+            "mode": "live_fallback",
+            "targeted_build_recommended": False,
             "live_fallback_allowed": True,
-            "live_fallback_required": (
-                dirty or target_revision is None or source_status == "excluded"
-            ),
+            "live_fallback_required": True,
         },
         "does_not_establish": [
             "repoground_context_available",
@@ -2675,6 +2664,16 @@ def _run_repo_orient(
     else:
         _check(receipt, "expected_branch", "skip", "no expected_branch parameter")
         orientation["expected_branch_match"] = None
+    # Native Git is sufficient for ordinary orientation. Keep the existing
+    # explicit publication-root selector only for retained historical evidence.
+    if "repobrief_publication_root" not in parameters:
+        orientation["repobrief_context"] = {
+            "available": False,
+            "status": "not_requested",
+            "reason": "native_git_default",
+        }
+        _check(receipt, "repobrief_context", "skip", "native_git_default")
+        return orientation
     try:
         rb = grabowski_repobrief.context(repo, runner, orientation, parameters)
     except Exception as exc:

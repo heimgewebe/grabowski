@@ -38,8 +38,8 @@ The rendered contract requires the agent to:
    authority-domain key, and `operation=relations` or `operation=entrypoints` for
    those query classes. Use `operation=authority-matrix` only when no targeted
    identifier applies and a broader authority map is required. For a known
-   local file or symbol, prefer the existing typed Git/file read. Use RepoGround
-   selectively for fresh, relevant relation or impact evidence (rule 16).
+   local file or symbol, use the existing typed Git/file read. RepoGround
+   is an optional historical evidence reader, not a current-source prerequisite (rule 16).
    Current runtime, PR and CI truth remains with its owning live source. When a
    Systemkatalog result changes
    or confirms a decision, record a hash-bound usage receipt through
@@ -104,13 +104,15 @@ The rendered contract requires the agent to:
     `reason` and stable `user_intent` on every ordinary tool call and invoke
     `report_outcome` exactly once as the final tool call before every final answer,
     including read-only, partial, failed or blocked work;
-16. for a known file or symbol, use typed Git/file reads first; no mandatory
-    RepoGround preflight. For unknown incoming callers, related tests or impact,
-    and revision or cross-repository links, consider one small RepoGround request
-    only when the published bundle is fresh and has useful coverage. Verify
-    returned citations against Git. With stale, unavailable or low-coverage
-    evidence, proceed with Git instead. No forced RepoGround calls, global default
-    promotion, extra cache or new routing service.
+16. use native Git/file reads for code, diffs, pins, history and cross-repository
+    links. No RepoGround preflight or automatic publication requirement.
+    Use existing revision-pinned RepoGround artifacts only for explicit historical
+    evidence; verify the manifest, artifact, pack and evidence hashes against
+    primary sources. Missing bundle evidence is unknown, not a reason to build
+    a snapshot. Historical evidence and S1 relations are not live runtime truth.
+    Ordinary repo-orient reads Git; an explicitly supplied existing
+    `repobrief_publication_root` selects the retained archival reader.
+    No extra cache, routing service or automatic publisher is needed for orientation.
 
 The executable rules in `AGENT_INSTRUCTION_RULES` are the source of truth if
 this explanatory list drifts. Native Grabowski surfaces remain first-class
