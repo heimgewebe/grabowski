@@ -1224,6 +1224,21 @@ def _merged_retained_descendant(
     ):
         return None
 
+    # Ordinary porcelain status can hide tracked changes under index flags or
+    # submodule-ignore configuration. The retained-identity exception must
+    # not treat such an unobservable dirty state as clean.
+    index_entries, index_blockers = _review_evidence_index_flags(
+        Path(binding["checkout_path"])
+    )
+    if index_blockers:
+        return None
+    status = checkouts._git_read(
+        Path(binding["checkout_path"]),
+        ["status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"],
+        check=False,
+    )
+    if status.returncode != 0 or status.stdout:
+        return None
     repo = Path(binding["repo_path"])
     for ancestor in {old_head, publication.get("published_head_sha", old_head)}:
         # Do not let local Git replace refs manufacture ancestry.
@@ -1279,6 +1294,7 @@ def _merged_retained_descendant(
         "historical_publication": publication,
         "historical_lane_receipt_sha256": record["receipt_sha256"],
         "physical_checkout": observed_physical,
+        "index_flags_sha256": checkouts._sha256_json(index_entries),
         "merged_publication": merged,
         "remote_security": remote,
     }

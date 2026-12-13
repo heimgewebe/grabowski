@@ -856,6 +856,22 @@ class CheckoutTerminalReconciliationTests(unittest.TestCase):
         self.assertIn("active-coordination", preview["blockers"])
         self.assertEqual(self.head, reconciliation._snapshot(key)["binding"]["expected_head"])
 
+    def test_merged_retained_descendant_rejects_assume_unchanged(self):
+        key, _, _, _, _, _, _, _ = self._merged_retained_descendant_fixture()
+        self._git("update-index", "--assume-unchanged", "README.md", cwd=self.checkout)
+        (self.checkout / "README.md").write_text("hidden local work\n", encoding="utf-8")
+        self.assertEqual("", self._git("status", "--porcelain", cwd=self.checkout).stdout)
+        self.assertFalse(reconciliation.preview(key)["safe_to_apply"])
+        self.assertEqual(self.head, reconciliation._snapshot(key)["binding"]["expected_head"])
+
+    def test_merged_retained_descendant_rejects_skip_worktree(self):
+        key, _, _, _, _, _, _, _ = self._merged_retained_descendant_fixture()
+        self._git("update-index", "--skip-worktree", "README.md", cwd=self.checkout)
+        (self.checkout / "README.md").write_text("hidden local work\n", encoding="utf-8")
+        self.assertEqual("", self._git("status", "--porcelain", cwd=self.checkout).stdout)
+        self.assertFalse(reconciliation.preview(key)["safe_to_apply"])
+        self.assertEqual(self.head, reconciliation._snapshot(key)["binding"]["expected_head"])
+
     def test_present_work_lane_requires_release_readiness(self) -> None:
         binding = self._present_binding()
         evidence = self._terminal_source_evidence(binding)
