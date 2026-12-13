@@ -3623,6 +3623,34 @@ class OperatorContractTests(unittest.TestCase):
                 operator.grabowski_job_start(["gh", "pr", "merge", "350"], cwd=str(ROOT))
         run.assert_not_called()
 
+    def test_unbound_github_source_publication_requires_native_branch_publish(self) -> None:
+        operator = _load_operator_module()
+        cases = [
+            ["api", "graphql", "--input", "/tmp/remote-commit.json"],
+            ["api", "graphql", "-f", "query=mutation { createCommitOnBranch(input:{}) { commit { oid } } }"],
+            ["-R", "heimgewebe/bureau", "api", "-X", "PATCH", "repos/heimgewebe/bureau/git/refs/heads/feat/work"],
+            ["api", "repos/heimgewebe/bureau/contents/tests/test_scope.py", "-f", "message=fix"],
+            ["api", "-X", "PATCH", "repos/{owner}/{repo}/git/refs/heads/{branch}"],
+            ["api", "repos/{owner}/bureau/contents/tests/test_scope.py", "-f", "message=fix"],
+        ]
+        for argv in cases:
+            with self.subTest(argv=argv), patch.object(operator, "_run") as run:
+                self.assertIsNotNone(operator.merge_authority.github_source_write_bypass_reason(argv))
+                with self.assertRaisesRegex(PermissionError, "native branch-publish"):
+                    operator.grabowski_github(argv, cwd=str(ROOT))
+                with self.assertRaisesRegex(PermissionError, "native branch-publish"):
+                    operator._validate_argv(["gh", *argv], cwd=ROOT)
+                run.assert_not_called()
+        for argv in (
+            ["api", "graphql", "-f", "query=query { viewer { login } }"],
+            ["api", "graphql", "-f", "query=mutation { resolveReviewThread(input:{}) { thread { id } } }"],
+            ["api", "repos/heimgewebe/bureau/git/refs/heads/feat/work"],
+            ["api", "--method", "GET", "repos/heimgewebe/bureau/contents/tests/test_scope.py", "-f", "ref=main"],
+            ["api", "--method", "GET", "repos/{owner}/{repo}/contents/tests/test_scope.py", "-f", "ref=main"],
+            ["pr", "view", "2535"],
+        ):
+            self.assertIsNone(operator.merge_authority.github_source_write_bypass_reason(argv))
+
     def test_job_final_status_classification_is_explicit(self) -> None:
         operator = _load_operator_module()
 
@@ -6186,6 +6214,8 @@ class OperatorContractTests(unittest.TestCase):
         operator = _load_operator_module()
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
+            # Publication now observes the actual checkout before dispatch.
+            operator.subprocess.run(["git", "init", "-q", str(repo)], check=True)
             environment = {"PATH": "/usr/bin"}
             with (
                 patch.object(operator, "_require_operator_mutation", return_value=None),

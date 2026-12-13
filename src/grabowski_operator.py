@@ -5330,6 +5330,12 @@ def _validate_argv(argv: list[str], *, cwd: Path | None = None) -> list[str]:
             f"({merge_bypass_reason}); use Captain pr-merge so live review, CI and "
             "decision-bound review reconciliation gates cannot be bypassed"
         )
+    source_bypass_reason = merge_authority.direct_source_write_bypass_reason(argv)
+    if source_bypass_reason is not None:
+        raise PermissionError(
+            f"unbound GitHub source publication is blocked ({source_bypass_reason}); "
+            "use the native branch-publish operation on the current writer checkout"
+        )
     if executable in PRIVILEGE_ESCALATORS and not trusted_owner:
         raise PermissionError(
             f"Privilege escalation is not available through Grabowski: "
@@ -9236,6 +9242,11 @@ def grabowski_git(
         command = _git_server_read_command(path, read_shape)
         environment = _git_server_read_environment()
     elif subcommand == "push":
+        from grabowski_work_acquire import controller_publication_lane
+        import grabowski_checkouts as checkouts
+
+        if controller_publication_lane(checkouts._git_top_level(path)) is not None:
+            raise PermissionError("managed controller source publication requires native branch-publish")
         remote, _source, _destination = _parse_safe_push_arguments(_command_arguments)
         command_prefix = [
             _trusted_git_cli_path(),
@@ -9577,6 +9588,12 @@ def grabowski_github(
             "direct pull-request merge through grabowski_github is blocked "
             f"({bypass_reason}); use Captain pr-merge so live review, CI and "
             "decision-bound review reconciliation gates cannot be bypassed"
+        )
+    source_bypass_reason = merge_authority.github_source_write_bypass_reason(arguments)
+    if source_bypass_reason is not None:
+        raise PermissionError(
+            f"unbound GitHub source publication is blocked ({source_bypass_reason}); "
+            "use the native branch-publish operation on the current writer checkout"
         )
     observation_repository = _github_observation_transport_repository(
         {
