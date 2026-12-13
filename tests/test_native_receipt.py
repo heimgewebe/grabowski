@@ -2055,7 +2055,7 @@ class NativePostBootObservationTests(unittest.TestCase):
         self.assertFalse(result["final_activation_receipt_established"])
         self.assertFalse(hasattr(native, "_issue_promotion_authority"))
 
-    def run_authenticated_promotion(self, failure=None):
+    def run_authenticated_promotion(self, failure=None, *, automatic=False):
         """The new path uses the real evidence validator but no real root effect."""
         from datetime import datetime, timezone
         import grabowski_mcp as base
@@ -2137,8 +2137,18 @@ class NativePostBootObservationTests(unittest.TestCase):
             issue = stack.enter_context(patch.object(base, "_append_audit"))
             execute = stack.enter_context(patch.object(native, "_dispatch_bound_promotion",
                                                         side_effect=dispatch))
-            result = native.promote(self.op, self.priv,
-                {"confirmation": native._PROMOTE_CONFIRMATION}, admit_new_promotion=admit)
+            if automatic:
+                policy = stack.enter_context(patch.object(native, "_auto_promotion_policy_digest",
+                                                          return_value=IDENTITY))
+                if failure == "revoked":
+                    policy.side_effect = [IDENTITY] * 4 + [None, IDENTITY]
+                result = native.promote(self.op, self.priv,
+                    {"confirmation": native._PROMOTE_CONFIRMATION},
+                    automatic_policy=True, expected_boot_id=self.boot_id)
+                admit.assert_not_called()
+            else:
+                result = native.promote(self.op, self.priv,
+                    {"confirmation": native._PROMOTE_CONFIRMATION}, admit_new_promotion=admit)
             self.priv._run_power_command.assert_not_called()
             if failure in ("foreign", "legacy", "unverified"):
                 observe.assert_not_called()
@@ -2158,6 +2168,21 @@ class NativePostBootObservationTests(unittest.TestCase):
         result = self.run_authenticated_promotion()
         self.assertFalse(result["effect_started"])
         self.assertTrue(result["lease_release_verified"])
+
+    def test_automatic_admission_reuses_exact_native_dispatch_and_rechecks_policy(self):
+        result = self.run_authenticated_promotion(automatic=True)
+        self.assertEqual("promotion_not_started", result["status"])
+        self.assertFalse(result["effect_started"])
+        self.assertTrue(result["lease_release_verified"])
+        for failure, status in (("revoked", "promotion_blocked"),
+                                ("unverified", "promotion_evidence_unconfirmed"),
+                                ("functional", "promotion_blocked"),
+                                ("lost_dispatch", "promotion_unconfirmed")):
+            with self.subTest(failure=failure):
+                self.setUp()
+                result = self.run_authenticated_promotion(failure, automatic=True)
+                self.assertEqual(status, result["status"])
+                self.assertIsNot(result["effect_started"], True)
 
     def test_authenticated_admission_denies_foreign_or_unverified_inputs(self):
         for failure, status in (("foreign", "promotion_blocked"),
@@ -2286,6 +2311,93 @@ class NativeAppReleaseTests(unittest.TestCase):
             if manager_mock.called:
                 self.assertEqual(parameters == {"automatic": "true"}, manager_mock.call_args.kwargs["automatic"])
         return result, planner, task, sync
+
+    def test_automatic_owner_policy_requires_both_immutable_closures(self):
+        tested = dict(self.live, approved="/nix/store/" + "c" * 32 + "-nixos-system-heim-pc-26.11")
+        with patch.object(native, "_live_boot_identity", return_value=tested):
+            for digests in ((None, IDENTITY), (IDENTITY, None), (None, None)):
+                with self.subTest(digests=digests), patch.object(
+                    native, "_auto_promotion_policy_digest", side_effect=digests
+                ), self.assertRaises(PermissionError):
+                    native._automatic_promotion_admission(tested)
+            with patch.object(native, "_auto_promotion_policy_digest", return_value=IDENTITY):
+                admitted = native._automatic_promotion_admission(tested)
+                self.assertEqual("approved-native-owner-policy", admitted["admission_kind"])
+                self.assertEqual(tested["boot_id"], admitted["boot_id"])
+                self.assertNotIn("connector_id", admitted)
+                with self.assertRaises(PermissionError):
+                    native._automatic_promotion_admission(dict(tested, boot_id=self.live["boot_id"] + "x"))
+
+    def test_automatic_policy_refuses_nonimmutable_or_nonroot_data(self):
+        import stat
+        policy = Path("/nix/store/" + "d" * 32 + "-owner-policy")
+        with patch.object(Path, "resolve", return_value=policy), patch.object(
+                native, "_read", return_value=native._canonical_bytes(native._AUTO_PROMOTION_POLICY)):
+            for mode, uid in ((stat.S_IFREG | 0o644, 0), (stat.S_IFREG | 0o444, 1000),
+                              (stat.S_IFDIR | 0o555, 0)):
+                with self.subTest(mode=mode, uid=uid), patch.object(
+                        Path, "stat", return_value=Mock(st_mode=mode, st_uid=uid, st_size=100)):
+                    with self.assertRaises(PermissionError):
+                        native._auto_promotion_policy_digest(self.booted)
+            with patch.object(Path, "stat", return_value=Mock(
+                    st_mode=stat.S_IFREG | 0o444, st_uid=0, st_size=100)):
+                self.assertEqual(hashlib.sha256(native._canonical_bytes(
+                    native._AUTO_PROMOTION_POLICY)).hexdigest(),
+                    native._auto_promotion_policy_digest(self.booted))
+        with patch.object(Path, "resolve", return_value=Path("/home/alex/policy")):
+            with self.assertRaises(PermissionError):
+                native._auto_promotion_policy_digest(self.booted)
+
+    def test_postboot_automatic_gate_bootstrap_optout_and_no_replay(self):
+        tested = dict(self.live, approved="/nix/store/" + "c" * 32 + "-nixos-system-heim-pc-26.11")
+        for digests, status in (((None, None), None),
+                                ((None, IDENTITY), "day2_owner_bootstrap_required"),
+                                ((IDENTITY, None), "day2_auto_promotion_disabled")):
+            with self.subTest(status=status), patch.object(
+                    native, "_auto_promotion_policy_digest", side_effect=digests), patch.object(
+                    native, "promote") as promote:
+                result = native._automatic_postboot_promotion(self.op, Mock(), tested)
+                self.assertEqual(status, None if result is None else result["status"])
+                promote.assert_not_called()
+        for outcome, status in (
+            ({"status": "resources_busy", "effect_started": False}, "day2_promotion_waiting"),
+            ({"status": "promotion_unconfirmed", "effect_started": None,
+              "reconciliation_required": True}, "day2_promotion_blocked"),
+            ({"status": "promotion_observed", "success": True,
+              "promotion_effect_confirmed": True, "lease_release_verified": True,
+              "effect_started": True}, "day2_promotion_completed"),
+        ):
+            with self.subTest(status=status), patch.object(
+                    native, "_auto_promotion_policy_digest", return_value=IDENTITY), patch.object(
+                    native, "promote", return_value=outcome) as promote, patch.object(
+                    native, "_postboot_alert") as alert:
+                priv = Mock()
+                result = native._automatic_postboot_promotion(self.op, priv, tested)
+                self.assertEqual(status, result["status"])
+                self.assertIs(outcome["effect_started"], result["effect_started"])
+                promote.assert_called_once_with(self.op, priv,
+                    {"confirmation": native._PROMOTE_CONFIRMATION}, automatic_policy=True,
+                    expected_boot_id=tested["boot_id"])
+                self.assertEqual(status == "day2_promotion_blocked", alert.called)
+        with patch.object(native, "_auto_promotion_policy_digest", return_value=IDENTITY), patch.object(
+                native.os.path, "lexists", return_value=True), patch.object(
+                native, "_automatic_promotion_observed", return_value=True), patch.object(
+                native, "promote") as promote:
+            self.assertIsNone(native._automatic_postboot_promotion(self.op, Mock(), self.live))
+            promote.assert_not_called()
+
+    def test_app_reconciler_runs_native_postboot_before_any_app_effect(self):
+        with patch.object(native, "_automatic_postboot_promotion",
+                          return_value={"status": "day2_promotion_completed", "effect_started": True}) as postboot:
+            result, planner, task, sync = self.run_release(parameters={"automatic": "true"})
+            self.assertEqual("day2_promotion_completed", result["status"])
+            self.assertFalse(result["success"])  # app not yet converged
+            self.assertFalse(result["reboot_requested"])
+            self.assertFalse(result["system_activation_requested"])
+            postboot.assert_called_once()
+            planner.assert_not_called()
+            task.assert_not_called()
+            sync.assert_not_called()
 
     def test_native_app_release_noop_requires_live_profile_and_completed_manager(self):
         result, planner, task, _ = self.run_release(target=REV)
@@ -2684,6 +2796,10 @@ class NativeAppReleaseTests(unittest.TestCase):
             self.assertEqual({"status": "already_current"},
                              operations.grabowski_operation_run(native.APP_RELEASE_OPERATION, {}))
             run.assert_called_once_with(operations.operator, {})
+            run.reset_mock()
+            operations.grabowski_operation_run(native.APP_RELEASE_OPERATION, {"automatic": "true"})
+            run.assert_called_once_with(operations.operator, {"automatic": "true"},
+                                        privileged=operations.privileged)
 
 
 
