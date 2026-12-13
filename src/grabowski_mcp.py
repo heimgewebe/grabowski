@@ -15713,54 +15713,6 @@ def _grip_run_core(
                 "error_code": _captain_audit_completion_error_code(exc),
                 "does_not_establish": ["audited_execution_completion"],
             }
-    if name == "captain-run" and allow_mutation:
-        actions = dispatch_parameters.get("actions")
-        captain_pr_merge = (
-            isinstance(actions, list)
-            and len(actions) == 1
-            and isinstance(actions[0], dict)
-            and actions[0].get("action") == "pr-merge"
-        )
-        if captain_pr_merge:
-            completion = (
-                result.get("captain_audit", {}).get("completion")
-                if isinstance(result.get("captain_audit"), dict)
-                else None
-            )
-            completion_sha256 = (
-                completion.get("audit_record_sha256")
-                if isinstance(completion, dict)
-                else None
-            )
-            if (
-                isinstance(completion_sha256, str)
-                and re.fullmatch(r"[0-9a-f]{64}", completion_sha256) is not None
-            ):
-                result["repoground_freshness_followup"] = {
-                    "kind": "grabowski.repoground_post_merge_followup",
-                    "schema_version": 1,
-                    "status": "durable_pending",
-                    "reason": "captain_audit_completion_persisted",
-                    "captain_audit_completion_sha256": completion_sha256,
-                    "reconciler": "grabowski-repoground-post-merge-reconcile.timer",
-                    "does_not_establish": [
-                        "job_started",
-                        "freshness_converged",
-                        "future_branch_freshness",
-                    ],
-                }
-            else:
-                result["repoground_freshness_followup"] = {
-                    "kind": "grabowski.repoground_post_merge_followup",
-                    "schema_version": 1,
-                    "status": "schedule_error",
-                    "reason": "captain_audit_completion_unavailable",
-                    "does_not_establish": [
-                        "job_started",
-                        "freshness_failed",
-                        "merge_failure",
-                    ],
-                }
     return result
 
 

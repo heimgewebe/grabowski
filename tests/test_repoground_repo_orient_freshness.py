@@ -347,7 +347,7 @@ def test_repo_orient_withholds_stale_context_and_paths() -> None:
     assert result["admission"] == "withheld"
     assert result["target_revision"] == TARGET
     assert result["snapshot_commit"] == OTHER
-    assert result["fallback"]["targeted_build_recommended"] is True
+    assert result["fallback"]["targeted_build_recommended"] is False
     assert result["fallback"]["live_fallback_allowed"] is True
     for forbidden in (
         "manifest_path",
@@ -417,8 +417,8 @@ def test_repo_orient_marks_missing_publication_unavailable() -> None:
     assert result["available"] is False
     assert result["status"] == "unavailable"
     assert result["target_revision"] == TARGET
-    assert result["fallback"]["mode"] == "targeted_build_or_live_fallback"
-    assert result["fallback"]["targeted_build_recommended"] is True
+    assert result["fallback"]["mode"] == "live_fallback"
+    assert result["fallback"]["targeted_build_recommended"] is False
 
 
 def test_repo_orient_grip_passes_but_withholds_stale_repoground_context() -> None:
@@ -434,7 +434,7 @@ def test_repo_orient_grip_passes_but_withholds_stale_repoground_context() -> Non
     ):
         result = grips.run_grip(
             "repo-orient",
-            {"repo": tmp},
+            {"repo": tmp, "repobrief_publication_root": tmp},
             command_runner=lambda _repo, _argv: {
                 "returncode": 1,
                 "stdout": "",
@@ -452,3 +452,35 @@ def test_repo_orient_grip_passes_but_withholds_stale_repoground_context() -> Non
         for check in result["receipt"]["checks"]
     }
     assert checks["repobrief_context"] == "warn"
+
+
+def test_repo_orient_default_never_queries_or_recommends_repoground() -> None:
+    with tempfile.TemporaryDirectory() as tmp, patch.object(
+        grips,
+        "_orient",
+        return_value={**_orientation(), "repo": tmp, "root": tmp},
+    ), patch.object(
+        grips.grabowski_repobrief, "context"
+    ) as context:
+        result = grips.run_grip(
+            "repo-orient",
+            {"repo": tmp},
+            command_runner=lambda _repo, _argv: {
+                "returncode": 1,
+                "stdout": "",
+                "stderr": "unexpected command",
+            },
+        )
+
+    context.assert_not_called()
+    assert result["receipt"]["status"] == "passed"
+    assert result["output"]["repobrief_context"] == {
+        "available": False,
+        "status": "not_requested",
+        "reason": "native_git_default",
+    }
+    checks = {
+        check["id"]: check["status"]
+        for check in result["receipt"]["checks"]
+    }
+    assert checks["repobrief_context"] == "skip"
