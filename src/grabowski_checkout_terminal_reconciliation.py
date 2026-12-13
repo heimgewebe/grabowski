@@ -1320,6 +1320,22 @@ def _merged_retained_missing_followup(
     publication = proof.get("merged_publication")
     binding = snapshot["binding"]
     head = binding["expected_head"]
+    # A supported completed-retained handoff changes only ownership and
+    # update timestamps. _snapshot has already bound both current rows to
+    # the same owner; apply authorizes that owner and CAS-checks both full
+    # current rows. Historical publication identity is owner-independent.
+    def same_retained_identity(previous: Any, current: Any) -> bool:
+        if not isinstance(previous, dict) or not isinstance(current, dict):
+            return False
+        mutable = {"owner_id", "updated_at_unix"}
+        return (
+            {k: v for k, v in previous.items() if k not in mutable}
+            == {k: v for k, v in current.items() if k not in mutable}
+            and type(previous.get("updated_at_unix")) is int
+            and type(current.get("updated_at_unix")) is int
+            and current["updated_at_unix"] >= previous["updated_at_unix"]
+        )
+
     return (
         _reconciliation_mode(predecessor) == "present_retained"
         and isinstance(publication, dict)
@@ -1329,8 +1345,11 @@ def _merged_retained_missing_followup(
             "from_head": source_evidence.get("terminal_head_sha"),
             "to_head": head,
         }
-        and predecessor.get("binding_after") == binding
-        and predecessor.get("retention_after") == snapshot["retention"]
+        and same_retained_identity(predecessor.get("binding_after"), binding)
+        and same_retained_identity(predecessor.get("retention_after"), snapshot["retention"])
+        and isinstance(binding.get("owner_id"), str)
+        and bool(binding["owner_id"])
+        and binding["owner_id"] == snapshot["retention"].get("owner_id")
         and predecessor.get("source_evidence") == source_evidence
         and proof.get("historical_lane_receipt_sha256") == source_evidence.get("lane_receipt_sha256")
         and checkout.get("mode") == "missing"

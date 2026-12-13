@@ -820,6 +820,53 @@ class CheckoutTerminalReconciliationTests(unittest.TestCase):
         self.assertEqual(self.head, second["source_evidence"]["terminal_head_sha"])
         self.assertEqual(original, lane_path.read_bytes())
 
+    def test_merged_retained_descendant_missing_followup_uses_current_handoff_owner(self):
+        key, owner, _, head, lane_path, _, _, _ = self._merged_retained_descendant_fixture()
+        original = lane_path.read_bytes()
+        first_preview = reconciliation.preview(key)
+        self.assertTrue(first_preview["safe_to_apply"], first_preview["blockers"])
+        first = reconciliation.apply(
+            key, owner, first_preview["preview_sha256"],
+            first_preview["preview_created_at_unix"], reconciliation.CONFIRMATION,
+        )["receipt"]
+        target_owner = "owner-b"
+        # Same fixture boundary as the existing completed-retained handoff test:
+        # represent an already reassigned retention row, then use native handoff.
+        with checkouts._database() as connection:
+            connection.execute(
+                "UPDATE retention SET owner_id=?, updated_at_unix=updated_at_unix+1 "
+                "WHERE checkout_key=?",
+                (target_owner, key),
+            )
+            connection.commit()
+        handoff_preview = checkouts.checkout_owner_handoff_preview(
+            str(self.repo), str(self.checkout), owner, target_owner, target_owner,
+            head, "topic",
+        )
+        checkouts.checkout_owner_handoff_apply(
+            str(self.repo), str(self.checkout), owner, target_owner, target_owner,
+            head, "topic", handoff_preview["snapshot_sha256"],
+            handoff_preview["observed_at_unix"], handoff_preview["confirmation"],
+        )
+        self._git("worktree", "remove", str(self.checkout))
+        preview = reconciliation.preview(key)
+        self.assertTrue(preview["safe_to_apply"], preview["blockers"])
+        with self.assertRaises(PermissionError):
+            reconciliation.apply(
+                key, owner, preview["preview_sha256"],
+                preview["preview_created_at_unix"], reconciliation.CONFIRMATION,
+            )
+        second = reconciliation.apply(
+            key, target_owner, preview["preview_sha256"],
+            preview["preview_created_at_unix"], reconciliation.CONFIRMATION,
+        )["receipt"]
+        self.assertEqual(target_owner, second["binding_after"]["owner_id"])
+        self.assertEqual(target_owner, second["retention_after"]["owner_id"])
+        self.assertEqual("externally_terminal_missing", second["binding_after"]["phase"])
+        self.assertEqual(head, second["binding_after"]["expected_head"])
+        self.assertEqual(first, second["supersedes_reconciliation_receipt"])
+        self.assertEqual(original, lane_path.read_bytes())
+
     def test_merged_retained_descendant_missing_followup_denies_unproven_head(self):
         key, owner, _, head, lane_path, _, _, _ = self._merged_retained_descendant_fixture()
         original = lane_path.read_bytes()
