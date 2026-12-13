@@ -2261,7 +2261,9 @@ def _automatic_postboot_promotion(operator: Any, privileged: Any,
         elif approved is None:
             return {"status": "day2_owner_bootstrap_required", "effect_started": False}
         elif tested is None:
-            return {"status": "day2_auto_promotion_disabled", "effect_started": False}
+            # Opting out of persistent promotion must not disable the
+            # independent, already guarded application reconciliation.
+            return None
         if privileged is None:
             raise PermissionError("automatic postboot executor unavailable")
         invocation_started = True

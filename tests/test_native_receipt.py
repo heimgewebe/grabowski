@@ -2352,7 +2352,7 @@ class NativeAppReleaseTests(unittest.TestCase):
         tested = dict(self.live, approved="/nix/store/" + "c" * 32 + "-nixos-system-heim-pc-26.11")
         for digests, status in (((None, None), None),
                                 ((None, IDENTITY), "day2_owner_bootstrap_required"),
-                                ((IDENTITY, None), "day2_auto_promotion_disabled")):
+                                ((IDENTITY, None), None)):
             with self.subTest(status=status), patch.object(
                     native, "_auto_promotion_policy_digest", side_effect=digests), patch.object(
                     native, "promote") as promote:
@@ -2385,6 +2385,20 @@ class NativeAppReleaseTests(unittest.TestCase):
                 native, "promote") as promote:
             self.assertIsNone(native._automatic_postboot_promotion(self.op, Mock(), self.live))
             promote.assert_not_called()
+
+    def test_automatic_app_release_continues_when_promotion_is_disabled(self):
+        tested = dict(self.live, approved="/nix/store/" + "c" * 32 + "-nixos-system-heim-pc-26.11")
+        with patch.object(native, "_auto_promotion_policy_digest",
+                          side_effect=[IDENTITY, None]), patch.object(native, "promote") as promote:
+            result, planner, task, _ = self.run_release(
+                live=tested, parameters={"automatic": "true"}, staged_supported=True,
+                realized=self.package)
+            self.assertEqual("release_pending", result["status"])
+            self.assertFalse(result["reboot_requested"])
+            self.assertFalse(result["system_activation_requested"])
+            promote.assert_not_called()
+            planner.assert_not_called()
+            task.assert_called_once()
 
     def test_app_reconciler_runs_native_postboot_before_any_app_effect(self):
         with patch.object(native, "_automatic_postboot_promotion",
