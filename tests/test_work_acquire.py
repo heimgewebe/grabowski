@@ -8384,6 +8384,114 @@ class WorkAcquireTests(unittest.TestCase):
         self.assertEqual(fresh, stored["terminal_closeout"]["checkout_physical_identity"])
         self.assertEqual(receipt["receipt_sha256"], stored["terminal_closeout"]["expected_receipt_sha256"])
 
+    def test_same_checkout_witness_continuity_recovers_only_exact_native_predecessor(self) -> None:
+        physical = work_acquire.physical_checkout
+        witness = {
+            k: {"filesystem_uuid": "1" * 32, "handle_type": 77,
+                "file_handle": f"{i:016x}"}
+            for i, k in enumerate(("root", "git_dir", "common_dir"), 1)
+        }
+
+        def identity(device, *, witness_value=witness, inode_delta=0, split=False):
+            material = {
+                "schema_version": 1, "kind": physical.KIND,
+                "root": {"path": str(self.target), "device": device, "inode": 2},
+                "git_dir": {"path": str(self.root / "git-dir"),
+                            "device": device + int(split), "inode": 3 + inode_delta},
+                "common_dir": {"path": str(self.repo / ".git"),
+                               "device": device, "inode": 4},
+            }
+            digest = physical._identity_sha256(material)
+            value = {**material, "physical_identity_sha256": digest}
+            if witness_value is not None:
+                value["historical_witness"] = witness_value
+                value["historical_witness_sha256"] = physical._historical_witness_digest(
+                    digest, witness_value)
+            return value
+
+        old = identity(52)
+        legacy_successor = identity(52, witness_value=None)
+        fresh = identity(49)
+        with self.native_pr_closeout_fixture(source_kind="github_issue") as (invoke, path, _, mocks, _release):
+            mocks["physical"].return_value = old
+            invoke(selector_only=True)
+            prior = work_acquire._read_state(path)
+        assert prior is not None
+        inputs, record = self.store_lane({
+            **self.parameters(), "source_kind": "work_lane",
+            "source_id": prior["lane_id"], "scoped_writer_actor": None,
+            "idempotency_key": "witness-continuity-successor",
+        })
+        lane_id = record["lane_id"]
+        old_lifecycle = prior["worktree_receipt"]["lifecycle"]
+        owner = inputs["lease_owner_id"]
+        handoff = {
+            "schema_version": 1, "kind": "grabowski.same_checkout_handoff",
+            "predecessor_lane_id": prior["lane_id"],
+            "predecessor_receipt_sha256": prior["receipt_sha256"],
+            "successor_lane_id": lane_id,
+            "successor_inputs_sha256": work_acquire._sha(inputs),
+            "checkout_key": old_lifecycle["checkout_key"],
+            "physical_checkout": legacy_successor,
+            "retained_identity": {"owner_id": prior["inputs"]["lease_owner_id"],
+                                  "expected_branch": inputs["branch"], "expected_head": SHA},
+            "publication": {"pr_number": 1845, "state": "OPEN",
+                            "head_ref_name": inputs["branch"], "head_sha": SHA},
+        }
+        def bind_handoff(material):
+            return {**material, "handoff_sha256": work_acquire._sha(material)}
+        lifecycle_source = {"kind": "work_lane", "id": lane_id}
+        lifecycle = {
+            "checkout_key": old_lifecycle["checkout_key"], "checkout_path": str(self.target),
+            "owner_id": owner, "source": lifecycle_source, "expected_branch": inputs["branch"],
+            "expected_head": SHA, "physical_checkout": legacy_successor,
+        }
+        record = work_acquire._write_state(self.state / f"{lane_id}.json", {
+            **record, "lifecycle_source": lifecycle_source, "checkout_handoff": bind_handoff(handoff),
+            "worktree_receipt": {"lifecycle": lifecycle},
+        })
+        def capture(path, *, include_stable_witness=False):
+            self.assertEqual(str(self.target), str(path))
+            return fresh if include_stable_witness else identity(49, witness_value=None)
+        with patch.object(physical, "capture_physical_checkout_identity", side_effect=capture):
+            self.assertEqual(
+                fresh, work_acquire._terminal_checkout_physical_identity(record))
+            self.assertEqual(
+                fresh, work_acquire._verify_lane_physical_continuity(record, legacy_successor))
+            # The generic verifier remains deliberately fail-closed.
+            with self.assertRaises(physical.HistoricalDeviceRemapUnproven):
+                physical.verify_physical_checkout_identity(
+                    legacy_successor, allow_historical_device_remap=True)
+            for changed in (
+                {**handoff, "predecessor_receipt_sha256": "f" * 64},
+                {**handoff, "successor_inputs_sha256": "e" * 64},
+                {**handoff, "checkout_key": "d" * 64},
+                {**handoff, "publication": {**handoff["publication"], "pr_number": 1846}},
+            ):
+                with self.subTest(changed=changed), self.assertRaises(RuntimeError):
+                    work_acquire._terminal_checkout_physical_identity(
+                        {**record, "checkout_handoff": bind_handoff(changed)})
+            with self.assertRaises(RuntimeError):
+                work_acquire._terminal_checkout_physical_identity(
+                    {**record, "checkout_handoff": None})
+        other_witness = {**witness, "root": {**witness["root"], "file_handle": "f" * 16}}
+        for observed in (identity(49, witness_value=None),
+                         identity(49, witness_value=other_witness),
+                         identity(49, inode_delta=1), identity(49, split=True)):
+            def changed_capture(path, *, include_stable_witness=False):
+                return observed if include_stable_witness else {
+                    k: v for k, v in observed.items()
+                    if k not in {"historical_witness", "historical_witness_sha256"}
+                }
+            with (
+                self.subTest(observed=observed),
+                patch.object(physical, "capture_physical_checkout_identity", side_effect=changed_capture),
+                self.assertRaises(RuntimeError),
+            ):
+                work_acquire._terminal_checkout_physical_identity(record)
+        self.assertEqual(prior, work_acquire._read_state(self.state / f"{prior['lane_id']}.json"))
+        self.assertEqual(record, work_acquire._read_state(self.state / f"{lane_id}.json"))
+
     def test_candidate_adopted_defers_resource_release_until_publication_closeout(self) -> None:
         params = self.parameters()
         inputs, receipt = self.store_lane(params)
