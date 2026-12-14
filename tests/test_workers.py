@@ -8151,6 +8151,200 @@ globalThis.fetch = async () => ({
         self.assertIn("JSON.stringify(expected.interaction_state || null)", node)
 
 
+    def test_personal_attachment_is_exclusive_with_launch_parameters(self) -> None:
+        for arguments in (
+            {"executable": str(self.binary)}, {"port": 9222}, {"args": []},
+            {"persistent_profile": str(self.root / "other")},
+            {"operator_profile": "wiso-nicole"}, {"chromedriver_executable": "driver"},
+        ):
+            with self.subTest(arguments=arguments), patch.object(workers, "_start_personal_attachment") as start:
+                with self.assertRaisesRegex(ValueError, "exclusive"):
+                    workers.browser_start(attach_origin="https://example.test", **arguments)
+                start.assert_not_called()
+
+    def test_personal_profile_is_reserved_and_never_owned_by_worker(self) -> None:
+        with patch.object(workers.operator, "HOME", self.root):
+            profile = workers.worker_process.personal_chrome_profile(self.root)
+            profile.mkdir(mode=0o700, parents=True)
+            marker = profile / "owner-file"
+            marker.write_text("owner-controlled")
+            for candidate in (profile, profile.parent, profile / "nested"):
+                with self.assertRaisesRegex(PermissionError, "owner-launched"):
+                    workers._browser_profile("a" * 20, str(candidate))
+            identity = {"profile": str(profile), "launcher": str(self.binary.resolve()), "port": 9239}
+            with patch.object(workers, "_configured_canonical_chrome", return_value=self.binary.resolve()), patch.object(
+                workers.worker_process, "personal_chrome_identity", return_value=identity
+            ), patch.object(workers.shutil, "which", return_value=str(self.binary)), patch.object(
+                workers.operator, "_run", return_value=result()
+            ) as run:
+                public = workers.browser_start(attach_origin="https://example.test", runtime_seconds=60)["worker"]
+                record = workers._row(public["worker_id"])
+                config = json.loads(Path(record["config_path"]).read_text())
+                self.assertEqual(config["kind"], "browser-attachment")
+                self.assertIsNone(public["port"])
+                self.assertFalse(workers._browser_native_close(record))
+                self.assertEqual(public["control_plane"]["intent"]["browser_owned_by_worker"], False)
+                self.assertIn("--property=KillMode=control-group", run.call_args.args[0])
+                self.assertNotIn(f"--property=ReadWritePaths={profile}", run.call_args.args[0])
+                self.assertNotIn(str(profile), json.loads(record["ephemeral_paths_json"]))
+            terminal = inactive_unit_result()
+            with patch.object(workers.operator, "_run", return_value=terminal), patch.object(
+                workers, "_browser_native_listener_closed", side_effect=AssertionError("personal listener is not owned")
+            ):
+                stopped = workers.worker_stop(public["worker_id"], expected_kind="browser")
+            self.assertEqual(stopped["worker"]["state"], "stopped")
+            self.assertEqual(marker.read_text(), "owner-controlled")
+            self.assertTrue(profile.is_dir())
+            for key in public["lease_keys"]:
+                self.assertIsNone(workers.resources.inspect_resource(key))
+
+    def test_personal_attachment_locator_rejects_noncanonical_data(self) -> None:
+        wp = workers.worker_process
+        valid = b"9239\n/devtools/browser/12345678-1234-1234-1234-123456789abc\n"
+        self.assertEqual(wp._personal_devtools_locator(valid)[0], 9239)
+        for raw in (b"80\n/devtools/browser/12345678-1234-1234-1234-123456789abc\n",
+                    b"9239\nws://example.test/\n", b"9239\n/devtools/page/12345678-1234-1234-1234-123456789abc\n",
+                    valid + b"third-line\n"):
+            with self.subTest(raw=raw), self.assertRaises((ValueError, PermissionError)):
+                wp._personal_devtools_locator(raw)
+
+    def test_personal_attachment_missing_locator_is_fail_closed(self) -> None:
+        with patch.object(workers.operator, "HOME", self.root), patch.object(
+            workers, "_configured_canonical_chrome", return_value=self.binary.resolve()
+        ), patch.object(workers.worker_process, "personal_chrome_identity", side_effect=RuntimeError("no approved endpoint")), patch.object(workers, "_start") as start:
+            with self.assertRaisesRegex(RuntimeError, "no approved endpoint"):
+                workers.browser_start(attach_origin="https://example.test")
+            start.assert_not_called()
+
+    def test_personal_attachment_transport_consent_and_revocation_fixture(self) -> None:
+        # Exercise the actual persistent Node transport with controlled CDP
+        # messages. This is a protocol regression, not live Chrome consent.
+        import hmac
+        import time
+
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("Node.js is required for attachment transport regression")
+        for denied in (True, False):
+            with self.subTest(denied=denied), tempfile.TemporaryDirectory(prefix="pa-") as raw_dir:
+                root = Path(raw_dir)
+                profile = root / "profile"
+                profile.mkdir(mode=0o700)
+                locator = b"9239\n/devtools/browser/12345678-1234-1234-1234-123456789abc\n"
+                (profile / "DevToolsActivePort").write_bytes(locator)
+                (profile / "DevToolsActivePort").chmod(0o600)
+                metadata = profile.stat()
+                key = bytes.fromhex("ab" * 32)
+                (root / ".semantic-handle-key").write_text(key.hex())
+                (root / ".semantic-handle-key").chmod(0o600)
+                pid = os.getpid()
+                proc = Path("/proc") / str(pid)
+                identity = {"profile": str(profile), "profile_dev": str(metadata.st_dev),
+                            "profile_ino": str(metadata.st_ino), "pid": pid,
+                            "executable": os.readlink(proc / "exe"),
+                            "start_time": (proc / "stat").read_text().rsplit(")", 1)[1].split()[19],
+                            "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                            "locator_sha256": hashlib.sha256(locator).hexdigest(),
+                            "port": 9239, "launcher": "/nix/store/fake-google-chrome-159.0.8154.58/bin/google-chrome-stable"}
+                binding = root / ".personal-attach.json"
+                binding.write_text(json.dumps({"schema_version": 1, "identity": identity, "origin": "https://example.test"}))
+                binding.chmod(0o600)
+                script = root / "helper.mjs"
+                script.write_text(workers.BROWSER_SEMANTIC_NODE_SOURCE)
+                preload = root / "fixture.mjs"
+                preload.write_text("""
+import fs from 'node:fs';
+const root = process.env.PA_FIXTURE_ROOT;
+const info = () => ({targetId:'tab-1',type:'page',url: fs.existsSync(root+'/revoke')?'https://elsewhere.test/':'https://example.test/'});
+class FixtureWebSocket {
+  static OPEN = 1;
+  constructor(url) {
+    if (url !== 'ws://127.0.0.1:9239/devtools/browser/12345678-1234-1234-1234-123456789abc') throw Error('endpoint');
+    this.listeners = new Map(); this.readyState=0;
+    setTimeout(() => {
+      if(process.env.PA_DENIED==='1') {this.readyState=3;this.emit('close',{});}
+      else {this.readyState=1;this.emit('open',{});}
+    }, 30);
+  }
+  addEventListener(name, fn) {let list=this.listeners.get(name)||[];list.push(fn);this.listeners.set(name,list);}
+  emit(name,event){for(const fn of this.listeners.get(name)||[])fn(event);}
+  close(){this.readyState=3;this.emit('close',{});}
+  send(raw){
+    const c=JSON.parse(raw);
+    fs.appendFileSync(root+'/commands', c.method+'\\n');
+    let r={};
+    if(c.method==='Browser.getVersion') r={product:'Chrome/159.0.8154.58'};
+    else if(c.method==='Target.getTargets') r={targetInfos:[info(),{targetId:'other',type:'page',url:'https://other.test/'}]};
+    else if(c.method==='Target.attachToTarget') {
+      if(c.params.targetId!=='tab-1'||c.params.flatten!==true)throw Error('wrong target');
+      r={sessionId:'selected'};
+    }
+    else if(c.method==='Target.getTargetInfo') r={targetInfo:info()};
+    else {
+      if(c.sessionId!=='selected') throw Error('page session not pinned');
+      if(c.method==='Page.getFrameTree')r={frameTree:{frame:{id:'main',loaderId:'loader'}}};
+      else if(c.method==='Page.getNavigationHistory')r={currentIndex:0,entries:[{id:1}]};
+      else if(c.method==='Runtime.evaluate')r={result:{value:{origin:'https://example.test',ready_state:'complete',title:'Fixture'}}};
+      else if(c.method==='Accessibility.getFullAXTree')r={nodes:[]};
+      else if(!['Runtime.enable','Page.enable','DOM.enable','Accessibility.enable'].includes(c.method))throw Error('unexpected command');
+    }
+    queueMicrotask(()=>this.emit('message',{data:JSON.stringify({id:c.id,result:r,...(c.sessionId?{sessionId:c.sessionId}:{})})}));
+  }
+}
+globalThis.WebSocket=FixtureWebSocket;
+""")
+                process = subprocess.Popen(
+                    [node, "--import", str(preload), str(script), "--personal-attach", str(binding)],
+                    env={**os.environ, "PA_FIXTURE_ROOT": str(root), "PA_DENIED": "1" if denied else "0"},
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                endpoint = root / ".personal-attach.sock"
+
+                def exchange(request):
+                    data = json.dumps(request, separators=(",", ":"), sort_keys=True)
+                    mac = hmac.new(key, b"personal-attachment-v1:" + data.encode(), hashlib.sha256).hexdigest()
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                        conn.settimeout(4)
+                        conn.connect(str(endpoint))
+                        conn.sendall((json.dumps({"request": data, "mac": mac}) + "\n").encode())
+                        with conn.makefile("rb") as stream:
+                            line = stream.readline(65537)
+                    return json.loads(line) if line else None
+
+                try:
+                    deadline = time.monotonic() + 5
+                    while not endpoint.exists() and process.poll() is None and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    if denied:
+                        self.assertEqual(process.wait(timeout=5), 1)
+                        self.assertFalse(endpoint.exists())
+                        self.assertFalse((root / "commands").exists())
+                    else:
+                        self.assertTrue(endpoint.exists())
+                        self.assertEqual(exchange({"op": "attachment_status"}), {"ready": True})
+                        common = {"schema_version": 1, "port": 9239, "timeout_ms": 5000}
+                        answer = exchange({**common, "op": "read_state"})
+                        self.assertTrue(answer["ok"], answer)
+                        self.assertEqual(answer["state"]["origin"], "https://example.test")
+                        answer = exchange({**common, "op": "download_audio"})
+                        self.assertFalse(answer["ok"], answer)
+                        (root / "revoke").touch()
+                        self.assertIsNone(exchange({"op": "attachment_status"}))
+                        self.assertEqual(process.wait(timeout=5), 1)
+                        commands = (root / "commands").read_text().splitlines()
+                        self.assertEqual(commands.count("Target.attachToTarget"), 1)
+                        self.assertNotIn("Browser.close", commands)
+                        self.assertNotIn("Page.navigate", commands)
+                    self.assertTrue(profile.is_dir())
+                    self.assertEqual((profile / "DevToolsActivePort").read_bytes(), locator)
+                finally:
+                    if process.poll() is None:
+                        process.terminate()
+                    process.communicate(timeout=5)
+
+
+
+
 
 class NativeFormChromiumTests(unittest.TestCase):
     """Exercise the actual semantic CDP program, not a mocked browser."""

@@ -1,6 +1,6 @@
 {
   "capability_source": "src/grabowski_capabilities.py",
-  "capability_source_sha256": "885bd07a96c4f3edf63afc7ee73ae820ca893f6bf271a0b76fac1e9dda729f37",
+  "capability_source_sha256": "328d86e12374d8e786400a8c88383a3cd5b0101abf3edc7cc9f64c41a1adfcc8",
   "contract": "config/runtime-entrypoint.json",
   "contract_sha256": "e2431ad8e387fa31f51eff48cb60b7f27e834e17009bc495d002581d0c74fec3",
   "integrity": {
@@ -2279,14 +2279,15 @@
     },
     {
       "category": "browser-worker",
-      "description": "Start Chrome/CDP, optionally with a named persistent operator profile.\n\noperator_profile resolves only below the dedicated managed profile root and is\nmutually exclusive with a raw persistent_profile. Named operator profiles use\na bounded six-hour default runtime when runtime_seconds is omitted. Omit both\nexecutable and port to ensure a named operator profile on demand: resolve the\nunique declared stable Chrome, reuse an exact healthy leased worker or start\nwith a loopback port candidate. Explicit executable/port calls remain starts.\n\nSupplying ``chromedriver_executable`` does not select BiDi directly. Grabowski first\nstarts the canonical Chrome/CDP worker and returns it when the CDP endpoint becomes\nready. Only when CDP startup remains unavailable before any worker is returned does\nGrabowski terminalize that private primary attempt and start a new Chrome/WebDriver-\nBiDi worker on the same leased loopback port. No later worker/backend switch exists.",
+      "description": "Start Chrome/CDP, optionally with a named persistent operator profile.\n\nattach_origin attaches to one owner-started tab at the exact HTTP(S) origin in the\ndedicated personal Chrome profile. Enable remote debugging manually in Chrome,\napprove the native connection dialog, then check worker status. Stop detaches\nthe connector only. It never closes the personal browser. Launch arguments\nare forbidden in attachment mode.\n\noperator_profile resolves only below the dedicated managed profile root and is\nmutually exclusive with a raw persistent_profile. Named operator profiles use\na bounded six-hour default runtime when runtime_seconds is omitted. Omit both\nexecutable and port to ensure a named operator profile on demand: resolve the\nunique declared stable Chrome, reuse an exact healthy leased worker or start\nwith a loopback port candidate. Explicit executable/port calls remain starts.\n\nSupplying ``chromedriver_executable`` does not select BiDi directly. Grabowski first\nstarts the canonical Chrome/CDP worker and returns it when the CDP endpoint becomes\nready. Only when CDP startup remains unavailable before any worker is returned does\nGrabowski terminalize that private primary attempt and start a new Chrome/WebDriver-\nBiDi worker on the same leased loopback port. No later worker/backend switch exists.",
       "effects": [
         "process-start",
         "profile-create-or-use",
-        "loopback-listener"
+        "loopback-listener",
+        "consent-bound-browser-connection"
       ],
       "id": "grabowski_browser_worker_start",
-      "purpose": "Start an agent-owned browser with a loopback-only debugging endpoint.",
+      "purpose": "Start an agent-owned browser, or connect to a dedicated owner-started Chrome tab after native Chrome approval.",
       "read_only": false,
       "reversibility": "worker-stop",
       "risk_class": "high",
@@ -2346,7 +2347,7 @@
         "ephemeral-state-remove"
       ],
       "id": "grabowski_browser_worker_stop",
-      "purpose": "Stop one isolated browser worker and clean ephemeral state.",
+      "purpose": "Stop an isolated browser worker or disconnect an owner-started Chrome attachment without closing the browser.",
       "read_only": false,
       "reversibility": "worker-restart",
       "risk_class": "medium",

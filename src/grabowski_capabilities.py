@@ -1106,10 +1106,9 @@ TOOL_PROFILES.update(
     {
         "grabowski_browser_worker_start": {
             "category": "browser-worker",
-            "purpose": "Start an agent-owned browser with a loopback-only "
-            "debugging endpoint.",
+            "purpose": "Start an agent-owned browser, or connect to a dedicated owner-started Chrome tab after native Chrome approval.",
             "risk_class": "high",
-            "effects": ["process-start", "profile-create-or-use", "loopback-listener"],
+            "effects": ["process-start", "profile-create-or-use", "loopback-listener", "consent-bound-browser-connection"],
             "reversibility": "worker-stop",
         },
         "grabowski_browser_worker_stored_form_action": {
@@ -1141,7 +1140,7 @@ TOOL_PROFILES.update(
         },
         "grabowski_browser_worker_stop": {
             "category": "browser-worker",
-            "purpose": "Stop one isolated browser worker and clean ephemeral state.",
+            "purpose": "Stop an isolated browser worker or disconnect an owner-started Chrome attachment without closing the browser.",
             "risk_class": "medium",
             "effects": ["process-stop", "lease-release", "ephemeral-state-remove"],
             "reversibility": "worker-restart",

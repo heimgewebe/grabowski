@@ -16,6 +16,8 @@ import socket
 import sqlite3
 import stat
 import sys
+import struct
+import grabowski_worker_process as worker_process
 import time
 import uuid
 from typing import Any
@@ -350,6 +352,9 @@ def _browser_profile(
         profile.mkdir(parents=True, exist_ok=False, mode=0o700)
         return profile, True
     candidate = _normalized_browser_profile_candidate(persistent_profile)
+    personal = worker_process.personal_chrome_profile(operator.HOME)
+    if candidate == personal or personal in candidate.parents or candidate in personal.parents:
+        raise PermissionError("Personal Chrome is owner-launched; use attach_origin")
     if (
         not allow_managed_operator_profile
         and _browser_profile_overlaps_managed_root(candidate)
@@ -615,9 +620,160 @@ def _browser_adapter_launch_argv(
     ]
 
 
+PERSONAL_ATTACHMENT_OPERATIONS = frozenset({
+    "read_state", "navigate", "activate", "scroll_into_view", "click_button",
+    "click_gridcell", "hover_button", "fill_text", "press_enter",
+    "set_native_value", "verify_native_value",
+})
+PERSONAL_ATTACHMENT_FILES = (
+    worker_process.PERSONAL_ATTACHMENT_BINDING,
+    worker_process.PERSONAL_ATTACHMENT_SCRIPT,
+    worker_process.PERSONAL_ATTACHMENT_SOCKET,
+)
+
+
+def _is_personal_attachment(record: dict[str, Any]) -> bool:
+    return (record.get("kind") == "browser"
+            and record.get("profile_path") == str(worker_process.personal_chrome_profile(operator.HOME)))
+
+
+def _personal_attachment_binding(record: dict[str, Any]) -> dict[str, Any]:
+    directory = Path(record["config_path"]).parent
+    if directory != WORKER_STATE / "instances" / record["worker_id"]:
+        raise PermissionError("personal connector directory identity differs")
+    argv = json.loads(record.get("argv_json") or "[]")
+    if len(argv) != 4 or argv[1:] != [
+        str(directory / worker_process.PERSONAL_ATTACHMENT_SCRIPT),
+        "--personal-attach",
+        str(directory / worker_process.PERSONAL_ATTACHMENT_BINDING),
+    ]:
+        raise PermissionError("personal connector launch identity differs")
+    binding = worker_process.read_personal_attachment_binding(
+        directory / worker_process.PERSONAL_ATTACHMENT_BINDING, operator.HOME
+    )
+    if (binding["identity"]["launcher"] != record["executable"]
+            or binding["identity"]["port"] != record["port"]):
+        raise PermissionError("personal connector browser identity differs")
+    return binding
+
+
+def _personal_attachment_request(record: dict[str, Any], request: dict[str, Any], *, timeout_seconds: int) -> dict[str, Any]:
+    _personal_attachment_binding(record)
+    if request.get("op") not in PERSONAL_ATTACHMENT_OPERATIONS | {"attachment_status"}:
+        raise PermissionError("operation is not supported on personal attachments")
+    directory = Path(record["config_path"]).parent
+    endpoint = directory / worker_process.PERSONAL_ATTACHMENT_SOCKET
+    metadata = endpoint.lstat()
+    if (not stat.S_ISSOCK(metadata.st_mode) or metadata.st_uid != os.geteuid()
+            or metadata.st_mode & 0o077):
+        raise PermissionError("personal connector socket metadata is unsafe")
+    for resource in (f"port:{record['port']}", f"browser-profile:{record['profile_path']}"):
+        lease = resources.inspect_resource(resource, read_only=True)
+        if lease is None or lease.get("owner_id") != f"worker:{record['worker_id']}":
+            raise PermissionError("personal connector lease is no longer owned")
+    data = _canonical_json(request)
+    mac = hmac.new(_browser_semantic_handle_key(record), b"personal-attachment-v1:" + data.encode("utf-8"), hashlib.sha256).hexdigest()
+    wire = (_canonical_json({"request": data, "mac": mac}) + "\n").encode("utf-8")
+    if len(wire) > 262144:
+        raise ValueError("personal connector request exceeds bound")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(timeout_seconds)
+        conn.connect(str(endpoint))
+        pid, uid, _gid = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+        if uid != os.geteuid() or pid <= 0:
+            raise PermissionError("personal connector peer owner differs")
+        cgroups = Path(f"/proc/{pid}/cgroup").read_text().splitlines()
+        if not any(record["unit"] in line.rsplit(":", 1)[-1].split("/") for line in cgroups):
+            raise PermissionError("personal connector peer is not its native worker unit")
+        conn.sendall(wire)
+        received = bytearray()
+        deadline = time.monotonic() + timeout_seconds
+        while len(received) <= 65536 and b"\n" not in received:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("personal connector response expired")
+            conn.settimeout(remaining)
+            block = conn.recv(min(8192, 65537 - len(received)))
+            if not block:
+                break
+            received.extend(block)
+    if len(received) > 65536 or not received.endswith(b"\n") or received.count(b"\n") != 1:
+        raise RuntimeError("personal connector returned no bounded receipt")
+    payload = json.loads(received)
+    if not isinstance(payload, dict):
+        raise RuntimeError("personal connector receipt is invalid")
+    return payload
+
+
+def _personal_attachment_health(record: dict[str, Any]) -> dict[str, Any]:
+    try:
+        _personal_attachment_binding(record)
+        endpoint = Path(record["config_path"]).parent / worker_process.PERSONAL_ATTACHMENT_SOCKET
+        if not endpoint.exists():
+            return {"state": "awaiting-user-consent-or-target"}
+        result = _personal_attachment_request(record, {"op": "attachment_status"}, timeout_seconds=2)
+        return {"state": "ready" if result.get("ready") is True else "target_unavailable"}
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        return {"state": "target_unavailable"}
+
+
+def _start_personal_attachment(origin: str, runtime_seconds: int) -> dict[str, Any]:
+    origin = _validate_browser_navigation_target(origin)
+    parsed = urlsplit(origin)
+    if origin != f"{parsed.scheme}://{parsed.netloc}" or len(origin) > 512:
+        raise ValueError("attach_origin must be an exact HTTP(S) origin without path")
+    profile = worker_process.personal_chrome_profile(operator.HOME)
+    lease = resources.inspect_resource(f"browser-profile:{profile}")
+    if lease is not None:
+        owner = lease.get("owner_id", "")
+        if not owner.startswith("worker:"):
+            raise PermissionError("personal Chrome profile already has another lease owner")
+        record = _row(owner.removeprefix("worker:"))
+        if not _is_personal_attachment(record):
+            raise PermissionError("existing profile lease does not identify a personal connector")
+        binding = _personal_attachment_binding(record)
+        if binding.get("origin") != origin or record["runtime_seconds"] != runtime_seconds:
+            raise ValueError("existing connector has different binding; detach first")
+        public = worker_status(record["worker_id"], expected_kind="browser")
+        if public["state"] == "running":
+            return {"worker": public, "launcher": public["launcher"], "reused": True}
+        raise RuntimeError("existing connector must be reconciled before new attachment")
+    connection = _read_database()
+    if connection is not None:
+        try:
+            rows = connection.execute(
+                "SELECT worker_id FROM workers WHERE profile_path=? AND state IN ('launching','running','interrupted')",
+                (str(profile),),
+            ).fetchall()
+        finally:
+            connection.close()
+        if rows:
+            raise RuntimeError("previous personal connector requires terminal reconciliation")
+    binary = _configured_canonical_chrome()
+    if binary is None:
+        raise RuntimeError("canonical Chrome Stable executable is not declared")
+    identity = worker_process.personal_chrome_identity(operator.HOME, binary)
+    node = shutil.which("node")
+    if not node or not Path(node).is_absolute() or not os.access(node, os.X_OK):
+        raise RuntimeError("Node.js is required for personal Chrome attachment")
+    identifier = uuid.uuid4().hex[:20]
+    directory = WORKER_STATE / "instances" / identifier
+    argv = [node, str(directory / worker_process.PERSONAL_ATTACHMENT_SCRIPT), "--personal-attach",
+            str(directory / worker_process.PERSONAL_ATTACHMENT_BINDING)]
+    config = {"schema_version": 1, "kind": "browser-attachment", "argv": argv,
+              "environment": {"HOME": str(operator.HOME)}, "xvfb_argv": None, "worker_id": identifier}
+    return _start(kind="browser", executable=binary, argv=argv, config=config, profile_path=profile,
+                  port=identity["port"], display_number=None,
+                  lease_keys=[f"port:{identity['port']}", f"browser-profile:{profile}"],
+                  ephemeral_paths=[], runtime_seconds=runtime_seconds, writable_paths=[WORKER_STATE],
+                  attachment_binding={"schema_version": 1, "identity": identity, "origin": origin})
+
+
+
 def _browser_native_close(record: dict[str, Any]) -> bool:
     return (
         record.get("kind") == "browser"
+        and not _is_personal_attachment(record)
         and "--remote-debugging-pipe" in json.loads(record.get("argv_json") or "[]")
     )
 
@@ -654,6 +810,8 @@ def _browser_profile_identity(profile_path: str | None) -> str | None:
 
 
 def _browser_profile_scope_kind(record: dict[str, Any]) -> str:
+    if _is_personal_attachment(record):
+        return "personal-chrome-attachment"
     mode = _browser_profile_mode(record)
     if mode == "ephemeral":
         return "worker-ephemeral"
@@ -669,6 +827,10 @@ def _browser_profile_scope_kind(record: dict[str, Any]) -> str:
 
 
 def _browser_control_recovery(record: dict[str, Any], control_state: str) -> dict[str, Any]:
+    if _is_personal_attachment(record):
+        return {"required": control_state == "target_unavailable", "supported": True,
+                "action": "detach-and-request-new-consent" if control_state == "target_unavailable" else "none",
+                "profile_reusable": True}
     if control_state == "process_stopping":
         return {"required": False, "supported": True, "action": "none",
                 "profile_reusable": False}
@@ -695,6 +857,8 @@ def _browser_control_recovery(record: dict[str, Any], control_state: str) -> dic
 def _browser_cdp_target_health(
     record: dict[str, Any], *, require_single: bool = False
 ) -> dict[str, Any]:
+    if _is_personal_attachment(record):
+        return _personal_attachment_health(record)
     adapter = _browser_record_adapter(record)
     if adapter.get("protocol") != "cdp":
         return {"state": "not_applicable"}
@@ -743,6 +907,12 @@ def _browser_control_plane(record: dict[str, Any]) -> dict[str, Any]:
     runtime_contract = _browser_adapter_runtime_contract(
         adapter, port=record.get("port")
     )
+    attached = _is_personal_attachment(record)
+    if attached:
+        runtime_contract = {**runtime_contract,
+            "endpoint": {**runtime_contract["endpoint"], "port": None},
+            "capabilities": ["consent-bound-attachment", "exclusive-profile-lease",
+                             "selected-page-semantic-gateway", "disconnect-without-browser-close"]}
     profile_path = record.get("profile_path")
     profile_mode = _browser_profile_mode(record)
     profile_identity = _browser_profile_identity(profile_path)
@@ -779,7 +949,8 @@ def _browser_control_plane(record: dict[str, Any]) -> dict[str, Any]:
         },
         "intent": {
             "kind": "browser-session",
-            "effect_class": "managed-runtime-process",
+            "effect_class": "managed-runtime-connection" if attached else "managed-runtime-process",
+            **({"browser_owned_by_worker": False} if attached else {}),
         },
         "adapter": {
             "id": adapter["adapter_id"],
@@ -1068,7 +1239,7 @@ def _public(record: dict[str, Any]) -> dict[str, Any]:
         "executable": record["executable"],
         "argv": operator._redact_argv(json.loads(record["argv_json"])),
         "profile_path": record["profile_path"],
-        "port": record["port"],
+        "port": None if _is_personal_attachment(record) else record["port"],
         "display_number": record["display_number"],
         "runtime_seconds": record["runtime_seconds"],
         "created_at_unix": record["created_at_unix"],
@@ -1301,6 +1472,21 @@ def _browser_audio_artifact(directory: Path, guid: Any, received_bytes: Any) -> 
 def _cleanup_browser_private_artifacts(record: dict[str, Any]) -> dict[str, Any]:
     directory = WORKER_STATE / "instances" / record["worker_id"]
     result = _cleanup_browser_bidi_session_file(directory)
+    if _is_personal_attachment(record):
+        for name in PERSONAL_ATTACHMENT_FILES:
+            path = directory / name
+            try:
+                metadata = path.lstat()
+                expected_type = stat.S_ISSOCK if name == worker_process.PERSONAL_ATTACHMENT_SOCKET else stat.S_ISREG
+                if not expected_type(metadata.st_mode) or metadata.st_uid != os.geteuid():
+                    raise PermissionError("personal connector artifact identity differs")
+                path.unlink()
+                result["removed"].append(str(path))
+            except FileNotFoundError:
+                result["already_absent"].append(str(path))
+            except OSError:
+                result["errors"].append({"path": str(path), "error": "personal connector cleanup failed"})
+                result["status"] = "partial"
     try:
         audio = _browser_audio_directory(record)
         metadata = audio.lstat()
@@ -1853,7 +2039,7 @@ def _observe(record: dict[str, Any], *, periodic: bool = False) -> dict[str, Any
     # A refused TCP connection alone cannot prove that the profile-owning
     # child has stopped writing. Unavailable or incomplete native status
     # must keep the existing owner and reject new browser actions.
-    native_status_unknown = native_close and (
+    native_status_unknown = (native_close or _is_personal_attachment(record)) and (
         result["returncode"] != 0
         or result.get("timed_out") is True
         or result.get("stdout_truncated") is True
@@ -1897,6 +2083,7 @@ def _start(
     ephemeral_paths: list[Path],
     runtime_seconds: int,
     writable_paths: list[Path],
+    attachment_binding: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     worker_id = config.pop("worker_id")
     directory = _worker_directory(worker_id)
@@ -1904,6 +2091,13 @@ def _start(
     try:
         if kind == "browser":
             _write_browser_semantic_handle_key(directory)
+        if attachment_binding is not None:
+            if (kind != "browser" or config.get("kind") != "browser-attachment"
+                    or profile_path != worker_process.personal_chrome_profile(operator.HOME)
+                    or profile_path in ephemeral_paths):
+                raise PermissionError("invalid personal attachment launch binding")
+            _write_private_action_file(directory / worker_process.PERSONAL_ATTACHMENT_SCRIPT, BROWSER_SEMANTIC_NODE_SOURCE)
+            _write_private_action_file(directory / worker_process.PERSONAL_ATTACHMENT_BINDING, _canonical_json(attachment_binding) + "\n")
         config_path = _write_config(directory, config)
     except Exception:
         for path in reversed(ephemeral_paths):
@@ -2842,6 +3036,8 @@ def browser_stored_form_action(
             or public.get("control_plane", {}).get("outcome", {}).get("control_state") == "process_stopping"):
         raise RuntimeError("browser worker is not running or is stopping")
     record = _row(identifier)
+    if _is_personal_attachment(record):
+        raise PermissionError("stored-form actions are not supported on personal attachments")
     if not isinstance(record.get("port"), int):
         raise RuntimeError("browser worker has no CDP port")
     port_lease = resources.inspect_resource(f"port:{record['port']}", read_only=True)
@@ -3265,9 +3461,12 @@ _BROWSER_NODE_RESULT_TO_OUTCOME = {
 }
 BROWSER_SEMANTIC_NODE_SOURCE = r"""
 import fs from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import net from 'node:net';
+import path from 'node:path';
 
-const request = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+async function runSemantic(request, attached = null) {
+let attachedResult = null;
 let ws = null;
 let nextId = 1;
 let receiptEmitted = false;
@@ -3324,6 +3523,7 @@ const semanticRoles = new Set([
 function emit(payload, status = 0) {
   if (receiptEmitted) return;
   receiptEmitted = true;
+  if (attached) { attachedResult = payload; return; }
   const line = JSON.stringify(payload) + '\n';
   process.exitCode = status;
   const finish = () => {
@@ -3373,6 +3573,7 @@ async function connect(url) {
 }
 
 async function call(method, params = {}) {
+  if (attached) return attached.call(method, params, request.timeout_ms);
   if (!ws || ws.readyState !== WebSocket.OPEN) throw new Error('transport');
   const id = nextId++;
   return await new Promise((resolve, reject) => {
@@ -4770,13 +4971,14 @@ async function readState() {
   if (stateResponse.exceptionDetails) throw new Error('protocol');
   const state = stateResponse.result ? stateResponse.result.value : undefined;
   if (!state || typeof state.origin !== 'string') throw new Error('protocol');
+  if (attached && state.origin !== attached.origin) throw new Error('protocol');
   const textOnly = request.observation_filter && request.observation_filter.role === 'text';
   if (request.observation_filter && request.observation_filter.expected_origin &&
       state.origin !== request.observation_filter.expected_origin) throw new Error('protocol');
   const observation = textOnly
     ? await readTextElements(identity, request.observation_filter)
     : {elements: await readElements(identity)};
-  if ((textOnly || (request.observation_filter && request.observation_filter.context_scope_role)) && JSON.stringify(identity) !== JSON.stringify(await readNavigationIdentity())) {
+  if ((attached || textOnly || (request.observation_filter && request.observation_filter.context_scope_role)) && JSON.stringify(identity) !== JSON.stringify(await readNavigationIdentity())) {
     throw new Error('protocol');
   }
   return {
@@ -4927,6 +5129,14 @@ async function performCorrelatedNavigation(before, navigationTarget) {
 }
 
 try {
+  if (attached) {
+    attached.setEventHandler((message) => {
+      if (message.method === 'Page.navigatedWithinDocument' && typeof message.params?.frameId === 'string') {
+        sameDocumentNavigations.push({frame_id: message.params.frameId});
+        if (sameDocumentNavigations.length > 16) sameDocumentNavigations.shift();
+      }
+    });
+  } else {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), request.timeout_ms);
   const response = await fetch(`http://127.0.0.1:${request.port}/json/list`, {signal: controller.signal});
@@ -4945,6 +5155,7 @@ try {
   if (matches.length !== 1) throw new Error('target-discovery');
 
   await connect(matches[0].webSocketDebuggerUrl);
+  }
   await call('Runtime.enable');
   await call('Page.enable');
   await call('DOM.enable');
@@ -5519,8 +5730,10 @@ try {
   const code = ['transport', 'protocol', 'target-discovery', 'element-contract', 'navigation-error', 'navigation-uncorrelated', 'stale-snapshot', 'text-snapshot-unavailable', 'text-root-unavailable', 'text-layout-unavailable'].includes(error.message)
     ? error.message : 'protocol';
   emit({schema_version: 1, ok: false, result_code: code, state: null}, 1);
+} finally { if (attached) attached.setEventHandler(null); }
+return attachedResult;
 }
-"""
+""" + worker_process.PERSONAL_ATTACHMENT_NODE_TAIL
 
 
 class _BrowserSemanticError(RuntimeError):
@@ -5607,6 +5820,10 @@ def _run_node_browser_semantic(
     *,
     timeout_seconds: int,
 ) -> dict[str, Any]:
+    if _is_personal_attachment(record):
+        payload = _personal_attachment_request(record, request, timeout_seconds=timeout_seconds + 5)
+        execution = {"stdout": _canonical_json(payload), "returncode": 0 if payload.get("ok") is True else 1}
+        return _validate_node_browser_semantic_receipt(execution, request)
     node = shutil.which("node")
     if not node:
         raise RuntimeError("Node.js is required for browser CDP actions")
@@ -5647,6 +5864,10 @@ def _run_node_browser_semantic(
                 created_path.unlink()
             except FileNotFoundError:
                 pass
+    return _validate_node_browser_semantic_receipt(execution, request)
+
+
+def _validate_node_browser_semantic_receipt(execution: dict[str, Any], request: dict[str, Any]) -> dict[str, Any]:
     lines = [line for line in execution.get("stdout", "").splitlines() if line.strip()]
     if not lines:
         returncode = execution.get("returncode")
@@ -6688,6 +6909,8 @@ def _browser_semantic_preflight(identifier: str) -> dict[str, Any]:
     if (observation["state"] != "running"
             or observation.get("browser_control", {}).get("state") == "process_stopping"):
         raise RuntimeError("browser worker is not running or is stopping")
+    if (_is_personal_attachment(record) and observation.get("browser_control", {}).get("state") != "ready"):
+        raise RuntimeError("personal Chrome connection is not approved and ready")
     if not isinstance(record.get("port"), int):
         raise RuntimeError("browser worker has no CDP port")
     port_lease = resources.inspect_resource(f"port:{record['port']}", read_only=True)
@@ -7820,7 +8043,13 @@ def browser_start(
     operator_profile: str | None = None,
     runtime_seconds: int | None = None,
     chromedriver_executable: str | None = None,
+    attach_origin: str | None = None,
 ) -> dict[str, Any]:
+    if attach_origin is not None:
+        if any(value is not None for value in (executable, port, args, persistent_profile, operator_profile, chromedriver_executable)):
+            raise ValueError("attach_origin is exclusive with browser launch arguments")
+        runtime = operator._job_runtime(DEFAULT_OPERATOR_BROWSER_RUNTIME_SECONDS if runtime_seconds is None else runtime_seconds)
+        return _start_personal_attachment(attach_origin, runtime)
     if persistent_profile is not None and operator_profile is not None:
         raise ValueError(
             "persistent_profile and operator_profile are mutually exclusive"
@@ -8036,7 +8265,10 @@ def _browser_private_cleanup_pending(record: dict[str, Any]) -> bool:
     if record.get("kind") != "browser":
         return False
     directory = WORKER_STATE / "instances" / str(record["worker_id"])
-    for name in (BROWSER_BIDI_SESSION_NAME, BROWSER_AUDIO_DOWNLOAD_NAME):
+    names = (BROWSER_BIDI_SESSION_NAME, BROWSER_AUDIO_DOWNLOAD_NAME)
+    if _is_personal_attachment(record):
+        names += PERSONAL_ATTACHMENT_FILES
+    for name in names:
         try:
             os.lstat(directory / name)
         except FileNotFoundError:
@@ -8196,7 +8428,7 @@ def _worker_stop_locked(worker_id: str, *, expected_kind: str | None = None) -> 
         max_output_bytes=operator.DEFAULT_OUTPUT_BYTES,
     )
     stop_succeeded = result.get("outcome_unknown") is not True and result["returncode"] == 0
-    readback = _observe(record) if stop_succeeded and _browser_native_close(record) else {}
+    readback = _observe(record) if stop_succeeded and (_browser_native_close(record) or _is_personal_attachment(record)) else {}
     if readback and not _terminal_observation_confirmed(record, readback):
         state = record["state"]
         stop_succeeded = False
@@ -8519,10 +8751,11 @@ def grabowski_browser_worker_start(
     operator_profile: str | None = None,
     runtime_seconds: int | None = None,
     chromedriver_executable: str | None = None,
+    attach_origin: str | None = None,
 ) -> dict[str, Any]:
     """Start Chrome/CDP, optionally with a named persistent operator profile.
 
-    operator_profile resolves only below the dedicated managed profile root and is
+    attach_origin attaches to one owner-started tab at the exact HTTP(S) origin in the\n    dedicated personal Chrome profile. Enable remote debugging manually in Chrome,\n    approve the native connection dialog, then check worker status. Stop detaches\n    the connector only. It never closes the personal browser. Launch arguments\n    are forbidden in attachment mode.\n\n    operator_profile resolves only below the dedicated managed profile root and is
     mutually exclusive with a raw persistent_profile. Named operator profiles use
     a bounded six-hour default runtime when runtime_seconds is omitted. Omit both
     executable and port to ensure a named operator profile on demand: resolve the
@@ -8544,6 +8777,7 @@ def grabowski_browser_worker_start(
         operator_profile=operator_profile,
         runtime_seconds=runtime_seconds,
         chromedriver_executable=chromedriver_executable,
+        attach_origin=attach_origin,
     )
     _audit("browser-worker-start", result)
     return result
