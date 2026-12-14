@@ -8,8 +8,11 @@ import os
 from pathlib import Path
 import pwd
 import re
+import secrets
 import signal
+import socket
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -58,6 +61,10 @@ PERSONAL_CHROME_SUFFIX = Path(".local/share/grabowski/personal-chrome")
 PERSONAL_ATTACHMENT_SCRIPT = ".personal-attach.mjs"
 PERSONAL_ATTACHMENT_BINDING = ".personal-attach.json"
 PERSONAL_ATTACHMENT_SOCKET = ".personal-attach.sock"
+PERSONAL_VERIFIER_SOCKET = ".personal-verify.sock"
+PERSONAL_VERIFIER_FD_ENV = "GRABOWSKI_PERSONAL_VERIFIER_FD"
+_PERSONAL_VERIFIER_REQUEST = re.compile(rb"verify ([0-9a-f]{64}) ([0-9a-f]{32})\n\Z")
+_PERSONAL_VERIFIER_MAX_LINE = 128
 _PERSONAL_CHROME_PACKAGE = re.compile(
     r"[a-z0-9]{32}-google-chrome-([0-9]+)(?:\.[0-9]+){3}\Z"
 )
@@ -417,22 +424,119 @@ def personal_chrome_identity(home: Path, launcher: Path) -> dict[str, Any]:
     }
 
 
-def read_personal_attachment_binding(path: Path, home: Path) -> dict[str, Any]:
+def personal_verifier_identity(pid: int | None = None) -> dict[str, Any]:
+    """Identity observable on both sides of the existing user namespace."""
+    pid = os.getpid() if pid is None else pid
+    if type(pid) is not int or pid <= 0:
+        raise PermissionError("personal verifier peer PID is invalid")
+    process = Path("/proc") / str(pid)
+    if process.stat().st_uid != os.getuid():
+        raise PermissionError("personal verifier peer owner differs")
+    started = _proc_start_time(process)
+    with (process / "cgroup").open("rb") as stream:
+        cgroup = stream.read(8193)
+    if not cgroup or len(cgroup) > 8192 or _proc_start_time(process) != started:
+        raise RuntimeError("personal verifier peer identity unavailable")
+    return {
+        "pid": pid, "start_time": started,
+        "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+        "cgroup_sha256": hashlib.sha256(cgroup).hexdigest(),
+    }
+
+
+def _read_personal_attachment_binding_file(path: Path, home: Path) -> tuple[dict[str, Any], bytes]:
     _owner_directory(path.parent)
     if path.name != PERSONAL_ATTACHMENT_BINDING:
         raise PermissionError("personal browser attachment binding name is invalid")
-    binding = json.loads(_read_owner_file(path, 8192, private=True))
-    if (not isinstance(binding, dict) or set(binding) != {"schema_version", "identity", "origin"}
-            or binding["schema_version"] != 1 or not isinstance(binding["identity"], dict)
-            or not isinstance(binding["origin"], str)):
+    raw = _read_owner_file(path, 8192, private=True)
+    binding = json.loads(raw)
+    if (not isinstance(binding, dict)
+            or set(binding) != {"schema_version", "identity", "origin", "verifier"}
+            or binding["schema_version"] != 2 or not isinstance(binding["identity"], dict)
+            or not isinstance(binding["origin"], str)
+            or not isinstance(binding["verifier"], dict)):
         raise ValueError("personal browser attachment binding is invalid")
-    identity = binding["identity"]
-    if identity.get("profile") != str(personal_chrome_profile(home)):
+    verifier = binding["verifier"]
+    if (set(verifier) != {"pid", "start_time", "boot_id", "cgroup_sha256"}
+            or type(verifier["pid"]) is not int or verifier["pid"] <= 0
+            or not isinstance(verifier["start_time"], str) or not verifier["start_time"].isdigit()
+            or not isinstance(verifier["boot_id"], str)
+            or not isinstance(verifier["cgroup_sha256"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", verifier["cgroup_sha256"])):
+        raise ValueError("personal verifier binding is invalid")
+    if binding["identity"].get("profile") != str(personal_chrome_profile(home)):
         raise PermissionError("personal browser attachment profile binding differs")
+    return binding, raw
+
+
+def read_personal_attachment_binding(path: Path, home: Path) -> dict[str, Any]:
+    """Full native verification remains exclusively in the host operator."""
+    binding, _ = _read_personal_attachment_binding_file(path, home)
+    if personal_verifier_identity() != binding["verifier"]:
+        raise RuntimeError("personal Chrome verifier binding is stale")
+    identity = binding["identity"]
     if personal_chrome_identity(home, Path(identity["launcher"])) != identity:
         raise RuntimeError("personal Chrome attachment binding is stale")
     return binding
 
+
+def _personal_visible_identity(identity: dict[str, Any]) -> None:
+    """Retain the independent observations available inside the worker."""
+    profile = Path(identity["profile"])
+    metadata = _owner_directory(profile)
+    if (str(metadata.st_dev) != identity["profile_dev"]
+            or str(metadata.st_ino) != identity["profile_ino"]
+            or Path("/proc/sys/kernel/random/boot_id").read_text().strip() != identity["boot_id"]
+            or _proc_start_time(Path("/proc") / str(identity["pid"])) != identity["start_time"]):
+        raise RuntimeError("personal Chrome visible identity changed")
+    raw = _read_owner_file(profile / "DevToolsActivePort", 1024, private=False)
+    port, _ = _personal_devtools_locator(raw)
+    if port != identity["port"] or hashlib.sha256(raw).hexdigest() != identity["locator_sha256"]:
+        raise RuntimeError("personal Chrome visible locator changed")
+
+
+def _personal_verifier_line(conn: socket.socket, digest: str) -> None:
+    """One bounded, fresh challenge on an already authenticated connection."""
+    nonce = secrets.token_hex(16)
+    conn.sendall(f"verify {digest} {nonce}\n".encode("ascii"))
+    reply = bytearray()
+    deadline = time.monotonic() + 5
+    while b"\n" not in reply and len(reply) < _PERSONAL_VERIFIER_MAX_LINE:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("personal verifier response expired")
+        conn.settimeout(remaining)
+        block = conn.recv(_PERSONAL_VERIFIER_MAX_LINE - len(reply))
+        if not block:
+            break
+        reply.extend(block)
+    if reply != f"verified {nonce}\n".encode("ascii"):
+        raise PermissionError("personal Chrome native verification refused")
+
+
+def _connect_personal_verifier(path: Path, binding: dict[str, Any], raw: bytes) -> socket.socket:
+    endpoint = path.parent / PERSONAL_VERIFIER_SOCKET
+    metadata = endpoint.lstat()
+    if (not stat.S_ISSOCK(metadata.st_mode) or metadata.st_uid != os.getuid()
+            or stat.S_IMODE(metadata.st_mode) != 0o600):
+        raise PermissionError("personal verifier socket identity differs")
+    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        conn.settimeout(5)
+        conn.connect(str(endpoint))
+        pid, uid, _gid = struct.unpack("3i", conn.getsockopt(
+            socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+        if (uid != os.getuid() or pid != binding["verifier"]["pid"]
+                or personal_verifier_identity(pid) != binding["verifier"]
+                or not os.path.samestat(endpoint.lstat(), metadata)):
+            raise PermissionError("personal verifier peer identity differs")
+        _personal_verifier_line(conn, hashlib.sha256(raw).hexdigest())
+        _personal_visible_identity(binding["identity"])
+        conn.settimeout(None)
+        return conn
+    except BaseException:
+        conn.close()
+        raise
 
 def _browser_attachment(config: dict[str, Any]) -> int:
     # The systemd unit owns only the connector process. No Chrome child is
@@ -446,9 +550,18 @@ def _browser_attachment(config: dict[str, Any]) -> int:
     script = Path(argv[1])
     if script != binding.parent / PERSONAL_ATTACHMENT_SCRIPT:
         raise PermissionError("invalid personal browser connector script binding")
-    read_personal_attachment_binding(binding, home)
+    value, raw = _read_personal_attachment_binding_file(binding, home)
     _read_owner_file(script, 512 * 1024, private=True)
-    os.execvpe(argv[0], argv, _environment(config["environment"]))
+    # Keep the sandbox intact. The connected FD carries fresh verification
+    # results from the existing host authority, not arbitrary procfs access.
+    with _connect_personal_verifier(binding, value, raw) as verifier:
+        descriptor = verifier.fileno()
+        if descriptor < 3:
+            raise PermissionError("personal verifier descriptor is invalid")
+        os.set_inheritable(descriptor, True)
+        environment = _environment(config["environment"])
+        environment[PERSONAL_VERIFIER_FD_ENV] = str(descriptor)
+        os.execvpe(argv[0], argv, environment)
     return 127
 
 
@@ -502,8 +615,9 @@ function currentPersonalLocator(identity) {
       String(profile.dev) !== identity.profile_dev ||
       String(profile.ino) !== identity.profile_ino) throw new Error('attachment-drift');
   const proc = '/proc/' + String(identity.pid);
-  if (fs.readlinkSync(proc + '/exe') !== identity.executable ||
-      fs.readFileSync('/proc/sys/kernel/random/boot_id', 'ascii').trim() !== identity.boot_id)
+  // The host verifier checks the native executable and both listener
+  // identities; retain local boot, PID, profile and locator drift checks.
+  if (fs.readFileSync('/proc/sys/kernel/random/boot_id', 'ascii').trim() !== identity.boot_id)
     throw new Error('attachment-drift');
   const statText = fs.readFileSync(proc + '/stat', 'ascii');
   const fields = statText.slice(statText.lastIndexOf(')') + 1).trim().split(/\s+/);
@@ -519,6 +633,7 @@ function currentPersonalLocator(identity) {
 async function runPersonalAttachment(bindingPath) {
   let ws = null;
   let server = null;
+  let verifier = null;
   let stopping = false;
   let ready = false;
   // Report only a fixed startup phase, never endpoint or page data.
@@ -544,6 +659,7 @@ async function runPersonalAttachment(bindingPath) {
     pending.clear();
     for (const client of clients) client.destroy();
     if (server) server.close();
+    if (verifier) verifier.destroy();
     // Closing this WebSocket disconnects only the connector.
     try { if (ws) ws.close(); } catch {}
     process.exit(code);
@@ -552,12 +668,64 @@ async function runPersonalAttachment(bindingPath) {
   process.on('SIGINT', () => stop(0));
   process.on('SIGHUP', () => stop(0));
   try {
-    const binding = JSON.parse(readPrivateAttachmentFile(bindingPath, 8192).toString('utf8'));
+    const bindingRaw = readPrivateAttachmentFile(bindingPath, 8192);
+    const binding = JSON.parse(bindingRaw.toString('utf8'));
     const identity = binding.identity;
-    if (binding.schema_version !== 1 || !identity ||
+    if (binding.schema_version !== 2 || !identity || !binding.verifier ||
         new URL(binding.origin).origin !== binding.origin ||
         !['http:', 'https:'].includes(new URL(binding.origin).protocol))
       throw new Error('attachment-binding');
+
+    // Python authenticated the native peer with SO_PEERCRED and handed this
+    // exact connected descriptor across exec. Never reconnect by pathname,
+    // trust a cached result, or make the host checks optional.
+    const fdText = process.env.GRABOWSKI_PERSONAL_VERIFIER_FD;
+    delete process.env.GRABOWSKI_PERSONAL_VERIFIER_FD;
+    if (!/^[0-9]{1,9}$/.test(fdText || '') || Number(fdText) < 3)
+      throw new Error('attachment-verifier');
+    verifier = new net.Socket({fd: Number(fdText), readable: true, writable: true});
+    const digest = createHash('sha256').update(bindingRaw).digest('hex');
+    let verification = null;
+    let proofWire = Buffer.alloc(0);
+    let verificationTail = Promise.resolve();
+    let verificationQueued = 0;
+    verifier.on('error', () => stop(1));
+    verifier.on('close', () => stop(1));
+    verifier.on('end', () => stop(1));
+    verifier.on('data', chunk => {
+      if (!verification || proofWire.length + chunk.length > 128) { stop(1); return; }
+      proofWire = Buffer.concat([proofWire, chunk]);
+      if (!proofWire.includes(10)) return;
+      if (!proofWire.equals(verification.expected)) { stop(1); return; }
+      const entry = verification;
+      verification = null;
+      proofWire = Buffer.alloc(0);
+      clearTimeout(entry.timer);
+      entry.resolve();
+    });
+    function verifyIdentity() {
+      if (stopping || verifier.destroyed || verificationQueued >= 8)
+        throw new Error('attachment-verifier');
+      verificationQueued++;
+      const work = verificationTail.then(() => new Promise(resolve => {
+        if (stopping || verifier.destroyed || verification) { stop(1); return; }
+        const nonce = randomBytes(16).toString('hex');
+        verification = {
+          expected: Buffer.from('verified ' + nonce + '\n', 'ascii'),
+          resolve,
+          timer: setTimeout(() => stop(1), 5000),
+        };
+        verifier.write('verify ' + digest + ' ' + nonce + '\n');
+      }));
+      verificationTail = work;
+      return work.finally(() => { verificationQueued--; });
+    }
+    async function verifiedPersonalLocator() {
+      await verifyIdentity();
+      if (createHash('sha256').update(readPrivateAttachmentFile(bindingPath, 8192)).digest('hex') !== digest)
+        throw new Error('attachment-drift');
+      return currentPersonalLocator(identity);
+    }
     const directory = path.dirname(bindingPath);
     const keyText = readPrivateAttachmentFile(path.join(directory, '.semantic-handle-key'), 128).toString('ascii').trim();
     if (!/^[0-9a-f]{64}$/.test(keyText)) throw new Error('attachment-key');
@@ -565,7 +733,7 @@ async function runPersonalAttachment(bindingPath) {
     // Chrome's approval-mode WebSocket is the only supported transport.
     // No HTTP discovery, debug launch switches or automatic consent.
     phase = 'consent';
-    const endpoint = currentPersonalLocator(identity);
+    const endpoint = await verifiedPersonalLocator();
     const consentDeadline = performance.now() + 120000;
     function remainingConsentMs() {
       const remaining = Math.ceil(consentDeadline - performance.now());
@@ -617,7 +785,7 @@ async function runPersonalAttachment(bindingPath) {
     ws.addEventListener('error', () => stop(1));
     // TCP reachability does not establish approval. Require actual browser
     // protocol responses followed by an exact page session handshake.
-    if (currentPersonalLocator(identity) !== endpoint) throw new Error('attachment-drift');
+    if ((await verifiedPersonalLocator()) !== endpoint) throw new Error('attachment-drift');
     // Chrome may upgrade the socket before its user-approved CDP response.
     const version = await command('Browser.getVersion', {}, null, remainingConsentMs());
     phase = 'target';
@@ -640,7 +808,7 @@ async function runPersonalAttachment(bindingPath) {
     sessionId = attached.sessionId;
     const readback = await command('Target.getTargetInfo', {targetId}, null);
     if (!readback.targetInfo || readback.targetInfo.targetId !== targetId ||
-        !eligible(readback.targetInfo) || currentPersonalLocator(identity) !== endpoint)
+        !eligible(readback.targetInfo) || (await verifiedPersonalLocator()) !== endpoint)
       throw new Error('attachment-target');
     async function checkTarget() {
       const current = await command('Target.getTargetInfo', {targetId}, null);
@@ -717,7 +885,7 @@ async function runPersonalAttachment(bindingPath) {
             throw new Error('attachment-auth');
         } catch { client.destroy(); return; }
         try {
-          if (currentPersonalLocator(identity) !== endpoint) throw new Error('attachment-drift');
+          if ((await verifiedPersonalLocator()) !== endpoint) throw new Error('attachment-drift');
           if (request.op === 'attachment_status' && Object.keys(request).length === 1) {
             await checkTarget();
             respond({ready: ready && ws.readyState === WebSocket.OPEN});
@@ -738,7 +906,7 @@ async function runPersonalAttachment(bindingPath) {
           timer = setTimeout(() => stop(1), request.timeout_ms + 3000);
           const outcome = await runSemantic(request, transport);
           await checkTarget();
-          if (!outcome || currentPersonalLocator(identity) !== endpoint) throw new Error('attachment-drift');
+          if (!outcome || (await verifiedPersonalLocator()) !== endpoint) throw new Error('attachment-drift');
           respond(outcome);
         } catch {
           stop(1);

@@ -8176,8 +8176,9 @@ globalThis.fetch = async () => ({
                 workers.worker_process, "personal_chrome_identity", return_value=identity
             ), patch.object(workers.shutil, "which", return_value=str(self.binary)), patch.object(
                 workers.operator, "_run", return_value=result()
-            ) as run:
+            ) as run, patch.object(workers, "_start_personal_identity_verifier") as verifier:
                 public = workers.browser_start(attach_origin="https://example.test", runtime_seconds=60)["worker"]
+                verifier.assert_called_once()
                 record = workers._row(public["worker_id"])
                 config = json.loads(Path(record["config_path"]).read_text())
                 self.assertEqual(config["kind"], "browser-attachment")
@@ -8442,31 +8443,96 @@ globalThis.fetch = async () => ({
         binding = directory / wp.PERSONAL_ATTACHMENT_BINDING
         argv = [str(self.binary), str(script), "--personal-attach", str(binding)]
         config = {"argv": argv, "environment": {"HOME": str(home)}}
-        with patch.object(wp.pwd, "getpwuid", return_value=types.SimpleNamespace(pw_dir=str(home))), patch.object(
-            wp, "read_personal_attachment_binding", return_value={}
+        peer, channel = socket.socketpair()
+        with peer, channel, patch.object(wp.pwd, "getpwuid", return_value=types.SimpleNamespace(pw_dir=str(home))), patch.object(
+            wp, "_read_personal_attachment_binding_file", return_value=({"identity": {}}, b"binding")
         ) as validate, patch.object(wp, "_read_owner_file", return_value=b"connector") as read, patch.object(
-            wp.os, "execvpe"
-        ) as execute:
+            wp, "_connect_personal_verifier", return_value=channel
+        ) as connect, patch.object(wp.os, "set_inheritable") as inherit, patch.object(wp.os, "execvpe") as execute:
+            descriptor = channel.fileno()
             self.assertEqual(wp._browser_attachment(config), 127)
             validate.assert_called_once_with(binding, home)
             read.assert_called_once_with(script, 512 * 1024, private=True)
+            connect.assert_called_once_with(binding, {"identity": {}}, b"binding")
+            inherit.assert_called_once_with(descriptor, True)
             self.assertEqual(execute.call_args.args[:2], (argv[0], argv))
+            self.assertEqual(execute.call_args.args[2][wp.PERSONAL_VERIFIER_FD_ENV], str(descriptor))
             execute.reset_mock()
-            validate.side_effect = PermissionError("stale binding")
+            connect.side_effect = PermissionError("stale binding")
             with self.assertRaises(PermissionError):
                 wp._browser_attachment(config)
             execute.assert_not_called()
+
+    def test_personal_identity_verifier_exact_peer_binding_and_revocation(self) -> None:
+        # Use the actual kernel Unix peer credentials and real socket framing.
+        # Only the native Chrome observation is substituted here; its full
+        # executable/profile/listener checks have separate regression coverage.
+        wp = workers.worker_process
+        import time
+
+        with tempfile.TemporaryDirectory(prefix="pa-verify-", dir="/tmp") as raw_dir:
+            directory = Path(raw_dir)
+            endpoint = directory / wp.PERSONAL_VERIFIER_SOCKET
+            binding_path = directory / wp.PERSONAL_ATTACHMENT_BINDING
+            peer_identity = wp.personal_verifier_identity()
+            cgroup = Path("/proc/self/cgroup").read_text().splitlines()
+            components = [name for row in cgroup for name in row.rsplit(":", 1)[-1].split("/") if name]
+            if not components:
+                self.skipTest("native cgroup component unavailable in test runner")
+            with patch.object(workers.operator, "HOME", self.root):
+                profile = wp.personal_chrome_profile(self.root)
+                record = {"kind": "browser", "worker_id": "a" * 20,
+                          "unit": components[-1], "port": 9239,
+                          "profile_path": str(profile), "runtime_seconds": 10,
+                          "config_path": str(directory / "worker.json")}
+                identity = {"profile": str(profile)}
+                binding = {"schema_version": 2, "identity": identity,
+                           "origin": "https://example.test", "verifier": peer_identity}
+                raw = (workers._canonical_json(binding) + "\n").encode()
+                digest = hashlib.sha256(raw).hexdigest()
+                binding_path.write_bytes(raw)
+                binding_path.chmod(0o600)
+                with patch.object(workers, "_personal_attachment_binding", return_value=binding) as native, patch.object(
+                    workers.resources, "inspect_resource", return_value={"owner_id": "worker:" + "a" * 20}
+                ) as lease, patch.object(wp, "_personal_visible_identity"):
+                    workers._start_personal_identity_verifier(record, binding)
+                    self.assertEqual(stat.S_IMODE(endpoint.lstat().st_mode), 0o600)
+                    # Reject wrong peer identity before sending any challenge.
+                    # The verifier refuses a second connection after the
+                    # authenticated session begins, so test the caller check
+                    # with a separately bound kernel socket below.
+                    with wp._connect_personal_verifier(binding_path, binding, raw) as conn:
+                        self.assertEqual(native.call_count, 1)
+                        wp._personal_verifier_line(conn, digest)
+                        self.assertEqual(native.call_count, 2)
+                        lease.return_value = {"owner_id": "another-owner"}
+                        with self.assertRaises((OSError, PermissionError)):
+                            wp._personal_verifier_line(conn, digest)
+                    self.assertEqual(native.call_count, 2)
+                # Wrong digest is not a request for arbitrary observation.
+                endpoint.unlink()
+                with patch.object(workers, "_personal_attachment_binding", return_value=binding) as native, patch.object(
+                    workers.resources, "inspect_resource", return_value={"owner_id": "worker:" + "a" * 20}
+                ):
+                    workers._start_personal_identity_verifier(record, binding)
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                        conn.settimeout(4)
+                        conn.connect(str(endpoint))
+                        with self.assertRaises((OSError, PermissionError)):
+                            wp._personal_verifier_line(conn, "0" * 64)
+                    native.assert_not_called()
 
     def test_personal_attachment_transport_consent_and_revocation_fixture(self) -> None:
         # Exercise the actual persistent Node transport with controlled CDP
         # messages. This is a protocol regression, not live Chrome consent.
         import hmac
+        import threading
         import time
 
         node = shutil.which("node")
         if node is None:
             self.skipTest("Node.js is required for attachment transport regression")
-        for scenario in ("denied", "origin-drift", "interrupted-client", "command-timeout"):
+        for scenario in ("denied", "origin-drift", "interrupted-client", "command-timeout", "verifier-loss"):
             denied = scenario == "denied"
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory(prefix="pa-", dir="/tmp") as raw_dir:
                 root = Path(raw_dir)
@@ -8559,12 +8625,35 @@ class FixtureWebSocket {
 }
 globalThis.WebSocket=FixtureWebSocket;
 """)
+                # The actual Node connector requires a previously authenticated
+                # connected descriptor. This fixture supplies only the proof
+                # protocol peer, never a production verifier or browser.
+                verifier_host, verifier_child = socket.socketpair()
+                proof_count = []
                 process = subprocess.Popen(
                     [node, "--import", str(preload), str(script), "--personal-attach", str(binding)],
                     env={**os.environ, "PA_FIXTURE_ROOT": str(root), "PA_DENIED": "1" if denied else "0",
-                         "PA_SCENARIO": scenario},
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         "PA_SCENARIO": scenario,
+                         workers.worker_process.PERSONAL_VERIFIER_FD_ENV: str(verifier_child.fileno())},
+                    pass_fds=(verifier_child.fileno(),), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 )
+                verifier_child.close()
+
+                def proof_peer():
+                    try:
+                        with verifier_host.makefile("rb") as stream:
+                            while True:
+                                request = stream.readline(129)
+                                match = workers.worker_process._PERSONAL_VERIFIER_REQUEST.fullmatch(request)
+                                if not match or match[1] != hashlib.sha256(binding.read_bytes()).hexdigest().encode():
+                                    return
+                                proof_count.append(match[2])
+                                verifier_host.sendall(b"verified " + match[2] + b"\n")
+                    except OSError:
+                        pass
+
+                proof_thread = threading.Thread(target=proof_peer, daemon=True)
+                proof_thread.start()
                 endpoint = root / ".personal-attach.sock"
 
                 def exchange(request, timeout=4):
@@ -8585,7 +8674,8 @@ globalThis.WebSocket=FixtureWebSocket;
                     identity.update(pid=process.pid, executable=os.readlink(proc / "exe"),
                                     start_time=(proc / "stat").read_text().rsplit(")", 1)[1].split()[19])
                     pending_binding = root / ".personal-attach.pending"
-                    pending_binding.write_text(json.dumps({"schema_version": 1, "identity": identity, "origin": "https://example.test"}))
+                    pending_binding.write_text(json.dumps({"schema_version": 2, "identity": identity,
+                        "origin": "https://example.test", "verifier": {"fixture": True}}))
                     pending_binding.chmod(0o600)
                     os.replace(pending_binding, binding)
                     deadline = time.monotonic() + 25
@@ -8653,6 +8743,17 @@ globalThis.WebSocket=FixtureWebSocket;
                         self.assertEqual(blocked_navigation["result_code"], "element-contract")
                         answer = exchange({**common, "op": "download_audio"})
                         self.assertFalse(answer["ok"], answer)
+                        if scenario == "verifier-loss":
+                            # EOF fences even an otherwise idle connected
+                            # connector without dispatching a browser effect.
+                            verifier_host.shutdown(socket.SHUT_RDWR)
+                            self.assertEqual(process.wait(timeout=5), 1)
+                            self.assertGreater(len(proof_count), 3)
+                            commands = (root / "commands").read_text().splitlines()
+                            self.assertNotIn("Page.navigate", commands)
+                            self.assertNotIn("Browser.close", commands)
+                            self.assertEqual((profile / "DevToolsActivePort").read_bytes(), locator)
+                            continue
                         # An origin drift during a dispatched same-origin
                         # navigation must terminate the connector without
                         # claiming success or retrying the command.
@@ -8695,6 +8796,8 @@ globalThis.WebSocket=FixtureWebSocket;
                     if process.poll() is None:
                         process.terminate()
                     process.communicate(timeout=5)
+                    verifier_host.close()
+                    proof_thread.join(timeout=5)
 
 
 
