@@ -8647,8 +8647,15 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
         node = shutil.which("node")
         if node is None:
             self.skipTest("Node.js is required for attachment transport regression")
+        terminal_reasons = {
+            "origin-drift": "target-identity",
+            "interrupted-client": "client-transport",
+            "command-timeout": "cdp-timeout",
+            "response-limit": "response-limit",
+            "websocket-close": "browser-transport",
+        }
         for scenario in ("denied", "origin-drift", "interrupted-client", "command-timeout",
-                         "verifier-loss", "verifier-client-abort"):
+                         "response-limit", "websocket-close", "verifier-loss", "verifier-client-abort"):
             denied = scenario == "denied"
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory(prefix="pa-", dir="/tmp") as raw_dir:
                 root = Path(raw_dir)
@@ -8724,11 +8731,12 @@ class FixtureWebSocket {
       if(c.sessionId!=='selected') throw Error('page session not pinned');
       if(c.method==='Page.getFrameTree')r={frameTree:{frame:{id:'main',loaderId:'loader'}}};
       else if(c.method==='Page.getNavigationHistory')r={currentIndex:0,entries:[{id:1}]};
-      else if(c.method==='Runtime.evaluate')r={result:{value:{origin:'https://example.test',ready_state:'complete',title:'Fixture'}}};
+      else if(c.method==='Runtime.evaluate')r={result:{value:{origin:'https://example.test',ready_state:'complete',title:fs.existsSync(root+'/large-response')?'x'.repeat(65536):'Fixture'}}};
       else if(c.method==='Accessibility.getFullAXTree')r={nodes:[]};
       else if(c.method==='Page.navigate') {
         if(c.params.url!=='https://example.test/next')throw Error('wrong navigation');
         if (['interrupted-client','command-timeout'].includes(process.env.PA_SCENARIO)) return;
+        if(process.env.PA_SCENARIO==='websocket-close'){queueMicrotask(()=>this.close());return;}
         fs.writeFileSync(root+'/revoke','1');
         r={frameId:'main',loaderId:'next-loader'};
       }
@@ -8867,6 +8875,17 @@ globalThis.WebSocket=FixtureWebSocket;
                         self.assertEqual(blocked_navigation["result_code"], "element-contract")
                         answer = exchange({**common, "op": "download_audio"})
                         self.assertFalse(answer["ok"], answer)
+                        if scenario == "response-limit":
+                            # Inject an oversized provider response into the actual
+                            # semantic/framing path; not a claim about live page size.
+                            (root / "large-response").write_text("1")
+                            self.assertIsNone(exchange({**common, "op": "read_state"}))
+                            self.assertEqual(process.wait(timeout=5), 1)
+                            commands = (root / "commands").read_text().splitlines()
+                            self.assertNotIn("Page.navigate", commands)
+                            self.assertNotIn("Browser.close", commands)
+                            self.assertEqual((profile / "DevToolsActivePort").read_bytes(), locator)
+                            continue
                         if scenario == "verifier-loss":
                             # EOF fences even an otherwise idle connected
                             # connector without dispatching a browser effect.
@@ -8939,10 +8958,13 @@ globalThis.WebSocket=FixtureWebSocket;
                 finally:
                     if process.poll() is None:
                         process.terminate()
-                    process.communicate(timeout=5)
+                    _, diagnostic = process.communicate(timeout=5)
                     release_proof.set()
                     verifier_host.close()
                     proof_thread.join(timeout=5)
+                    if scenario in terminal_reasons and process.returncode == 1:
+                        self.assertEqual(diagnostic.decode().strip(),
+                            "Personal Chrome connector failed: connected/" + terminal_reasons[scenario])
 
 
 
