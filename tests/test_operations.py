@@ -88,6 +88,15 @@ class MuseCredentialLifecycleTests(unittest.TestCase):
             (operations.base, "_TRANSPORT_CONNECTOR_ENFORCEMENT_MARKER", self.root / "require-identity"),
         ):
             self.stack.enter_context(patch.object(module, name, value))
+        # CI imports the MCP stub, which has no registered tools. Supply only
+        # the two tools used by this fixture, including the read-only annotation;
+        # the real connector identity and policy checks still run.
+        registry = {
+            "grabowski_operation_run": SimpleNamespace(annotations=SimpleNamespace(readOnlyHint=False)),
+            "grabowski_status": SimpleNamespace(annotations=SimpleNamespace(readOnlyHint=True)),
+        }
+        self.stack.enter_context(patch.object(operations.base, "mcp", SimpleNamespace(
+            _tool_manager=SimpleNamespace(_tools=registry, get_tool=registry.get))))
         self.stack.enter_context(patch.object(operations.operator, "_trusted_owner_mode", return_value=True))
         self.stack.enter_context(patch.object(operations.operator, "_require_operator_mutation"))
         self.stack.enter_context(patch.object(operations.base, "_require_capability"))
