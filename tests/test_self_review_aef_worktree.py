@@ -490,6 +490,70 @@ class SelfReviewAefWorktreeTests(unittest.TestCase):
             finally:
                 keeper.close()
 
+    def test_private_review_lease_snapshot_retries_only_typed_inventory_drift(self) -> None:
+        from contextlib import contextmanager
+        import grabowski_resources as resources
+
+        database = self.root / "private-review-race.sqlite3"
+        key = "path:" + str(self.root / ".bureau-worktrees" / "fixture")
+        owner = "bureau-run:BUR-RUN-20261128T221128Z-ae633de002"
+        with mock.patch.object(resources, "RESOURCE_DB", database):
+            resources.acquire_resources(owner, [key], purpose="review race fixture")
+            original = resources._resource_readonly_snapshot
+            for phase in ("before", "after", "persistent", "unrelated"):
+                with self.subTest(phase=phase):
+                    attempts = []
+                    @contextmanager
+                    def observe(*, private_snapshot=False):
+                        self.assertTrue(private_snapshot)
+                        attempts.append(phase)
+                        if phase == "unrelated":
+                            raise RuntimeError("unrelated failure")
+                        if phase == "persistent" or (phase == "before" and len(attempts) == 1):
+                            raise resources.ResourceSchemaInventoryChanged("fixture inventory drift")
+                        with original(private_snapshot=True) as conn:
+                            yield conn
+                        if phase == "after" and len(attempts) == 1:
+                            raise resources.ResourceSchemaInventoryChanged("fixture exit drift")
+                    with mock.patch.object(resources, "_resource_readonly_snapshot", side_effect=observe), \
+                         mock.patch.object(resources.operator, "_require_operator_mutation", side_effect=AssertionError("mutation forbidden")):
+                        if phase == "persistent":
+                            with self.assertRaises(resources.ResourceSchemaInventoryChanged):
+                                resources.inspect_resource(key, read_only=True, private_snapshot=True)
+                            self.assertEqual(len(attempts), 2)
+                        elif phase == "unrelated":
+                            with self.assertRaisesRegex(RuntimeError, "unrelated failure"):
+                                resources.inspect_resource(key, read_only=True, private_snapshot=True)
+                            self.assertEqual(len(attempts), 1)
+                        else:
+                            lease = resources.inspect_resource(key, read_only=True, private_snapshot=True)
+                            self.assertEqual(owner, lease["owner_id"])
+                            self.assertEqual(len(attempts), 2)
+
+            # A row observed before a failed exit check cannot survive retry.
+            # The next snapshot may legitimately show an expired lease.
+            attempts = []
+            @contextmanager
+            def changing(*, private_snapshot=False):
+                self.assertTrue(private_snapshot)
+                attempts.append(1)
+                with original(private_snapshot=True) as conn:
+                    yield conn
+                if len(attempts) == 1:
+                    raise resources.ResourceSchemaInventoryChanged("fixture exit drift")
+            for include_expired in (False, True):
+                with self.subTest(include_expired=include_expired):
+                    attempts.clear()
+                    with mock.patch.object(resources, "_resource_readonly_snapshot", side_effect=changing), \
+                         mock.patch.object(resources, "_now", side_effect=[0, 10**12]), \
+                         mock.patch.object(resources.operator, "_require_operator_mutation", side_effect=AssertionError("mutation forbidden")):
+                        lease = resources.inspect_resource(key, read_only=True, private_snapshot=True, include_expired=include_expired)
+                        if include_expired:
+                            self.assertEqual(owner, lease["owner_id"])
+                        else:
+                            self.assertIsNone(lease)
+                    self.assertEqual(len(attempts), 2)
+
     def test_exact_kleinanzeiger_repository_can_use_signed_first_party_review(self) -> None:
         canonical = self._clone(self.root / "kleinanzeiger", "kleinanzeiger")
         expected = "alexdermohr/kleinanzeiger"

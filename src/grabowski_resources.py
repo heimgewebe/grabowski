@@ -8802,14 +8802,26 @@ def inspect_resource(
     # SQLite and must pass mutation admission before touching the store.
     if not read_only:
         operator._require_operator_mutation("resource_lease")
+    # A private copy can race a legitimate concurrent WAL/database writer.
+    # Retry only the typed inventory invalidation, once, from a completely
+    # fresh snapshot. In particular never return a row from a context whose
+    # exit identity check failed, and never switch to live WAL admission.
+    for attempt in range(2 if private_snapshot else 1):
+        try:
+            if private_snapshot:
+                source = _resource_readonly_snapshot(private_snapshot=True)
+            else:
+                source = _resource_readonly_snapshot() if read_only else closing(_database())
+            with source as connection:
+                row = connection.execute(
+                    "SELECT * FROM leases WHERE resource_key=?", (key,)
+                ).fetchone()
+            break
+        except ResourceSchemaInventoryChanged:
+            if not private_snapshot or attempt:
+                raise
     if private_snapshot:
-        source = _resource_readonly_snapshot(private_snapshot=True)
-    else:
-        source = _resource_readonly_snapshot() if read_only else closing(_database())
-    with source as connection:
-        row = connection.execute(
-            "SELECT * FROM leases WHERE resource_key=?", (key,)
-        ).fetchone()
+        now = _now()
     if row is None or (not include_expired and not _is_live_lease(
         expires_at_unix=row["expires_at_unix"], now_unix=now
     )):
