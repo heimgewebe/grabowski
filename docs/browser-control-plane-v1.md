@@ -667,6 +667,14 @@ gestartet sein; Referenz: [Chrome DevTools MCP – AutoConnect](https://github.c
    der Browserprozess und die Anmeldung bleiben bestehen. Für einen neuen
    Anschluss ist erneut Chromes reguläre Verbindungsfreigabe erforderlich.
 
+Der Anschluss bleibt an die bestehende hochriskante `browser_worker`-
+Berechtigung und den semantischen Effektvertrag gebunden. Die konkrete
+Betriebsart wird in der Control-Plane als `managed-runtime-connection`
+mit `browser_owned_by_worker=false` ausgewiesen; sie ist keine neue
+allgemeine Autorisierungsklasse. Die Kontrolle über die persönliche
+Sitzung ist ausdrücklich von der nativen Zustimmung und der festen
+Profil-/Tab-Bindung abhängig.
+
 Die kontrollierten Protokollfixtures belegen keine echte Chrome-Freigabe
 oder erfolgreiche Kontoanmeldung. Produktive Abnahme erfordert zusätzlich
 die vom Eigentümer persönlich eingerichtete und freigegebene echte Sitzung,

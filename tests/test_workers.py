@@ -8216,6 +8216,86 @@ globalThis.fetch = async () => ({
                 workers.browser_start(attach_origin="https://example.test")
             start.assert_not_called()
 
+
+    def test_personal_attachment_process_and_listener_identity(self) -> None:
+        wp = workers.worker_process
+        proc_root = self.root / "proc-fixture"
+        proc = proc_root / "123"
+        (proc / "fd").mkdir(parents=True)
+        (proc_root / "net").mkdir()
+        profile = self.root / "personal-profile"
+        executable = self.binary.resolve()
+        (proc / "exe").symlink_to(executable)
+        base_argv = [os.fsencode(executable), os.fsencode("--user-data-dir=" + str(profile))]
+        (proc / "cmdline").write_bytes(b"\0".join(base_argv) + b"\0")
+        (proc / "stat").write_text("123 (chrome) S " + " ".join(["0"] * 18 + ["42"]) + "\n")
+        port = 9239
+        tcp = proc_root / "net/tcp"
+        header = "sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n"
+
+        def listener(address, inode):
+            return f"0: {address}:{port:04X} 00000000:0000 0A 00000000:00000000 00:00000000 00000000 {os.getuid()} 0 {inode}\n"
+
+        tcp.write_text(header + listener("0100007F", "12345"))
+        fd = proc / "fd/7"
+        fd.symlink_to("socket:[12345]")
+        real_path = Path
+
+        def proc_path(value):
+            if str(value) == "/proc":
+                return proc_root
+            if str(value) == "/proc/net":
+                return proc_root / "net"
+            return real_path(value)
+
+        with patch.object(wp, "Path", side_effect=proc_path):
+            self.assertEqual(wp._personal_chrome_process(profile, executable), (proc, "42"))
+            self.assertEqual(wp._personal_listener_inode(proc, port), "12345")
+            for address, inode in (("00000000", "12345"), ("0100007F", "54321")):
+                tcp.write_text(header + listener(address, inode))
+                with self.assertRaises(PermissionError):
+                    wp._personal_listener_inode(proc, port)
+            tcp.write_text(header + listener("0100007F", "12345") + listener("0100007F", "54321"))
+            with self.assertRaises(PermissionError):
+                wp._personal_listener_inode(proc, port)
+            for forbidden in (b"--remote-debugging-port=9239", b"--enable-automation", b"--headless"):
+                (proc / "cmdline").write_bytes(b"\0".join(base_argv + [forbidden]) + b"\0")
+                with self.assertRaises(PermissionError):
+                    wp._personal_chrome_process(profile, executable)
+            (proc / "cmdline").write_bytes(b"\0".join(base_argv + [b"--type=renderer"]) + b"\0")
+            with self.assertRaises(RuntimeError):
+                wp._personal_chrome_process(profile, executable)
+
+    def test_personal_attachment_canonical_launcher_resolves_alias(self) -> None:
+        alias = self.root / "chrome-alias"
+        alias.symlink_to(self.binary)
+        with patch.dict(os.environ, {"GRABOWSKI_BROWSER_EXECUTABLES": str(alias)}):
+            self.assertEqual(workers._configured_canonical_chrome(), self.binary.resolve())
+
+
+    def test_personal_attachment_executes_only_validated_connector(self) -> None:
+        wp = workers.worker_process
+        home = self.root
+        directory = home / "connector"
+        script = directory / wp.PERSONAL_ATTACHMENT_SCRIPT
+        binding = directory / wp.PERSONAL_ATTACHMENT_BINDING
+        argv = [str(self.binary), str(script), "--personal-attach", str(binding)]
+        config = {"argv": argv, "environment": {"HOME": str(home)}}
+        with patch.object(wp.pwd, "getpwuid", return_value=types.SimpleNamespace(pw_dir=str(home))), patch.object(
+            wp, "read_personal_attachment_binding", return_value={}
+        ) as validate, patch.object(wp, "_read_owner_file", return_value=b"connector") as read, patch.object(
+            wp.os, "execvpe"
+        ) as execute:
+            self.assertEqual(wp._browser_attachment(config), 127)
+            validate.assert_called_once_with(binding, home)
+            read.assert_called_once_with(script, 512 * 1024, private=True)
+            self.assertEqual(execute.call_args.args[:2], (argv[0], argv))
+            execute.reset_mock()
+            validate.side_effect = PermissionError("stale binding")
+            with self.assertRaises(PermissionError):
+                wp._browser_attachment(config)
+            execute.assert_not_called()
+
     def test_personal_attachment_transport_consent_and_revocation_fixture(self) -> None:
         # Exercise the actual persistent Node transport with controlled CDP
         # messages. This is a protocol regression, not live Chrome consent.
@@ -8225,8 +8305,9 @@ globalThis.fetch = async () => ({
         node = shutil.which("node")
         if node is None:
             self.skipTest("Node.js is required for attachment transport regression")
-        for denied in (True, False):
-            with self.subTest(denied=denied), tempfile.TemporaryDirectory(prefix="pa-") as raw_dir:
+        for scenario in ("denied", "origin-drift", "interrupted-client"):
+            denied = scenario == "denied"
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory(prefix="pa-", dir="/tmp") as raw_dir:
                 root = Path(raw_dir)
                 profile = root / "profile"
                 profile.mkdir(mode=0o700)
@@ -8255,6 +8336,7 @@ globalThis.fetch = async () => ({
                 preload.write_text("""
 import fs from 'node:fs';
 const root = process.env.PA_FIXTURE_ROOT;
+// Delay the first CDP response past the former 10-second deadline.
 const info = () => ({targetId:'tab-1',type:'page',url: fs.existsSync(root+'/revoke')?'https://elsewhere.test/':'https://example.test/'});
 class FixtureWebSocket {
   static OPEN = 1;
@@ -8286,16 +8368,25 @@ class FixtureWebSocket {
       else if(c.method==='Page.getNavigationHistory')r={currentIndex:0,entries:[{id:1}]};
       else if(c.method==='Runtime.evaluate')r={result:{value:{origin:'https://example.test',ready_state:'complete',title:'Fixture'}}};
       else if(c.method==='Accessibility.getFullAXTree')r={nodes:[]};
+      else if(c.method==='Page.navigate') {
+        if(c.params.url!=='https://example.test/next')throw Error('wrong navigation');
+        if (process.env.PA_SCENARIO==='interrupted-client') return;
+        fs.writeFileSync(root+'/revoke','1');
+        r={frameId:'main',loaderId:'next-loader'};
+      }
       else if(!['Runtime.enable','Page.enable','DOM.enable','Accessibility.enable'].includes(c.method))throw Error('unexpected command');
     }
-    queueMicrotask(()=>this.emit('message',{data:JSON.stringify({id:c.id,result:r,...(c.sessionId?{sessionId:c.sessionId}:{})})}));
+    const reply=()=>this.emit('message',{data:JSON.stringify({id:c.id,result:r,...(c.sessionId?{sessionId:c.sessionId}:{})})});
+    if (c.method==='Browser.getVersion' && process.env.PA_SCENARIO==='origin-drift') setTimeout(reply, 11000);
+    else queueMicrotask(reply);
   }
 }
 globalThis.WebSocket=FixtureWebSocket;
 """)
                 process = subprocess.Popen(
                     [node, "--import", str(preload), str(script), "--personal-attach", str(binding)],
-                    env={**os.environ, "PA_FIXTURE_ROOT": str(root), "PA_DENIED": "1" if denied else "0"},
+                    env={**os.environ, "PA_FIXTURE_ROOT": str(root), "PA_DENIED": "1" if denied else "0",
+                         "PA_SCENARIO": scenario},
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 )
                 endpoint = root / ".personal-attach.sock"
@@ -8312,29 +8403,89 @@ globalThis.WebSocket=FixtureWebSocket;
                     return json.loads(line) if line else None
 
                 try:
-                    deadline = time.monotonic() + 5
-                    while not endpoint.exists() and process.poll() is None and time.monotonic() < deadline:
-                        time.sleep(0.02)
+                    deadline = time.monotonic() + 25
+                    # Wait for the actual ready socket, not an arbitrary sleep.
+                    # Report the bounded startup phase on failure, so an exit
+                    # is distinguishable from a slow CI runner.
+                    while process.poll() is None and time.monotonic() < deadline:
+                        if endpoint.exists() and stat.S_IMODE(endpoint.stat().st_mode) == 0o600:
+                            break
+                        time.sleep(0.01)
                     if denied:
                         self.assertEqual(process.wait(timeout=5), 1)
                         self.assertFalse(endpoint.exists())
                         self.assertFalse((root / "commands").exists())
                     else:
-                        self.assertTrue(endpoint.exists())
-                        self.assertEqual(exchange({"op": "attachment_status"}), {"ready": True})
+                        if not endpoint.exists() or process.poll() is not None:
+                            if process.poll() is None:
+                                process.terminate()
+                            _, diagnostic = process.communicate(timeout=5)
+                            self.fail(f"connector socket unavailable (exit {process.returncode}): {diagnostic.decode(errors='replace')[-1000:]}")
+                        self.assertEqual(stat.S_IMODE(endpoint.stat().st_mode), 0o600)
+                        # Real Python-to-Node transport, including kernel peer
+                        # credentials and HMAC. The fixture supplies the role
+                        # binding and cgroup text; it is not Chrome approval.
+                        record = {"worker_id": "a" * 20, "config_path": str(root / "config.json"),
+                                  "unit": "fixture.service", "port": 9239, "profile_path": str(profile)}
+                        cgroup = root / "cgroup-fixture"
+                        cgroup.write_text("0::/fixture.slice/fixture.service\n")
+                        real_path = Path
+
+                        def peer_path(value):
+                            return cgroup if str(value) == f"/proc/{process.pid}/cgroup" else real_path(value)
+
+                        with patch.object(workers, "_personal_attachment_binding", return_value={"identity": identity}), patch.object(
+                            workers, "_browser_semantic_handle_key", return_value=key
+                        ), patch.object(workers, "Path", side_effect=peer_path), patch.object(
+                            workers.resources, "inspect_resource", return_value={"owner_id": "worker:" + "a" * 20}
+                        ) as lease:
+                            self.assertEqual(workers._personal_attachment_request(
+                                record, {"op": "attachment_status"}, timeout_seconds=4), {"ready": True})
+                            cgroup.write_text("0::/fixture.slice/unrelated.service\n")
+                            with self.assertRaisesRegex(PermissionError, "native worker unit"):
+                                workers._personal_attachment_request(record, {"op": "attachment_status"}, timeout_seconds=4)
+                            cgroup.write_text("0::/fixture.slice/fixture.service\n")
+                            lease.return_value = {"owner_id": "another-owner"}
+                            with self.assertRaisesRegex(PermissionError, "lease"):
+                                workers._personal_attachment_request(record, {"op": "attachment_status"}, timeout_seconds=4)
                         common = {"schema_version": 1, "port": 9239, "timeout_ms": 5000}
                         answer = exchange({**common, "op": "read_state"})
                         self.assertTrue(answer["ok"], answer)
                         self.assertEqual(answer["state"]["origin"], "https://example.test")
+                        observed_state = answer["state"]
+                        blocked_navigation = exchange({**common, "op": "navigate", "expected_state": answer["state"],
+                                                       "navigation_target": "https://elsewhere.test/"})
+                        self.assertFalse(blocked_navigation["ok"], blocked_navigation)
+                        self.assertEqual(blocked_navigation["result_code"], "element-contract")
                         answer = exchange({**common, "op": "download_audio"})
                         self.assertFalse(answer["ok"], answer)
-                        (root / "revoke").touch()
-                        self.assertIsNone(exchange({"op": "attachment_status"}))
+                        # An origin drift during a dispatched same-origin
+                        # navigation must terminate the connector without
+                        # claiming success or retrying the command.
+                        navigation = {**common, "op": "navigate", "expected_state": observed_state,
+                                      "navigation_target": "https://example.test/next"}
+                        if scenario == "interrupted-client":
+                            data = json.dumps(navigation, separators=(",", ":"), sort_keys=True)
+                            mac = hmac.new(key, b"personal-attachment-v1:" + data.encode(), hashlib.sha256).hexdigest()
+                            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                                conn.settimeout(4)
+                                conn.connect(str(endpoint))
+                                conn.sendall((json.dumps({"request": data, "mac": mac}) + "\n").encode())
+                                deadline = time.monotonic() + 4
+                                while time.monotonic() < deadline and process.poll() is None:
+                                    if "Page.navigate" in (root / "commands").read_text().splitlines():
+                                        break
+                                    time.sleep(0.01)
+                                self.assertIn("Page.navigate", (root / "commands").read_text().splitlines())
+                            # The client disappeared with an effect in flight.
+                            # No response and no second dispatch are permitted.
+                        else:
+                            self.assertIsNone(exchange(navigation))
                         self.assertEqual(process.wait(timeout=5), 1)
                         commands = (root / "commands").read_text().splitlines()
                         self.assertEqual(commands.count("Target.attachToTarget"), 1)
                         self.assertNotIn("Browser.close", commands)
-                        self.assertNotIn("Page.navigate", commands)
+                        self.assertEqual(commands.count("Page.navigate"), 1)
                     self.assertTrue(profile.is_dir())
                     self.assertEqual((profile / "DevToolsActivePort").read_bytes(), locator)
                 finally:

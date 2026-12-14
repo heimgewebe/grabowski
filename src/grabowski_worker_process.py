@@ -357,6 +357,8 @@ async function runPersonalAttachment(bindingPath) {
   let server = null;
   let stopping = false;
   let ready = false;
+  // Report only a fixed startup phase, never endpoint or page data.
+  let phase = 'binding';
   let busy = false;
   let nextId = 1;
   let sessionId = null;
@@ -368,6 +370,9 @@ async function runPersonalAttachment(bindingPath) {
     if (stopping) return;
     stopping = true;
     ready = false;
+    if (code !== 0) {
+      try { fs.writeSync(2, 'Personal Chrome connector failed: ' + phase + '\n'); } catch {}
+    }
     for (const entry of pending.values()) {
       clearTimeout(entry.timer);
       entry.reject(new Error('transport'));
@@ -395,10 +400,17 @@ async function runPersonalAttachment(bindingPath) {
     const key = Buffer.from(keyText, 'hex');
     // Chrome's approval-mode WebSocket is the only supported transport.
     // No HTTP discovery, debug launch switches or automatic consent.
+    phase = 'consent';
     const endpoint = currentPersonalLocator(identity);
+    const consentDeadline = performance.now() + 120000;
+    function remainingConsentMs() {
+      const remaining = Math.ceil(consentDeadline - performance.now());
+      if (remaining <= 0) throw new Error('consent-timeout');
+      return remaining;
+    }
     ws = new WebSocket(endpoint);
     await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('consent-timeout')), 120000);
+      const timer = setTimeout(() => reject(new Error('consent-timeout')), remainingConsentMs());
       ws.addEventListener('open', () => { clearTimeout(timer); resolve(); }, {once: true});
       ws.addEventListener('error', () => { clearTimeout(timer); reject(new Error('consent-or-transport')); }, {once: true});
       ws.addEventListener('close', () => { clearTimeout(timer); reject(new Error('consent-or-transport')); }, {once: true});
@@ -440,7 +452,9 @@ async function runPersonalAttachment(bindingPath) {
     // TCP reachability does not establish approval. Require actual browser
     // protocol responses followed by an exact page session handshake.
     if (currentPersonalLocator(identity) !== endpoint) throw new Error('attachment-drift');
-    const version = await command('Browser.getVersion', {}, null);
+    // Chrome may upgrade the socket before its user-approved CDP response.
+    const version = await command('Browser.getVersion', {}, null, remainingConsentMs());
+    phase = 'target';
     const packageVersion = /-google-chrome-([0-9]+(?:\.[0-9]+){3})\/bin\/google-chrome-stable$/.exec(identity.launcher);
     if (!packageVersion || version.product !== 'Chrome/' + packageVersion[1]) throw new Error('attachment-version');
     const discovery = await command('Target.getTargets', {}, null);
@@ -480,6 +494,13 @@ async function runPersonalAttachment(bindingPath) {
       },
       setEventHandler(handler) { eventHandler = handler; },
     };
+    phase = 'socket';
+    // The connector is a separate process. Keep the socket private from
+    // bind(2), even outside the service's default restrictive umask.
+    process.umask(0o177);
+    const parentMetadata = fs.lstatSync(directory);
+    if (!parentMetadata.isDirectory() || parentMetadata.uid !== process.getuid() ||
+        (parentMetadata.mode & 0o777) !== 0o700) throw new Error('attachment-directory');
     server = net.createServer((client) => {
       if (clients.size >= 8) { client.destroy(); return; }
       clients.add(client);
@@ -565,10 +586,15 @@ async function runPersonalAttachment(bindingPath) {
     await new Promise((resolve, reject) => {
       server.once('error', reject);
       server.listen(socketPath, () => {
-        fs.chmodSync(socketPath, 0o600);
-        resolve();
+        try {
+          const metadata = fs.lstatSync(socketPath);
+          if (!metadata.isSocket() || metadata.uid !== process.getuid() ||
+              (metadata.mode & 0o777) !== 0o600) throw new Error('attachment-socket');
+          resolve();
+        } catch { reject(new Error('attachment-socket')); }
       });
     });
+    phase = 'connected';
     ready = true;
   } catch {
     // No locator, URL, target identifier or protocol payload in logs.
