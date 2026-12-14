@@ -8497,10 +8497,9 @@ globalThis.fetch = async () => ({
                 ) as lease, patch.object(wp, "_personal_visible_identity"):
                     workers._start_personal_identity_verifier(record, binding)
                     self.assertEqual(stat.S_IMODE(endpoint.lstat().st_mode), 0o600)
-                    # Reject wrong peer identity before sending any challenge.
-                    # The verifier refuses a second connection after the
-                    # authenticated session begins, so test the caller check
-                    # with a separately bound kernel socket below.
+                    # Exercise actual framing and repeated verification on
+                    # the admitted connection. Separate-process negative
+                    # peer authentication is covered by the next test.
                     with wp._connect_personal_verifier(binding_path, binding, raw) as conn:
                         self.assertEqual(native.call_count, 1)
                         wp._personal_verifier_line(conn, digest)
@@ -8522,6 +8521,122 @@ globalThis.fetch = async () => ({
                             wp._personal_verifier_line(conn, "0" * 64)
                     native.assert_not_called()
 
+    def test_personal_identity_verifier_rejects_foreign_peers(self) -> None:
+        # Distinct native processes, actual SO_PEERCRED and cgroup
+        # observations. A copied binding or same-UID socket is insufficient.
+        import select
+        import threading
+        import time
+
+        wp = workers.worker_process
+        with tempfile.TemporaryDirectory(prefix="pa-peer-", dir="/tmp") as raw_dir:
+            directory = Path(raw_dir)
+            endpoint = directory / wp.PERSONAL_VERIFIER_SOCKET
+            binding_path = directory / wp.PERSONAL_ATTACHMENT_BINDING
+            peer = wp.personal_verifier_identity()
+            binding = {"schema_version": 2, "identity": {
+                "profile": str(wp.personal_chrome_profile(self.root)),
+            }, "origin": "https://example.test", "verifier": peer}
+            raw = (workers._canonical_json(binding) + "\n").encode()
+            binding_path.write_bytes(raw)
+            binding_path.chmod(0o600)
+            digest = hashlib.sha256(raw).hexdigest()
+
+            # An actual same-UID child outside the declared unit submits a
+            # syntactically valid request for precisely the bound digest.
+            # The host must refuse it before native identity/lease checks.
+            record = {"kind": "browser", "worker_id": "a" * 20,
+                      "unit": "grabowski-unrelated-verifier-test.service",
+                      "port": 9239, "profile_path": binding["identity"]["profile"],
+                      "runtime_seconds": 10, "config_path": str(directory / "worker.json")}
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+                server.bind(str(endpoint))
+                endpoint.chmod(0o600)
+                server.listen(1)
+                with patch.object(workers, "_personal_attachment_binding") as native, patch.object(
+                    workers, "_personal_attachment_leases"
+                ) as leases:
+                    thread = threading.Thread(target=workers._serve_personal_identity,
+                        args=(server, endpoint, endpoint.lstat(), record, binding, time.monotonic() + 8),
+                        daemon=True)
+                    thread.start()
+                    try:
+                        child = subprocess.run([sys.executable, "-I", "-B", "-c", """
+import os, socket, sys
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+    conn.settimeout(4)
+    conn.connect(sys.argv[1])
+    try:
+        conn.sendall(("verify " + sys.argv[2] + " " + "1" * 32 + "\\n").encode())
+        data = conn.recv(128)
+    except (BrokenPipeError, ConnectionResetError):
+        data = b""
+    print("connected-and-refused" if not data else "unexpected-proof")
+""", str(endpoint), digest], capture_output=True, text=True, timeout=6, check=True)
+                        self.assertEqual(child.stdout.strip(), "connected-and-refused")
+                        native.assert_not_called()
+                        leases.assert_not_called()
+                    finally:
+                        endpoint.unlink(missing_ok=True)
+                        thread.join(timeout=3)
+                        self.assertFalse(thread.is_alive())
+
+            # The worker must also reject the reverse impersonation. The
+            # listener is created by a different native process, not by a
+            # mocked SO_PEERCRED implementation.
+            child = subprocess.Popen([sys.executable, "-I", "-B", "-c", """
+import os, socket, sys
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+    server.bind(sys.argv[1])
+    os.chmod(sys.argv[1], 0o600)
+    server.listen(1)
+    server.settimeout(8)
+    print("ready", flush=True)
+    for _ in range(4):
+        conn, _ = server.accept()
+        with conn:
+            conn.settimeout(5)
+            data = conn.recv(128)
+            print("no-challenge" if not data else "unexpected-challenge", flush=True)
+""", str(endpoint)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                self.assertTrue(select.select([child.stdout], [], [], 5)[0],
+                                "foreign verifier did not publish readiness")
+                self.assertEqual(child.stdout.readline().strip(), "ready")
+                actual = wp.personal_verifier_identity(child.pid)
+                # Refusal must happen before any challenge is transmitted.
+                # A valid same-UID peer with a wrong bound PID, start time,
+                # boot identity, or cgroup is independently insufficient.
+                wrong = (peer, {**actual, "start_time": "0"},
+                         {**actual, "boot_id": "stale-boot"},
+                         {**actual, "cgroup_sha256": "0" * 64})
+                endpoint.chmod(0o660)
+                with self.assertRaisesRegex(PermissionError, "socket identity"):
+                    wp._connect_personal_verifier(binding_path, {**binding, "verifier": actual}, raw)
+                endpoint.chmod(0o600)
+                for verifier in wrong:
+                    with self.subTest(verifier_field_mismatch=verifier):
+                        with self.assertRaisesRegex(PermissionError, "peer identity"):
+                            wp._connect_personal_verifier(binding_path, {**binding, "verifier": verifier}, raw)
+                stdout, stderr = child.communicate(timeout=6)
+                self.assertEqual(child.returncode, 0, stderr)
+                self.assertEqual(stdout.splitlines(), ["no-challenge"] * 4)
+            finally:
+                if child.poll() is None:
+                    child.terminate()
+                    child.communicate(timeout=5)
+                endpoint.unlink(missing_ok=True)
+
+            # A stale verifier binding after a host restart must not be
+            # accepted merely because the browser/profile is unchanged.
+            binding_path.write_text(workers._canonical_json({
+                **binding, "verifier": {**peer, "start_time": "0"},
+            }) + "\n")
+            with patch.object(wp, "personal_chrome_identity") as native:
+                with self.assertRaisesRegex(RuntimeError, "verifier binding is stale"):
+                    wp.read_personal_attachment_binding(binding_path, self.root)
+                native.assert_not_called()
+
     def test_personal_attachment_transport_consent_and_revocation_fixture(self) -> None:
         # Exercise the actual persistent Node transport with controlled CDP
         # messages. This is a protocol regression, not live Chrome consent.
@@ -8532,7 +8647,8 @@ globalThis.fetch = async () => ({
         node = shutil.which("node")
         if node is None:
             self.skipTest("Node.js is required for attachment transport regression")
-        for scenario in ("denied", "origin-drift", "interrupted-client", "command-timeout", "verifier-loss"):
+        for scenario in ("denied", "origin-drift", "interrupted-client", "command-timeout",
+                         "verifier-loss", "verifier-client-abort"):
             denied = scenario == "denied"
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory(prefix="pa-", dir="/tmp") as raw_dir:
                 root = Path(raw_dir)
@@ -8630,6 +8746,9 @@ globalThis.WebSocket=FixtureWebSocket;
                 # protocol peer, never a production verifier or browser.
                 verifier_host, verifier_child = socket.socketpair()
                 proof_count = []
+                delay_next_proof = threading.Event()
+                proof_pending = threading.Event()
+                release_proof = threading.Event()
                 process = subprocess.Popen(
                     [node, "--import", str(preload), str(script), "--personal-attach", str(binding)],
                     env={**os.environ, "PA_FIXTURE_ROOT": str(root), "PA_DENIED": "1" if denied else "0",
@@ -8648,6 +8767,11 @@ globalThis.WebSocket=FixtureWebSocket;
                                 if not match or match[1] != hashlib.sha256(binding.read_bytes()).hexdigest().encode():
                                     return
                                 proof_count.append(match[2])
+                                if delay_next_proof.is_set():
+                                    delay_next_proof.clear()
+                                    proof_pending.set()
+                                    if not release_proof.wait(5):
+                                        return
                                 verifier_host.sendall(b"verified " + match[2] + b"\n")
                     except OSError:
                         pass
@@ -8759,6 +8883,26 @@ globalThis.WebSocket=FixtureWebSocket;
                         # claiming success or retrying the command.
                         navigation = {**common, "op": "navigate", "expected_state": observed_state,
                                       "navigation_target": "https://example.test/next"}
+                        if scenario == "verifier-client-abort":
+                            data = json.dumps(navigation, separators=(",", ":"), sort_keys=True)
+                            mac = hmac.new(key, b"personal-attachment-v1:" + data.encode(), hashlib.sha256).hexdigest()
+                            delay_next_proof.set()
+                            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                                conn.settimeout(4)
+                                conn.connect(str(endpoint))
+                                conn.sendall((json.dumps({"request": data, "mac": mac}) + "\n").encode())
+                                self.assertTrue(proof_pending.wait(4), "request did not await native verification")
+                                # Wait for the server to observe EOF before
+                                # supplying the postponed verification.
+                                conn.shutdown(socket.SHUT_WR)
+                                self.assertEqual(conn.recv(1), b"")
+                            release_proof.set()
+                            self.assertEqual(exchange({"op": "attachment_status"}), {"ready": True})
+                            commands = (root / "commands").read_text().splitlines()
+                            self.assertNotIn("Page.navigate", commands)
+                            self.assertNotIn("Browser.close", commands)
+                            self.assertEqual((profile / "DevToolsActivePort").read_bytes(), locator)
+                            continue
                         if scenario == "interrupted-client":
                             data = json.dumps(navigation, separators=(",", ":"), sort_keys=True)
                             mac = hmac.new(key, b"personal-attachment-v1:" + data.encode(), hashlib.sha256).hexdigest()
@@ -8796,6 +8940,7 @@ globalThis.WebSocket=FixtureWebSocket;
                     if process.poll() is None:
                         process.terminate()
                     process.communicate(timeout=5)
+                    release_proof.set()
                     verifier_host.close()
                     proof_thread.join(timeout=5)
 

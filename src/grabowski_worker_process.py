@@ -886,6 +886,10 @@ async function runPersonalAttachment(bindingPath) {
         } catch { client.destroy(); return; }
         try {
           if ((await verifiedPersonalLocator()) !== endpoint) throw new Error('attachment-drift');
+          // Verification yields to the event loop. A caller that has
+          // disappeared during that wait must not dispatch a new effect.
+          // Once executing is set, the existing close handler fences it.
+          if (stopping || client.destroyed || client.readableEnded || !clients.has(client)) return;
           if (request.op === 'attachment_status' && Object.keys(request).length === 1) {
             await checkTarget();
             respond({ready: ready && ws.readyState === WebSocket.OPEN});
