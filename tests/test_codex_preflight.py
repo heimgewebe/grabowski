@@ -1,4 +1,5 @@
 """Synthetic app-server regression tests: no real credentials or provider calls."""
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import pathlib
@@ -67,7 +68,7 @@ for line in sys.stdin:
         response = {"jsonrpc": "2.0", "id": request["id"], "result": {"userAgent": "codex-test", "serverInfo": {"version": "test"}}}
     elif method == "account/read":
         account = {"type": "apiKey"} if mode == "wrong_auth" else {"type": "chatgpt"}
-        routing = {"chatgptAccountId": "expected-account"}
+        routing = {"chatgptAccountId": "changed-account" if mode == "changed_account" else "expected-account"}
         if mode == "no_workspace":
             routing = None
         response = {"jsonrpc": "2.0", "id": request["id"], "result": {
@@ -75,7 +76,7 @@ for line in sys.stdin:
         }}
     elif method == "account/rateLimits/read":
         response = {"jsonrpc": "2.0", "id": request["id"], "result": {
-            "accountId": "other-account" if mode == "wrong_credential" else "expected-account",
+            "accountId": "other-account" if mode == "wrong_credential" else ("changed-account" if mode == "changed_account" else "expected-account"),
             "ordinaryUsageAllowed": False if mode in {"quota_denied", "quota_exhausted", "wrong_workspace_exhausted", "malformed_quota", "stale_quota"} else True,
             "rateLimits": {},
         }}
@@ -171,11 +172,65 @@ class CodexPreflightProtocolTests(unittest.TestCase):
         self.assertTrue(result["no_thread_request_sent"])
         self.assertIn("later_remote_model_inference_success", result["does_not_establish"])
 
-    def inventory(self, mode="valid"):
+    def inventory(self, mode="valid", cache=None):
         return preflight._check_protocol(
             [sys.executable, "-u", "-c", FAKE_APP_SERVER, mode],
-            model=None, effort=None, deadline_seconds=3,
+            model=None, effort=None, deadline_seconds=3, cached_inventory=cache,
         )
+
+    def test_routine_inventory_reuses_only_authenticated_same_workspace_and_original_time(self):
+        first = self.inventory()
+        self.assertFalse(first["inventory_reused"])
+        self.assertEqual(preflight.codex_account_binding("expected-account"),
+                         first["account_binding_sha256"])
+        # The fake server rejects model/list. Success therefore requires that
+        # only account and remote usage were checked again.
+        cached = self.inventory("model_error", first)
+        self.assertTrue(cached["inventory_reused"])
+        self.assertEqual(first["inventory_observed_at"], cached["inventory_observed_at"])
+        self.assertEqual(first["models"], cached["models"])
+        self.assertTrue(cached["remote_usage_authenticated"])
+        changed = self.inventory("changed_account", cached)
+        self.assertFalse(changed["inventory_reused"])
+        self.assertNotEqual(first["account_binding_sha256"], changed["account_binding_sha256"])
+        for mode in ("revoked", "wrong_credential", "quota_denied", "cached_model"):
+            with self.subTest(mode=mode), self.assertRaises(preflight.CodexPreflightDenied):
+                self.inventory(mode, first)
+
+    def test_inventory_expires_and_exact_execution_never_uses_cached_model_identity(self):
+        first = self.inventory()
+        old = dict(first, inventory_observed_at=(
+            datetime.now(timezone.utc) - timedelta(hours=12)
+        ).isoformat())
+        with self.assertRaises(preflight.CodexPreflightDenied):
+            self.inventory("model_error", old)
+        with self.assertRaises(preflight.CodexPreflightDenied):
+            preflight._check_protocol(
+                [sys.executable, "-u", "-c", FAKE_APP_SERVER, "model_error"],
+                model="gpt-5.6-sol", effort="high", deadline_seconds=3,
+                cached_inventory=first,
+            )
+
+    def test_inventory_cadence_uses_original_observation_not_poll_time(self):
+        start = datetime(2026, 12, 14, tzinfo=timezone.utc)
+        binding = preflight.codex_account_binding("expected-account")
+        cache = {}
+        observations = []
+        for tick in range(48):
+            now = start + timedelta(minutes=30 * tick)
+            if not preflight.reusable_model_inventory(cache, binding, now=now):
+                observations.append(tick)
+                cache = {
+                    "status": "observed", "models": {"gpt-5.6-sol": ["high"]},
+                    "account_binding_sha256": binding,
+                    "inventory_observed_at": now.isoformat(),
+                }
+        self.assertEqual([0, 24], observations)
+        self.assertFalse(preflight.reusable_model_inventory(cache, binding, now=start))
+        self.assertFalse(preflight.reusable_model_inventory(
+            dict(cache, models={"gpt-5.6-sol": ["bogus"]}), binding,
+            now=start + timedelta(hours=12),
+        ))
 
     def test_inventory_defers_when_existing_reviewer_auth_lock_is_held(self):
         import fcntl

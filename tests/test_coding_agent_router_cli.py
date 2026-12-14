@@ -226,7 +226,7 @@ class CodingAgentRouterCliTests(unittest.TestCase):
                 finally:
                     active = False
 
-        def collect(_catalog):
+        def collect(_catalog, *, previous_probe=None):
             self.assertTrue(active)
             return next(observations)
 
@@ -762,6 +762,73 @@ class CodingAgentRouterCliTests(unittest.TestCase):
                     raw += "\n" + json.dumps({"type": "assistant", "message": {}})
                 with self.assertRaises((ValueError, TypeError)):
                     cli._claude_picker_projection(raw, catalog)
+
+    def test_routine_claude_inventory_reuses_only_current_bound_auth_profile(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        catalog, _ = router._load_catalog()
+        binary = "/opt/tools/claude-pinned"
+        auth = {"logged_in": True, "auth_method": "oauth_token", "subscription_type": "pro"}
+        binding = "a" * 64
+        cache = cli._claude_picker_projection(json.dumps(self._claude_picker_fixture()), catalog)
+        cache.update(
+            account_binding_sha256=binding,
+            inventory_observed_at=datetime.now(timezone.utc).isoformat(),
+            inventory_reused=False,
+        )
+        with mock.patch.object(cli, "_run_metadata") as run:
+            observed = cli._claude_review_inventory(
+                catalog, available=True, auth=auth, executable=binary,
+                routine=True, account_binding=binding, cached_inventory=cache,
+            )
+            unavailable = cli._claude_review_inventory(
+                catalog, available=True, auth={}, executable=binary,
+                routine=True, account_binding=binding, cached_inventory=cache,
+            )
+            unknown = cli._claude_review_inventory(
+                catalog, available=True, auth=auth, executable=binary,
+                routine=True, account_binding=None, cached_inventory=cache,
+            )
+        run.assert_not_called()
+        self.assertTrue(observed["inventory_reused"])
+        self.assertEqual(cache["inventory_observed_at"], observed["inventory_observed_at"])
+        self.assertEqual(cache["models"], observed["models"])
+        self.assertFalse(observed["subscription_entitlement_verified"])
+        self.assertFalse(observed["model_execution_verified"])
+        self.assertEqual("subscription_auth_unavailable", unavailable["reason"])
+        self.assertEqual({}, unavailable["models"])
+        self.assertEqual("auth_identity_unavailable", unknown["reason"])
+        self.assertFalse(cli._claude_reusable_inventory(cache, "b" * 64))
+        self.assertFalse(cli._claude_reusable_inventory(
+            dict(cache, inventory_observed_at=(
+                datetime.now(timezone.utc) - timedelta(hours=12)
+            ).isoformat()), binding,
+        ))
+        self.assertFalse(cli._claude_reusable_inventory(
+            dict(cache, model_execution_verified=True), binding,
+        ))
+
+    def test_claude_inventory_recomputes_catalog_qualification_without_renewing_time(self) -> None:
+        from datetime import datetime, timezone
+
+        catalog, _ = router._load_catalog()
+        cache = cli._claude_picker_projection(
+            json.dumps(self._claude_picker_fixture(opus="claude-opus-6")), catalog
+        )
+        binding = "a" * 64
+        cache.update(account_binding_sha256=binding,
+                     inventory_observed_at=datetime.now(timezone.utc).isoformat())
+        cache["qualification_required"] = []  # never trust a persisted policy projection
+        cache["unconfigured_models"] = []
+        result = cli._claude_review_inventory(
+            catalog, available=True,
+            auth={"logged_in": True, "auth_method": "claude.ai", "subscription_type": "pro"},
+            executable="/opt/claude", routine=True, account_binding=binding,
+            cached_inventory=cache,
+        )
+        self.assertEqual(["claude-opus-6"], result["qualification_required"])
+        self.assertEqual(["claude-opus-6"], result["unconfigured_models"])
+        self.assertEqual(cache["inventory_observed_at"], result["inventory_observed_at"])
 
     def test_claude_picker_auth_unavailable_does_not_spawn(self) -> None:
         catalog, _ = router._load_catalog()
