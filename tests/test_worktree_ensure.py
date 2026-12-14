@@ -2568,6 +2568,7 @@ class WorktreeEnsureTests(unittest.TestCase):
         cases = (
             "normal", "drift_before", "reply_lost", "crash", "absent_first",
             "drift_after", "expired", "ensure_interrupted", "target_conflict",
+            "verified_remote_drift", "absent_drift", "post_inner_receipt", "canonical_advance",
         )
         for case in cases:
             with self.subTest(case=case):
@@ -2611,16 +2612,25 @@ class WorktreeEnsureTests(unittest.TestCase):
                 fetches: list[list[str]] = []
                 ensure_calls = 0
 
+                def advance_remote():
+                    (provider / "README.md").write_text(f"new protected main {case}\n")
+                    self._git(provider, "add", "README.md")
+                    self._git(provider, "commit", "-m", "protected main advances")
+                    next_head = self._git(provider, "rev-parse", "HEAD").stdout.strip()
+                    self._git(provider, "push", str(remote), "HEAD:refs/heads/main")
+                    self.assertNotEqual(head, next_head)
+                    return next_head
+
                 def ensure(parameters, runner, inspect_resource, **kwargs):
                     nonlocal ensure_calls
                     ensure_calls += 1
-                    if case == "ensure_interrupted" and ensure_calls == 2:
+                    if case in {"ensure_interrupted", "verified_remote_drift", "canonical_advance"} and ensure_calls == 2:
                         journal = acquire._read_state(pending_path)
                         self.assertEqual("FRESH_BASE_OBJECT_IMPORT_VERIFIED", journal["error_class"])
                         self.assertEqual("verified", journal["object_import"]["state"])
                         self.assertFalse(target.exists())
                         raise SystemExit("lost before inner ensure")
-                    return worktree_ensure.ensure_worktree(
+                    output = worktree_ensure.ensure_worktree(
                         parameters, runner, inspect_resource,
                         assess_admission=lambda **kw: {
                             "decision": "execute",
@@ -2631,6 +2641,13 @@ class WorktreeEnsureTests(unittest.TestCase):
                         record_friction=self._record_friction, resolve_friction=self._resolve_friction,
                         **kwargs,
                     )
+                    if case == "post_inner_receipt" and ensure_calls == 2:
+                        self.assertTrue(target.exists())
+                        self.assertTrue(acquire._fresh_base_import_has_inner_receipt(
+                            acquire._normalize(params), acquire._read_state(pending_path)["lifecycle_source"],
+                        ))
+                        raise SystemExit("lost after persisted inner ensure receipt")
+                    return output
 
                 def fixture_transport(repo, argv, **kwargs):
                     # Only transport identity is supplied by the isolated provider.
@@ -2651,7 +2668,7 @@ class WorktreeEnsureTests(unittest.TestCase):
                         self.assertEqual(head, argv[-1])
                         self.assertIn("--no-write-fetch-head", argv)
                         self.assertIn("--refmap=", argv)
-                        if case == "absent_first" and len(fetches) == 1:
+                        if case in {"absent_first", "absent_drift"} and len(fetches) == 1:
                             return {"returncode": 1, "timed_out": True, "stdout": "", "stderr": ""}
                     result = subprocess.run(
                         ["git", "-C", str(repo), *argv],
@@ -2674,7 +2691,7 @@ class WorktreeEnsureTests(unittest.TestCase):
                             if case in {"reply_lost", "expired"}:
                                 return {"returncode": 1, "timed_out": True, "stdout": "", "stderr": ""}
                             if case == "drift_after":
-                                self._git(remote, "update-ref", "refs/heads/main", self.head)
+                                advance_remote()
                     return {"returncode": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
 
                 with patch.dict(os.environ, {
@@ -2690,7 +2707,10 @@ class WorktreeEnsureTests(unittest.TestCase):
                     def invoke():
                         return acquire.acquire_work(params, ensure_worktree_fn=ensure, runner=original_runner)
 
-                    if case in {"crash", "ensure_interrupted"}:
+                    if case in {
+                        "crash", "ensure_interrupted", "verified_remote_drift",
+                        "post_inner_receipt", "canonical_advance",
+                    }:
                         with self.assertRaises(SystemExit):
                             invoke()
                         result = acquire._read_state(pending_path)
@@ -2709,21 +2729,40 @@ class WorktreeEnsureTests(unittest.TestCase):
                     if case != "normal":
                         self.assertEqual("outcome_unknown", result["state"], result)
                         expected_error = (
-                            "FRESH_BASE_OBJECT_IMPORT_VERIFIED" if case == "ensure_interrupted"
+                            "FRESH_BASE_OBJECT_IMPORT_VERIFIED" if case in {
+                                "ensure_interrupted", "verified_remote_drift",
+                                "post_inner_receipt", "canonical_advance",
+                            }
                             else "FRESH_BASE_OBJECT_IMPORT_PENDING"
                         )
                         self.assertEqual(expected_error, result["error_class"])
                         self.assertIsNone(result["effect_observed"])
                         self.assertIsNone(result.get("compensation"))
                         self.assertTrue(acquire._terminal_lane_resource_observation(result)[2])
-                        self.assertFalse(target.exists())
-                        initial = result["object_import"]["initial_lease_receipt_sha256"]
-                        if case == "drift_after":
+                        self.assertEqual(case == "post_inner_receipt", target.exists())
+                        original_journal = result["object_import"]
+                        initial = original_journal["initial_lease_receipt_sha256"]
+                        if case in {"verified_remote_drift", "absent_drift"}:
+                            next_head = advance_remote()
+                        if case == "canonical_advance":
+                            self._git(self.repo, "commit", "--allow-empty", "-m", "canonical main advances")
+                            self.assertNotEqual(self.head, self._git(self.repo, "rev-parse", "HEAD").stdout.strip())
+                        if case == "absent_drift":
                             denied = invoke()
-                            self.assertEqual("outcome_unknown", denied["state"], denied)
+                            self.assertEqual("blocked", denied["state"], denied)
+                            self.assertEqual("FRESH_BASE_IMPORT_OBSOLETE", denied["error_class"])
                             self.assertIsNone(denied.get("authority"))
+                            self.assertFalse(target.exists())
                             self.assertEqual(1, len(fetches))
-                            self._git(remote, "update-ref", "refs/heads/main", head)
+                            self.assertEqual(original_journal, denied["object_import"])
+                            self.assertEqual(next_head, denied["fresh_import_resolution"]["observed_remote_head"])
+                            self.assertFalse(denied["fresh_import_resolution"]["exact_object_present"])
+                            self.assertEqual("not_established", denied["fresh_import_resolution"]["other_object_effects"])
+                            self.assertFalse(acquire._terminal_lane_resource_observation(denied)[2])
+                            replay = invoke()
+                            self.assertEqual(denied["receipt_sha256"], replay["receipt_sha256"])
+                            self.assertEqual(1, len(fetches))
+                            continue
                         if case == "expired":
                             expiry = max(row["expires_at_unix"] for row in result["lease_receipt"]["leases"])
                             with patch.object(acquire.time, "time", return_value=expiry + 1):
@@ -2731,6 +2770,8 @@ class WorktreeEnsureTests(unittest.TestCase):
                         else:
                             result = invoke()
                         self.assertEqual(initial, result["object_import"]["initial_lease_receipt_sha256"])
+                        if original_journal["state"] == "verified":
+                            self.assertEqual(original_journal, result["object_import"])
 
                     self.assertEqual("ready", result["state"], result.get("error"))
                     self.assertEqual(2 if case == "absent_first" else 1, len(fetches))
