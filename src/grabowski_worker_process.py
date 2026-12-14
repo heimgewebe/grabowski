@@ -420,8 +420,10 @@ async function runPersonalAttachment(bindingPath) {
       const id = nextId++;
       return new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
-          pending.delete(id);
-          reject(new Error('protocol'));
+          // A dispatched CDP command may still complete after its deadline.
+          // Fence this attachment before runSemantic can return a recoverable
+          // protocol failure and admit another action with an unknown effect.
+          stop(1);
         }, timeout);
         pending.set(id, {resolve, reject, timer, pageSession});
         ws.send(JSON.stringify({id, method, params, ...(pageSession ? {sessionId: pageSession} : {})}));

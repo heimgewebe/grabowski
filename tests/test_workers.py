@@ -8305,7 +8305,7 @@ globalThis.fetch = async () => ({
         node = shutil.which("node")
         if node is None:
             self.skipTest("Node.js is required for attachment transport regression")
-        for scenario in ("denied", "origin-drift", "interrupted-client"):
+        for scenario in ("denied", "origin-drift", "interrupted-client", "command-timeout"):
             denied = scenario == "denied"
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory(prefix="pa-", dir="/tmp") as raw_dir:
                 root = Path(raw_dir)
@@ -8385,7 +8385,7 @@ class FixtureWebSocket {
       else if(c.method==='Accessibility.getFullAXTree')r={nodes:[]};
       else if(c.method==='Page.navigate') {
         if(c.params.url!=='https://example.test/next')throw Error('wrong navigation');
-        if (process.env.PA_SCENARIO==='interrupted-client') return;
+        if (['interrupted-client','command-timeout'].includes(process.env.PA_SCENARIO)) return;
         fs.writeFileSync(root+'/revoke','1');
         r={frameId:'main',loaderId:'next-loader'};
       }
@@ -8406,11 +8406,11 @@ globalThis.WebSocket=FixtureWebSocket;
                 )
                 endpoint = root / ".personal-attach.sock"
 
-                def exchange(request):
+                def exchange(request, timeout=4):
                     data = json.dumps(request, separators=(",", ":"), sort_keys=True)
                     mac = hmac.new(key, b"personal-attachment-v1:" + data.encode(), hashlib.sha256).hexdigest()
                     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-                        conn.settimeout(4)
+                        conn.settimeout(timeout)
                         conn.connect(str(endpoint))
                         conn.sendall((json.dumps({"request": data, "mac": mac}) + "\n").encode())
                         with conn.makefile("rb") as stream:
@@ -8512,9 +8512,18 @@ globalThis.WebSocket=FixtureWebSocket;
                                 self.assertIn("Page.navigate", (root / "commands").read_text().splitlines())
                             # The client disappeared with an effect in flight.
                             # No response and no second dispatch are permitted.
+                        elif scenario == "command-timeout":
+                            # Keep the caller connected beyond the 5s CDP
+                            # deadline, but not the outer 8s request watchdog.
+                            # The unanswered command must fence the connector,
+                            # not return a recoverable protocol failure.
+                            self.assertIsNone(exchange(navigation, timeout=7))
                         else:
                             self.assertIsNone(exchange(navigation))
                         self.assertEqual(process.wait(timeout=5), 1)
+                        if scenario == "command-timeout":
+                            with self.assertRaises(OSError):
+                                exchange({"op": "attachment_status"})
                         commands = (root / "commands").read_text().splitlines()
                         self.assertEqual(commands.count("Target.attachToTarget"), 1)
                         self.assertNotIn("Browser.close", commands)
