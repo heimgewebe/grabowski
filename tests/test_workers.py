@@ -8227,8 +8227,19 @@ globalThis.fetch = async () => ({
         executable = self.binary.resolve()
         (proc / "exe").symlink_to(executable)
         base_argv = [os.fsencode(executable), os.fsencode("--user-data-dir=" + str(profile))]
-        (proc / "cmdline").write_bytes(b"\0".join(base_argv) + b"\0")
-        (proc / "stat").write_text("123 (chrome) S " + " ".join(["0"] * 18 + ["42"]) + "\n")
+
+        def write_argv(args, *, start=None):
+            raw = b"\0".join(args) + b"\0"
+            (proc / "cmdline").write_bytes(raw)
+            page = os.sysconf("SC_PAGE_SIZE")
+            start = page if start is None else start
+            end = start + len(raw)
+            fields = ["0"] * 49
+            fields[0], fields[19] = "S", "42"
+            fields[45:49] = list(map(str, (start, end, end, end + page)))
+            (proc / "stat").write_text("123 (chrome) " + " ".join(fields) + "\n")
+
+        write_argv(base_argv)
         port = 9239
         tcp = proc_root / "net/tcp"
         header = "sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n"
@@ -8259,10 +8270,21 @@ globalThis.fetch = async () => ({
             with self.assertRaises(PermissionError):
                 wp._personal_listener_inode(proc, port)
             for forbidden in (b"--remote-debugging-port=9239", b"--enable-automation", b"--headless"):
-                (proc / "cmdline").write_bytes(b"\0".join(base_argv + [forbidden]) + b"\0")
-                with self.assertRaises(PermissionError):
+                write_argv(base_argv + [forbidden])
+                with self.assertRaisesRegex(PermissionError, "automation/debugging overrides"):
                     wp._personal_chrome_process(profile, executable)
-            (proc / "cmdline").write_bytes(b"\0".join(base_argv + [b"--type=renderer"]) + b"\0")
+            # A mixed rewritten title with an untouched argv tail must never
+            # be treated as trustworthy original argv.
+            write_argv([base_argv[0] + b" --remote-debugging-port=9239", base_argv[1]])
+            with self.assertRaisesRegex(PermissionError, "ambiguous.*argv"):
+                wp._personal_chrome_process(profile, executable)
+            write_argv([base_argv[0], b"", base_argv[1]])
+            with self.assertRaisesRegex(PermissionError, "ambiguous.*argv"):
+                wp._personal_chrome_process(profile, executable)
+            write_argv(base_argv, start=2 * os.sysconf("SC_PAGE_SIZE") - 8)
+            with self.assertRaisesRegex(PermissionError, "ambiguous.*argv"):
+                wp._personal_chrome_process(profile, executable)
+            write_argv(base_argv + [b"--type=renderer"])
             with self.assertRaises(RuntimeError):
                 wp._personal_chrome_process(profile, executable)
 
@@ -8351,6 +8373,20 @@ globalThis.fetch = async () => ({
                         wp._personal_chrome_process(profile, executable)
                     fields[45:49] = ["10000", "10300", "10300", "18000"]
                     write_stat()
+                    page = os.sysconf("SC_PAGE_SIZE")
+                    raw_title = title + b"\0"
+                    start = 2 * page - len(raw_title)
+                    fields[45:49] = list(map(str, (start, start + 10, start + 10, start + 2 * page)))
+                    write_stat()
+                    with self.assertRaisesRegex(PermissionError, "truncated"):
+                        wp._personal_chrome_process(profile, executable)
+                    fields[45:49] = ["10000", "10300", "10300", "18000"]
+                    write_stat()
+                    # Unrelated non-UTF-8 kernel socket paths do not change
+                    # the exact native singleton path or its ownership.
+                    table.write_bytes((header + row).encode() +
+                                      b"0001: 00000002 00000000 00010000 0001 01 98766 /tmp/other-\xff\n")
+                    self.assertEqual(wp._personal_chrome_process(profile, executable), (proc, "42"))
                     for contents in (header, header + row + row,
                                      header + row.replace("00010000", "00000000")):
                         table.write_text(contents)

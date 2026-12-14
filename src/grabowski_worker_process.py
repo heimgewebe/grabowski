@@ -204,17 +204,18 @@ def _personal_singleton_owner(profile: Path, process: Path) -> None:
 
     # The kernel Unix-socket table, not a path or lock file by itself, binds
     # the private endpoint to a listening stream socket and a process FD.
-    with (process / "net/unix").open(encoding="utf-8") as stream:
+    with (process / "net/unix").open("rb") as stream:
         rows = stream.readlines()
     entries = []
+    endpoint_bytes = os.fsencode(endpoint)
     for line in rows[1:]:
-        fields = line.rstrip("\n").split(maxsplit=7)
-        if len(fields) == 8 and fields[7] == str(endpoint):
+        fields = line.rstrip(b"\n").split(maxsplit=7)
+        if len(fields) == 8 and fields[7] == endpoint_bytes:
             entries.append(fields)
-    if (len(entries) != 1 or entries[0][3:6] != ["00010000", "0001", "01"]
+    if (len(entries) != 1 or entries[0][3:6] != [b"00010000", b"0001", b"01"]
             or not entries[0][6].isdigit()):
         raise PermissionError("personal Chrome singleton has no unique native listener")
-    socket_fd = "socket:[" + entries[0][6] + "]"
+    socket_fd = "socket:[" + entries[0][6].decode("ascii") + "]"
     owned = False
     for descriptor in (process / "fd").iterdir():
         try:
@@ -233,6 +234,21 @@ def _personal_singleton_owner(profile: Path, process: Path) -> None:
         raise RuntimeError("personal Chrome singleton identity changed")
 
 
+def _personal_argv_extent(process: Path) -> tuple[int, int, int]:
+    """Return original argv size, conservative page capacity, title extent."""
+    fields = (process / "stat").read_text(encoding="ascii").rsplit(")", 1)[1].split()
+    try:
+        arg_start, arg_end, env_start, env_end = map(int, fields[45:49])
+    except ValueError:
+        raise PermissionError("personal Chrome process title extent unavailable") from None
+    if not 0 < arg_start < arg_end == env_start <= env_end:
+        raise PermissionError("personal Chrome process title extent unavailable")
+    page = os.sysconf("SC_PAGE_SIZE")
+    if page <= 0:
+        raise PermissionError("personal Chrome process page size unavailable")
+    return arg_end - arg_start, page - (arg_start % page), env_end - arg_start - 1
+
+
 def _personal_linux_title(profile: Path, process: Path, raw: bytes) -> str:
     """Validate a Chromium setproctitle rendering, not reconstructed argv."""
     title = raw[:-1]
@@ -248,16 +264,11 @@ def _personal_linux_title(profile: Path, process: Path, raw: bytes) -> str:
     if any(prefix[1:] in title.lower() for prefix in _PERSONAL_FORBIDDEN_SWITCHES):
         raise PermissionError("personal Chrome must be launched normally without automation/debugging overrides")
 
-    # setproctitle writes into the original argv/environment extent. Linux
-    # limits its procfs representation to one page; do not rely on absence
-    # of forbidden switches in a potentially clipped rendering.
-    fields = (process / "stat").read_text(encoding="ascii").rsplit(")", 1)[1].split()
-    try:
-        arg_start, arg_end, env_start, env_end = map(int, fields[45:49])
-    except ValueError:
-        raise PermissionError("personal Chrome process title extent unavailable") from None
-    if (not 0 < arg_start < arg_end == env_start <= env_end
-            or len(raw) >= min(env_end - arg_start - 1, os.sysconf("SC_PAGE_SIZE"))):
+    # Chromium implementations and procfs may clip a rendered title at the
+    # original argument page boundary or at the available argv/env extent.
+    # Reject either boundary, accounting for the actual arg_start offset.
+    _, page_capacity, title_capacity = _personal_argv_extent(process)
+    if len(raw) >= min(page_capacity, title_capacity):
         raise PermissionError("personal Chrome process title may be truncated")
     started = _proc_start_time(process)
     _personal_singleton_owner(profile, process)
@@ -297,6 +308,16 @@ def _personal_chrome_process(profile: Path, executable: Path) -> tuple[Path, str
             if wanted not in argv or any(arg.startswith(b"--type=") for arg in argv):
                 continue
             candidate = True
+            # A partially rewritten title followed by surviving NUL argv
+            # elements must not fall through to the ordinary argv branch.
+            # Genuine argv must be complete, unambiguous and fit the native
+            # argument page; otherwise forbidden flags may have been lost.
+            argv_size, page_capacity, _ = _personal_argv_extent(process)
+            if (not raw.endswith(b"\0") or not argv[0]
+                    or any(byte <= 32 or byte > 126 for byte in argv[0])
+                    or any(not arg for arg in argv[:-1])
+                    or len(raw) != argv_size or len(raw) >= page_capacity):
+                raise PermissionError("ambiguous personal Chrome argv representation")
             profile_args = [
                 arg for arg in argv
                 if arg == b"--user-data-dir" or arg.startswith(b"--user-data-dir=")
