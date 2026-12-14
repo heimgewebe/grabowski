@@ -52,6 +52,222 @@ class FakeSocket:
         return b""
 
 
+
+class MuseCredentialLifecycleTests(unittest.TestCase):
+    def setUp(self):
+        from contextlib import ExitStack
+        from types import SimpleNamespace
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.home = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        self.root = self.home / ".local/state/grabowski/transport-connectors"
+        self.external = self.root.parent / "external-connectors"
+        self.root.mkdir(parents=True, mode=0o700)
+        self.external.mkdir(mode=0o700)
+        self.internal = self.root / "muse-operator.token"
+        self.external_token = self.external / "muse-operator.token"
+        self.policy = self.root / "muse-operator.tools.json"
+        self.paths = (self.internal, self.external_token, self.policy)
+        self.primary = "P" * 64
+        self.primary_path = self.root / "primary.token"
+        self._write(self.primary_path, self.primary)
+        self._write(self.root / "require-identity", "required-v1")
+        self._write(self.root / "require-tool-policy", "required-v1")
+        self._write(self.root / "primary.tools.json", json.dumps({
+            "schema_version": 2, "connector_id": "primary", "mode": "allowlist",
+            "allowed_tools": ["grabowski_operation_run", "grabowski_status"],
+            "read_only_only": False, "gateway_tools": [],
+        }))
+        self.primary_ctx = SimpleNamespace(request_context=SimpleNamespace(
+            request=SimpleNamespace(headers={
+                operations.base._TRANSPORT_CONNECTOR_CAPABILITY_HEADER: self.primary
+            })))
+        for module, name, value in (
+            (operations, "HOME", self.home),
+            (operations.base, "_TRANSPORT_CONNECTOR_IDENTITY_ROOT", self.root),
+            (operations.base, "_TRANSPORT_CONNECTOR_ENFORCEMENT_MARKER", self.root / "require-identity"),
+        ):
+            self.stack.enter_context(patch.object(module, name, value))
+        self.stack.enter_context(patch.object(operations.operator, "_trusted_owner_mode", return_value=True))
+        self.stack.enter_context(patch.object(operations.operator, "_require_operator_mutation"))
+        self.stack.enter_context(patch.object(operations.base, "_require_capability"))
+        self.stack.enter_context(patch.object(operations.base, "_require_blockade_allows_mutation"))
+        self.audit = self.stack.enter_context(patch.object(operations.base, "_append_audit"))
+        self.native = self.stack.enter_context(patch.object(operations, "_require_muse_native_units"))
+
+    @staticmethod
+    def _write(path, value):
+        path.write_text(value, encoding="ascii")
+        path.chmod(0o600)
+
+    def enroll(self):
+        with patch.object(operations.secrets, "token_urlsafe",
+                          side_effect=["I" * 64, "E" * 64]):
+            return operations.grabowski_operation_run(
+                operations.MUSE_ENROLLMENT_OPERATION,
+                {"confirmation": "enroll-muse-read-only"}, self.primary_ctx)
+
+    def revoke(self):
+        return operations.grabowski_operation_run(
+            operations.MUSE_REVOCATION_OPERATION,
+            {"confirmation": "revoke-muse"}, self.primary_ctx)
+
+    def test_exact_bootstrap_revoke_and_primary_preservation(self):
+        from types import SimpleNamespace
+        result = self.enroll()
+        self.assertTrue(result["credentials_provisioned"])
+        self.assertFalse(result["secret_material_returned"])
+        self.assertFalse(result["service_activation_performed"])
+        self.assertEqual(self.internal.read_text().strip(), "I" * 64)
+        self.assertEqual(self.external_token.read_text().strip(), "E" * 64)
+        self.assertEqual([p.stat().st_mode & 0o777 for p in self.paths], [0o600] * 3)
+        self.assertEqual(json.loads(self.policy.read_text())["allowed_tools"], ["grabowski_status"])
+        self.assertNotIn("I" * 64, repr(result) + repr(self.audit.call_args_list))
+        self.assertNotIn("E" * 64, repr(result) + repr(self.audit.call_args_list))
+        muse = SimpleNamespace(request_context=SimpleNamespace(request=SimpleNamespace(
+            headers={operations.base._TRANSPORT_CONNECTOR_CAPABILITY_HEADER: "I" * 64})))
+        self.assertEqual(operations.base._transport_authorize_connector_tool(
+            muse, "grabowski_status")["connector_id"], "muse-operator")
+        with self.assertRaises((PermissionError, RuntimeError)):
+            operations.grabowski_operation_run(operations.MUSE_REVOCATION_OPERATION,
+                {"confirmation": "revoke-muse"}, muse)
+        # A second enrollment cannot silently rotate the credentials.
+        with self.assertRaisesRegex(RuntimeError, "no implicit replacement"):
+            self.enroll()
+        self.assertEqual(self.internal.read_text().strip(), "I" * 64)
+        revoked = self.revoke()
+        self.assertTrue(revoked["credentials_revoked"])
+        self.assertTrue(revoked["credentials_absent"])
+        self.assertEqual(revoked["credential_entries"],
+                         dict.fromkeys(("internal", "external", "policy"), "removed"))
+        self.assertTrue(all(not p.exists() for p in self.paths))
+        with self.assertRaises(RuntimeError):
+            operations.base._transport_authorize_connector_tool(muse, "grabowski_status")
+        self.assertEqual(self.primary_path.read_text(), self.primary)
+        self.assertEqual(operations.base._transport_authorize_connector_tool(
+            self.primary_ctx, "grabowski_status")["connector_id"], "primary")
+        absent = self.revoke()
+        self.assertFalse(absent["credentials_revoked"])
+        self.assertTrue(absent["credentials_absent"])
+        self.assertEqual(absent["credential_entries"],
+                         dict.fromkeys(("internal", "external", "policy"), "already_absent"))
+
+    def test_missing_context_or_extra_parameters_never_generate_credentials(self):
+        with patch.object(operations.secrets, "token_urlsafe") as generate:
+            for ctx, params in (
+                (None, {"confirmation": "enroll-muse-read-only"}),
+                (self.primary_ctx, {"confirmation": "enroll-muse-read-only", "principal": "primary"}),
+                (self.primary_ctx, None),
+            ):
+                with self.subTest(params=params), self.assertRaises((PermissionError, ValueError)):
+                    operations.grabowski_operation_run(
+                        operations.MUSE_ENROLLMENT_OPERATION, params, ctx)
+            generate.assert_not_called()
+        self.assertTrue(all(not p.exists() for p in self.paths))
+
+    def test_native_binding_failure_and_missing_identity_enforcement_precede_secret_generation(self):
+        self.native.side_effect = RuntimeError("native units unavailable")
+        with patch.object(operations.secrets, "token_urlsafe") as generate:
+            with self.assertRaisesRegex(RuntimeError, "native units unavailable"):
+                operations.grabowski_operation_run(operations.MUSE_ENROLLMENT_OPERATION,
+                    {"confirmation": "enroll-muse-read-only"}, self.primary_ctx)
+            (self.root / "require-identity").unlink()
+            with self.assertRaisesRegex(PermissionError, "enforced transport identity"):
+                operations.grabowski_operation_run(operations.MUSE_ENROLLMENT_OPERATION,
+                    {"confirmation": "enroll-muse-read-only"}, self.primary_ctx)
+            generate.assert_not_called()
+        self.assertTrue(all(not p.exists() for p in self.paths))
+
+    def test_partial_publication_rolls_back_own_entries(self):
+        publish = operations._muse_publish_private
+        def fail_internal(path, payload, created):
+            if path == self.internal:
+                raise RuntimeError("synthetic publish failure")
+            return publish(path, payload, created)
+        with patch.object(operations, "_muse_publish_private", side_effect=fail_internal):
+            with self.assertRaisesRegex(RuntimeError, "synthetic publish failure"):
+                self.enroll()
+        self.assertTrue(all(not p.exists() for p in self.paths))
+        self.assertEqual(self.primary_path.read_text(), self.primary)
+
+    def test_post_rename_cleanup_failure_rolls_back_all_published_entries(self):
+        cleanup = tempfile.TemporaryDirectory.cleanup
+        def fail_after_cleanup(instance):
+            cleanup(instance)
+            if self.internal.exists() and Path(instance.name).parent == self.root:
+                raise OSError("synthetic post-rename cleanup failure")
+        with patch.object(tempfile.TemporaryDirectory, "cleanup", new=fail_after_cleanup):
+            with self.assertRaisesRegex(OSError, "post-rename cleanup failure"):
+                self.enroll()
+        self.assertTrue(all(not path.exists() for path in self.paths))
+        self.assertEqual(self.primary_path.read_text(), self.primary)
+
+    def test_rollback_continues_after_error_and_retains_required_policy(self):
+        publish = operations._muse_publish_private
+        remove = operations._muse_remove_private
+        attempted = []
+        def fail_after_internal(path, payload, created):
+            publish(path, payload, created)
+            if path == self.internal:
+                raise RuntimeError("synthetic original failure")
+        def fail_internal_removal(path, identity):
+            attempted.append(path)
+            if path == self.internal:
+                raise OSError("synthetic removal failure")
+            remove(path, identity)
+        with (
+            patch.object(operations, "_muse_publish_private", side_effect=fail_after_internal),
+            patch.object(operations, "_muse_remove_private", side_effect=fail_internal_removal),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "rollback incomplete: internal, policy") as raised:
+                self.enroll()
+        self.assertEqual(str(raised.exception.__cause__), "synthetic original failure")
+        self.assertEqual(attempted, [self.internal, self.external_token])
+        self.assertTrue(self.internal.exists())
+        self.assertTrue(self.policy.exists())
+        self.assertFalse(self.external_token.exists())
+        self.assertEqual(self.audit.call_args.args[0]["rollback_status"], "incomplete")
+        self.assertEqual(self.primary_path.read_text(), self.primary)
+
+    def test_rollback_continues_to_policy_when_external_removal_fails(self):
+        publish = operations._muse_publish_private
+        remove = operations._muse_remove_private
+        attempted = []
+        def fail_internal(path, payload, created):
+            if path == self.internal:
+                raise RuntimeError("synthetic original failure")
+            publish(path, payload, created)
+        def fail_external(path, identity):
+            attempted.append(path)
+            if path == self.external_token:
+                raise OSError("synthetic removal failure")
+            remove(path, identity)
+        with (
+            patch.object(operations, "_muse_publish_private", side_effect=fail_internal),
+            patch.object(operations, "_muse_remove_private", side_effect=fail_external),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "rollback incomplete: external"):
+                self.enroll()
+        self.assertEqual(attempted, [self.external_token, self.policy])
+        self.assertFalse(self.internal.exists())
+        self.assertFalse(self.policy.exists())
+        self.assertTrue(self.external_token.exists())
+        self.assertEqual(self.primary_path.read_text(), self.primary)
+
+    def test_no_clobber_and_unsafe_revoke(self):
+        self._write(self.external_token, "E" * 64)
+        created = []
+        with self.assertRaises(RuntimeError):
+            operations._muse_publish_private(self.external_token, b"synthetic", created)
+        self.assertEqual(created, [])
+        self.assertEqual(self.external_token.read_text(), "E" * 64)
+        self.policy.symlink_to(self.root / "primary.tools.json")
+        with self.assertRaisesRegex(RuntimeError, "unsafe"):
+            self.revoke()
+        self.assertEqual(self.external_token.read_text(), "E" * 64)
+        self.assertEqual(self.primary_path.read_text(), self.primary)
+
+
 class NativeChronikReleaseAdmissionTests(unittest.TestCase):
     def test_only_authenticated_primary_can_dispatch_typed_release(self):
         import grabowski_chronik_outbox_release as release
@@ -533,6 +749,8 @@ class BackupNtfsOperationTests(unittest.TestCase):
                         operations.NATIVE_DAY2_PROMOTE_OPERATION,
                         operations.NATIVE_APP_RELEASE_OPERATION,
                         operations.NATIVE_CHRONIK_RELEASE_OPERATION,
+                        operations.MUSE_ENROLLMENT_OPERATION,
+                        operations.MUSE_REVOCATION_OPERATION,
                     },
                     set(missing["operations"]),
                 )
