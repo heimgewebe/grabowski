@@ -1108,7 +1108,7 @@ TOOL_PROFILES.update(
             "category": "browser-worker",
             "purpose": "Start an agent-owned browser, or connect to a dedicated owner-started Chrome tab after native Chrome approval.",
             "risk_class": "high",
-            "effects": ["process-start", "profile-create-or-use", "loopback-listener", "consent-bound-browser-connection"],
+            "effects": ["process-start", "profile-create-or-use", "loopback-listener"],
             "reversibility": "worker-stop",
         },
         "grabowski_browser_worker_stored_form_action": {

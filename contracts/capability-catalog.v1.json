@@ -1,6 +1,6 @@
 {
   "capability_source": "src/grabowski_capabilities.py",
-  "capability_source_sha256": "328d86e12374d8e786400a8c88383a3cd5b0101abf3edc7cc9f64c41a1adfcc8",
+  "capability_source_sha256": "a201f3ec689a9eb0e6fff341a1cf383ded2bee47374b9cd4ce8f274cde08a60a",
   "contract": "config/runtime-entrypoint.json",
   "contract_sha256": "e2431ad8e387fa31f51eff48cb60b7f27e834e17009bc495d002581d0c74fec3",
   "integrity": {
@@ -2283,8 +2283,7 @@
       "effects": [
         "process-start",
         "profile-create-or-use",
-        "loopback-listener",
-        "consent-bound-browser-connection"
+        "loopback-listener"
       ],
       "id": "grabowski_browser_worker_start",
       "purpose": "Start an agent-owned browser, or connect to a dedicated owner-started Chrome tab after native Chrome approval.",
