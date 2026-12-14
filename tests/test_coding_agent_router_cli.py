@@ -785,10 +785,6 @@ class CodingAgentRouterCliTests(unittest.TestCase):
                 catalog, available=True, auth={}, executable=binary,
                 routine=True, account_binding=binding, cached_inventory=cache,
             )
-            unknown = cli._claude_review_inventory(
-                catalog, available=True, auth=auth, executable=binary,
-                routine=True, account_binding=None, cached_inventory=cache,
-            )
         run.assert_not_called()
         self.assertTrue(observed["inventory_reused"])
         self.assertEqual(cache["inventory_observed_at"], observed["inventory_observed_at"])
@@ -797,7 +793,6 @@ class CodingAgentRouterCliTests(unittest.TestCase):
         self.assertFalse(observed["model_execution_verified"])
         self.assertEqual("subscription_auth_unavailable", unavailable["reason"])
         self.assertEqual({}, unavailable["models"])
-        self.assertEqual("auth_identity_unavailable", unknown["reason"])
         self.assertFalse(cli._claude_reusable_inventory(cache, "b" * 64))
         self.assertFalse(cli._claude_reusable_inventory(
             dict(cache, inventory_observed_at=(
@@ -807,6 +802,55 @@ class CodingAgentRouterCliTests(unittest.TestCase):
         self.assertFalse(cli._claude_reusable_inventory(
             dict(cache, model_execution_verified=True), binding,
         ))
+
+    def test_unbound_claude_inventory_observes_fresh_but_never_reuses(self) -> None:
+        import grabowski_agent_sandbox as sandbox
+
+        catalog, _ = router._load_catalog()
+        binary = "/opt/tools/claude-pinned"
+        auth = {"logged_in": True, "auth_method": "oauth_token", "subscription_type": "pro"}
+        prepared = mock.Mock(command=("claude",), extra_read_only=(), extra_read_write=(),
+                             extra_directories=())
+        with (
+            mock.patch.object(sandbox, "prepare_external_agent_command", return_value=prepared),
+            mock.patch.object(sandbox, "minimal_sandbox_argv", return_value=["sandbox"]),
+            mock.patch.object(sandbox, "runtime_sandbox_argv", return_value=["runtime"]),
+            mock.patch.object(cli, "_run_metadata", return_value={
+                "ok": True, "stdout": json.dumps(self._claude_picker_fixture())
+            }) as run,
+        ):
+            result = cli._claude_review_inventory(
+                catalog, available=True, auth=auth, executable=binary,
+                routine=True, account_binding=None,
+            )
+        run.assert_called_once()
+        self.assertEqual("observed", result["status"])
+        self.assertEqual("fresh_unbound_not_reusable", result["inventory_reuse_status"])
+        self.assertNotIn("account_binding_sha256", result)
+        self.assertFalse(result["subscription_entitlement_verified"])
+
+    def test_claude_profile_binding_ignores_mutable_project_state(self) -> None:
+        import grabowski_agent_sandbox as sandbox
+
+        credential = self.root / ".credentials.json"
+        project = self.root / ".claude.json"
+        for path in (credential, project):
+            path.write_text("fixture")
+            path.chmod(0o600)
+        prepared = mock.Mock(profile="standard", extra_read_only=(
+            (credential, Path("/tmp/.claude/.credentials.json")),
+            (project, Path("/tmp/.claude.json")),
+        ))
+        with (
+            mock.patch.object(sandbox, "claude_headless_settings_path", return_value=None),
+            mock.patch.object(sandbox, "prepare_external_agent_command", return_value=prepared),
+        ):
+            first = cli._claude_review_binding("/opt/claude")
+            self.assertIsNotNone(first)
+            project.write_text("changed project state")
+            self.assertEqual(first, cli._claude_review_binding("/opt/claude"))
+            credential.write_text("rotated credential")
+            self.assertNotEqual(first, cli._claude_review_binding("/opt/claude"))
 
     def test_claude_inventory_recomputes_catalog_qualification_without_renewing_time(self) -> None:
         from datetime import datetime, timezone

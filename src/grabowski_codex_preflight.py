@@ -330,7 +330,7 @@ def reusable_model_inventory(
     """Freshness of model metadata is independent of the current auth probe."""
     if (
         not isinstance(value, dict)
-        or value.get("status") not in {"observed", "metadata_accepted"}
+        or value.get("status") not in ("observed", "metadata_accepted")
         or not isinstance(binding, str)
         or re.fullmatch(r"[0-9a-f]{64}", binding) is None
         or value.get("account_binding_sha256") != binding
@@ -441,8 +441,12 @@ def _check_protocol(argv: list[str], *, model: str | None, effort: str | None,
         matched = False
         inventory: dict[str, list[str]] = {}
         spark_model_verified = False
+        spark_rows = 0
         for page in range(MAX_MODEL_PAGES):
-            params: dict[str, Any] = {"includeHidden": False, "limit": 100}
+            # The routine enumeration also detects hidden/duplicate Spark rows
+            # as the former quota scheduler did. No hidden model is admitted;
+            # exact per-execution review preflight retains includeHidden=False.
+            params: dict[str, Any] = {"includeHidden": model is None, "limit": 100}
             if cursor is not None:
                 params["cursor"] = cursor
             listed = rpc.call(4 + page, "model/list", params)
@@ -456,6 +460,8 @@ def _check_protocol(argv: list[str], *, model: str | None, effort: str | None,
                     # Only exact, visible model identities and recognized effort
                     # values survive the metadata boundary. Aliases are not proof.
                     identifier = row["id"]
+                    if identifier == "gpt-5.3-codex-spark":
+                        spark_rows += 1
                     if row.get("hidden") is not False:
                         continue
                     if identifier != row["model"]:
@@ -475,6 +481,7 @@ def _check_protocol(argv: list[str], *, model: str | None, effort: str | None,
                     if identifier == "gpt-5.3-codex-spark":
                         spark_model_verified = (
                             row.get("displayName") == "GPT-5.3-Codex-Spark"
+                            and all(isinstance(item, dict) and isinstance(item.get("reasoningEffort"), str) for item in efforts)
                             and "low" in inventory[identifier]
                         )
                     continue
@@ -509,7 +516,7 @@ def _check_protocol(argv: list[str], *, model: str | None, effort: str | None,
                 "account_binding_sha256": account_binding,
                 "inventory_observed_at": datetime.now(timezone.utc).isoformat(),
                 "inventory_reused": False,
-                "spark_model_verified": spark_model_verified,
+                "spark_model_verified": spark_rows == 1 and spark_model_verified,
                 "remote_usage_authenticated": True,
                 "no_thread_request_sent": True,
             }

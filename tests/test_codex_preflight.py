@@ -108,7 +108,15 @@ for line in sys.stdin:
             item["hidden"] = True
         if mode == "wrong_effort":
             item["supportedReasoningEfforts"] = [{"reasoningEffort": "low"}]
-        if mode == "no_model":
+        if mode in {"spark_visible", "spark_hidden", "spark_duplicate"}:
+            if request["params"].get("includeHidden") is not True:
+                sys.exit(7)
+            item = {"id": "gpt-5.3-codex-spark", "model": "gpt-5.3-codex-spark",
+                    "displayName": "GPT-5.3-Codex-Spark",
+                    "hidden": mode == "spark_hidden",
+                    "supportedReasoningEfforts": [{"reasoningEffort": "low"}]}
+            data = [item, dict(item, hidden=True)] if mode == "spark_duplicate" else [item]
+        elif mode == "no_model":
             data = []
         elif mode == "duplicate_model":
             data = [item, item]
@@ -196,6 +204,16 @@ class CodexPreflightProtocolTests(unittest.TestCase):
         for mode in ("revoked", "wrong_credential", "quota_denied", "cached_model"):
             with self.subTest(mode=mode), self.assertRaises(preflight.CodexPreflightDenied):
                 self.inventory(mode, first)
+
+    def test_routine_spark_inventory_never_authorizes_hidden_or_duplicate_models(self):
+        visible = self.inventory("spark_visible")
+        self.assertTrue(visible["spark_model_verified"])
+        self.assertEqual(["low"], visible["models"]["gpt-5.3-codex-spark"])
+        hidden = self.inventory("spark_hidden")
+        self.assertFalse(hidden["spark_model_verified"])
+        self.assertNotIn("gpt-5.3-codex-spark", hidden["models"])
+        duplicate = self.inventory("spark_duplicate")
+        self.assertFalse(duplicate["spark_model_verified"])
 
     def test_inventory_expires_and_exact_execution_never_uses_cached_model_identity(self):
         first = self.inventory()

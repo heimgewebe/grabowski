@@ -381,7 +381,10 @@ def _claude_auth_metadata(
             claude_headless_settings_path, prepare_external_agent_command,
             minimal_sandbox_argv, runtime_sandbox_argv,
         )
-        if claude_headless_settings_path() is None:
+        if claude_headless_settings_path() is None and not (
+            os.environ.get("GRABOWSKI_CLAUDE_AUTH_ROOT")
+            or os.environ.get("GRABOWSKI_CLAUDE_ROOT_CONFIG")
+        ):
             return _run_harness_metadata(harnesses, "claude", arguments, catalog)
         executable = harnesses.get("claude", {}).get("binary")
         if not isinstance(executable, str) or not Path(executable).is_absolute():
@@ -961,19 +964,15 @@ def _claude_review_binding(executable: str | None) -> str | None:
             claude_headless_settings_path, prepare_external_agent_command,
         )
         headless = claude_headless_settings_path()
-        # The non-headless auth status uses the native default login. Do not
-        # reuse metadata for a differently configured isolated account.
-        if headless is None and (
-            os.environ.get("GRABOWSKI_CLAUDE_AUTH_ROOT")
-            or os.environ.get("GRABOWSKI_CLAUDE_ROOT_CONFIG")
-        ):
-            return None
         prepared = prepare_external_agent_command(
             ["claude", "auth", "status"], claude_executable=executable,
         )
         identities = []
         for source, target in prepared.extra_read_only:
-            if target.name not in {"settings.json", ".credentials.json", ".claude.json"}:
+            # Dedicated settings contain only the native subscription token.
+            # In the standard profile, project state and general settings
+            # are not the account credential and may change every session.
+            if target.name != ("settings.json" if headless is not None else ".credentials.json"):
                 continue
             metadata = source.lstat()
             if (
@@ -1127,9 +1126,7 @@ def _claude_review_inventory(
         return unavailable("subscription_auth_unavailable")
     if not isinstance(executable, str) or not Path(executable).is_absolute():
         return unavailable("binary_unavailable")
-    if routine:
-        if account_binding is None:
-            return unavailable("auth_identity_unavailable")
+    if routine and account_binding is not None:
         if _claude_reusable_inventory(cached_inventory, account_binding):
             # Auth was freshly checked against this same native profile.
             # Do not relabel an old model enumeration as a fresh one.
@@ -1186,13 +1183,16 @@ def _claude_review_inventory(
     try:
         projection = _claude_picker_projection(str(result.get("stdout", "")), catalog)
         if routine:
-            if _claude_review_binding(executable) != account_binding:
-                return unavailable("auth_identity_changed")
-            projection.update(
-                account_binding_sha256=account_binding,
-                inventory_observed_at=_iso_now(timespec="microseconds"),
-                inventory_reused=False,
-            )
+            # Missing or changed identity must prevent reuse, not destroy a
+            # fresh metadata-only picker observation. Entitlement stays false.
+            if account_binding is not None and _claude_review_binding(executable) == account_binding:
+                projection.update(
+                    account_binding_sha256=account_binding,
+                    inventory_observed_at=_iso_now(timespec="microseconds"),
+                    inventory_reused=False,
+                )
+            else:
+                projection["inventory_reuse_status"] = "fresh_unbound_not_reusable"
         return projection
     except (ValueError, TypeError):
         return unavailable("invalid_initialize_response")
