@@ -8318,33 +8318,48 @@ globalThis.fetch = async () => ({
                 key = bytes.fromhex("ab" * 32)
                 (root / ".semantic-handle-key").write_text(key.hex())
                 (root / ".semantic-handle-key").chmod(0o600)
-                pid = os.getpid()
-                proc = Path("/proc") / str(pid)
+                # The protocol fixture does not own a real Chrome process.
+                # Bind to the actual connector child instead of inspecting
+                # its parent from Node (which depends on host proc policy).
+                # The production cross-process identity checks are unchanged.
                 identity = {"profile": str(profile), "profile_dev": str(metadata.st_dev),
-                            "profile_ino": str(metadata.st_ino), "pid": pid,
-                            "executable": os.readlink(proc / "exe"),
-                            "start_time": (proc / "stat").read_text().rsplit(")", 1)[1].split()[19],
+                            "profile_ino": str(metadata.st_ino),
                             "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
                             "locator_sha256": hashlib.sha256(locator).hexdigest(),
                             "port": 9239, "launcher": "/nix/store/fake-google-chrome-159.0.8154.58/bin/google-chrome-stable"}
                 binding = root / ".personal-attach.json"
-                binding.write_text(json.dumps({"schema_version": 1, "identity": identity, "origin": "https://example.test"}))
-                binding.chmod(0o600)
                 script = root / "helper.mjs"
                 script.write_text(workers.BROWSER_SEMANTIC_NODE_SOURCE)
                 preload = root / "fixture.mjs"
                 preload.write_text("""
 import fs from 'node:fs';
 const root = process.env.PA_FIXTURE_ROOT;
+// Observe the former parent-proc assumption without making it an admission
+// prerequisite. A restricted CI host can still exercise the real protocol.
+try {
+  fs.readlinkSync('/proc/' + process.ppid + '/exe');
+  fs.writeFileSync(root+'/parent-exe-probe','readable');
+} catch (error) {
+  fs.writeFileSync(root+'/parent-exe-probe',['EACCES','EPERM','ENOENT'].includes(error?.code)?error.code:'other');
+}
+const bindingDeadline = Date.now() + 10000;
+while (!fs.existsSync(root+'/.personal-attach.json')) {
+  if (Date.now() >= bindingDeadline) throw Error('fixture binding unavailable');
+  await new Promise(resolve => setTimeout(resolve,10));
+}
 // Delay the first CDP response past the former 10-second deadline.
 const info = () => ({targetId:'tab-1',type:'page',url: fs.existsSync(root+'/revoke')?'https://elsewhere.test/':'https://example.test/'});
 class FixtureWebSocket {
   static OPEN = 1;
   constructor(url) {
     if (url !== 'ws://127.0.0.1:9239/devtools/browser/12345678-1234-1234-1234-123456789abc') throw Error('endpoint');
+    fs.writeFileSync(root+'/consent-requested','1');
     this.listeners = new Map(); this.readyState=0;
     setTimeout(() => {
-      if(process.env.PA_DENIED==='1') {this.readyState=3;this.emit('close',{});}
+      if(process.env.PA_DENIED==='1') {
+        fs.writeFileSync(root+'/consent-denied','1');
+        this.readyState=3;this.emit('close',{});
+      }
       else {this.readyState=1;this.emit('open',{});}
     }, 30);
   }
@@ -8403,6 +8418,15 @@ globalThis.WebSocket=FixtureWebSocket;
                     return json.loads(line) if line else None
 
                 try:
+                    # Popen has completed exec; the child waits for the
+                    # atomically published binding before loading the helper.
+                    proc = Path("/proc") / str(process.pid)
+                    identity.update(pid=process.pid, executable=os.readlink(proc / "exe"),
+                                    start_time=(proc / "stat").read_text().rsplit(")", 1)[1].split()[19])
+                    pending_binding = root / ".personal-attach.pending"
+                    pending_binding.write_text(json.dumps({"schema_version": 1, "identity": identity, "origin": "https://example.test"}))
+                    pending_binding.chmod(0o600)
+                    os.replace(pending_binding, binding)
                     deadline = time.monotonic() + 25
                     # Wait for the actual ready socket, not an arbitrary sleep.
                     # Report the bounded startup phase on failure, so an exit
@@ -8413,6 +8437,8 @@ globalThis.WebSocket=FixtureWebSocket;
                         time.sleep(0.01)
                     if denied:
                         self.assertEqual(process.wait(timeout=5), 1)
+                        self.assertTrue((root / "consent-requested").is_file(), "fixture did not reach consent")
+                        self.assertTrue((root / "consent-denied").is_file(), "fixture did not exercise denial")
                         self.assertFalse(endpoint.exists())
                         self.assertFalse((root / "commands").exists())
                     else:
@@ -8420,7 +8446,14 @@ globalThis.WebSocket=FixtureWebSocket;
                             if process.poll() is None:
                                 process.terminate()
                             _, diagnostic = process.communicate(timeout=5)
-                            self.fail(f"connector socket unavailable (exit {process.returncode}): {diagnostic.decode(errors='replace')[-1000:]}")
+                            probe = root / "parent-exe-probe"
+                            self.fail(f"connector socket unavailable (exit {process.returncode}, "
+                                      f"parent-exe={probe.read_text() if probe.is_file() else 'unobserved'}, "
+                                      f"consent-requested={(root / 'consent-requested').is_file()}): "
+                                      f"{diagnostic.decode(errors='replace')[-1000:]}")
+                        probe = (root / "parent-exe-probe").read_text()
+                        if probe != "readable":
+                            print(f"Personal attachment fixture parent proc observation: {probe}")
                         self.assertEqual(stat.S_IMODE(endpoint.stat().st_mode), 0o600)
                         # Real Python-to-Node transport, including kernel peer
                         # credentials and HMAC. The fixture supplies the role
