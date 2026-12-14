@@ -618,6 +618,9 @@ def _bound_spark_visibility(
 ) -> bool | None:
     """Only reuse the same authenticated account's recent exact inventory."""
     account_id = rate_limit_result.get("accountId")
+    if (isinstance(inventory, dict) and inventory.get("status") == "unavailable"
+            and inventory.get("reason") == "remote_quota_exhausted"):
+        inventory = inventory.get("authenticated_model_inventory")
     if (
         not isinstance(inventory, dict)
         or inventory.get("status") != "observed"

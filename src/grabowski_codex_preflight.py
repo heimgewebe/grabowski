@@ -41,6 +41,7 @@ class CodexPreflightDenied(RuntimeError):
         self.rpc_error_code: int | None = None
         self.rpc_error_kind: str | None = None
         self.quota_diagnostic: dict[str, int] | None = None
+        self.inventory_observation: dict[str, Any] | None = None
         super().__init__(code)
 
 
@@ -379,6 +380,15 @@ def _check_protocol(argv: list[str], *, model: str | None, effort: str | None,
     except (OSError, ValueError):
         raise CodexPreflightDenied("launch_failed") from None
     phase = "initialize"
+    quota_denial: CodexPreflightDenied | None = None
+
+    def inventory_or_denial(observation: dict[str, Any]) -> dict[str, Any]:
+        if quota_denial is not None:
+            # Metadata discovery is not admission to spend the main quota.
+            quota_denial.inventory_observation = observation
+            raise quota_denial
+        return observation
+
     try:
         rpc = _Rpc(process, time.monotonic() + deadline_seconds)
         init = rpc.call(1, "initialize", {
@@ -415,8 +425,12 @@ def _check_protocol(argv: list[str], *, model: str | None, effort: str | None,
                 "remote_quota_exhausted" if quota is not None else "remote_usage_denied"
             )
             denial.quota_diagnostic = quota
-            raise denial
-        if allowed is not True or not isinstance(limits.get("rateLimits"), dict):
+            if model is not None or quota is None:
+                raise denial
+            # The account and exhausted main window are authenticated. Only
+            # metadata discovery may continue, for the separate Spark quota.
+            quota_denial = denial
+        elif allowed is not True or not isinstance(limits.get("rateLimits"), dict):
             raise CodexPreflightDenied("remote_usage_unavailable")
         account_binding = codex_account_binding(routing["chatgptAccountId"])
         if model is None and reusable_model_inventory(cached_inventory, account_binding):
@@ -424,7 +438,7 @@ def _check_protocol(argv: list[str], *, model: str | None, effort: str | None,
             # model enumeration is reused; the original observation time stays.
             phase = "finish"
             rpc.finish()
-            return {
+            return inventory_or_denial({
                 "kind": "grabowski.codex_model_inventory",
                 "schema_version": 1,
                 "status": "metadata_accepted",
@@ -435,7 +449,7 @@ def _check_protocol(argv: list[str], *, model: str | None, effort: str | None,
                 "spark_model_verified": cached_inventory.get("spark_model_verified") is True,
                 "remote_usage_authenticated": True,
                 "no_thread_request_sent": True,
-            }
+            })
         phase = "models"
         cursor = None
         matched = False
@@ -508,7 +522,7 @@ def _check_protocol(argv: list[str], *, model: str | None, effort: str | None,
         phase = "finish"
         rpc.finish()
         if model is None:
-            return {
+            return inventory_or_denial({
                 "kind": "grabowski.codex_model_inventory",
                 "schema_version": 1,
                 "status": "metadata_accepted",
@@ -519,7 +533,7 @@ def _check_protocol(argv: list[str], *, model: str | None, effort: str | None,
                 "spark_model_verified": spark_rows == 1 and spark_model_verified,
                 "remote_usage_authenticated": True,
                 "no_thread_request_sent": True,
-            }
+            })
         return {
             "kind": "grabowski.codex_preinference_preflight",
             "schema_version": 1,
@@ -538,6 +552,10 @@ def _check_protocol(argv: list[str], *, model: str | None, effort: str | None,
             ],
         }
     except CodexPreflightDenied as exc:
+        if quota_denial is not None:
+            # Preserve the denial even if subsequent metadata discovery fails.
+            quota_denial.phase = "usage"
+            raise quota_denial from None
         exc.phase = phase
         raise
     finally:

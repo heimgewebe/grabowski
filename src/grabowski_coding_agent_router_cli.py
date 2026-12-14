@@ -914,20 +914,24 @@ def _codex_review_inventory(
     if not available:
         return {"status": "unavailable", "reason": "binary_unavailable",
                 "models": {}, "unconfigured_models": []}
+    denial = None
     try:
         observation = (
             observe_codex_model_inventory(cached_inventory=cached_inventory)
             if cached_inventory is not None else observe_codex_model_inventory()
         )
     except CodexPreflightDenied as exc:
-        return {"status": "unavailable", "reason": exc.code, "phase": exc.phase,
+        denial = {"status": "unavailable", "reason": exc.code, "phase": exc.phase,
                 "rpc_error_code": exc.rpc_error_code,
                 "rpc_error_kind": exc.rpc_error_kind,
                 **({"quota_diagnostic": exc.quota_diagnostic}
                    if exc.quota_diagnostic is not None else {}),
                 "models": {}, "unconfigured_models": []}
+        observation = exc.inventory_observation
+        if observation is None or exc.code != "remote_quota_exhausted":
+            return denial
     models = observation["models"]
-    return {
+    inventory = {
         "status": "observed",
         "source": "authenticated-codex-app-server",
         "models": models,
@@ -940,6 +944,11 @@ def _codex_review_inventory(
         "remote_usage_authenticated": True,
         "no_thread_request_sent": True,
     }
+    if denial is not None:
+        # Preserve independently authenticated discovery without granting the
+        # main-quota reviewer route or changing its failure classification.
+        return {**denial, "authenticated_model_inventory": inventory}
+    return inventory
 
 
 # The official Claude Agent SDK obtains model picker metadata from its
@@ -1206,6 +1215,10 @@ def _previous_review_inventory(
     providers = previous_probe.get("providers")
     entry = providers.get(provider) if isinstance(providers, dict) else None
     inventory = entry.get("review_model_inventory") if isinstance(entry, dict) else None
+    if (provider == "codex" and isinstance(inventory, dict)
+            and inventory.get("status") == "unavailable"
+            and inventory.get("reason") == "remote_quota_exhausted"):
+        inventory = inventory.get("authenticated_model_inventory")
     return inventory if isinstance(inventory, dict) else None
 
 

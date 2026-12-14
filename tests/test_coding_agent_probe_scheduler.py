@@ -622,7 +622,16 @@ else:
             None, rate_result, cached_inventory=cache,
         )
         self.assertEqual("available", valid[SCHEDULER.CODEX_SPARK_QUOTA_POOL]["status"])
+        denied = {"status": "unavailable", "reason": "remote_quota_exhausted",
+                  "authenticated_model_inventory": cache}
+        separate = SCHEDULER.parse_codex_app_server_observations(
+            None, rate_result, cached_inventory=denied,
+        )
+        self.assertEqual("exhausted", separate[SCHEDULER.CODEX_QUOTA_POOL]["status"])
+        self.assertEqual("available", separate[SCHEDULER.CODEX_SPARK_QUOTA_POOL]["status"])
         for bad in (
+            dict(denied, reason="remote_usage_denied"),
+            dict(denied, authenticated_model_inventory=self._bound_spark_inventory("other-account")),
             None, self._bound_spark_inventory("other-account"),
             dict(cache, inventory_observed_at=(
                 datetime.now(timezone.utc) - timedelta(hours=12)

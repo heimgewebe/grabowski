@@ -939,6 +939,31 @@ class CodingAgentRouterCliTests(unittest.TestCase):
         del result["models"]["gpt-6-astra"]
         self.assertFalse(router._route_available(route, catalog, state)[0])
 
+    def test_exhausted_codex_quota_preserves_separate_metadata_not_reviewer_admission(self) -> None:
+        catalog, _ = router._load_catalog()
+        denial = cli.CodexPreflightDenied("remote_quota_exhausted")
+        denial.phase = "usage"
+        denial.inventory_observation = {
+            "models": {"gpt-6-astra": ["high"], "gpt-5.3-codex-spark": ["low"]},
+            "account_binding_sha256": "a" * 64,
+            "inventory_observed_at": "2026-12-14T05:00:00+00:00",
+            "inventory_reused": True, "spark_model_verified": True,
+        }
+        with mock.patch.object(cli, "observe_codex_model_inventory", side_effect=denial):
+            result = cli._codex_review_inventory(catalog, available=True)
+        self.assertEqual("unavailable", result["status"])
+        self.assertEqual({}, result["models"])
+        self.assertEqual("remote_quota_exhausted", result["reason"])
+        observed = result["authenticated_model_inventory"]
+        self.assertEqual("observed", observed["status"])
+        self.assertEqual(denial.inventory_observation["models"], observed["models"])
+        provider = {"models": ["gpt-6-astra"], "review_model_inventory": result}
+        probe = {"providers": {"codex": provider}}
+        self.assertEqual(observed, cli._previous_review_inventory(probe, "codex"))
+        state = {"catalog": {**probe, "harnesses": {"codex": {"available": True}}}}
+        review = next(r for r in catalog["routes"] if r["id"] == "codex-astra-review-high")
+        self.assertFalse(router._route_available(review, catalog, state)[0])
+
     def test_codex_review_inventory_failure_never_claims_configured_models_observed(self) -> None:
         catalog, _ = router._load_catalog()
         denial = cli.CodexPreflightDenied("invalid_rpc_reply")

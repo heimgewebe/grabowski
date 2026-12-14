@@ -215,6 +215,33 @@ class CodexPreflightProtocolTests(unittest.TestCase):
         duplicate = self.inventory("spark_duplicate")
         self.assertFalse(duplicate["spark_model_verified"])
 
+    def test_exhausted_main_quota_preserves_only_authenticated_metadata(self):
+        first = self.inventory("spark_visible")
+        with self.assertRaises(preflight.CodexPreflightDenied) as caught:
+            self.inventory("quota_exhausted", first)
+        denial = caught.exception
+        self.assertEqual("remote_quota_exhausted", denial.code)
+        self.assertEqual("usage", denial.phase)
+        self.assertEqual(first["inventory_observed_at"], denial.inventory_observation["inventory_observed_at"])
+        self.assertTrue(denial.inventory_observation["inventory_reused"])
+        self.assertTrue(denial.inventory_observation["spark_model_verified"])
+        with self.assertRaises(preflight.CodexPreflightDenied) as caught:
+            self.inventory("quota_exhausted")
+        self.assertEqual("remote_quota_exhausted", caught.exception.code)
+        self.assertFalse(caught.exception.inventory_observation["inventory_reused"])
+        for mode in ("wrong_workspace_exhausted", "malformed_quota", "stale_quota", "quota_denied"):
+            with self.subTest(mode=mode), self.assertRaises(preflight.CodexPreflightDenied) as caught:
+                self.inventory(mode, first)
+            self.assertIsNone(caught.exception.inventory_observation)
+        with self.assertRaises(preflight.CodexPreflightDenied) as caught:
+            preflight._check_protocol(
+                [sys.executable, "-u", "-c", FAKE_APP_SERVER, "quota_exhausted"],
+                model="gpt-5.6-sol", effort="high", deadline_seconds=3,
+                cached_inventory=first,
+            )
+        self.assertEqual("remote_quota_exhausted", caught.exception.code)
+        self.assertIsNone(caught.exception.inventory_observation)
+
     def test_inventory_expires_and_exact_execution_never_uses_cached_model_identity(self):
         first = self.inventory()
         old = dict(first, inventory_observed_at=(
