@@ -131,11 +131,160 @@ def _proc_start_time(path: Path) -> str:
     return fields[19]
 
 
+_PERSONAL_FORBIDDEN_SWITCHES = (
+    b"--remote-debugging", b"--remote-allow-origins",
+    b"--headless", b"--enable-automation", b"--no-sandbox",
+)
+
+
+def _personal_singleton_link(path: Path) -> tuple[str, tuple[int, ...]]:
+    before = path.lstat()
+    if (not stat.S_ISLNK(before.st_mode) or before.st_uid != os.getuid()
+            or before.st_nlink != 1):
+        raise PermissionError("personal Chrome singleton link is not trusted")
+    value = os.readlink(path)
+    identity = _file_identity(before)
+    if _file_identity(path.lstat()) != identity:
+        raise RuntimeError("personal Chrome singleton link changed")
+    return value, identity
+
+
+def _personal_singleton_owner(profile: Path, process: Path) -> None:
+    """Corroborate a rendered process title with Chrome's native singleton.
+
+    A lock PID or a substring in a process title alone is not profile proof.
+    Bind the private profile's native socket and singleton nonce links to an
+    exact listening Unix socket actually held by the candidate process. The
+    singleton nonce is compared locally, never returned or logged.
+    """
+    profile_dir = _owner_directory(profile)
+    lock_path = profile / "SingletonLock"
+    link_path = profile / "SingletonSocket"
+    lock = _personal_singleton_link(lock_path)
+    link = _personal_singleton_link(link_path)
+    if lock[0] != f"{os.uname().nodename}-{process.name}":
+        raise PermissionError("personal Chrome singleton process differs")
+    endpoint = Path(link[0])
+    if (not endpoint.is_absolute() or endpoint != Path(os.path.abspath(endpoint))
+            or str(endpoint) != link[0] or endpoint.name != "SingletonSocket"
+            or endpoint.parent.parent != Path("/tmp")):
+        raise PermissionError("personal Chrome singleton socket path is invalid")
+
+    # The connector deliberately keeps PrivateTmp. Inspect only the native
+    # singleton metadata under the exact candidate's kernel mount view; do
+    # not disable its sandbox or follow arbitrary profile-supplied paths.
+    process_root = process / "root"
+    tmp_view = process_root / "tmp"
+    socket_dir = tmp_view / endpoint.parent.name
+    socket_view = socket_dir / endpoint.name
+    profile_view = process_root / profile.relative_to("/")
+
+    def private_socket_dir() -> os.stat_result:
+        if not stat.S_ISDIR(tmp_view.lstat().st_mode):
+            raise PermissionError("personal Chrome singleton parent is not a directory")
+        directory = socket_dir.lstat()
+        if (not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.getuid()
+                or stat.S_IMODE(directory.st_mode) != 0o700):
+            raise PermissionError("personal Chrome singleton directory must be private and user-owned")
+        return directory
+
+    if not os.path.samestat(profile_view.stat(), profile_dir):
+        raise PermissionError("personal Chrome profile mount identity differs")
+    endpoint_dir = private_socket_dir()
+    metadata = socket_view.lstat()
+    if not stat.S_ISSOCK(metadata.st_mode) or metadata.st_uid != os.getuid():
+        raise PermissionError("personal Chrome singleton socket is not trusted")
+    socket_identity = _file_identity(metadata)
+    profile_nonce_path = profile / "SingletonCookie"
+    socket_nonce_path = socket_dir / "SingletonCookie"
+    profile_nonce = _personal_singleton_link(profile_nonce_path)
+    socket_nonce = _personal_singleton_link(socket_nonce_path)
+    if not profile_nonce[0] or profile_nonce[0] != socket_nonce[0]:
+        raise PermissionError("personal Chrome singleton binding differs")
+
+    # The kernel Unix-socket table, not a path or lock file by itself, binds
+    # the private endpoint to a listening stream socket and a process FD.
+    with (process / "net/unix").open("rb") as stream:
+        rows = stream.readlines()
+    entries = []
+    endpoint_bytes = os.fsencode(endpoint)
+    for line in rows[1:]:
+        fields = line.rstrip(b"\n").split(maxsplit=7)
+        if len(fields) == 8 and fields[7] == endpoint_bytes:
+            entries.append(fields)
+    if (len(entries) != 1 or entries[0][3:6] != [b"00010000", b"0001", b"01"]
+            or not entries[0][6].isdigit()):
+        raise PermissionError("personal Chrome singleton has no unique native listener")
+    socket_fd = "socket:[" + entries[0][6].decode("ascii") + "]"
+    owned = False
+    for descriptor in (process / "fd").iterdir():
+        try:
+            owned |= os.readlink(descriptor) == socket_fd
+        except FileNotFoundError:
+            continue
+    if not owned:
+        raise PermissionError("personal Chrome singleton listener belongs to another process")
+    if (any(_personal_singleton_link(path) != value for path, value in (
+                (lock_path, lock), (link_path, link),
+                (profile_nonce_path, profile_nonce), (socket_nonce_path, socket_nonce)))
+            or _file_identity(socket_view.lstat()) != socket_identity
+            or not os.path.samestat(_owner_directory(profile), profile_dir)
+            or not os.path.samestat(profile_view.stat(), profile_dir)
+            or not os.path.samestat(private_socket_dir(), endpoint_dir)):
+        raise RuntimeError("personal Chrome singleton identity changed")
+
+
+def _personal_argv_extent(process: Path) -> tuple[int, int, int]:
+    """Return original argv size, conservative page capacity, title extent."""
+    fields = (process / "stat").read_text(encoding="ascii").rsplit(")", 1)[1].split()
+    try:
+        arg_start, arg_end, env_start, env_end = map(int, fields[45:49])
+    except ValueError:
+        raise PermissionError("personal Chrome process title extent unavailable") from None
+    if not 0 < arg_start < arg_end == env_start <= env_end:
+        raise PermissionError("personal Chrome process title extent unavailable")
+    page = os.sysconf("SC_PAGE_SIZE")
+    if page <= 0:
+        raise PermissionError("personal Chrome process page size unavailable")
+    return arg_end - arg_start, page - (arg_start % page), env_end - arg_start - 1
+
+
+def _personal_linux_title(profile: Path, process: Path, raw: bytes) -> str:
+    """Validate a Chromium setproctitle rendering, not reconstructed argv."""
+    title = raw[:-1]
+    # Linux may expose Chromium's entire command line as one string. Do
+    # not reconstruct arbitrary argv or treat a quoted value as a switch.
+    # Require the dedicated path as one unique literal marker, conservatively
+    # reject dangerous spellings anywhere in the rendering, then prove the
+    # native singleton ownership independently. Other paths fail closed.
+    if (any(byte < 32 or byte > 126 for byte in title)
+            or title.count(b"-user-data-dir") != 1
+            or b"--" in title.split(b" ")):
+        raise PermissionError("ambiguous personal Chrome process title")
+    if any(prefix[1:] in title.lower() for prefix in _PERSONAL_FORBIDDEN_SWITCHES):
+        raise PermissionError("personal Chrome must be launched normally without automation/debugging overrides")
+
+    # Chromium implementations and procfs may clip a rendered title at the
+    # original argument page boundary or at the available argv/env extent.
+    # Reject either boundary, accounting for the actual arg_start offset.
+    _, page_capacity, title_capacity = _personal_argv_extent(process)
+    if len(raw) >= min(page_capacity, title_capacity):
+        raise PermissionError("personal Chrome process title may be truncated")
+    started = _proc_start_time(process)
+    _personal_singleton_owner(profile, process)
+    with (process / "cmdline").open("rb") as stream:
+        if stream.read(65537) != raw or _proc_start_time(process) != started:
+            raise RuntimeError("personal Chrome process title identity changed")
+    return started
+
+
 def _personal_chrome_process(profile: Path, executable: Path) -> tuple[Path, str]:
     matches = []
     wanted = os.fsencode("--user-data-dir=" + str(profile))
+    title_prefix = os.fsencode(executable) + b" "
     for process in Path("/proc").iterdir():
         argv: list[bytes] = []
+        candidate = False
         if not process.name.isdecimal():
             continue
         try:
@@ -148,8 +297,27 @@ def _personal_chrome_process(profile: Path, executable: Path) -> tuple[Path, str
             if len(raw) > 65536:
                 continue
             argv = raw.split(b"\0")
+            # Chromium can replace argv with a single Linux process title.
+            # Only the exact native executable, unique dedicated marker and
+            # independently verified singleton owner qualify for that form.
+            if (len(argv) == 2 and not argv[1] and argv[0].startswith(title_prefix)
+                    and wanted in argv[0].split(b" ") and b"-type" not in argv[0]):
+                candidate = True
+                matches.append((process, _personal_linux_title(profile, process, raw)))
+                continue
             if wanted not in argv or any(arg.startswith(b"--type=") for arg in argv):
                 continue
+            candidate = True
+            # A partially rewritten title followed by surviving NUL argv
+            # elements must not fall through to the ordinary argv branch.
+            # Genuine argv must be complete, unambiguous and fit the native
+            # argument page; otherwise forbidden flags may have been lost.
+            argv_size, page_capacity, _ = _personal_argv_extent(process)
+            if (not raw.endswith(b"\0") or not argv[0]
+                    or any(byte <= 32 or byte > 126 for byte in argv[0])
+                    or any(not arg for arg in argv[:-1])
+                    or len(raw) != argv_size or len(raw) >= page_capacity):
+                raise PermissionError("ambiguous personal Chrome argv representation")
             profile_args = [
                 arg for arg in argv
                 if arg == b"--user-data-dir" or arg.startswith(b"--user-data-dir=")
@@ -158,11 +326,7 @@ def _personal_chrome_process(profile: Path, executable: Path) -> tuple[Path, str
                 raise PermissionError("ambiguous personal Chrome profile binding")
             # These startup modes are not Chrome's user-approved attach mode.
             # In particular the port/pipe switches take precedence over approval.
-            forbidden = (
-                b"--remote-debugging", b"--remote-allow-origins",
-                b"--headless", b"--enable-automation", b"--no-sandbox",
-            )
-            if any(arg.startswith(prefix) for arg in argv for prefix in forbidden):
+            if any(arg.startswith(prefix) for arg in argv for prefix in _PERSONAL_FORBIDDEN_SWITCHES):
                 raise PermissionError("personal Chrome must be launched normally without automation/debugging overrides")
             matches.append((process, _proc_start_time(process)))
         except (FileNotFoundError, ProcessLookupError, NotADirectoryError):
@@ -170,7 +334,7 @@ def _personal_chrome_process(profile: Path, executable: Path) -> tuple[Path, str
         except PermissionError:
             # Permission failures while examining unrelated processes are not
             # evidence. A matched Chrome that violates its launch contract is.
-            if wanted in argv:
+            if candidate or wanted in argv:
                 raise
             continue
     if len(matches) != 1:

@@ -8227,8 +8227,19 @@ globalThis.fetch = async () => ({
         executable = self.binary.resolve()
         (proc / "exe").symlink_to(executable)
         base_argv = [os.fsencode(executable), os.fsencode("--user-data-dir=" + str(profile))]
-        (proc / "cmdline").write_bytes(b"\0".join(base_argv) + b"\0")
-        (proc / "stat").write_text("123 (chrome) S " + " ".join(["0"] * 18 + ["42"]) + "\n")
+
+        def write_argv(args, *, start=None):
+            raw = b"\0".join(args) + b"\0"
+            (proc / "cmdline").write_bytes(raw)
+            page = os.sysconf("SC_PAGE_SIZE")
+            start = page if start is None else start
+            end = start + len(raw)
+            fields = ["0"] * 49
+            fields[0], fields[19] = "S", "42"
+            fields[45:49] = list(map(str, (start, end, end, end + page)))
+            (proc / "stat").write_text("123 (chrome) " + " ".join(fields) + "\n")
+
+        write_argv(base_argv)
         port = 9239
         tcp = proc_root / "net/tcp"
         header = "sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n"
@@ -8259,12 +8270,162 @@ globalThis.fetch = async () => ({
             with self.assertRaises(PermissionError):
                 wp._personal_listener_inode(proc, port)
             for forbidden in (b"--remote-debugging-port=9239", b"--enable-automation", b"--headless"):
-                (proc / "cmdline").write_bytes(b"\0".join(base_argv + [forbidden]) + b"\0")
-                with self.assertRaises(PermissionError):
+                write_argv(base_argv + [forbidden])
+                with self.assertRaisesRegex(PermissionError, "automation/debugging overrides"):
                     wp._personal_chrome_process(profile, executable)
-            (proc / "cmdline").write_bytes(b"\0".join(base_argv + [b"--type=renderer"]) + b"\0")
+            # A mixed rewritten title with an untouched argv tail must never
+            # be treated as trustworthy original argv.
+            write_argv([base_argv[0] + b" --remote-debugging-port=9239", base_argv[1]])
+            with self.assertRaisesRegex(PermissionError, "ambiguous.*argv"):
+                wp._personal_chrome_process(profile, executable)
+            write_argv([base_argv[0], b"", base_argv[1]])
+            with self.assertRaisesRegex(PermissionError, "ambiguous.*argv"):
+                wp._personal_chrome_process(profile, executable)
+            write_argv(base_argv, start=2 * os.sysconf("SC_PAGE_SIZE") - 8)
+            with self.assertRaisesRegex(PermissionError, "ambiguous.*argv"):
+                wp._personal_chrome_process(profile, executable)
+            write_argv(base_argv + [b"--type=renderer"])
             with self.assertRaises(RuntimeError):
                 wp._personal_chrome_process(profile, executable)
+
+    def test_personal_attachment_flattened_linux_title_requires_native_singleton(self) -> None:
+        # A real Chrome on Linux may expose a single space-rendered title
+        # rather than its original NUL argv. Do not recover argv by splitting
+        # spaces: verify the independent native singleton ownership as well.
+        wp = workers.worker_process
+        proc_root = self.root / "proc-title-fixture"
+        proc = proc_root / "123"
+        (proc / "fd").mkdir(parents=True)
+        (proc / "net").mkdir()
+        profile = self.root / "personal-title-profile"
+        profile.mkdir(mode=0o700)
+        executable = self.binary.resolve()
+        (proc / "exe").symlink_to(executable)
+        wanted = os.fsencode("--user-data-dir=" + str(profile))
+        title = os.fsencode(executable) + b" --simulate-outdated-no-au=Tue, 31 Dec 2099 23:59:59 GMT " + wanted
+        cmdline = proc / "cmdline"
+        cmdline.write_bytes(title + b"\0")
+        fields = ["0"] * 49
+        fields[0], fields[19] = "S", "42"
+        fields[45:49] = ["10000", "10300", "10300", "18000"]
+
+        def write_stat():
+            (proc / "stat").write_text("123 (chrome) " + " ".join(fields) + "\n")
+
+        write_stat()
+        real_path = Path
+
+        def proc_path(value):
+            return proc_root if str(value) == "/proc" else real_path(value)
+
+        with tempfile.TemporaryDirectory(prefix="pa-socket-", dir="/tmp") as raw_dir:
+            # The caller's /tmp need not expose the Chrome singleton:
+            # reproduce a separate browser mount view with a real socket.
+            browser_root = Path(raw_dir) / "root"
+            endpoint = Path("/tmp") / "native-singleton-fixture" / "SingletonSocket"
+            socket_view = browser_root / endpoint.relative_to("/")
+            socket_view.parent.mkdir(parents=True, mode=0o700)
+            profile_view = browser_root / profile.relative_to("/")
+            profile_view.parent.mkdir(parents=True, exist_ok=True)
+            profile_view.symlink_to(profile, target_is_directory=True)
+            (proc / "root").symlink_to(browser_root, target_is_directory=True)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                listener.bind(str(socket_view))
+                listener.listen(1)
+                lock = profile / "SingletonLock"
+                lock.symlink_to(os.uname().nodename + "-123")
+                (profile / "SingletonSocket").symlink_to(endpoint)
+                (profile / "SingletonCookie").symlink_to("fixture-singleton-nonce")
+                nonce = socket_view.parent / "SingletonCookie"
+                nonce.symlink_to("fixture-singleton-nonce")
+                table = proc / "net/unix"
+                header = "Num RefCount Protocol Flags Type St Inode Path\n"
+                row = f"0000: 00000002 00000000 00010000 0001 01 98765 {endpoint}\n"
+                table.write_text(header + row)
+                fd = proc / "fd/7"
+                fd.symlink_to("socket:[98765]")
+
+                with patch.object(wp, "Path", side_effect=proc_path):
+                    self.assertEqual(wp._personal_chrome_process(profile, executable), (proc, "42"))
+                    for suffix in (
+                        b" --user-data-dir=/other", b" -user-data-dir=/other",
+                        b" --remote-debugging-port=9239", b" -remote-debugging-pipe",
+                        b" --remote-allow-origins=*", b" --headless",
+                        b" --enable-automation", b" --no-sandbox", b" --",
+                    ):
+                        with self.subTest(suffix=suffix):
+                            cmdline.write_bytes(title + suffix + b"\0")
+                            with self.assertRaises(PermissionError):
+                                wp._personal_chrome_process(profile, executable)
+                    for invalid in (
+                        title.replace(wanted, wanted + b"-other"),
+                        title + b" --type=renderer",
+                        title.replace(wanted, b"--other=" + wanted),
+                    ):
+                        cmdline.write_bytes(invalid + b"\0")
+                        with self.assertRaises(RuntimeError):
+                            wp._personal_chrome_process(profile, executable)
+                    cmdline.write_bytes(title + b"\0")
+                    fields[48] = str(10000 + len(title) + 2)
+                    fields[46:48] = ["10010", "10010"]
+                    write_stat()
+                    with self.assertRaisesRegex(PermissionError, "truncated"):
+                        wp._personal_chrome_process(profile, executable)
+                    fields[45:49] = ["10000", "10300", "10300", "18000"]
+                    write_stat()
+                    page = os.sysconf("SC_PAGE_SIZE")
+                    raw_title = title + b"\0"
+                    start = 2 * page - len(raw_title)
+                    fields[45:49] = list(map(str, (start, start + 10, start + 10, start + 2 * page)))
+                    write_stat()
+                    with self.assertRaisesRegex(PermissionError, "truncated"):
+                        wp._personal_chrome_process(profile, executable)
+                    fields[45:49] = ["10000", "10300", "10300", "18000"]
+                    write_stat()
+                    # Unrelated non-UTF-8 kernel socket paths do not change
+                    # the exact native singleton path or its ownership.
+                    table.write_bytes((header + row).encode() +
+                                      b"0001: 00000002 00000000 00010000 0001 01 98766 /tmp/other-\xff\n")
+                    self.assertEqual(wp._personal_chrome_process(profile, executable), (proc, "42"))
+                    for contents in (header, header + row + row,
+                                     header + row.replace("00010000", "00000000")):
+                        table.write_text(contents)
+                        with self.assertRaisesRegex(PermissionError, "unique native listener"):
+                            wp._personal_chrome_process(profile, executable)
+                    table.write_text(header + row)
+                    fd.unlink()
+                    fd.symlink_to("socket:[98766]")
+                    with self.assertRaisesRegex(PermissionError, "another process"):
+                        wp._personal_chrome_process(profile, executable)
+                    fd.unlink()
+                    fd.symlink_to("socket:[98765]")
+                    lock.unlink()
+                    lock.symlink_to(os.uname().nodename + "-124")
+                    with self.assertRaisesRegex(PermissionError, "process differs"):
+                        wp._personal_chrome_process(profile, executable)
+                    lock.unlink()
+                    lock.symlink_to(os.uname().nodename + "-123")
+                    nonce.unlink()
+                    nonce.symlink_to("different-fixture-nonce")
+                    with self.assertRaisesRegex(PermissionError, "binding differs"):
+                        wp._personal_chrome_process(profile, executable)
+                    nonce.unlink()
+                    nonce.symlink_to("fixture-singleton-nonce")
+                    socket_view.parent.chmod(0o755)
+                    try:
+                        with self.assertRaisesRegex(PermissionError, "private and user-owned"):
+                            wp._personal_chrome_process(profile, executable)
+                    finally:
+                        socket_view.parent.chmod(0o700)
+                    profile_view.unlink()
+                    other_profile = self.root / "other-title-profile"
+                    other_profile.mkdir(mode=0o700)
+                    profile_view.symlink_to(other_profile, target_is_directory=True)
+                    with self.assertRaisesRegex(PermissionError, "profile mount identity"):
+                        wp._personal_chrome_process(profile, executable)
+                    profile_view.unlink()
+                    profile_view.symlink_to(profile, target_is_directory=True)
+                    self.assertEqual(wp._personal_chrome_process(profile, executable), (proc, "42"))
 
     def test_personal_attachment_canonical_launcher_resolves_alias(self) -> None:
         alias = self.root / "chrome-alias"
