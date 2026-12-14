@@ -158,10 +158,14 @@ def _fake_resources() -> types.ModuleType:
         fence_state["active"] = fence
         return dict(fence)
 
-    def clear_fence(fence_id, *, outcome, evidence_sha256):
+    def clear_fence(
+        fence_id, *, outcome, evidence_sha256, expected_reconciliation_fence=None
+    ):
         del outcome, evidence_sha256
         fence = fence_state["active"]
         if fence is None or fence["fence_id"] != fence_id:
+            raise RuntimeError("fence changed")
+        if expected_reconciliation_fence is not None and fence != expected_reconciliation_fence:
             raise RuntimeError("fence changed")
         cleared = {**fence, "cleared_at_unix": 300}
         fence_state["active"] = None
@@ -169,6 +173,7 @@ def _fake_resources() -> types.ModuleType:
 
     module.acquire_resources = MagicMock(side_effect=acquire)
     module.inspect_resources = MagicMock(return_value={})
+    module.user_systemd_uncertainties_for_acquisition = MagicMock(return_value=[])
     module.renew_resources = MagicMock(side_effect=renew)
     module.release_resources = MagicMock(
         return_value={
@@ -1770,6 +1775,202 @@ class UserServiceCoordinationTests(unittest.TestCase):
                 self.assertIsNone(
                     real_resources.user_systemd_uncertainty_status([service_key])
                 )
+
+    def test_terminal_readback_cannot_clear_reacquired_or_rebound_fence(self) -> None:
+        unit = "isolated-cas.service"
+        keys = [f"service:user-systemd:{unit}"]
+        original_owner = "operator:user-systemd-cas-source"
+        recovery_owner = "operator:user-systemd-cas-recovery"
+        for mode in ("acquired", "rebound", "rebound-released"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
+                database = Path(temporary) / "resources.sqlite3"
+                with (
+                    patch.object(real_resources, "RESOURCE_DB", database),
+                    patch.object(operator, "_require_operator_mutation"),
+                ):
+                    original = real_resources.acquire_resources(
+                        original_owner, keys, purpose="fixture original",
+                        ttl_seconds=120, metadata={"unit": unit, "action": "start"},
+                    )
+                    fence = real_resources.prepare_user_systemd_uncertainty_fence(
+                        original_owner, keys, expected_leases=original["leases"],
+                        unit=unit, action="start",
+                    )
+                    real_resources.update_user_systemd_uncertainty_fence(
+                        fence["fence_id"], phase="preexisting_job",
+                    )
+                    real_resources.release_resources(
+                        original_owner, keys, expected_leases=original["leases"],
+                    )
+
+                    def readback(_unit):
+                        state = {
+                            "LoadState": "loaded", "ActiveState": "inactive",
+                            "SubState": "dead", "UnitFileState": "static",
+                            "Job": "", "FragmentPath": "",
+                        }
+                        recovery = real_resources.acquire_resources(
+                            recovery_owner, keys, purpose="fixture competing recovery",
+                            ttl_seconds=120, metadata={"unit": unit, "action": "stop"},
+                            _user_systemd_stop_recovery_fence_id=fence["fence_id"],
+                        )
+                        if mode != "acquired":
+                            real_resources.rebind_user_systemd_stop_recovery_fence(
+                                fence["fence_id"], recovery_owner, keys,
+                                expected_leases=recovery["leases"],
+                            )
+                        if mode == "rebound-released":
+                            real_resources.release_resources(
+                                recovery_owner, keys, expected_leases=recovery["leases"],
+                            )
+                        return state
+
+                    with patch.object(operator, "_user_systemd_reconciliation_state",
+                                      side_effect=readback):
+                        result = operator._user_systemd_reconcile_durable_uncertainty(
+                            real_resources, keys,
+                        )
+                    self.assertTrue(result["blocked"])
+                    active = real_resources.user_systemd_uncertainty_status(keys)
+                    self.assertIsNotNone(active)
+                    self.assertEqual(active["fence_id"], fence["fence_id"])
+                    self.assertEqual(
+                        active["owner_id"], original_owner if mode == "acquired"
+                        else recovery_owner,
+                    )
+                    self.assertEqual(
+                        bool(real_resources.inspect_resources(keys)),
+                        mode != "rebound-released",
+                    )
+
+    def test_unit_file_enable_reconciles_exact_overlapping_fences_only(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            config = root / "systemd" / "user"
+            target = "target.timer"
+            units = ("terminal-a.service", "terminal-b.service", "pending.service",
+                     "live.service", "disjoint.service")
+            database = root / "resources.sqlite3"
+            states = {}
+            bindings = {}
+            with (
+                patch.object(real_resources, "RESOURCE_DB", database),
+                patch.object(operator, "_require_operator_capability"),
+                patch.object(operator, "_require_operator_mutation"),
+                patch.dict(sys.modules, {"grabowski_resources": real_resources}),
+            ):
+                for unit in units:
+                    fragment = (root / "elsewhere" if unit == "disjoint.service"
+                                else config) / unit
+                    keys = [f"service:user-systemd:{unit}", f"path:{fragment}"]
+                    owner = "operator:user-systemd-fixture-" + unit.split(".")[0]
+                    lease = real_resources.acquire_resources(
+                        owner, keys, purpose="fixture independent unit",
+                        ttl_seconds=120, metadata={"unit": unit, "action": "start"},
+                    )
+                    fence = real_resources.prepare_user_systemd_uncertainty_fence(
+                        owner, keys, expected_leases=lease["leases"],
+                        unit=unit, action="start",
+                    )
+                    real_resources.update_user_systemd_uncertainty_fence(
+                        fence["fence_id"], phase="preexisting_job",
+                    )
+                    if unit != "live.service":
+                        real_resources.release_resources(
+                            owner, keys, expected_leases=lease["leases"],
+                        )
+                    bindings[unit] = (keys, owner, lease["leases"], fence["fence_id"])
+                    states[unit] = {
+                        "LoadState": "loaded", "ActiveState": "inactive",
+                        "SubState": "dead", "UnitFileState": "static",
+                        "Job": "42" if unit == "pending.service" else "",
+                        "FragmentPath": str(fragment),
+                    }
+                fragment = str(config / target)
+                states[target] = {
+                    "LoadState": "loaded", "ActiveState": "inactive",
+                    "SubState": "dead", "UnitFileState": "disabled",
+                    "Job": "", "FragmentPath": fragment,
+                }
+                with (
+                    patch.object(operator, "_user_systemd_fragment_path",
+                                 return_value=Path(fragment)),
+                    patch.object(operator, "_user_systemd_unit_config_root",
+                                 return_value=config),
+                    patch.object(operator, "_user_systemd_reconciliation_state",
+                                 side_effect=lambda unit: dict(states[unit])) as readback,
+                    patch.object(operator, "_run", return_value=_result()) as dispatch,
+                ):
+                    with self.assertRaises(real_resources.ResourceUncertaintyConflict):
+                        operator.grabowski_user_service(target, "enable")
+                    dispatch.assert_not_called()
+                    for unit in units[:2]:
+                        self.assertIsNone(real_resources.user_systemd_uncertainty_status(
+                            bindings[unit][0],
+                        ))
+                    for unit in units[2:]:
+                        active = real_resources.user_systemd_uncertainty_status(
+                            bindings[unit][0],
+                        )
+                        self.assertEqual(active["fence_id"], bindings[unit][3])
+                    observed_units = [item.args[0] for item in readback.call_args_list]
+                    self.assertNotIn("live.service", observed_units)
+                    self.assertNotIn("disjoint.service", observed_units)
+                    states["pending.service"]["Job"] = ""
+                    keys, owner, snapshots, _ = bindings["live.service"]
+                    real_resources.release_resources(
+                        owner, keys, expected_leases=snapshots,
+                    )
+                    result = operator.grabowski_user_service(target, "enable")
+                    self.assertEqual(result["returncode"], 0)
+                    dispatch.assert_called_once()
+                    self.assertEqual(dispatch.call_args.args[0],
+                                     ["systemctl", "--user", "enable", target])
+                    for unit in units[:-1]:
+                        self.assertIsNone(real_resources.user_systemd_uncertainty_status(
+                            bindings[unit][0],
+                        ))
+                    self.assertIsNotNone(real_resources.user_systemd_uncertainty_status(
+                        bindings["disjoint.service"][0],
+                    ))
+
+                    # A new fence after advisory discovery must still be rejected
+                    # by the unchanged atomic acquisition predicate.
+                    discover = real_resources.user_systemd_uncertainties_for_acquisition
+                    late_unit = "late.service"
+                    late_keys = [f"service:user-systemd:{late_unit}",
+                                 f"path:{config / late_unit}"]
+                    late_owner = "operator:user-systemd-fixture-late"
+
+                    def discover_then_new_fence(*args, **kwargs):
+                        observed = discover(*args, **kwargs)
+                        lease = real_resources.acquire_resources(
+                            late_owner, late_keys, purpose="fixture late fence",
+                            ttl_seconds=120,
+                            metadata={"unit": late_unit, "action": "start"},
+                        )
+                        late = real_resources.prepare_user_systemd_uncertainty_fence(
+                            late_owner, late_keys, expected_leases=lease["leases"],
+                            unit=late_unit, action="start",
+                        )
+                        real_resources.update_user_systemd_uncertainty_fence(
+                            late["fence_id"], phase="preexisting_job",
+                        )
+                        real_resources.release_resources(
+                            late_owner, late_keys, expected_leases=lease["leases"],
+                        )
+                        return observed
+
+                    dispatch.reset_mock()
+                    with patch.object(
+                        real_resources, "user_systemd_uncertainties_for_acquisition",
+                        side_effect=discover_then_new_fence,
+                    ), self.assertRaises(real_resources.ResourceUncertaintyConflict):
+                        operator.grabowski_user_service(target, "enable")
+                    dispatch.assert_not_called()
+                    self.assertIsNotNone(real_resources.user_systemd_uncertainty_status(
+                        late_keys,
+                    ))
 
     def test_second_mutation_is_blocked_by_durable_pending_job_before_effect(self) -> None:
         fragment = "/home/alex/.config/systemd/user/demo.service"
