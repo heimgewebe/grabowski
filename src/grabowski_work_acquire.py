@@ -753,6 +753,113 @@ def _terminal_closeout_assessment(record: dict[str, Any]) -> dict[str, Any] | No
     return validated
 
 
+def _verify_lane_physical_continuity(
+    record: dict[str, Any], original: dict[str, Any],
+) -> dict[str, Any]:
+    """Recover a missing successor witness from its exact native handoff.
+
+    The verifier's historical return value is deliberately an exact-device
+    identity. Older same-checkout handoffs persisted that value, without the
+    predecessor's stable witness. Do not rewrite either receipt, synthesize a
+    witness, or relax the generic historical-remap verifier.
+    """
+    try:
+        return physical_checkout.verify_physical_checkout_identity(
+            original, allow_historical_device_remap=True
+        )
+    except physical_checkout.HistoricalDeviceRemapUnproven:
+        inputs = record.get("inputs") or {}
+        handoff = record.get("checkout_handoff")
+        lifecycle = (record.get("worktree_receipt") or {}).get("lifecycle") or {}
+        owner = inputs.get("lease_owner_id")
+        if (
+            record.get("state") != "ready"
+            or record.get("inputs_sha256") != _sha(inputs)
+            or inputs.get("lane_id") != record.get("lane_id")
+            or owner != f"lane:{record.get('lane_id')}"
+            or (inputs.get("source") or {}).get("kind") != "work_lane"
+            or not isinstance(handoff, dict)
+            or not _direct_controller_record(record)
+            or handoff.get("physical_checkout") != original
+            or lifecycle.get("physical_checkout") != original
+            or lifecycle.get("checkout_key") != handoff.get("checkout_key")
+            or lifecycle.get("checkout_path") != inputs.get("target_path")
+            or lifecycle.get("owner_id") != owner
+            or lifecycle.get("source") != record.get("lifecycle_source")
+            or lifecycle.get("expected_branch") != inputs.get("branch")
+            or lifecycle.get("expected_head") != inputs.get("base_head")
+        ):
+            raise
+        predecessor_id = handoff.get("predecessor_lane_id")
+        if not isinstance(predecessor_id, str) or re.fullmatch(r"[0-9a-f]{32}", predecessor_id) is None:
+            raise
+        prior = _read_state(_state_root() / f"{predecessor_id}.json")
+        if (
+            prior is None
+            or prior.get("lane_id") != predecessor_id
+            or prior.get("receipt_sha256") != handoff.get("predecessor_receipt_sha256")
+        ):
+            raise
+        bound = prior.get("inputs") or {}
+        old_lifecycle = (prior.get("worktree_receipt") or {}).get("lifecycle") or {}
+        assessment = _terminal_closeout_assessment(prior)
+        terminal = prior.get("terminal_closeout") or {}
+        publication = terminal.get("published_pr") or {}
+        handoff_publication = handoff.get("publication") or {}
+        historical = terminal.get("checkout_physical_identity")
+        retained = handoff.get("retained_identity") or {}
+        if (
+            prior.get("state") != "ready"
+            or not isinstance(assessment, dict)
+            or assessment.get("closeout_state") not in {"pr_opened", "pr_updated"}
+            or assessment.get("lease_release_ready") is not True
+            or prior.get("inputs_sha256") != _sha(bound)
+            or bound.get("repo") != inputs.get("repo")
+            or bound.get("target_path") != inputs.get("target_path")
+            or bound.get("branch") != inputs.get("branch")
+            or _same_checkout_predecessor_source(prior) is None
+            or old_lifecycle.get("checkout_key") != lifecycle.get("checkout_key")
+            or old_lifecycle.get("checkout_path") != lifecycle.get("checkout_path")
+            or old_lifecycle.get("owner_id") != bound.get("lease_owner_id")
+            or retained.get("owner_id") != bound.get("lease_owner_id")
+            or retained.get("expected_branch") != inputs.get("branch")
+            or retained.get("expected_head") != assessment.get("terminal_head_sha")
+            or not publication
+            or publication.get("pr_number") != handoff_publication.get("pr_number")
+            or handoff_publication.get("state") != "OPEN"
+            or handoff_publication.get("head_ref_name") != inputs.get("branch")
+            or handoff_publication.get("head_sha") != inputs.get("base_head")
+            or not isinstance(historical, dict)
+            or not isinstance(historical.get("historical_witness"), dict)
+        ):
+            raise
+        # The exact handoff must describe the same original physical objects
+        # as the terminal witness; only the coherent device mapping may vary.
+        nodes = ("root", "git_dir", "common_dir")
+        if not all(
+            original[node]["path"] == historical[node]["path"]
+            and original[node]["inode"] == historical[node]["inode"]
+            for node in nodes
+        ) or not all(
+            (original[left]["device"] == original[right]["device"])
+            == (historical[left]["device"] == historical[right]["device"])
+            for left in nodes for right in nodes
+        ):
+            raise
+        verified = physical_checkout.verify_physical_checkout_identity(
+            historical, allow_historical_device_remap=True
+        )
+        fresh = physical_checkout.capture_physical_checkout_identity(
+            lifecycle["checkout_path"], include_stable_witness=True
+        )
+        if (
+            fresh["physical_identity_sha256"] != verified["physical_identity_sha256"]
+            or fresh.get("historical_witness") != historical["historical_witness"]
+        ):
+            raise RuntimeError("same-checkout historical witness changed during readback")
+        return fresh
+
+
 def _terminal_checkout_physical_identity(
     record: dict[str, Any],
     *,
@@ -796,10 +903,12 @@ def _terminal_checkout_physical_identity(
             # Do not turn an unverified replacement into a new durable witness.
             original = lifecycle.get("physical_checkout")
             if isinstance(original, dict):
-                verified = physical_checkout.verify_physical_checkout_identity(
-                    original, allow_historical_device_remap=True
-                )
-                if verified["physical_identity_sha256"] != observed["physical_identity_sha256"]:
+                verified = _verify_lane_physical_continuity(record, original)
+                if (
+                    verified["physical_identity_sha256"] != observed["physical_identity_sha256"]
+                    or ("historical_witness" in verified
+                        and verified["historical_witness"] != observed.get("historical_witness"))
+                ):
                     raise RuntimeError("terminal checkout changed during physical readback")
         elif historical_pending:
             verified = physical_checkout.verify_physical_checkout_identity(
@@ -3393,9 +3502,7 @@ def _continuation_preimage(
         # The durable ensure receipt may predate a mount namespace change.
         # Reanchor only here; every subsequent snapshot and authorization
         # uses this fresh, exact physical identity and registered Git directory.
-        expected_physical = physical_checkout.verify_physical_checkout_identity(
-            prior_physical, allow_historical_device_remap=True
-        )
+        expected_physical = _verify_lane_physical_continuity(existing, prior_physical)
     except Exception as exc:
         raise RuntimeError(
             "managed worktree continuation differs from ensure-time physical identity"
