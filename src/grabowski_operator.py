@@ -10076,9 +10076,13 @@ def _abort_user_systemd_pre_effect(
 def _user_systemd_reconcile_durable_uncertainty(
     resources: Any,
     resource_keys: list[str],
+    *,
+    expected_fence_id: str | None = None,
 ) -> dict[str, Any] | None:
     fence = resources.user_systemd_uncertainty_status(resource_keys)
-    if fence is None:
+    if fence is None or (
+        expected_fence_id is not None and fence["fence_id"] != expected_fence_id
+    ):
         return None
 
     try:
@@ -10158,6 +10162,7 @@ def _user_systemd_reconcile_durable_uncertainty(
             fence["fence_id"],
             outcome="terminal_readback",
             evidence_sha256=_user_systemd_evidence_sha256(reconciliation),
+            expected_reconciliation_fence=fence,
         )
     except Exception as exc:
         return {
@@ -10341,6 +10346,19 @@ def _run_mutating_user_systemd_unit(
     if unit_file_config_root is not None:
         lease_metadata["unit_file_config_root"] = str(unit_file_config_root)
     owner_id = f"operator:user-systemd-{uuid.uuid4().hex}"
+    # A unit-file action acquires the config subtree, not merely this unit.
+    # Reconcile only the actual overlapping fences before atomic acquisition.
+    # Any live, pending, changed or newly created fence remains authoritative.
+    if unit_file_config_root is not None:
+        for overlap in resources.user_systemd_uncertainties_for_acquisition(
+            resource_keys, owner_id=owner_id, metadata=lease_metadata
+        ):
+            if overlap["unit"] != name:
+                _user_systemd_reconcile_durable_uncertainty(
+                    resources,
+                    [f"service:user-systemd:{overlap['unit']}"],
+                    expected_fence_id=overlap["fence_id"],
+                )
     acquire_kwargs: dict[str, Any] = {}
     if recovering_prior_fence:
         acquire_kwargs["_user_systemd_stop_recovery_fence_id"] = recovery_fence[
