@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
+import re
 import signal
 import stat
 import subprocess
@@ -22,7 +25,7 @@ def _load(path: Path) -> dict[str, Any]:
     value = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(value, dict) or set(value) != {"schema_version", "kind", "argv", "environment", "xvfb_argv"}:
         raise ValueError("worker config contract mismatch")
-    if value["schema_version"] != 1 or value["kind"] not in {"browser", "gui"}:
+    if value["schema_version"] != 1 or value["kind"] not in {"browser", "browser-attachment", "gui"}:
         raise ValueError("unsupported worker config")
     if not isinstance(value["argv"], list) or not value["argv"] or not all(
         isinstance(item, str) and item and "\x00" not in item for item in value["argv"]
@@ -36,7 +39,7 @@ def _load(path: Path) -> dict[str, Any]:
         for key, item in value["environment"].items()
     ):
         raise ValueError("invalid worker environment")
-    if value["kind"] == "browser" and value["xvfb_argv"] is not None:
+    if value["kind"] in {"browser", "browser-attachment"} and value["xvfb_argv"] is not None:
         raise ValueError("browser worker may not configure Xvfb")
     if value["kind"] == "gui" and not (
         isinstance(value["xvfb_argv"], list)
@@ -46,6 +49,567 @@ def _load(path: Path) -> dict[str, Any]:
         raise ValueError("GUI worker requires Xvfb argv")
     return value
 
+
+
+# The personal browser is launched and owned by the desktop user, not by a
+# Grabowski worker. Chrome's approval-mode DevToolsActivePort is a bootstrap
+# locator, not authorization. Never read or edit Local State, cookies or tokens.
+PERSONAL_CHROME_SUFFIX = Path(".local/share/grabowski/personal-chrome")
+PERSONAL_ATTACHMENT_SCRIPT = ".personal-attach.mjs"
+PERSONAL_ATTACHMENT_BINDING = ".personal-attach.json"
+PERSONAL_ATTACHMENT_SOCKET = ".personal-attach.sock"
+_PERSONAL_CHROME_PACKAGE = re.compile(
+    r"[a-z0-9]{32}-google-chrome-([0-9]+)(?:\.[0-9]+){3}\Z"
+)
+_BROWSER_WS_PATH = re.compile(
+    r"/devtools/browser/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z"
+)
+
+
+def personal_chrome_profile(home: Path) -> Path:
+    return home / PERSONAL_CHROME_SUFFIX
+
+
+def _owner_directory(path: Path) -> os.stat_result:
+    if not path.is_absolute() or path != Path(os.path.abspath(path)):
+        raise PermissionError("personal browser directory identity is invalid")
+    for parent in (path, *path.parents):
+        if parent.is_symlink():
+            raise PermissionError("personal browser path may not contain symlinks")
+    metadata = path.lstat()
+    if (not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.getuid()
+            or stat.S_IMODE(metadata.st_mode) != 0o700):
+        raise PermissionError("personal browser directory must be private and user-owned")
+    return metadata
+
+
+def _file_identity(metadata: os.stat_result) -> tuple[int, ...]:
+    return (
+        metadata.st_dev, metadata.st_ino, metadata.st_uid, metadata.st_mode,
+        metadata.st_nlink, metadata.st_size, metadata.st_mtime_ns,
+    )
+
+
+def _read_owner_file(path: Path, maximum: int, *, private: bool) -> bytes:
+    descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        before = os.fstat(descriptor)
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
+                or before.st_nlink != 1 or before.st_size > maximum
+                or before.st_mode & (0o077 if private else 0o022)):
+            raise PermissionError("personal browser attachment file is not trusted")
+        with os.fdopen(os.dup(descriptor), "rb") as stream:
+            raw = stream.read(maximum + 1)
+        if (len(raw) != before.st_size or len(raw) > maximum
+                or _file_identity(os.fstat(descriptor)) != _file_identity(before)
+                or _file_identity(path.lstat()) != _file_identity(before)):
+            raise RuntimeError("personal browser attachment file changed")
+        return raw
+    finally:
+        os.close(descriptor)
+
+
+def _personal_devtools_locator(raw: bytes) -> tuple[int, str]:
+    try:
+        lines = raw.decode("ascii").splitlines()
+        if (len(lines) != 2 or not re.fullmatch(r"[1-9][0-9]{0,4}", lines[0])
+                or not _BROWSER_WS_PATH.fullmatch(lines[1])):
+            raise ValueError
+        port = int(lines[0])
+        if not 1024 <= port <= 65535:
+            raise ValueError
+        return port, lines[1]
+    except (UnicodeError, ValueError):
+        # The locator is private. Do not reproduce its content in errors.
+        raise ValueError("invalid native Chrome approval-mode locator") from None
+
+
+def _proc_start_time(path: Path) -> str:
+    fields = (path / "stat").read_text(encoding="ascii").rsplit(")", 1)[1].split()
+    if len(fields) <= 19 or not fields[19].isdigit() or fields[0] == "Z":
+        raise RuntimeError("personal Chrome process identity unavailable")
+    return fields[19]
+
+
+def _personal_chrome_process(profile: Path, executable: Path) -> tuple[Path, str]:
+    matches = []
+    wanted = os.fsencode("--user-data-dir=" + str(profile))
+    for process in Path("/proc").iterdir():
+        argv: list[bytes] = []
+        if not process.name.isdecimal():
+            continue
+        try:
+            if process.stat().st_uid != os.getuid():
+                continue
+            if os.readlink(process / "exe") != str(executable):
+                continue
+            with (process / "cmdline").open("rb") as stream:
+                raw = stream.read(65537)
+            if len(raw) > 65536:
+                continue
+            argv = raw.split(b"\0")
+            if wanted not in argv or any(arg.startswith(b"--type=") for arg in argv):
+                continue
+            profile_args = [
+                arg for arg in argv
+                if arg == b"--user-data-dir" or arg.startswith(b"--user-data-dir=")
+            ]
+            if profile_args != [wanted]:
+                raise PermissionError("ambiguous personal Chrome profile binding")
+            # These startup modes are not Chrome's user-approved attach mode.
+            # In particular the port/pipe switches take precedence over approval.
+            forbidden = (
+                b"--remote-debugging", b"--remote-allow-origins",
+                b"--headless", b"--enable-automation", b"--no-sandbox",
+            )
+            if any(arg.startswith(prefix) for arg in argv for prefix in forbidden):
+                raise PermissionError("personal Chrome must be launched normally without automation/debugging overrides")
+            matches.append((process, _proc_start_time(process)))
+        except (FileNotFoundError, ProcessLookupError, NotADirectoryError):
+            continue
+        except PermissionError:
+            # Permission failures while examining unrelated processes are not
+            # evidence. A matched Chrome that violates its launch contract is.
+            if wanted in argv:
+                raise
+            continue
+    if len(matches) != 1:
+        raise RuntimeError("start exactly one dedicated personal Chrome browser first")
+    return matches[0]
+
+
+def _personal_listener_inode(process: Path, port: int) -> str:
+    listeners: list[tuple[str, str, str]] = []
+    for family in ("tcp", "tcp6"):
+        try:
+            with (Path("/proc/net") / family).open(encoding="ascii") as stream:
+                rows = stream.readlines()
+        except FileNotFoundError:
+            if family == "tcp6":
+                continue
+            raise
+        for line in rows[1:]:
+            fields = line.split()
+            if len(fields) < 10:
+                raise RuntimeError("native listener observation unavailable")
+            address, raw_port = fields[1].split(":")
+            if fields[3] == "0A" and int(raw_port, 16) == port:
+                listeners.append((family, address, fields[9]))
+    if (len(listeners) != 1 or listeners[0][:2] != ("tcp", "0100007F")
+            or not listeners[0][2].isdigit()):
+        raise PermissionError("personal Chrome locator has no unique IPv4 loopback listener")
+    inode = listeners[0][2]
+    owned = False
+    for descriptor in (process / "fd").iterdir():
+        try:
+            owned |= os.readlink(descriptor) == "socket:[" + inode + "]"
+        except FileNotFoundError:
+            continue
+    if not owned:
+        raise PermissionError("personal Chrome listener does not belong to the bound process")
+    return inode
+
+
+def personal_chrome_identity(home: Path, launcher: Path) -> dict[str, Any]:
+    """Bind the dedicated profile, native immutable binary and exact listener.
+
+    Only the hash of DevToolsActivePort is retained; no debugger URL is
+    returned. This read does not connect or cause a Chrome permission prompt.
+    """
+    profile = personal_chrome_profile(home)
+    directory = _owner_directory(profile)
+    launcher = launcher.resolve(strict=True)
+    package = launcher.parent.parent
+    version = _PERSONAL_CHROME_PACKAGE.fullmatch(package.name)
+    if (package.parent != Path("/nix/store") or not version
+            or int(version[1]) < 144
+            or package.stat().st_uid != 0 or package.stat().st_mode & 0o022
+            or launcher.name != "google-chrome-stable"):
+        raise PermissionError("personal attachment requires the native Chrome Stable package, version 144 or newer")
+    executable = (package / "share/google/chrome/chrome").resolve(strict=True)
+    if package not in executable.parents or executable.stat().st_uid != 0:
+        raise PermissionError("native personal Chrome executable is not bound to its package")
+    locator = profile / "DevToolsActivePort"
+    try:
+        raw = _read_owner_file(locator, 1024, private=False)
+    except FileNotFoundError:
+        raise RuntimeError("enable remote debugging personally in chrome://inspect/#remote-debugging") from None
+    port, _ = _personal_devtools_locator(raw)
+    process, started = _personal_chrome_process(profile, executable)
+    listener = _personal_listener_inode(process, port)
+    if (_proc_start_time(process) != started
+            or os.readlink(process / "exe") != str(executable)
+            or _read_owner_file(locator, 1024, private=False) != raw
+            or (_owner_directory(profile).st_dev, _owner_directory(profile).st_ino)
+            != (directory.st_dev, directory.st_ino)):
+        raise RuntimeError("personal Chrome attachment identity changed")
+    return {
+        "profile": str(profile), "profile_dev": str(directory.st_dev),
+        "profile_ino": str(directory.st_ino), "launcher": str(launcher),
+        "executable": str(executable), "pid": int(process.name),
+        "start_time": started, "port": port, "listener_inode": listener,
+        "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+        "locator_sha256": hashlib.sha256(raw).hexdigest(),
+    }
+
+
+def read_personal_attachment_binding(path: Path, home: Path) -> dict[str, Any]:
+    _owner_directory(path.parent)
+    if path.name != PERSONAL_ATTACHMENT_BINDING:
+        raise PermissionError("personal browser attachment binding name is invalid")
+    binding = json.loads(_read_owner_file(path, 8192, private=True))
+    if (not isinstance(binding, dict) or set(binding) != {"schema_version", "identity", "origin"}
+            or binding["schema_version"] != 1 or not isinstance(binding["identity"], dict)
+            or not isinstance(binding["origin"], str)):
+        raise ValueError("personal browser attachment binding is invalid")
+    identity = binding["identity"]
+    if identity.get("profile") != str(personal_chrome_profile(home)):
+        raise PermissionError("personal browser attachment profile binding differs")
+    if personal_chrome_identity(home, Path(identity["launcher"])) != identity:
+        raise RuntimeError("personal Chrome attachment binding is stale")
+    return binding
+
+
+def _browser_attachment(config: dict[str, Any]) -> int:
+    # The systemd unit owns only the connector process. No Chrome child is
+    # spawned, no native-close pipe exists, and no browser data is writable.
+    home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    argv = config["argv"]
+    if (config["environment"].get("HOME") != str(home)
+            or len(argv) != 4 or argv[2] != "--personal-attach"):
+        raise PermissionError("invalid personal browser connector configuration")
+    binding = Path(argv[3])
+    script = Path(argv[1])
+    if script != binding.parent / PERSONAL_ATTACHMENT_SCRIPT:
+        raise PermissionError("invalid personal browser connector script binding")
+    read_personal_attachment_binding(binding, home)
+    _read_owner_file(script, 512 * 1024, private=True)
+    os.execvpe(argv[0], argv, _environment(config["environment"]))
+    return 127
+
+
+
+# Appended to the existing semantic Node source. It changes only transport
+# ownership, not the semantic action catalogue or the effect gateway.
+PERSONAL_ATTACHMENT_NODE_TAIL = r"""
+const attachedOperations = new Set([
+  'read_state', 'navigate', 'activate', 'scroll_into_view', 'click_button',
+  'click_gridcell', 'hover_button', 'fill_text', 'press_enter',
+  'set_native_value', 'verify_native_value',
+]);
+const attachedPageMethods = new Set([
+  'Page.getFrameTree', 'Page.createIsolatedWorld', 'Runtime.evaluate',
+  'DOMSnapshot.captureSnapshot', 'DOM.describeNode', 'DOM.getDocument',
+  'Accessibility.getFullAXTree', 'Page.getNavigationHistory',
+  'Accessibility.getPartialAXTree', 'DOM.resolveNode', 'Runtime.releaseObject',
+  'Page.navigate', 'Runtime.enable', 'Page.enable', 'DOM.enable',
+  'Accessibility.enable', 'Runtime.callFunctionOn', 'Input.dispatchMouseEvent',
+  'Input.insertText', 'Input.dispatchKeyEvent',
+]);
+
+function readPrivateAttachmentFile(filename, limit, privateMode = true) {
+  const fd = fs.openSync(filename, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const before = fs.fstatSync(fd);
+    if (!before.isFile() || before.uid !== process.getuid() ||
+        before.nlink !== 1 || before.size > limit ||
+        (before.mode & (privateMode ? 0o077 : 0o022))) throw new Error('attachment-file');
+    const buffer = Buffer.alloc(limit + 1);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const n = fs.readSync(fd, buffer, offset, buffer.length - offset, null);
+      if (!n) break;
+      offset += n;
+    }
+    const after = fs.fstatSync(fd);
+    const current = fs.lstatSync(filename);
+    if (offset > limit || offset !== before.size ||
+        after.size !== before.size || after.mtimeMs !== before.mtimeMs ||
+        current.ino !== before.ino || current.dev !== before.dev ||
+        current.mtimeMs !== before.mtimeMs) throw new Error('attachment-file');
+    return buffer.subarray(0, offset);
+  } finally { fs.closeSync(fd); }
+}
+
+function currentPersonalLocator(identity) {
+  const profile = fs.lstatSync(identity.profile, {bigint: true});
+  if (!profile.isDirectory() || profile.uid !== BigInt(process.getuid()) ||
+      (profile.mode & 0o777n) !== 0o700n ||
+      String(profile.dev) !== identity.profile_dev ||
+      String(profile.ino) !== identity.profile_ino) throw new Error('attachment-drift');
+  const proc = '/proc/' + String(identity.pid);
+  if (fs.readlinkSync(proc + '/exe') !== identity.executable ||
+      fs.readFileSync('/proc/sys/kernel/random/boot_id', 'ascii').trim() !== identity.boot_id)
+    throw new Error('attachment-drift');
+  const statText = fs.readFileSync(proc + '/stat', 'ascii');
+  const fields = statText.slice(statText.lastIndexOf(')') + 1).trim().split(/\s+/);
+  if (fields[19] !== identity.start_time || fields[0] === 'Z') throw new Error('attachment-drift');
+  const raw = readPrivateAttachmentFile(path.join(identity.profile, 'DevToolsActivePort'), 1024, false);
+  if (createHash('sha256').update(raw).digest('hex') !== identity.locator_sha256)
+    throw new Error('attachment-drift');
+  const match = /^([1-9][0-9]{0,4})\r?\n(\/devtools\/browser\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\r?\n?$/.exec(raw.toString('ascii'));
+  if (!match || Number(match[1]) !== identity.port) throw new Error('attachment-drift');
+  return 'ws://127.0.0.1:' + match[1] + match[2];
+}
+
+async function runPersonalAttachment(bindingPath) {
+  let ws = null;
+  let server = null;
+  let stopping = false;
+  let ready = false;
+  // Report only a fixed startup phase, never endpoint or page data.
+  let phase = 'binding';
+  let busy = false;
+  let nextId = 1;
+  let sessionId = null;
+  let targetId = null;
+  let eventHandler = null;
+  const pending = new Map();
+  const clients = new Set();
+  function stop(code) {
+    if (stopping) return;
+    stopping = true;
+    ready = false;
+    if (code !== 0) {
+      try { fs.writeSync(2, 'Personal Chrome connector failed: ' + phase + '\n'); } catch {}
+    }
+    for (const entry of pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error('transport'));
+    }
+    pending.clear();
+    for (const client of clients) client.destroy();
+    if (server) server.close();
+    // Closing this WebSocket disconnects only the connector.
+    try { if (ws) ws.close(); } catch {}
+    process.exit(code);
+  }
+  process.on('SIGTERM', () => stop(0));
+  process.on('SIGINT', () => stop(0));
+  process.on('SIGHUP', () => stop(0));
+  try {
+    const binding = JSON.parse(readPrivateAttachmentFile(bindingPath, 8192).toString('utf8'));
+    const identity = binding.identity;
+    if (binding.schema_version !== 1 || !identity ||
+        new URL(binding.origin).origin !== binding.origin ||
+        !['http:', 'https:'].includes(new URL(binding.origin).protocol))
+      throw new Error('attachment-binding');
+    const directory = path.dirname(bindingPath);
+    const keyText = readPrivateAttachmentFile(path.join(directory, '.semantic-handle-key'), 128).toString('ascii').trim();
+    if (!/^[0-9a-f]{64}$/.test(keyText)) throw new Error('attachment-key');
+    const key = Buffer.from(keyText, 'hex');
+    // Chrome's approval-mode WebSocket is the only supported transport.
+    // No HTTP discovery, debug launch switches or automatic consent.
+    phase = 'consent';
+    const endpoint = currentPersonalLocator(identity);
+    const consentDeadline = performance.now() + 120000;
+    function remainingConsentMs() {
+      const remaining = Math.ceil(consentDeadline - performance.now());
+      if (remaining <= 0) throw new Error('consent-timeout');
+      return remaining;
+    }
+    ws = new WebSocket(endpoint);
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('consent-timeout')), remainingConsentMs());
+      ws.addEventListener('open', () => { clearTimeout(timer); resolve(); }, {once: true});
+      ws.addEventListener('error', () => { clearTimeout(timer); reject(new Error('consent-or-transport')); }, {once: true});
+      ws.addEventListener('close', () => { clearTimeout(timer); reject(new Error('consent-or-transport')); }, {once: true});
+    });
+    function command(method, params, pageSession, timeout = 10000) {
+      if (stopping || ws.readyState !== WebSocket.OPEN) throw new Error('transport');
+      const id = nextId++;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          // A dispatched CDP command may still complete after its deadline.
+          // Fence this attachment before runSemantic can return a recoverable
+          // protocol failure and admit another action with an unknown effect.
+          stop(1);
+        }, timeout);
+        pending.set(id, {resolve, reject, timer, pageSession});
+        ws.send(JSON.stringify({id, method, params, ...(pageSession ? {sessionId: pageSession} : {})}));
+      });
+    }
+    ws.addEventListener('message', (event) => {
+      let message;
+      try { message = JSON.parse(event.data); } catch { stop(1); return; }
+      if (message.id && pending.has(message.id)) {
+        const entry = pending.get(message.id);
+        pending.delete(message.id);
+        clearTimeout(entry.timer);
+        if ((message.sessionId || null) !== entry.pageSession || message.error)
+          entry.reject(new Error('protocol'));
+        else entry.resolve(message.result || {});
+        return;
+      }
+      if ((sessionId && message.method === 'Target.detachedFromTarget' && message.params?.sessionId === sessionId) ||
+          (targetId && message.method === 'Target.targetDestroyed' && message.params?.targetId === targetId) ||
+          (sessionId && message.method === 'Inspector.detached' && message.sessionId === sessionId)) {
+        stop(1);
+        return;
+      }
+      if (sessionId && message.sessionId === sessionId && eventHandler) eventHandler(message);
+    });
+    ws.addEventListener('close', () => stop(1));
+    ws.addEventListener('error', () => stop(1));
+    // TCP reachability does not establish approval. Require actual browser
+    // protocol responses followed by an exact page session handshake.
+    if (currentPersonalLocator(identity) !== endpoint) throw new Error('attachment-drift');
+    // Chrome may upgrade the socket before its user-approved CDP response.
+    const version = await command('Browser.getVersion', {}, null, remainingConsentMs());
+    phase = 'target';
+    const packageVersion = /-google-chrome-([0-9]+(?:\.[0-9]+){3})\/bin\/google-chrome-stable$/.exec(identity.launcher);
+    if (!packageVersion || version.product !== 'Chrome/' + packageVersion[1]) throw new Error('attachment-version');
+    const discovery = await command('Target.getTargets', {}, null);
+    function eligible(info) {
+      try {
+        return info.type === 'page' && !info.subtype &&
+          new URL(info.url).origin === binding.origin;
+      } catch { return false; }
+    }
+    const matches = Array.isArray(discovery.targetInfos) ? discovery.targetInfos.filter(eligible) : [];
+    if (matches.length !== 1 || matches[0].attached ||
+        typeof matches[0].targetId !== 'string' || !matches[0].targetId)
+      throw new Error('attachment-target');
+    targetId = matches[0].targetId;
+    const attached = await command('Target.attachToTarget', {targetId, flatten: true}, null);
+    if (typeof attached.sessionId !== 'string' || !attached.sessionId) throw new Error('attachment-target');
+    sessionId = attached.sessionId;
+    const readback = await command('Target.getTargetInfo', {targetId}, null);
+    if (!readback.targetInfo || readback.targetInfo.targetId !== targetId ||
+        !eligible(readback.targetInfo) || currentPersonalLocator(identity) !== endpoint)
+      throw new Error('attachment-target');
+    async function checkTarget() {
+      const current = await command('Target.getTargetInfo', {targetId}, null);
+      if (current.targetInfo?.targetId !== targetId || !eligible(current.targetInfo)) {
+        stop(1);
+        throw new Error('attachment-target');
+      }
+    }
+    const transport = {
+      origin: binding.origin,
+      async call(method, params, timeout) {
+        if (!attachedPageMethods.has(method) || !sessionId) throw new Error('unsupported-op');
+        await checkTarget();
+        if (method === 'Page.navigate' && new URL(params.url).origin !== binding.origin)
+          throw new Error('element-contract');
+        return await command(method, params, sessionId, timeout);
+      },
+      setEventHandler(handler) { eventHandler = handler; },
+    };
+    phase = 'socket';
+    // The connector is a separate process. Keep the socket private from
+    // bind(2), even outside the service's default restrictive umask.
+    process.umask(0o177);
+    const parentMetadata = fs.lstatSync(directory);
+    if (!parentMetadata.isDirectory() || parentMetadata.uid !== process.getuid() ||
+        (parentMetadata.mode & 0o777) !== 0o700) throw new Error('attachment-directory');
+    server = net.createServer((client) => {
+      if (clients.size >= 8) { client.destroy(); return; }
+      clients.add(client);
+      let wire = Buffer.alloc(0);
+      let accepted = false;
+      let executing = false;
+      let responded = false;
+      let timer = setTimeout(() => client.destroy(), 5000);
+      client.on('close', () => {
+        clearTimeout(timer);
+        clients.delete(client);
+        // Interrupted callers may have dispatched an effect. Fence the
+        // attachment, without closing Chrome or silently selecting a new tab.
+        if (executing && !responded) stop(1);
+      });
+      client.on('error', () => client.destroy());
+      function respond(payload) {
+        clearTimeout(timer);
+        const line = JSON.stringify(payload) + '\n';
+        if (Buffer.byteLength(line) > 65536) {
+          if (executing) stop(1);
+          else client.destroy();
+          return;
+        }
+        responded = true;
+        client.end(line);
+      }
+      client.on('data', async (chunk) => {
+        if (accepted) { client.destroy(); return; }
+        if (wire.length + chunk.length > 256 * 1024) { client.destroy(); return; }
+        wire = Buffer.concat([wire, chunk]);
+        if (!wire.includes(10)) return;
+        accepted = true;
+        if (wire[wire.length - 1] !== 10 || wire.indexOf(10) !== wire.length - 1) {
+          client.destroy(); return;
+        }
+        let request;
+        try {
+          const envelope = JSON.parse(wire.toString('utf8'));
+          if (typeof envelope.request !== 'string' || !/^[0-9a-f]{64}$/.test(envelope.mac))
+            throw new Error('attachment-auth');
+          const expected = createHmac('sha256', key)
+            .update('personal-attachment-v1:').update(envelope.request, 'utf8').digest();
+          if (!timingSafeEqual(expected, Buffer.from(envelope.mac, 'hex')))
+            throw new Error('attachment-auth');
+          request = JSON.parse(envelope.request);
+          if (!request || typeof request !== 'object' || Array.isArray(request))
+            throw new Error('attachment-auth');
+        } catch { client.destroy(); return; }
+        try {
+          if (currentPersonalLocator(identity) !== endpoint) throw new Error('attachment-drift');
+          if (request.op === 'attachment_status' && Object.keys(request).length === 1) {
+            await checkTarget();
+            respond({ready: ready && ws.readyState === WebSocket.OPEN});
+            return;
+          }
+          const allowed = new Set(['schema_version', 'port', 'timeout_ms', 'op',
+            'observation_filter', 'expected_state', 'expected_element', 'text_value', 'navigation_target']);
+          if (busy || !ready || !attachedOperations.has(request.op) ||
+              request.schema_version !== 1 || request.port !== identity.port ||
+              !Number.isInteger(request.timeout_ms) || request.timeout_ms < 5000 ||
+              request.timeout_ms > 30000 || Object.keys(request).some(k => !allowed.has(k))) {
+            respond({schema_version: 1, ok: false, result_code: 'unsupported-op', state: null});
+            return;
+          }
+          busy = true;
+          executing = true;
+          clearTimeout(timer);
+          timer = setTimeout(() => stop(1), request.timeout_ms + 3000);
+          const outcome = await runSemantic(request, transport);
+          await checkTarget();
+          if (!outcome || currentPersonalLocator(identity) !== endpoint) throw new Error('attachment-drift');
+          respond(outcome);
+        } catch {
+          stop(1);
+        } finally {
+          if (executing) busy = false;
+        }
+      });
+    });
+    server.on('error', () => stop(1));
+    const socketPath = path.join(directory, '.personal-attach.sock');
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(socketPath, () => {
+        try {
+          const metadata = fs.lstatSync(socketPath);
+          if (!metadata.isSocket() || metadata.uid !== process.getuid() ||
+              (metadata.mode & 0o777) !== 0o600) throw new Error('attachment-socket');
+          resolve();
+        } catch { reject(new Error('attachment-socket')); }
+      });
+    });
+    phase = 'connected';
+    ready = true;
+  } catch {
+    // No locator, URL, target identifier or protocol payload in logs.
+    stop(1);
+  }
+}
+
+if (process.argv[2] === '--personal-attach') {
+  await runPersonalAttachment(process.argv[3]);
+} else {
+  await runSemantic(JSON.parse(fs.readFileSync(process.argv[2], 'utf8')));
+}
+"""
 
 def _environment(extra: dict[str, str]) -> dict[str, str]:
     environment = dict(os.environ)
@@ -243,6 +807,12 @@ def main() -> int:
     config = _load(Path(arguments.config).expanduser().resolve(strict=True))
     if config["kind"] == "browser":
         return _browser(config)
+    if config["kind"] == "browser-attachment":
+        try:
+            return _browser_attachment(config)
+        except (OSError, RuntimeError, ValueError, KeyError):
+            print("Grabowski: personal Chrome attachment preflight failed", file=sys.stderr)
+            return 1
     return _gui(config)
 
 

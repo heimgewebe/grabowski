@@ -216,11 +216,11 @@ All expected tools are declared and classified; no orphan declarations or profil
 | `grabowski_text_artifact_publish` | artifact | no | high | Produce one bounded .txt unified diff from two exact Git commit SHAs. |
 | `grabowski_text_artifact_read` | artifact | yes | low | Transfer a verified text artifact across isolated runtime filesystems. |
 | `grabowski_merge_delivery_record` | artifact | unknown | high | Optionally record one durable, exact user-visible diff artifact handoff. |
-| `grabowski_browser_worker_start` | browser-worker | no | high | Start an agent-owned browser with a loopback-only debugging endpoint. |
+| `grabowski_browser_worker_start` | browser-worker | no | high | Start an agent-owned browser, or connect to a dedicated owner-started Chrome tab after native Chrome approval. |
 | `grabowski_browser_worker_stored_form_action` | browser-worker | no | high | Use browser-managed stored form data on one exact local-device origin without returning field contents. |
 | `grabowski_browser_worker_semantic` | browser-worker | no | high | Observe or act through snapshot-bound semantic browser handles, including explicitly audited network navigation, with bounded Accessibility labels and no raw browser locators. |
 | `grabowski_browser_worker_status` | browser-worker | no | low | Observe one isolated browser worker and reconcile terminal leases. |
-| `grabowski_browser_worker_stop` | browser-worker | no | medium | Stop one isolated browser worker and clean ephemeral state. |
+| `grabowski_browser_worker_stop` | browser-worker | no | medium | Stop an isolated browser worker or disconnect an owner-started Chrome attachment without closing the browser. |
 | `grabowski_browser_worker_list` | browser-worker | yes | low | List current or historical browser workers with fresh read-only active observation. |
 | `grabowski_gui_worker_start` | gui-worker | no | high | Start an argv-only GUI worker on an isolated Xvfb display. |
 | `grabowski_gui_worker_status` | gui-worker | no | low | Observe one isolated GUI worker and reconcile terminal leases. |
