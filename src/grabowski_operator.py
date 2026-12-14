@@ -10742,11 +10742,31 @@ def grabowski_user_service(
         "enable",
         "disable",
         "logs",
+        "reconcile",
     }
     if action not in allowed:
         raise ValueError(f"action must be one of {sorted(allowed)}")
     if action not in {"status", "logs"}:
         _require_operator_mutation("user_service_control", service=name)
+        if action == "reconcile":
+            # Reuse the readback/CAS reconciler without dispatching a service action.
+            import grabowski_resources as resources
+
+            name = _require_fully_qualified_user_systemd_unit(name)
+            prior = _user_systemd_reconcile_durable_uncertainty(
+                resources, [f"service:user-systemd:{name}"]
+            )
+            return {
+                "unit": name,
+                "action": action,
+                "status": (
+                    "no_active_fence_observed" if prior is None
+                    else "blocked" if prior["blocked"]
+                    else "reconciled"
+                ),
+                "service_action_dispatched": False,
+                "fence_reconciliation": prior,
+            }
         return _run_mutating_user_systemd_unit(name, action)
 
     if action == "logs":
