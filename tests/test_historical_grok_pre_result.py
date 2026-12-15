@@ -142,13 +142,14 @@ class HistoricalGrokPreResultTests(unittest.TestCase):
                 stamp_grok_quota(directory, updates=override)
                 outcome = self.reconcile()
                 self.assertEqual(outcome["status"], "blocked")
-                self.assertEqual(
-                    outcome["attempts"][0]["classification"], "invalid_result",
-                )
-                optional = merge_guard.decision_review_blocking_errors(
-                    outcome, independent_required=False,
-                )
-                self.assertNotEqual(optional["errors"], [])
+                self.assertFalse(outcome["attempts"][0]["pre_result_cli_failure_verified"])
+                if fixtures.assert_unknown_failure_outcome(
+                    self, outcome, self.jobs, directory.name, later_pass=False,
+                ):
+                    optional = merge_guard.decision_review_blocking_errors(
+                        outcome, independent_required=False,
+                    )
+                    self.assertNotEqual(optional["errors"], [])
 
     def test_actual_historical_material_reject_remains_blocking(self):
         self.grok()
