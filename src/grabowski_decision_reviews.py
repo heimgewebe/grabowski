@@ -2736,10 +2736,15 @@ def _event_text_groups(tail: str) -> list[str] | None:
     Split fragments of one text (e.g. top-level Grok text.data) are rejoined
     without contamination by other event types or by nested fields that
     share a leaf name. Iterative, depth-bounded traversal; None when the
-    output is nested beyond the bound or has duplicate members.
+    output is nested beyond the bound, has duplicate members, or mixes JSON
+    events with undecodable lines.
     """
     groups: dict[tuple[str, tuple[str, ...]], list[str]] = {}
+    decoded_lines = 0
+    undecodable_lines = 0
     for line in tail.splitlines():
+        if not line.strip():
+            continue
         try:
             event = json.loads(line, object_pairs_hook=_unique_members)
         except _DuplicateMember:
@@ -2747,7 +2752,9 @@ def _event_text_groups(tail: str) -> list[str] | None:
             # extractor rejects such streams, so never call them retryable.
             return None
         except (ValueError, RecursionError):
+            undecodable_lines += 1
             continue
+        decoded_lines += 1
         event_type = event.get("type") if isinstance(event, dict) else None
         label = event_type if isinstance(event_type, str) else ""
         stack: list[tuple[Any, tuple[str, ...], int]] = [(event, (), 0)]
@@ -2764,6 +2771,11 @@ def _event_text_groups(tail: str) -> list[str] | None:
                 )
             elif isinstance(value, list):
                 stack.extend((item, (*path, "[]"), depth + 1) for item in reversed(value))
+    if decoded_lines and undecodable_lines:
+        # A JSON stream with a malformed line cannot be reconstructed: the
+        # skipped line may hold a fragment of a verdict. Plain-text output
+        # (no JSON line at all) is still scanned raw.
+        return None
     return ["".join(values) for values in groups.values()]
 
 
