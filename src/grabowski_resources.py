@@ -6141,6 +6141,63 @@ def user_systemd_uncertainty_status(
     return active[0]
 
 
+def _user_systemd_uncertainty_overlap(
+    fence: dict[str, Any],
+    *,
+    requested: set[str],
+    requested_exact_paths: list[str],
+    requested_scope: dict[str, Any] | None,
+) -> str | None:
+    """Return the same conflict key for discovery and atomic acquisition."""
+    overlap = sorted(requested.intersection(fence["resource_keys"]))
+    if overlap:
+        return overlap[0]
+    fence_paths = [
+        key.removeprefix("path:")
+        for key in fence["resource_keys"]
+        if key.startswith("path:")
+    ]
+    if fence["action"] in USER_SYSTEMD_UNIT_FILE_ACTIONS:
+        for requested_path in requested_exact_paths:
+            for fence_path in fence_paths:
+                if _path_scope_contains(fence_path, requested_path):
+                    return f"path:{fence_path}"
+    if requested_scope is not None:
+        for scope_path in requested_scope["paths"]:
+            for fence_path in fence_paths:
+                if _path_scope_contains(scope_path, fence_path):
+                    return f"path:{fence_path}"
+    return None
+
+
+def user_systemd_uncertainties_for_acquisition(
+    resource_keys: Iterable[str],
+    *,
+    owner_id: str,
+    metadata: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Observe exactly the fences that would conflict with the proposed scope.
+
+    This is advisory only. Acquisition repeats the same predicate under its
+    writer transaction, including fences created after this observation.
+    """
+    keys = normalize_resource_keys(resource_keys)
+    owner = _owner(owner_id)
+    requested = set(keys)
+    exact_paths = [key.removeprefix("path:") for key in keys if key.startswith("path:")]
+    scope = _hierarchical_path_scope(keys, metadata, owner_id=owner)
+    with closing(_database()) as connection, connection:
+        return [
+            fence
+            for _, fence in _user_systemd_uncertainties_from_connection(connection)
+            if fence["cleared_at_unix"] is None
+            and _user_systemd_uncertainty_overlap(
+                fence, requested=requested, requested_exact_paths=exact_paths,
+                requested_scope=scope,
+            ) is not None
+        ]
+
+
 def _check_user_systemd_uncertainty_conflicts(
     connection: sqlite3.Connection,
     *,
@@ -6180,37 +6237,15 @@ def _check_user_systemd_uncertainty_conflicts(
         if stop_recovery_allowed:
             allowed_stop_recovery_seen = True
             continue
-        overlap = sorted(requested.intersection(fence["resource_keys"]))
-        if overlap:
+        overlap = _user_systemd_uncertainty_overlap(
+            fence, requested=requested,
+            requested_exact_paths=requested_exact_paths,
+            requested_scope=requested_scope,
+        )
+        if overlap is not None:
             raise ResourceUncertaintyConflict(
-                overlap[0], fence["fence_id"], fence["unit"], fence["phase"]
+                overlap, fence["fence_id"], fence["unit"], fence["phase"]
             )
-        fence_paths = [
-            key.removeprefix("path:")
-            for key in fence["resource_keys"]
-            if key.startswith("path:")
-        ]
-        if fence["action"] in USER_SYSTEMD_UNIT_FILE_ACTIONS:
-            for requested_path in requested_exact_paths:
-                for fence_path in fence_paths:
-                    if _path_scope_contains(fence_path, requested_path):
-                        raise ResourceUncertaintyConflict(
-                            f"path:{fence_path}",
-                            fence["fence_id"],
-                            fence["unit"],
-                            fence["phase"],
-                        )
-        if requested_scope is None or not requested_scope["paths"]:
-            continue
-        for scope_path in requested_scope["paths"]:
-            for fence_path in fence_paths:
-                if _path_scope_contains(scope_path, fence_path):
-                    raise ResourceUncertaintyConflict(
-                        f"path:{fence_path}",
-                        fence["fence_id"],
-                        fence["unit"],
-                        fence["phase"],
-                    )
     return allowed_stop_recovery_seen
 
 
@@ -6416,6 +6451,7 @@ def clear_user_systemd_uncertainty_fence(
     *,
     outcome: str,
     evidence_sha256: str,
+    expected_reconciliation_fence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if not isinstance(fence_id, str) or re.fullmatch(r"[0-9a-f]{32}", fence_id) is None:
         raise ValueError("user-systemd uncertainty fence id is invalid")
@@ -6423,11 +6459,23 @@ def clear_user_systemd_uncertainty_fence(
         raise ValueError("user-systemd uncertainty clearance outcome is invalid")
     if not isinstance(evidence_sha256, str) or SHA256_RE.fullmatch(evidence_sha256) is None:
         raise ValueError("user-systemd uncertainty evidence digest is invalid")
+    if expected_reconciliation_fence is not None:
+        expected_reconciliation_fence = _validate_user_systemd_uncertainty_fence(
+            expected_reconciliation_fence
+        )
+        if (
+            outcome != "terminal_readback"
+            or expected_reconciliation_fence["fence_id"] != fence_id
+            or expected_reconciliation_fence["cleared_at_unix"] is not None
+        ):
+            raise ValueError("invalid unowned terminal reconciliation binding")
     with closing(_database()) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
         try:
             found = _user_systemd_uncertainty_by_id(connection, fence_id)
             if found is None:
+                if expected_reconciliation_fence is not None:
+                    raise RuntimeError("user-systemd reconciliation fence changed")
                 historical = _user_systemd_uncertainty_history_by_id(
                     connection, fence_id
                 )
@@ -6436,6 +6484,21 @@ def clear_user_systemd_uncertainty_fence(
                 connection.commit()
                 return historical
             metadata_key, fence = found
+            if expected_reconciliation_fence is not None:
+                if fence != expected_reconciliation_fence:
+                    raise RuntimeError("user-systemd reconciliation fence changed")
+                keys = fence["resource_keys"]
+                placeholders = ",".join("?" for _ in keys)
+                rows = connection.execute(
+                    f"SELECT expires_at_unix FROM leases WHERE resource_key IN ({placeholders})",
+                    keys,
+                ).fetchall()
+                now = _now()
+                if any(
+                    _is_live_lease(expires_at_unix=row["expires_at_unix"], now_unix=now)
+                    for row in rows
+                ):
+                    raise RuntimeError("user-systemd reconciliation acquired live authority")
             if fence["cleared_at_unix"] is None:
                 now = _now()
                 updated = {

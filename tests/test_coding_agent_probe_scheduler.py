@@ -600,8 +600,61 @@ else:
         self.assertEqual("secondary", direct_main["limiting_window"])
         self.assertEqual(2, len(direct_main["limits"]))
 
+    def _bound_spark_inventory(self, account="fixture-account") -> dict:
+        from datetime import datetime, timezone
+        return {
+            "status": "observed", "source": "authenticated-codex-app-server",
+            "remote_usage_authenticated": True,
+            "account_binding_sha256": SCHEDULER.hashlib.sha256(
+                b"grabowski-codex-inventory-account-v1\0" + account.encode("utf-8")
+            ).hexdigest(),
+            "inventory_observed_at": datetime.now(timezone.utc).isoformat(),
+            "models": {SCHEDULER.CODEX_SPARK_MODEL: ["low"]},
+            "spark_model_verified": True,
+        }
+
+    def test_bound_spark_cache_mismatch_does_not_hide_main_quota(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        _, rate_result = self.direct_codex_results()
+        rate_result["accountId"] = "fixture-account"
+        cache = self._bound_spark_inventory()
+        valid = SCHEDULER.parse_codex_app_server_observations(
+            None, rate_result, cached_inventory=cache,
+        )
+        self.assertEqual("available", valid[SCHEDULER.CODEX_SPARK_QUOTA_POOL]["status"])
+        denied = {"status": "unavailable", "reason": "remote_quota_exhausted",
+                  "authenticated_model_inventory": cache}
+        separate = SCHEDULER.parse_codex_app_server_observations(
+            None, rate_result, cached_inventory=denied,
+        )
+        self.assertEqual("exhausted", separate[SCHEDULER.CODEX_QUOTA_POOL]["status"])
+        self.assertEqual("available", separate[SCHEDULER.CODEX_SPARK_QUOTA_POOL]["status"])
+        for bad in (
+            dict(denied, reason="remote_usage_denied"),
+            dict(denied, authenticated_model_inventory=self._bound_spark_inventory("other-account")),
+            None, self._bound_spark_inventory("other-account"),
+            dict(cache, inventory_observed_at=(
+                datetime.now(timezone.utc) - timedelta(hours=12)
+            ).isoformat()),
+            dict(cache, spark_model_verified=False),
+            dict(cache, models={}),
+        ):
+            with self.subTest(bad=bad):
+                result = SCHEDULER.parse_codex_app_server_observations(
+                    None, rate_result, cached_inventory=bad,
+                )
+                self.assertEqual("exhausted", result[SCHEDULER.CODEX_QUOTA_POOL]["status"])
+                self.assertEqual("unknown", result[SCHEDULER.CODEX_SPARK_QUOTA_POOL]["status"])
+        del rate_result["accountId"]
+        unbound = SCHEDULER.parse_codex_app_server_observations(
+            None, rate_result, cached_inventory=cache,
+        )
+        self.assertEqual("exhausted", unbound[SCHEDULER.CODEX_QUOTA_POOL]["status"])
+        self.assertEqual("unknown", unbound[SCHEDULER.CODEX_SPARK_QUOTA_POOL]["status"])
+
     def test_codex_app_server_collector_uses_metadata_only_stdio_protocol(self) -> None:
-        model_result, rate_result = self.direct_codex_results()
+        _, rate_result = self.direct_codex_results()
+        rate_result["accountId"] = "fixture-account"
         fake_codex = self.root / "codex-app-server-fake"
         source_codex_home = self.root / "codex-home"
         source_codex_home.mkdir(mode=0o700)
@@ -615,7 +668,6 @@ import json
 import os
 from pathlib import Path
 import sys
-MODEL = {model_result!r}
 RATE = {rate_result!r}
 home = Path(os.environ["CODEX_HOME"])
 assert os.environ["CODEX_SQLITE_HOME"] == str(home)
@@ -636,7 +688,7 @@ for line in sys.stdin:
     if method == "initialize":
         result = {{}}
     elif method == "model/list":
-        result = MODEL
+        raise RuntimeError("routine scheduler must not enumerate models")
     elif method == "account/rateLimits/read":
         result = RATE
     else:
@@ -663,6 +715,7 @@ for line in sys.stdin:
                 timeout_seconds=3,
                 state_directory=self.root,
                 source_codex_home=source_codex_home,
+                cached_inventory=self._bound_spark_inventory(),
             )
 
         self.assertEqual("exhausted", observations[SCHEDULER.CODEX_QUOTA_POOL]["status"])

@@ -1,4 +1,5 @@
 """Synthetic app-server regression tests: no real credentials or provider calls."""
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import pathlib
@@ -67,7 +68,7 @@ for line in sys.stdin:
         response = {"jsonrpc": "2.0", "id": request["id"], "result": {"userAgent": "codex-test", "serverInfo": {"version": "test"}}}
     elif method == "account/read":
         account = {"type": "apiKey"} if mode == "wrong_auth" else {"type": "chatgpt"}
-        routing = {"chatgptAccountId": "expected-account"}
+        routing = {"chatgptAccountId": "changed-account" if mode == "changed_account" else "expected-account"}
         if mode == "no_workspace":
             routing = None
         response = {"jsonrpc": "2.0", "id": request["id"], "result": {
@@ -75,7 +76,7 @@ for line in sys.stdin:
         }}
     elif method == "account/rateLimits/read":
         response = {"jsonrpc": "2.0", "id": request["id"], "result": {
-            "accountId": "other-account" if mode == "wrong_credential" else "expected-account",
+            "accountId": "other-account" if mode == "wrong_credential" else ("changed-account" if mode == "changed_account" else "expected-account"),
             "ordinaryUsageAllowed": False if mode in {"quota_denied", "quota_exhausted", "wrong_workspace_exhausted", "malformed_quota", "stale_quota"} else True,
             "rateLimits": {},
         }}
@@ -107,7 +108,15 @@ for line in sys.stdin:
             item["hidden"] = True
         if mode == "wrong_effort":
             item["supportedReasoningEfforts"] = [{"reasoningEffort": "low"}]
-        if mode == "no_model":
+        if mode in {"spark_visible", "spark_hidden", "spark_duplicate"}:
+            if request["params"].get("includeHidden") is not True:
+                sys.exit(7)
+            item = {"id": "gpt-5.3-codex-spark", "model": "gpt-5.3-codex-spark",
+                    "displayName": "GPT-5.3-Codex-Spark",
+                    "hidden": mode == "spark_hidden",
+                    "supportedReasoningEfforts": [{"reasoningEffort": "low"}]}
+            data = [item, dict(item, hidden=True)] if mode == "spark_duplicate" else [item]
+        elif mode == "no_model":
             data = []
         elif mode == "duplicate_model":
             data = [item, item]
@@ -171,11 +180,102 @@ class CodexPreflightProtocolTests(unittest.TestCase):
         self.assertTrue(result["no_thread_request_sent"])
         self.assertIn("later_remote_model_inference_success", result["does_not_establish"])
 
-    def inventory(self, mode="valid"):
+    def inventory(self, mode="valid", cache=None):
         return preflight._check_protocol(
             [sys.executable, "-u", "-c", FAKE_APP_SERVER, mode],
-            model=None, effort=None, deadline_seconds=3,
+            model=None, effort=None, deadline_seconds=3, cached_inventory=cache,
         )
+
+    def test_routine_inventory_reuses_only_authenticated_same_workspace_and_original_time(self):
+        first = self.inventory()
+        self.assertFalse(first["inventory_reused"])
+        self.assertEqual(preflight.codex_account_binding("expected-account"),
+                         first["account_binding_sha256"])
+        # The fake server rejects model/list. Success therefore requires that
+        # only account and remote usage were checked again.
+        cached = self.inventory("model_error", first)
+        self.assertTrue(cached["inventory_reused"])
+        self.assertEqual(first["inventory_observed_at"], cached["inventory_observed_at"])
+        self.assertEqual(first["models"], cached["models"])
+        self.assertTrue(cached["remote_usage_authenticated"])
+        changed = self.inventory("changed_account", cached)
+        self.assertFalse(changed["inventory_reused"])
+        self.assertNotEqual(first["account_binding_sha256"], changed["account_binding_sha256"])
+        for mode in ("revoked", "wrong_credential", "quota_denied", "cached_model"):
+            with self.subTest(mode=mode), self.assertRaises(preflight.CodexPreflightDenied):
+                self.inventory(mode, first)
+
+    def test_routine_spark_inventory_never_authorizes_hidden_or_duplicate_models(self):
+        visible = self.inventory("spark_visible")
+        self.assertTrue(visible["spark_model_verified"])
+        self.assertEqual(["low"], visible["models"]["gpt-5.3-codex-spark"])
+        hidden = self.inventory("spark_hidden")
+        self.assertFalse(hidden["spark_model_verified"])
+        self.assertNotIn("gpt-5.3-codex-spark", hidden["models"])
+        duplicate = self.inventory("spark_duplicate")
+        self.assertFalse(duplicate["spark_model_verified"])
+
+    def test_exhausted_main_quota_preserves_only_authenticated_metadata(self):
+        first = self.inventory("spark_visible")
+        with self.assertRaises(preflight.CodexPreflightDenied) as caught:
+            self.inventory("quota_exhausted", first)
+        denial = caught.exception
+        self.assertEqual("remote_quota_exhausted", denial.code)
+        self.assertEqual("usage", denial.phase)
+        self.assertEqual(first["inventory_observed_at"], denial.inventory_observation["inventory_observed_at"])
+        self.assertTrue(denial.inventory_observation["inventory_reused"])
+        self.assertTrue(denial.inventory_observation["spark_model_verified"])
+        with self.assertRaises(preflight.CodexPreflightDenied) as caught:
+            self.inventory("quota_exhausted")
+        self.assertEqual("remote_quota_exhausted", caught.exception.code)
+        self.assertFalse(caught.exception.inventory_observation["inventory_reused"])
+        for mode in ("wrong_workspace_exhausted", "malformed_quota", "stale_quota", "quota_denied"):
+            with self.subTest(mode=mode), self.assertRaises(preflight.CodexPreflightDenied) as caught:
+                self.inventory(mode, first)
+            self.assertIsNone(caught.exception.inventory_observation)
+        with self.assertRaises(preflight.CodexPreflightDenied) as caught:
+            preflight._check_protocol(
+                [sys.executable, "-u", "-c", FAKE_APP_SERVER, "quota_exhausted"],
+                model="gpt-5.6-sol", effort="high", deadline_seconds=3,
+                cached_inventory=first,
+            )
+        self.assertEqual("remote_quota_exhausted", caught.exception.code)
+        self.assertIsNone(caught.exception.inventory_observation)
+
+    def test_inventory_expires_and_exact_execution_never_uses_cached_model_identity(self):
+        first = self.inventory()
+        old = dict(first, inventory_observed_at=(
+            datetime.now(timezone.utc) - timedelta(hours=12)
+        ).isoformat())
+        with self.assertRaises(preflight.CodexPreflightDenied):
+            self.inventory("model_error", old)
+        with self.assertRaises(preflight.CodexPreflightDenied):
+            preflight._check_protocol(
+                [sys.executable, "-u", "-c", FAKE_APP_SERVER, "model_error"],
+                model="gpt-5.6-sol", effort="high", deadline_seconds=3,
+                cached_inventory=first,
+            )
+
+    def test_inventory_cadence_uses_original_observation_not_poll_time(self):
+        start = datetime(2026, 12, 14, tzinfo=timezone.utc)
+        binding = preflight.codex_account_binding("expected-account")
+        cache = {}
+        observations = []
+        for tick in range(48):
+            now = start + timedelta(minutes=30 * tick)
+            if not preflight.reusable_model_inventory(cache, binding, now=now):
+                observations.append(tick)
+                cache = {
+                    "status": "observed", "models": {"gpt-5.6-sol": ["high"]},
+                    "account_binding_sha256": binding,
+                    "inventory_observed_at": now.isoformat(),
+                }
+        self.assertEqual([0, 24], observations)
+        self.assertFalse(preflight.reusable_model_inventory(cache, binding, now=start))
+        self.assertFalse(preflight.reusable_model_inventory(
+            dict(cache, models={"gpt-5.6-sol": ["bogus"]}), binding,
+            now=start + timedelta(hours=12),
+        ))
 
     def test_inventory_defers_when_existing_reviewer_auth_lock_is_held(self):
         import fcntl

@@ -17,6 +17,7 @@ import sqlite3
 import stat
 import sys
 import struct
+import threading
 import grabowski_worker_process as worker_process
 import time
 import uuid
@@ -629,6 +630,7 @@ PERSONAL_ATTACHMENT_FILES = (
     worker_process.PERSONAL_ATTACHMENT_BINDING,
     worker_process.PERSONAL_ATTACHMENT_SCRIPT,
     worker_process.PERSONAL_ATTACHMENT_SOCKET,
+    worker_process.PERSONAL_VERIFIER_SOCKET,
 )
 
 
@@ -657,6 +659,123 @@ def _personal_attachment_binding(record: dict[str, Any]) -> dict[str, Any]:
     return binding
 
 
+def _personal_attachment_leases(record: dict[str, Any]) -> None:
+    for resource in (f"port:{record['port']}", f"browser-profile:{record['profile_path']}"):
+        lease = resources.inspect_resource(resource, read_only=True)
+        if lease is None or lease.get("owner_id") != f"worker:{record['worker_id']}":
+            raise PermissionError("personal connector lease is no longer owned")
+
+
+def _personal_attachment_peer(record: dict[str, Any], conn: socket.socket) -> int:
+    pid, uid, _gid = struct.unpack("3i", conn.getsockopt(
+        socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+    if uid != os.geteuid() or pid <= 0:
+        raise PermissionError("personal connector peer owner differs")
+    cgroups = Path(f"/proc/{pid}/cgroup").read_text().splitlines()
+    if not any(record["unit"] in line.rsplit(":", 1)[-1].split("/") for line in cgroups):
+        raise PermissionError("personal connector peer is not its native worker unit")
+    return pid
+
+
+def _serve_personal_identity(
+    server: socket.socket, endpoint: Path, endpoint_metadata: os.stat_result,
+    record: dict[str, Any], expected: dict[str, Any], deadline: float,
+) -> None:
+    """One bounded read-only verification channel in the existing host runtime.
+
+    Only the exact native worker unit can connect. No caller path, process,
+    command or locator is accepted or returned. Closing either peer or losing
+    the immutable attachment binding terminates the channel, never Chrome.
+    """
+    digest = hashlib.sha256((_canonical_json(expected) + "\n").encode("utf-8")).hexdigest()
+    try:
+        with server:
+            server.settimeout(0.5)
+            conn = None
+            while time.monotonic() < deadline:
+                if not os.path.samestat(endpoint.lstat(), endpoint_metadata):
+                    return
+                try:
+                    candidate, _ = server.accept()
+                except TimeoutError:
+                    continue
+                try:
+                    pid = _personal_attachment_peer(record, candidate)
+                    peer = worker_process.personal_verifier_identity(pid)
+                except (OSError, RuntimeError, ValueError, KeyError):
+                    candidate.close()
+                    continue
+                conn = candidate
+                break
+            if conn is None:
+                return
+            # One authenticated connected FD for the entire connector lifetime.
+            # Do not silently reconnect after lost verification authority.
+            server.close()
+            with conn:
+                conn.settimeout(0.5)
+                wire = bytearray()
+                while time.monotonic() < deadline:
+                    if not os.path.samestat(endpoint.lstat(), endpoint_metadata):
+                        return
+                    try:
+                        chunk = conn.recv(worker_process._PERSONAL_VERIFIER_MAX_LINE - len(wire))
+                    except TimeoutError:
+                        continue
+                    if not chunk:
+                        return
+                    wire.extend(chunk)
+                    if b"\n" not in wire:
+                        if len(wire) >= worker_process._PERSONAL_VERIFIER_MAX_LINE:
+                            return
+                        continue
+                    match = worker_process._PERSONAL_VERIFIER_REQUEST.fullmatch(wire)
+                    if not match or match[1] != digest.encode("ascii"):
+                        return
+                    if (_personal_attachment_peer(record, conn) != pid
+                            or worker_process.personal_verifier_identity(pid) != peer):
+                        return
+                    _personal_attachment_leases(record)
+                    if _personal_attachment_binding(record) != expected:
+                        return
+                    if time.monotonic() >= deadline:
+                        return
+                    conn.sendall(b"verified " + match[2] + b"\n")
+                    wire.clear()
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        # The worker treats EOF as a terminal failure. Do not log private
+        # identity fields or create a recovery/authorization fallback.
+        return
+
+
+def _start_personal_identity_verifier(record: dict[str, Any], binding: dict[str, Any]) -> None:
+    directory = Path(record["config_path"]).parent
+    worker_process._owner_directory(directory)
+    if not _is_personal_attachment(record) or binding.get("verifier") != worker_process.personal_verifier_identity():
+        raise PermissionError("personal verifier launch binding differs")
+    endpoint = directory / worker_process.PERSONAL_VERIFIER_SOCKET
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        # The instance directory is private 0700 before bind; publish a
+        # private socket before listen without changing process-global umask.
+        server.bind(str(endpoint))
+        os.chmod(endpoint, 0o600)
+        metadata = endpoint.lstat()
+        if (not stat.S_ISSOCK(metadata.st_mode) or metadata.st_uid != os.getuid()
+                or stat.S_IMODE(metadata.st_mode) != 0o600):
+            raise PermissionError("personal verifier socket identity differs")
+        server.listen(1)
+        deadline = time.monotonic() + int(record["runtime_seconds"])
+        threading.Thread(
+            target=_serve_personal_identity,
+            args=(server, endpoint, metadata, dict(record), binding, deadline),
+            name="personal-chrome-native-verifier", daemon=True,
+        ).start()
+    except BaseException:
+        server.close()
+        raise
+
+
 def _personal_attachment_request(record: dict[str, Any], request: dict[str, Any], *, timeout_seconds: int) -> dict[str, Any]:
     _personal_attachment_binding(record)
     if request.get("op") not in PERSONAL_ATTACHMENT_OPERATIONS | {"attachment_status"}:
@@ -667,10 +786,7 @@ def _personal_attachment_request(record: dict[str, Any], request: dict[str, Any]
     if (not stat.S_ISSOCK(metadata.st_mode) or metadata.st_uid != os.geteuid()
             or metadata.st_mode & 0o077):
         raise PermissionError("personal connector socket metadata is unsafe")
-    for resource in (f"port:{record['port']}", f"browser-profile:{record['profile_path']}"):
-        lease = resources.inspect_resource(resource, read_only=True)
-        if lease is None or lease.get("owner_id") != f"worker:{record['worker_id']}":
-            raise PermissionError("personal connector lease is no longer owned")
+    _personal_attachment_leases(record)
     data = _canonical_json(request)
     mac = hmac.new(_browser_semantic_handle_key(record), b"personal-attachment-v1:" + data.encode("utf-8"), hashlib.sha256).hexdigest()
     wire = (_canonical_json({"request": data, "mac": mac}) + "\n").encode("utf-8")
@@ -679,12 +795,7 @@ def _personal_attachment_request(record: dict[str, Any], request: dict[str, Any]
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(timeout_seconds)
         conn.connect(str(endpoint))
-        pid, uid, _gid = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
-        if uid != os.geteuid() or pid <= 0:
-            raise PermissionError("personal connector peer owner differs")
-        cgroups = Path(f"/proc/{pid}/cgroup").read_text().splitlines()
-        if not any(record["unit"] in line.rsplit(":", 1)[-1].split("/") for line in cgroups):
-            raise PermissionError("personal connector peer is not its native worker unit")
+        _personal_attachment_peer(record, conn)
         conn.sendall(wire)
         received = bytearray()
         deadline = time.monotonic() + timeout_seconds
@@ -766,7 +877,8 @@ def _start_personal_attachment(origin: str, runtime_seconds: int) -> dict[str, A
                   port=identity["port"], display_number=None,
                   lease_keys=[f"port:{identity['port']}", f"browser-profile:{profile}"],
                   ephemeral_paths=[], runtime_seconds=runtime_seconds, writable_paths=[WORKER_STATE],
-                  attachment_binding={"schema_version": 1, "identity": identity, "origin": origin})
+                  attachment_binding={"schema_version": 2, "identity": identity, "origin": origin,
+                                      "verifier": worker_process.personal_verifier_identity()})
 
 
 
@@ -1477,7 +1589,8 @@ def _cleanup_browser_private_artifacts(record: dict[str, Any]) -> dict[str, Any]
             path = directory / name
             try:
                 metadata = path.lstat()
-                expected_type = stat.S_ISSOCK if name == worker_process.PERSONAL_ATTACHMENT_SOCKET else stat.S_ISREG
+                expected_type = (stat.S_ISSOCK if name in (worker_process.PERSONAL_ATTACHMENT_SOCKET,
+                                 worker_process.PERSONAL_VERIFIER_SOCKET) else stat.S_ISREG)
                 if not expected_type(metadata.st_mode) or metadata.st_uid != os.geteuid():
                     raise PermissionError("personal connector artifact identity differs")
                 path.unlink()
@@ -2136,6 +2249,8 @@ def _start(
                 ttl_seconds=min(resources.MAX_TTL_SECONDS, runtime_seconds + 300),
                 metadata={"worker_id": worker_id, "kind": kind},
             )
+            if attachment_binding is not None:
+                _start_personal_identity_verifier(record, attachment_binding)
             _insert(record)
             launcher = operator._run(
                 _launch_argv(record, writable_paths),
@@ -3461,7 +3576,7 @@ _BROWSER_NODE_RESULT_TO_OUTCOME = {
 }
 BROWSER_SEMANTIC_NODE_SOURCE = r"""
 import fs from 'node:fs';
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual, randomBytes } from 'node:crypto';
 import net from 'node:net';
 import path from 'node:path';
 
