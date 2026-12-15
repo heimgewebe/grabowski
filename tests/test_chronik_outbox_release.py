@@ -62,6 +62,19 @@ class ChronikReleaseTests(unittest.TestCase):
         assert release.identity(params()) == release.identity(params(compatibility_evidence_sha256="b" * 64))
 
 
+    def test_native_git_reads_disable_index_refresh_fsmonitor_and_lazy_fetch(self):
+        calls = []
+        self.patch_attr(release, "command", lambda *argv, **kw: calls.append(argv) or b"")
+        release.git("status", "--porcelain")
+        release.git("archive", "--format=tar", NEW)
+        for argv in calls:
+            assert argv[:5] == (
+                "git", "--no-optional-locks", "--no-lazy-fetch",
+                "-c", "core.fsmonitor=false",
+            )
+            assert argv[5:7] == ("-C", str(release.REPO))
+
+
     def test_present_failed_main_check_cannot_fallback(self):
         def gh(_):
             return {"total_count": 1, "check_runs": [{"name": "required-present", "head_sha": NEW,
