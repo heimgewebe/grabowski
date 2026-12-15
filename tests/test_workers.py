@@ -5678,6 +5678,11 @@ globalThis.fetch = async () => ({
         self.assertEqual(payload["state"]["text_coverage"], {
             "inspected": 7, "unverified": 0, "truncated": False
         })
+        self.assertEqual(payload["state"]["text_frame_coverage"], {
+            "captured_documents": 2, "scanned_documents": 1,
+            "omitted_same_origin": 1, "omitted_other_origin": 0,
+            "omitted_unknown_origin": 0,
+        })
         for scenario in ("read-visible-text-ax-unavailable", "read-visible-text-child-unavailable"):
             with self.subTest(scenario=scenario):
                 execution, payload = self._run_browser_semantic_node(scenario, observation_filter=selection)
@@ -5822,6 +5827,37 @@ globalThis.fetch = async () => ({
                 workers._bounded_browser_state({**raw, "text_coverage": malformed})
         with self.assertRaises(workers._BrowserSemanticError):
             workers._bounded_browser_state({**raw, "observation_filter": None})
+
+    def test_visible_text_frame_coverage_public_contract(self) -> None:
+        selection = {"role": "text", "expected_origin": "https://before.invalid"}
+        coverage = {
+            "captured_documents": 4, "scanned_documents": 1,
+            "omitted_same_origin": 1, "omitted_other_origin": 1,
+            "omitted_unknown_origin": 1,
+        }
+        raw = {
+            "origin": "https://before.invalid", "ready_state": "complete",
+            "title": "Synthetic", "main_frame_id": "main-frame", "loader_id": "loader",
+            "navigation_entry_id": "1", "elements": [], "observation_filter": selection,
+            "text_coverage": {"inspected": 1, "unverified": 0, "truncated": False},
+            "text_frame_coverage": coverage,
+        }
+        state = workers._bounded_browser_state(raw)
+        observation = workers._browser_observation("a" * 20, state, b"k" * 32)
+        public = workers._browser_public_observation(observation)
+        self.assertEqual(public["text_frame_coverage"], coverage)
+        self.assertNotIn("https://before.invalid", repr(public))
+        for malformed in (None, {}, {**coverage, "scanned_documents": 2},
+                          {**coverage, "omitted_same_origin": True},
+                          {**coverage, "captured_documents": 33},
+                          {**coverage, "omitted_unknown_origin": 0},
+                          {**coverage, "origin": "https://private.invalid"}):
+            with self.subTest(coverage=malformed), self.assertRaises(workers._BrowserSemanticError):
+                workers._bounded_browser_state({**raw, "text_frame_coverage": malformed})
+        with self.assertRaises(workers._BrowserSemanticError):
+            workers._bounded_browser_state({
+                **raw, "observation_filter": None, "text_coverage": None,
+            })
 
     def test_visible_text_scope_cannot_authorize_actions(self) -> None:
         selection = {"role": "text", "expected_origin": "https://before.invalid"}
