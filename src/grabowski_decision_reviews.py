@@ -2707,14 +2707,64 @@ _RAW_REJECT_MARKER_RE = re.compile(
 )
 
 
+def _json_string_values(value: Any, out: dict[str, list[str]], key: str = "") -> None:
+    if isinstance(value, str):
+        out.setdefault(key, []).append(value)
+    elif isinstance(value, dict):
+        for name, item in value.items():
+            _json_string_values(item, out, str(name))
+    elif isinstance(value, list):
+        for item in value:
+            _json_string_values(item, out, key)
+
+
+def _complete_output_mentions_reject(receipt: dict[str, Any]) -> bool | None:
+    """Scan the complete provider output for a reject verdict.
+
+    Returns None when the receipt does not hold the complete output (the
+    bounded tail was truncated): that is substantial provider output, not a
+    pure infrastructure failure. Otherwise scans the raw text and, per JSON
+    key, the concatenated string values of all JSON lines, so a verdict split
+    across stream events or escaped inside a JSON string is still found.
+    """
+    texts: list[str] = []
+    for tail_key, bytes_key in (("stdout_tail", "stdout_bytes"), ("stderr_tail", "stderr_bytes")):
+        tail = receipt.get(tail_key)
+        size = receipt.get(bytes_key)
+        if tail is None and size in (None, 0):
+            continue
+        if (
+            not isinstance(tail, str)
+            or type(size) is not int
+            or len(tail.encode("utf-8")) != size
+        ):
+            return None
+        texts.append(tail)
+        # Stream events carry one text in pieces under the same key (e.g.
+        # Grok text.data): join each key's values in stream order.
+        strings: dict[str, list[str]] = {}
+        for line in tail.splitlines():
+            try:
+                _json_string_values(json.loads(line), strings)
+            except (ValueError, RecursionError):
+                continue
+        texts.extend("".join(values) for values in strings.values())
+    error = receipt.get("error")
+    if error is not None:
+        if not isinstance(error, str):
+            return None
+        texts.append(error)
+    return any(_RAW_REJECT_MARKER_RE.search(text) for text in texts)
+
+
 def _no_review_document_produced(receipt: dict[str, Any]) -> bool:
     """True when the trusted role wrapper extracted no review document at all.
 
-    The fields are written by grabowski_agent_role, not by the model: a
-    provider error before any review document yields INVALID, no findings,
-    review_document_bytes == 0 and no document digest. Writer-binding or
-    postflight violations and raw output that mentions a reject verdict are
-    excluded and remain invalid_result.
+    The structural fields are written by grabowski_agent_role, not by the
+    model: a provider error before any review document yields INVALID, no
+    findings, review_document_bytes == 0 and no document digest. Writer-binding
+    or postflight violations, truncated output and output that mentions a
+    reject verdict anywhere are excluded and remain invalid_result.
     """
     if (
         receipt.get("verdict") != "INVALID"
@@ -2730,13 +2780,7 @@ def _no_review_document_produced(receipt: dict[str, Any]) -> bool:
         or "review_refutation" in receipt
     ):
         return False
-    for key in ("stdout_tail", "stderr_tail", "error"):
-        value = receipt.get(key)
-        if value is not None and not isinstance(value, str):
-            return False
-        if isinstance(value, str) and _RAW_REJECT_MARKER_RE.search(value):
-            return False
-    return True
+    return _complete_output_mentions_reject(receipt) is False
 
 
 def _finding_digests(findings: Any) -> list[str] | None:

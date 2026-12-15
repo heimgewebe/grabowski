@@ -5397,6 +5397,10 @@ class DecisionReviewReconciliationTests(unittest.TestCase):
             "stdout_tail": '{"type":"error","error":{"type":"overloaded_error"}}',
         })
         receipt.update(receipt_updates)
+        for tail_key, bytes_key in (("stdout_tail", "stdout_bytes"), ("stderr_tail", "stderr_bytes")):
+            if bytes_key not in receipt_updates:
+                tail = receipt.get(tail_key)
+                receipt[bytes_key] = len(tail.encode("utf-8")) if isinstance(tail, str) else 0
         receipt["receipt_sha256"] = reviews._agent_role_receipt_sha256(receipt)
         write_private(receipt_path, json.dumps(receipt))
         return failed
@@ -5439,6 +5443,12 @@ class DecisionReviewReconciliationTests(unittest.TestCase):
                 '{"type":"text","data":"{\\"verdict\\": \\"BLOCK\\", '
                 '\\"findings\\": [{}]}{\\"verdict\\": \\"PASS\\"}"}'
             )},
+            "block_split_across_events": {"stdout_tail": (
+                '{"type":"text","data":"{\\"verdict\\": \\"BL"}\n'
+                '{"type":"text","data":"OCK\\", \\"findings\\": [{}]}"}\n'
+                '{"type":"error","message":"stream reset"}'
+            )},
+            "truncated_tail": {"stdout_bytes": 50_000},
             "writer_violation": {"failure_classification": "writer_binding_violation"},
             "postflight": {"postflight_error_type": "OSError"},
         }
