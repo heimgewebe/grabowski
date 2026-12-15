@@ -4877,7 +4877,30 @@ async function readTextElements(identity, selection) {
     elements.push({backend_node_id: String(backendNodeId), role: 'text',
       name: naming.name, navigation_target_sha256: null});
   }
-  return {elements, text_coverage: {inspected, unverified, truncated}};
+  // Classify only document records already present in this snapshot. Do not
+  // traverse child content or expose any URL, identifier, or name.
+  const text_frame_coverage = {
+    captured_documents: documents.length,
+    scanned_documents: 1,
+    omitted_same_origin: 0,
+    omitted_other_origin: 0,
+    omitted_unknown_origin: 0,
+  };
+  for (const child of documents) {
+    if (child === document) continue;
+    const url = child && semanticSnapshotString(strings, child.documentURL, 4096);
+    let origin = null;
+    try {
+      if (url) {
+        const parsed = new URL(url);
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') origin = parsed.origin;
+      }
+    } catch { /* Missing/invalid origin conveys no same-origin evidence. */ }
+    if (origin === null) text_frame_coverage.omitted_unknown_origin += 1;
+    else if (origin === selection.expected_origin) text_frame_coverage.omitted_same_origin += 1;
+    else text_frame_coverage.omitted_other_origin += 1;
+  }
+  return {elements, text_coverage: {inspected, unverified, truncated}, text_frame_coverage};
 }
 
 // Context is a bounded semantic group plus one exact, independently proven
@@ -6313,6 +6336,24 @@ def _bounded_browser_state(raw: dict[str, Any]) -> dict[str, Any]:
             raise _BrowserSemanticError("protocol")
     elif coverage is not None:
         raise _BrowserSemanticError("protocol")
+    frame_coverage = raw.get("text_frame_coverage")
+    if "text_frame_coverage" in raw:
+        frame_keys = {
+            "captured_documents", "scanned_documents", "omitted_same_origin",
+            "omitted_other_origin", "omitted_unknown_origin",
+        }
+        if (
+            coverage is None
+            or not isinstance(frame_coverage, dict)
+            or set(frame_coverage) != frame_keys
+            or any(type(value) is not int or not 0 <= value <= 32
+                   for value in frame_coverage.values())
+            or frame_coverage["scanned_documents"] != 1
+            or frame_coverage["captured_documents"] != 1 + sum(
+                frame_coverage[key] for key in frame_keys if key.startswith("omitted_")
+            )
+        ):
+            raise _BrowserSemanticError("protocol")
     elements = _bounded_browser_elements(raw.get("elements"))
     contextual = bool(selection and "context_scope_role" in selection)
     if (contextual and (not isinstance(raw.get("elements"), list) or len(elements) != len(raw["elements"]))
@@ -6328,6 +6369,7 @@ def _bounded_browser_state(raw: dict[str, Any]) -> dict[str, Any]:
         "elements": elements,
         **({"observation_filter": selection} if selection is not None else {}),
         **({"text_coverage": coverage} if coverage is not None else {}),
+        **({"text_frame_coverage": frame_coverage} if frame_coverage is not None else {}),
     }
 
 
@@ -6900,6 +6942,8 @@ def _browser_snapshot_id(
         **({"observation_filter": state["observation_filter"]}
            if "observation_filter" in state else {}),
         **({"text_coverage": state["text_coverage"]} if "text_coverage" in state else {}),
+        **({"text_frame_coverage": state["text_frame_coverage"]}
+           if "text_frame_coverage" in state else {}),
     }
     return _browser_mac(BROWSER_SNAPSHOT_ID_PREFIX, handle_key, payload)
 
@@ -6995,6 +7039,8 @@ def _browser_observation(
         "ready_state": state["ready_state"],
         "title": state["title"],
         **({"text_coverage": state["text_coverage"]} if "text_coverage" in state else {}),
+        **({"text_frame_coverage": state["text_frame_coverage"]}
+           if "text_frame_coverage" in state else {}),
         "elements": [
             {
                 "element_id": _browser_element_id(
@@ -7488,6 +7534,8 @@ def _browser_public_observation(
         "ready_state": observation["ready_state"],
         **({"text_coverage": observation["text_coverage"]}
            if "text_coverage" in observation else {}),
+        **({"text_frame_coverage": observation["text_frame_coverage"]}
+           if "text_frame_coverage" in observation else {}),
         "elements": [
             {
                 "element_id": element["element_id"],
