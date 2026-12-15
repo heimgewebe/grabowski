@@ -816,6 +816,7 @@ class BackupNtfsOperationTests(unittest.TestCase):
                         operations.NATIVE_APP_RELEASE_OPERATION,
                         operations.NATIVE_CHRONIK_RELEASE_OPERATION,
                         operations.MUSE_ENROLLMENT_OPERATION,
+                        operations.MUSE_READ_WRITE_ENROLLMENT_OPERATION,
                         operations.MUSE_REVOCATION_OPERATION,
                     },
                     set(missing["operations"]),
