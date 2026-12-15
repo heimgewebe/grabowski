@@ -4241,9 +4241,9 @@ def _journal_run_identity(run_dir: Path, intent: dict[str, Any]) -> dict[str, An
         raise BureauPickupError("orphan-recovery-journal-commit-invalid")
     envelope_sha256 = _sha256(envelope)
     if intent.get("operator_approval", {}).get("orphan_scope_amendment"):
-        confirmed = _orphan_recovery_receipt(run_dir / "orphan-scope-confirmed.json", {
-            "previous_envelope_sha256": envelope_sha256, "intent": intent,
-        })
+        confirmed = _scope_confirmation(run_dir, envelope_sha256)
+        if confirmed is None or confirmed["intent"] != intent:
+            raise BureauPickupError("orphan-scope-journal-drift")
         envelope_sha256 = confirmed["envelope_sha256"]
     workspace = intent.get("workspace")
     expected = {
@@ -4583,7 +4583,7 @@ def _journaled_orphan_recovery_candidate(
             continue
         if _request_without_registry_root(stored_request) != requested_identity:
             continue
-        intent = _read_bound_json(run_dir / "intent.json", label="intent")
+        intent = _scope_document(run_dir, "intent")
         synthetic = {
             "status": "existing-assignment",
             "run": {"run_id": run_id, "state": "orphaned"},
@@ -4593,9 +4593,7 @@ def _journaled_orphan_recovery_candidate(
         if validated_intent["run_id"] != run_id:
             raise BureauPickupError("orphan-recovery-journal-run-mismatch")
         try:
-            acquisition = _read_bound_json(
-                run_dir / "acquisition.json", label="acquisition"
-            )
+            acquisition = _scope_document(run_dir, "acquisition")
             journal_identity = _journal_run_identity(run_dir, validated_intent)
         except BureauPickupError as exc:
             if exc.code in {
@@ -5491,17 +5489,41 @@ def _reacquire_orphaned_assignment_leases(
     )
 
 
-def _scope_document(run_dir: Path, label: str) -> dict[str, Any]:
-    """Keep the original journal immutable. Only a confirmed CAS supersedes it."""
-    path = run_dir / "orphan-scope-confirmed.json"
-    if not os.path.lexists(path):
-        return _read_bound_json(run_dir / f"{label}.json", label=label)
-    original = _read_bound_json(run_dir / "intent.json", label="intent")
-    confirmed = _orphan_recovery_receipt(path, {
-        "run_id": run_dir.name, "previous_intent_sha256": original["intent_sha256"],
-    })
-    return confirmed[label]
+def _scope_confirmation_path(run_dir, prior):
+    if not prior.get("operator_approval", {}).get("orphan_scope_amendment"):
+        return run_dir / "orphan-scope-confirmed.json"
+    return run_dir / f"orphan-scope-confirmed-{prior['intent_sha256']}.json"
 
+
+def _scope_confirmation(run_dir, envelope_sha256=None):
+    """Follow immutable confirmations from the original commit, never a pending apply."""
+    if not os.path.lexists(run_dir / "orphan-scope-confirmed.json"):
+        return None
+    prior = _read_bound_json(run_dir / "intent.json", label="intent")
+    if envelope_sha256 is None:
+        commit = _read_bound_json(run_dir / "commit-result.json", label="commit-result")
+        envelope_sha256 = _sha256(commit["envelope"])
+    seen = set()
+    confirmed = None
+    while os.path.lexists(path := _scope_confirmation_path(run_dir, prior)):
+        claim = prior["intent_sha256"]
+        if claim in seen:
+            raise BureauPickupError("orphan-scope-confirmation-cycle")
+        seen.add(claim)
+        confirmed = _orphan_recovery_receipt(path, {
+            "run_id": run_dir.name, "previous_intent_sha256": claim,
+            "previous_envelope_sha256": envelope_sha256,
+        })
+        prior = confirmed["intent"]
+        envelope_sha256 = confirmed["envelope_sha256"]
+    return confirmed
+
+
+def _scope_document(run_dir: Path, label: str) -> dict[str, Any]:
+    confirmed = _scope_confirmation(run_dir)
+    if confirmed is None:
+        return _read_bound_json(run_dir / f"{label}.json", label=label)
+    return confirmed[label]
 
 def _checked_scope_preview(
     preview, original, run, spec, head, binding_sha,
@@ -5769,8 +5791,15 @@ def _recover_selected_orphan(
         intent,
         coordination_root=request["coordination_root"],
     )
+    # Registry ancestry remains anchored to the immutable original journal.
+    registry_candidate = candidate
+    if intent.get("operator_approval", {}).get("orphan_scope_amendment"):
+        directory = candidate["run_dir"]
+        root = _read_bound_json(directory / "intent.json", label="intent")
+        registry_candidate = {**candidate, "intent": root,
+                              "journal_identity": _journal_run_identity(directory, root)}
     binding_receipt = _ensure_registry_binding_recovery_receipt(
-        candidate, current_binding, ancestry, revision
+        registry_candidate, current_binding, ancestry, revision
     )
     _assert_registry_binding(current_binding)
     already_resumed = candidate.get("already_resumed") is True
@@ -5845,7 +5874,7 @@ def _recover_selected_orphan(
         confirmed = _confirmed_scope(candidate["run_dir"], intent, journal_identity, readback)
         confirmed.pop("receipt_sha256")
         receipt = _orphan_recovery_write_receipt(
-            candidate["run_dir"] / "orphan-scope-confirmed.json", confirmed,
+            _scope_confirmation_path(candidate["run_dir"], intent), confirmed,
         )
         return _recovery_success(
             candidate, current_binding, request_sha256, confirmed["intent"],

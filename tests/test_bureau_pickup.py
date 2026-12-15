@@ -2783,6 +2783,8 @@ class BureauPickupTests(unittest.TestCase):
             state="assigned", error=None,
         )
         active["stored_lease_binding"] = binding
+        for row in leases:
+            row["purpose"] = f"Bureau coordinated pickup {run['run_id']} group other"
         calls = []
 
         def invoke(args, **kw):
@@ -2808,6 +2810,8 @@ class BureauPickupTests(unittest.TestCase):
                               side_effect=lambda *a, **k: active if len(calls) == 2 else status),
             mock.patch.object(pickup.bureau, "_invoke_bureau", side_effect=invoke),
             mock.patch.object(pickup.resources, "inspect_resources", return_value={}),
+            mock.patch.object(pickup.resources, "inspect_resource",
+                              side_effect=lambda key: leases[keys.index(key)]),
             mock.patch.object(pickup.resources, "acquire_resources", side_effect=acquire) as effect,
             mock.patch.object(pickup.resources, "rebind_same_owner_resources") as rebind,
         ):
@@ -2820,6 +2824,23 @@ class BureauPickupTests(unittest.TestCase):
             self.assertEqual(2, len(calls))
             effect.assert_called_once()
             rebind.assert_not_called()
+            active.update(blocking=True, lease={"status": "active-binding-drift"})
+            with mock.patch.object(pickup, "_reacquire_orphaned_assignment_leases",
+                                   side_effect=RuntimeError("repair reached")) as repair:
+                with self.assertRaisesRegex(RuntimeError, "repair reached"):
+                    pickup._recover_orphaned_journal_before_claim(
+                        f["current_request"], f["current_binding"], pickup._sha256(f["current_request"])
+                    )
+                self.assertEqual(successor, repair.call_args.args[0])
+                self.assertTrue(repair.call_args.kwargs["allow_expired_rebind"])
+            active.update(blocking=False, lease={"status": "terminal-released-or-expired"})
+            active["run"].update(state="orphaned", error=pickup.ORPHAN_RESUME_ERROR)
+            again = pickup._journaled_orphan_recovery_candidate(f["current_request"], f["current_binding"])
+            self.assertEqual(successor, again["intent"])
+            self.assertEqual(claim, again["acquisition"]["claim_intent_sha256"])
+            self.assertEqual("e" * 64, again["journal_identity"]["envelope_sha256"])
+            self.assertFalse(again["already_resumed"])
+            self.assertEqual(2, len(calls))
         directory = f["run_dir"]
         self.assertEqual(prior, pickup._read_bound_json(directory / "intent.json", label="intent"))
         self.assertEqual(successor, pickup._scope_document(directory, "intent"))
