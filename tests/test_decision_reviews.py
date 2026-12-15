@@ -5435,6 +5435,10 @@ class DecisionReviewReconciliationTests(unittest.TestCase):
             "raw_reject": {"stdout_tail": "REJECT_THIS_REVISION: P1 missing check"},
             "raw_needs_change": {"stderr_tail": '{"verdict": "NEEDS_CHANGE"}'},
             "raw_block": {"stdout_tail": '{"verdict" : "BLOCK", "findings": []}'},
+            "raw_block_json_escaped": {"stdout_tail": (
+                '{"type":"text","data":"{\\"verdict\\": \\"BLOCK\\", '
+                '\\"findings\\": [{}]}{\\"verdict\\": \\"PASS\\"}"}'
+            )},
             "writer_violation": {"failure_classification": "writer_binding_violation"},
             "postflight": {"postflight_error_type": "OSError"},
         }

@@ -2699,8 +2699,11 @@ def _validated_review_role_evidence(
 
 # Raw provider output that mentions a reject verdict stays fail-closed even
 # when the review-document extraction failed: it may hide a material finding.
+# Provider streams can carry the review JSON inside an escaped string
+# (Grok text.data: \"verdict\": \"BLOCK\"), so tolerate quotes, backslashes
+# and whitespace between the key and the verdict.
 _RAW_REJECT_MARKER_RE = re.compile(
-    r"REJECT_THIS_REVISION|NEEDS_CHANGE|\"verdict\"\s*:\s*\"BLOCK\""
+    r"REJECT_THIS_REVISION|NEEDS_CHANGE|verdict[\s\\\"':]{0,16}BLOCK"
 )
 
 
