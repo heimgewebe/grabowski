@@ -51,8 +51,8 @@ _MUSE_CONFIRMATIONS = {MUSE_ENROLLMENT_OPERATION: "enroll-muse-read-only",
                        MUSE_READ_WRITE_ENROLLMENT_OPERATION: "enroll-muse-read-write",
                        MUSE_REVOCATION_OPERATION: "revoke-muse"}
 # Only purpose-built operations, never raw filesystem, terminal or secret access.
-_MUSE_OPERATOR_READ_TOOLS = ("grabowski_bureau_task_find", "grabowski_status")
-_MUSE_OPERATOR_WRITE_TOOLS = ("grabowski_bureau_task_propose", "grabowski_friction_record")
+_MUSE_OPERATOR_READ_TOOLS = ("grabowski_friction_summary", "grabowski_status")
+_MUSE_OPERATOR_WRITE_TOOLS = ("grabowski_friction_record",)
 _MUSE_PRINCIPAL = "muse-operator"
 _MUSE_UNITS = ("grabowski-transport-ingress-muse-operator.service",
                "grabowski-external-connector-muse-operator.service")

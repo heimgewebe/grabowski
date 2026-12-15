@@ -138,8 +138,7 @@ class MuseCredentialLifecycleTests(unittest.TestCase):
         self.assertFalse(doc["read_only_only"])
         self.assertEqual(doc["gateway_tools"], [])
         self.assertEqual(doc["allowed_tools"], [
-            "grabowski_bureau_task_find", "grabowski_bureau_task_propose",
-            "grabowski_friction_record", "grabowski_status",
+            "grabowski_friction_record", "grabowski_friction_summary", "grabowski_status",
         ])
         muse = SimpleNamespace(request_context=SimpleNamespace(request=SimpleNamespace(
             headers={operations.base._TRANSPORT_CONNECTOR_CAPABILITY_HEADER: "I" * 64})))
@@ -149,8 +148,10 @@ class MuseCredentialLifecycleTests(unittest.TestCase):
             self.assertIs(authorization["read_only_only"], False)
         with self.assertRaises((PermissionError, RuntimeError)):
             operations.base._transport_authorize_connector_tool(muse, "grabowski_operation_run")
-        with self.assertRaises((PermissionError, RuntimeError)):
-            operations.base._transport_authorize_connector_tool(muse, "grabowski_secret_get")
+        for name in ("grabowski_secret_get", "grabowski_bureau_task_find",
+                     "grabowski_bureau_task_propose"):
+            with self.assertRaises((PermissionError, RuntimeError)):
+                operations.base._transport_authorize_connector_tool(muse, name)
         self.assertTrue(self.revoke()["credentials_absent"])
         self.assertEqual(self.primary_path.read_text(), self.primary)
 

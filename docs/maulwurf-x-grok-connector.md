@@ -228,10 +228,10 @@ Die typisierten Namen in der vorhandenen Operations-Oberfläche sind
 `muse-operator-enroll-read-write` (Confirmation `enroll-muse-read-write`),
 `muse-operator-enroll` (Altmodus, Confirmation `enroll-muse-read-only`) und
 `muse-operator-revoke` (Confirmation `revoke-muse`). Der Schreibmodus erlaubt
-Status, Bureau-Aufgabensuche, das Anlegen eines Bureau-Vorschlags und das
-Erfassen einer Friction. Vorschläge erhalten dadurch weder Publikations- noch
-Ausführungsrechte. Dateisystem, Terminal und Secrets bleiben ausgeschlossen.
-Nur der tatsächlich
+Status lesen sowie Friction lesen und erfassen. Weitere reguläre Operator-
+Werkzeuge brauchen eine eigene Freigabe mit geprüfter Argumentgrenze;
+Dateisystem-, Terminal-, Secret- und allgemeine Bureau-Registry-Schnittstellen
+werden nicht geerbt. Nur der tatsächlich
 authentisierte, enrollte Primary-Owner mit erzwungener Policy, aktivem
 Mutation-/Secret-/Datei-Capability-Vertrag und intakter Auditkette kann sie
 ausführen. Keine vom Aufrufer wählbaren Pfade, Principals, Secretwerte oder
