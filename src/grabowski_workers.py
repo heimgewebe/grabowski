@@ -623,7 +623,7 @@ def _browser_adapter_launch_argv(
 
 PERSONAL_ATTACHMENT_OPERATIONS = frozenset({
     "read_state", "navigate", "activate", "scroll_into_view", "click_button",
-    "click_gridcell", "hover_button", "fill_text", "press_enter",
+    "click_treeitem", "click_gridcell", "hover_button", "fill_text", "press_enter",
     "set_native_value", "verify_native_value",
 })
 PERSONAL_ATTACHMENT_FILES = (
@@ -3453,6 +3453,12 @@ BROWSER_ACTION_CATALOG: dict[str, dict[str, Any]] = {
         "required_element_role": "button",
         "required_adapter_family": "cdp",
     },
+    "click_treeitem": {
+        "effect_class": "network_navigation",
+        "requires_element": True,
+        "required_element_role": "treeitem",
+        "required_adapter_family": "cdp",
+    },
     "click_gridcell": {
         "effect_class": "network_navigation",
         "requires_element": True,
@@ -3530,7 +3536,7 @@ BROWSER_OBSERVATION_ROLES = frozenset({
     "option", "slider", "spinbutton", "switch", "tab", "menuitem", "treeitem",
     "heading", "date", "datetime", "time", "month", "week", "gridcell",
 })
-BROWSER_EXACT_POINTER_ACTIONS = frozenset({"click_gridcell", "hover_button"})
+BROWSER_EXACT_POINTER_ACTIONS = frozenset({"click_gridcell", "click_treeitem", "hover_button"})
 BROWSER_NATIVE_FORM_ACTIONS = frozenset({"set_native_value", "verify_native_value"})
 BROWSER_SEMANTIC_RESULT_CODES = {
     "ok",
@@ -5032,7 +5038,7 @@ async function readElements(identity) {
     // They affect private snapshot identity but are not returned as raw state to callers.
     const interactionState = role === 'button'
       ? await readButtonInteractionState(node.backendDOMNodeId, node.properties) : {};
-    if (role === 'gridcell') {
+    if (role === 'gridcell' || role === 'treeitem') {
       const selected = (node.properties || []).find(property => property.name === 'selected')?.value?.value;
       if (typeof selected === 'boolean') interactionState.selected = selected;
     }
@@ -5409,17 +5415,18 @@ try {
         audioDownload.begins !== 1) throw new Error('protocol');
     emit({schema_version: 1, ok: true, result_code: 'ok', state,
       audio_download: {guid: audioDownload.guid, bytes: audioDownload.completed, disarmed: true}}, 0);
-  } else if (['click_gridcell','hover_button'].includes(request.op)) {
+  } else if (['click_gridcell','click_treeitem','hover_button'].includes(request.op)) {
     const before = await readState();
     if (!sameState(before, request.expected_state)) throw new Error('stale-snapshot');
     const filter = request.observation_filter || {};
     const expected = request.expected_element;
     const gridcell = request.op === 'click_gridcell';
-    const role = gridcell ? 'gridcell' : 'button';
+    const treeitem = request.op === 'click_treeitem';
+    const role = treeitem ? 'treeitem' : gridcell ? 'gridcell' : 'button';
     if (!filter.expected_origin || before.origin !== filter.expected_origin ||
         filter.role !== role || !expected || expected.role !== role ||
         !filter.name_contains || expected.name.length >= 160 || expected.name !== filter.name_contains ||
-        (gridcell && filter.context_scope_role) || !sameElements(before.elements, [expected])) {
+        ((gridcell || treeitem) && filter.context_scope_role) || !sameElements(before.elements, [expected])) {
       throw new Error('element-contract');
     }
     const world = await call('Page.createIsolatedWorld', {
@@ -5452,6 +5459,14 @@ try {
       const r = el.getBoundingClientRect(), x = r.left + r.width/2, y = r.top + r.height/2;
       if (!r.width || !r.height || x < 0 || y < 0 || x >= innerWidth || y >= innerHeight ||
           !el.contains(document.elementFromPoint(x,y))) return null;
+      if (action === 'click_treeitem') {
+        if (el.getAttribute('role') !== 'treeitem' || !el.closest('[role=tree]') ||
+            el.closest('form,a,button,input,label,select,textarea,summary,[disabled],[readonly],[contenteditable],[aria-readonly=true]') ||
+            el.hasAttribute('href') || el.isContentEditable ||
+            el.getAttribute('aria-selected') !== 'false') return null;
+        HTMLElement.prototype.click.call(el);
+        return {clicked:true};
+      }
       if (action === 'click_gridcell') {
         if (el.getAttribute('role') !== 'gridcell' || !el.closest('[role=grid],[role=treegrid]')) return null;
         // A label's native default action can forward a click to an
@@ -5478,16 +5493,21 @@ try {
         if (response.exceptionDetails) throw new Error('protocol');
         return response.result?.value;
       };
-      if (gridcell) {
-        const clicked = await invoke('click_gridcell');
+      if (gridcell || treeitem) {
+        if (treeitem && expected.interaction_state?.selected !== false) throw new Error('element-contract');
+        const clicked = await invoke(request.op);
         if (!clicked || clicked.clicked !== true) throw new Error('element-contract');
         const deadline = Date.now() + Math.min(request.timeout_ms,6000);
         while (Date.now() <= deadline) {
           const state = await readState();
           if (state.origin !== before.origin || state.main_frame_id !== before.main_frame_id ||
               state.loader_id !== before.loader_id) throw new Error('navigation-uncorrelated');
-          const dismissed = state.elements.length === 0 &&
+          const dismissed = gridcell && state.elements.length === 0 &&
             (await invoke('verify_dismissed'))?.dismissed === true;
+          if (treeitem && (state.navigation_entry_id !== before.navigation_entry_id ||
+              state.elements.length !== 1 || state.elements[0].backend_node_id !== expected.backend_node_id ||
+              state.elements[0].name !== expected.name || state.elements[0].role !== role))
+            throw new Error('navigation-uncorrelated');
           if (dismissed || (state.elements.length === 1 &&
               state.elements[0].backend_node_id === expected.backend_node_id &&
               state.elements[0].name === expected.name && state.elements[0].role === role &&
@@ -5535,8 +5555,69 @@ try {
     if (contextual && (request.op !== 'click_button' || before.elements.length !== 1 ||
         expectedElement.name !== request.observation_filter.name_contains ||
         !sameElements(before.elements,[expectedElement]))) throw new Error('element-contract');
-    const objectId = await verifyElementImmediately(expectedElement);
+    // ElementInternals can supply the AX button role without a role attribute.
+    // Scope the extra path to exact, top-level, non-form custom elements.
+    const buttonNode = request.op === 'click_button' && request.observation_filter?.expected_origin
+      ? (await call('DOM.describeNode',{backendNodeId:Number(expectedElement.backend_node_id),depth:0})).node
+      : null;
+    const custom = buttonNode?.localName?.includes('-') &&
+      !buttonNode.attributes?.some((key,i) => i % 2 === 0 && key === 'role');
+    let worldId;
+    if (custom) {
+      const filter = request.observation_filter || {};
+      if (!filter.expected_origin || filter.expected_origin !== before.origin ||
+          filter.role !== 'button' || !filter.name_contains || expectedElement.name.length >= 160 ||
+          filter.name_contains !== expectedElement.name || !sameElements(before.elements,[expectedElement]))
+        throw new Error('element-contract');
+      const world = await call('Page.createIsolatedWorld', {
+        frameId:before.main_frame_id,worldName:'grabowski-exact-pointer'
+      });
+      worldId = world.executionContextId;
+      if (!Number.isInteger(worldId)) throw new Error('protocol');
+      if (!sameState(before,await readState())) throw new Error('stale-snapshot');
+    }
+    const objectId = await verifyElementImmediately(expectedElement,worldId);
     try {
+      if (custom) {
+        function activateCustom(origin) {
+          const el = this;
+          if (!(el instanceof HTMLElement) || !el.localName.includes('-') ||
+              !el.isConnected || el.getRootNode() !== document || window !== window.top ||
+              location.origin !== origin || el.hasAttribute('href') || el.isContentEditable ||
+              el.hasAttribute('role') ||
+              el.matches(':disabled') || el.closest('form,a,button,input,label,select,textarea,summary,[form],[disabled],[readonly],[hidden],[inert],[contenteditable],[aria-hidden=true],[aria-disabled=true],[aria-readonly=true]') ||
+              getComputedStyle(el).visibility !== 'visible' ||
+              !el.checkVisibility({opacityProperty:true,visibilityProperty:true})) return false;
+          const r = el.getBoundingClientRect();
+          if (!r.width || !r.height ||
+              !el.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2))) return false;
+          HTMLElement.prototype.click.call(el);
+          return true;
+        }
+        const effect = await call('Runtime.callFunctionOn', {
+          objectId,functionDeclaration:activateCustom.toString(),
+          arguments:[{value:before.origin}],returnByValue:true,awaitPromise:false
+        });
+        if (effect.exceptionDetails) throw new Error('protocol');
+        if (effect.result?.value !== true) throw new Error('element-contract');
+
+        const deadline = Date.now() + Math.min(request.timeout_ms, 2000);
+        let state = await readState();
+        while (sameState(before,state) && Date.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve,50));
+          state = await readState();
+        }
+        const after = state.elements[0];
+        if (state.origin !== before.origin || state.main_frame_id !== before.main_frame_id ||
+            state.loader_id !== before.loader_id || state.navigation_entry_id !== before.navigation_entry_id ||
+            state.elements.length !== 1 || after.backend_node_id !== expectedElement.backend_node_id ||
+            after.role !== 'button' || after.name !== expectedElement.name ||
+            !['pressed','expanded'].some(key => typeof after.interaction_state?.[key] === 'boolean' &&
+              after.interaction_state[key] !== expectedElement.interaction_state?.[key]))
+          throw new Error('navigation-uncorrelated');
+        emit({schema_version:1,ok:true,result_code:'ok',state},0);
+        return attachedResult;
+      }
       const ready = await call('Runtime.callFunctionOn', {
         objectId,
         functionDeclaration: "function (action) {if (!this || !this.isConnected) return false; const tag=String(this.localName||'').toLowerCase(); const type=String(this.getAttribute('type')||'').toLowerCase(); if (this.disabled || this.closest('[inert]')) return false; if (action==='click_button') return tag==='button'||(tag==='input'&&['button','submit','reset'].includes(type))||this.getAttribute('role')==='button'; const editable=tag==='textarea'||(tag==='input'&&['','text','search','email','url','tel'].includes(type)); if(!editable||this.readOnly) return false; this.focus(); const root=this.getRootNode(); const active=(root && 'activeElement' in root) ? root.activeElement : document.activeElement; if (active!==this) return false; if(action==='fill_text') this.select(); return true;}",
@@ -5682,8 +5763,14 @@ try {
         if (verify()) return success;
         if (!mutate) return reject();
         HTMLElement.prototype.click.call(el);
-        await new Promise(resolve => setTimeout(resolve, 0));
-        return verify() ? success : unknown();
+        // Frameworks may publish the checked state on a later render.
+        // Wait only on the original peer set. Never re-dispatch the click.
+        for (let attempt = 0; attempt < 20; attempt++) {
+          await new Promise(resolve => setTimeout(resolve, 25));
+          if (!valid()) return unknown();
+          if (verify()) return success;
+        }
+        return unknown();
       }
       let equal, set;
       if (tag === 'select' && el instanceof HTMLSelectElement && !el.multiple) {
@@ -5760,10 +5847,16 @@ try {
       if (status !== 'equal') throw new Error('protocol');
       if (expected.role === 'radio' && await outcomeRead('function(){return this.ariaRadio === true;}')) {
         const backendNodeId = Number(expected.backend_node_id);
-        const tree = await call('Accessibility.getPartialAXTree',{backendNodeId,fetchRelatives:false});
-        const ax = tree.nodes.find(n => n.backendDOMNodeId === backendNodeId && !n.ignored);
-        const value = ax?.properties?.find(p => p.name === 'checked')?.value?.value;
-        if (String(value) !== request.text_value) throw new Error('protocol');
+        for (let attempt = 0; ; attempt++) {
+          const tree = await call('Accessibility.getPartialAXTree',{backendNodeId,fetchRelatives:false});
+          const ax = tree.nodes.find(n => n.backendDOMNodeId === backendNodeId && !n.ignored);
+          if (!ax || semanticRole(ax) !== 'radio') throw new Error('protocol');
+          const value = ax.properties?.find(p => p.name === 'checked')?.value?.value;
+          if (String(value) === request.text_value) break;
+          if (attempt >= 8 || await outcomeRead('function(){return this.verify();}') !== true)
+            throw new Error('protocol');
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
       }
       const state = await readState();
       if (state.origin !== before.origin || state.main_frame_id !== before.main_frame_id ||
@@ -6093,7 +6186,7 @@ def _bounded_browser_elements(raw: Any) -> list[dict[str, Any]]:
             r"[0-9a-f]{64}", navigation_target_sha256
         ) is None:
             navigation_target_sha256 = None
-        # Only fixed button and gridcell scalar state enters the private
+        # Only fixed button, treeitem and gridcell scalar state enters the private
         # snapshot identity; no arbitrary page content is accepted.
         raw_interaction = entry.get("interaction_state")
         interaction_state: dict[str, bool | str] = {}
@@ -6102,7 +6195,7 @@ def _bounded_browser_elements(raw: Any) -> list[dict[str, Any]]:
                 value = raw_interaction.get(key)
                 if type(value) is bool or (key == "pressed" and value == "mixed"):
                     interaction_state[key] = value
-        elif role == "gridcell" and isinstance(raw_interaction, dict) and type(raw_interaction.get("selected")) is bool:
+        elif role in {"gridcell", "treeitem"} and isinstance(raw_interaction, dict) and type(raw_interaction.get("selected")) is bool:
             interaction_state["selected"] = raw_interaction["selected"]
         context_binding = entry.get("context_binding")
         if "context_binding" in entry and (
@@ -6168,7 +6261,7 @@ def _normalize_browser_observation_filter(
     if "expected_origin" in value and result.get("role") != "text":
         if result.get("role") not in {"textbox", "checkbox", "radio", "combobox", "listbox",
                                        "slider", "spinbutton", "date", "datetime", "time", "month", "week",
-                                       "button", "menuitem", "gridcell"} or "name_contains" not in value:
+                                       "button", "menuitem", "gridcell", "treeitem"} or "name_contains" not in value:
             raise ValueError("origin-bound observation requires a supported role and name")
     if result.get("role") == "text" or "expected_origin" in value:
         origin = _validate_browser_navigation_target(value.get("expected_origin"))
@@ -7170,6 +7263,8 @@ def browser_semantic_act(
         required_keys = BROWSER_EXACT_FILTER_KEYS | (BROWSER_CONTEXT_FILTER_KEYS if contextual else frozenset())
         if not selection or set(selection) != required_keys:
             raise ValueError("action requires exact origin, role and name")
+        if selection["role"] == "treeitem" and action_kind != "click_treeitem":
+            raise ValueError("treeitem requires exact tree activation")
         if ((action_kind in {"download_audio", "click_button", "hover_button"}) != (selection["role"] in {"button", "menuitem"})):
             raise ValueError("action role does not match the origin-bound operation")
         if (len(pre_observation["elements"]) != 1
@@ -7734,7 +7829,7 @@ def browser_semantic_gateway(
             not selection or set(selection) != BROWSER_EXACT_FILTER_KEYS | (BROWSER_CONTEXT_FILTER_KEYS if contextual else frozenset())
             or selection["role"] not in {"button", "menuitem"}):
         raise ValueError("audio download requires an exact origin-bound button or menuitem")
-    if action_kind in BROWSER_NATIVE_FORM_ACTIONS and selection and selection.get("role") in {"button", "menuitem", "gridcell"}:
+    if action_kind in BROWSER_NATIVE_FORM_ACTIONS and selection and selection.get("role") in {"button", "menuitem", "gridcell", "treeitem"}:
         raise ValueError("native form action requires a field role")
     if action_kind in BROWSER_NATIVE_FORM_ACTIONS | BROWSER_EXACT_POINTER_ACTIONS and snapshot_id is None and element_id is None:
         if action_kind in BROWSER_NATIVE_FORM_ACTIONS and (not selection or set(selection) != BROWSER_EXACT_FILTER_KEYS):

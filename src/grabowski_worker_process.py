@@ -571,7 +571,7 @@ def _browser_attachment(config: dict[str, Any]) -> int:
 PERSONAL_ATTACHMENT_NODE_TAIL = r"""
 const attachedOperations = new Set([
   'read_state', 'navigate', 'activate', 'scroll_into_view', 'click_button',
-  'click_gridcell', 'hover_button', 'fill_text', 'press_enter',
+  'click_treeitem', 'click_gridcell', 'hover_button', 'fill_text', 'press_enter',
   'set_native_value', 'verify_native_value',
 ]);
 const attachedPageMethods = new Set([
