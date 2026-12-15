@@ -9133,8 +9133,6 @@ def grabowski_browser_worker_semantic(
     accepts raw selectors, DOM values or protocol requests. Explicit observe
     with role=text and expected_origin returns bounded rendered text from one
     top-level document snapshot, with text_coverage counts and truncation.
-    text_frame_coverage counts frame documents already present in that
-    snapshot. It does not enumerate off-snapshot frames or read child content.
     Unverified text is omitted, and the snapshot cannot authorize actions.
     """
     operator._require_operator_capability("browser_worker")
