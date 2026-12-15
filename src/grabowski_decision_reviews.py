@@ -2717,18 +2717,35 @@ def _normalized(text: str) -> str:
     return re.sub(r"[^0-9a-z]", "", text.casefold())
 
 
+class _DuplicateMember(Exception):
+    pass
+
+
+def _unique_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _DuplicateMember(key)
+        result[key] = value
+    return result
+
+
 def _event_text_groups(tail: str) -> list[str] | None:
     """Concatenate string values per (event type, full key path) in order.
 
     Split fragments of one text (e.g. top-level Grok text.data) are rejoined
     without contamination by other event types or by nested fields that
     share a leaf name. Iterative, depth-bounded traversal; None when the
-    output is nested beyond the bound.
+    output is nested beyond the bound or has duplicate members.
     """
     groups: dict[tuple[str, tuple[str, ...]], list[str]] = {}
     for line in tail.splitlines():
         try:
-            event = json.loads(line)
+            event = json.loads(line, object_pairs_hook=_unique_members)
+        except _DuplicateMember:
+            # A duplicate member silently drops content on decode; the
+            # extractor rejects such streams, so never call them retryable.
+            return None
         except (ValueError, RecursionError):
             continue
         event_type = event.get("type") if isinstance(event, dict) else None

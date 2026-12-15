@@ -5475,6 +5475,11 @@ class DecisionReviewReconciliationTests(unittest.TestCase):
                 '{"type":"text","data":"dict\\":\\"BLOCK\\",\\"findings\\":[{}]}{}"}\n'
                 '{"type":"error","message":"stream reset"}'
             )},
+            "duplicate_event_member": {"stdout_tail": (
+                '{"type":"text","data":"{\\"ver","data":"unrelated"}\n'
+                '{"type":"text","data":"dict\\":\\"BLOCK\\",\\"findings\\":[{}]}{}"}\n'
+                '{"type":"error","message":"stream reset"}'
+            )},
             "deeply_nested_detail": {"stdout_tail": (
                 '{"type":"error","detail":' + '{"x":' * 500 + '1' + '}' * 500 + '}'
             )},
