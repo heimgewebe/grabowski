@@ -636,7 +636,7 @@ async function runPersonalAttachment(bindingPath) {
   let verifier = null;
   let stopping = false;
   let ready = false;
-  // Report only a fixed startup phase, never endpoint or page data.
+  // Report only fixed phase/reason labels, never endpoint, exception or page data.
   let phase = 'binding';
   let busy = false;
   let nextId = 1;
@@ -645,12 +645,20 @@ async function runPersonalAttachment(bindingPath) {
   let eventHandler = null;
   const pending = new Map();
   const clients = new Set();
-  function stop(code) {
+  function stop(code, reason = 'internal') {
     if (stopping) return;
     stopping = true;
     ready = false;
     if (code !== 0) {
-      try { fs.writeSync(2, 'Personal Chrome connector failed: ' + phase + '\n'); } catch {}
+      // Only code-owned labels may enter the terminal journal. Never log
+      // exception messages, CDP methods/params, origin, or locator data.
+      const reasons = new Set(['internal','verifier-transport','verifier-protocol',
+        'verifier-state','verifier-timeout','cdp-timeout','cdp-protocol',
+        'target-detached','browser-transport','target-identity','client-transport',
+        'response-limit','request-timeout','identity-drift','request-failed',
+        'server-transport','consent-timeout','consent-or-transport']);
+      const label = reasons.has(reason) ? reason : 'internal';
+      try { fs.writeSync(2, 'Personal Chrome connector failed: ' + phase + '/' + label + '\n'); } catch {}
     }
     for (const entry of pending.values()) {
       clearTimeout(entry.timer);
@@ -689,14 +697,14 @@ async function runPersonalAttachment(bindingPath) {
     let proofWire = Buffer.alloc(0);
     let verificationTail = Promise.resolve();
     let verificationQueued = 0;
-    verifier.on('error', () => stop(1));
-    verifier.on('close', () => stop(1));
-    verifier.on('end', () => stop(1));
+    verifier.on('error', () => stop(1, 'verifier-transport'));
+    verifier.on('close', () => stop(1, 'verifier-transport'));
+    verifier.on('end', () => stop(1, 'verifier-transport'));
     verifier.on('data', chunk => {
-      if (!verification || proofWire.length + chunk.length > 128) { stop(1); return; }
+      if (!verification || proofWire.length + chunk.length > 128) { stop(1, 'verifier-protocol'); return; }
       proofWire = Buffer.concat([proofWire, chunk]);
       if (!proofWire.includes(10)) return;
-      if (!proofWire.equals(verification.expected)) { stop(1); return; }
+      if (!proofWire.equals(verification.expected)) { stop(1, 'verifier-protocol'); return; }
       const entry = verification;
       verification = null;
       proofWire = Buffer.alloc(0);
@@ -708,12 +716,12 @@ async function runPersonalAttachment(bindingPath) {
         throw new Error('attachment-verifier');
       verificationQueued++;
       const work = verificationTail.then(() => new Promise(resolve => {
-        if (stopping || verifier.destroyed || verification) { stop(1); return; }
+        if (stopping || verifier.destroyed || verification) { stop(1, 'verifier-state'); return; }
         const nonce = randomBytes(16).toString('hex');
         verification = {
           expected: Buffer.from('verified ' + nonce + '\n', 'ascii'),
           resolve,
-          timer: setTimeout(() => stop(1), 5000),
+          timer: setTimeout(() => stop(1, 'verifier-timeout'), 5000),
         };
         verifier.write('verify ' + digest + ' ' + nonce + '\n');
       }));
@@ -755,7 +763,7 @@ async function runPersonalAttachment(bindingPath) {
           // A dispatched CDP command may still complete after its deadline.
           // Fence this attachment before runSemantic can return a recoverable
           // protocol failure and admit another action with an unknown effect.
-          stop(1);
+          stop(1, 'cdp-timeout');
         }, timeout);
         pending.set(id, {resolve, reject, timer, pageSession});
         ws.send(JSON.stringify({id, method, params, ...(pageSession ? {sessionId: pageSession} : {})}));
@@ -763,7 +771,7 @@ async function runPersonalAttachment(bindingPath) {
     }
     ws.addEventListener('message', (event) => {
       let message;
-      try { message = JSON.parse(event.data); } catch { stop(1); return; }
+      try { message = JSON.parse(event.data); } catch { stop(1, 'cdp-protocol'); return; }
       if (message.id && pending.has(message.id)) {
         const entry = pending.get(message.id);
         pending.delete(message.id);
@@ -776,13 +784,13 @@ async function runPersonalAttachment(bindingPath) {
       if ((sessionId && message.method === 'Target.detachedFromTarget' && message.params?.sessionId === sessionId) ||
           (targetId && message.method === 'Target.targetDestroyed' && message.params?.targetId === targetId) ||
           (sessionId && message.method === 'Inspector.detached' && message.sessionId === sessionId)) {
-        stop(1);
+        stop(1, 'target-detached');
         return;
       }
       if (sessionId && message.sessionId === sessionId && eventHandler) eventHandler(message);
     });
-    ws.addEventListener('close', () => stop(1));
-    ws.addEventListener('error', () => stop(1));
+    ws.addEventListener('close', () => stop(1, 'browser-transport'));
+    ws.addEventListener('error', () => stop(1, 'browser-transport'));
     // TCP reachability does not establish approval. Require actual browser
     // protocol responses followed by an exact page session handshake.
     if ((await verifiedPersonalLocator()) !== endpoint) throw new Error('attachment-drift');
@@ -813,7 +821,7 @@ async function runPersonalAttachment(bindingPath) {
     async function checkTarget() {
       const current = await command('Target.getTargetInfo', {targetId}, null);
       if (current.targetInfo?.targetId !== targetId || !eligible(current.targetInfo)) {
-        stop(1);
+        stop(1, 'target-identity');
         throw new Error('attachment-target');
       }
     }
@@ -848,14 +856,14 @@ async function runPersonalAttachment(bindingPath) {
         clients.delete(client);
         // Interrupted callers may have dispatched an effect. Fence the
         // attachment, without closing Chrome or silently selecting a new tab.
-        if (executing && !responded) stop(1);
+        if (executing && !responded) stop(1, 'client-transport');
       });
       client.on('error', () => client.destroy());
       function respond(payload) {
         clearTimeout(timer);
         const line = JSON.stringify(payload) + '\n';
         if (Buffer.byteLength(line) > 65536) {
-          if (executing) stop(1);
+          if (executing) stop(1, 'response-limit');
           else client.destroy();
           return;
         }
@@ -907,19 +915,20 @@ async function runPersonalAttachment(bindingPath) {
           busy = true;
           executing = true;
           clearTimeout(timer);
-          timer = setTimeout(() => stop(1), request.timeout_ms + 3000);
+          timer = setTimeout(() => stop(1, 'request-timeout'), request.timeout_ms + 3000);
           const outcome = await runSemantic(request, transport);
           await checkTarget();
           if (!outcome || (await verifiedPersonalLocator()) !== endpoint) throw new Error('attachment-drift');
           respond(outcome);
-        } catch {
-          stop(1);
+        } catch (error) {
+          stop(1, error?.message === 'attachment-drift' ? 'identity-drift' :
+            error?.message === 'attachment-verifier' ? 'verifier-state' : 'request-failed');
         } finally {
           if (executing) busy = false;
         }
       });
     });
-    server.on('error', () => stop(1));
+    server.on('error', () => stop(1, 'server-transport'));
     const socketPath = path.join(directory, '.personal-attach.sock');
     await new Promise((resolve, reject) => {
       server.once('error', reject);
@@ -934,9 +943,14 @@ async function runPersonalAttachment(bindingPath) {
     });
     phase = 'connected';
     ready = true;
-  } catch {
-    // No locator, URL, target identifier or protocol payload in logs.
-    stop(1);
+  } catch (error) {
+    // Map only known internal errors; never emit the exception itself.
+    const reason = error?.message;
+    stop(1, reason === 'attachment-drift' ? 'identity-drift' :
+      reason === 'attachment-target' ? 'target-identity' :
+      reason === 'attachment-verifier' ? 'verifier-state' :
+      reason === 'consent-timeout' ? 'consent-timeout' :
+      reason === 'consent-or-transport' ? 'consent-or-transport' : 'internal');
   }
 }
 
