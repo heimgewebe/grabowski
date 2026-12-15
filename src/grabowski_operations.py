@@ -1752,6 +1752,8 @@ def _muse_lifecycle_plan(operation: str, parameters: dict[str, str] | None) -> d
 
 def _require_muse_owner_admission(operation: str, parameters: dict[str, str],
                                   ctx: base.Context | None) -> None:
+    if ctx is None:
+        raise PermissionError("Muse lifecycle requires authenticated primary owner")
     authorization = base._transport_authorize_connector_tool(
         ctx, "grabowski_operation_run", {"operation": operation, "parameters": parameters})
     if (not isinstance(authorization, dict)
