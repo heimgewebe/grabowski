@@ -5611,7 +5611,7 @@ try {
     });
     if (!Number.isInteger(world.executionContextId)) throw new Error('protocol');
     const objectId = await verifyElementImmediately(expected, world.executionContextId);
-    async function nativeFormOperation(desired, mutate, origin) {
+    async function nativeFormOperation(desired, mutate, origin, role) {
       const el = this;
       const reject = () => ({status:'rejected',verify:()=>false});
       const unknown = () => ({status:'unknown',verify:()=>false});
@@ -5658,6 +5658,33 @@ try {
         return !!current && current.length === labels.length &&
           current.every((label,i)=>label.node === labels[i].node && label.text === labels[i].text);
       };
+      if (role === 'radio' && el.getAttribute('role') === 'radio' &&
+          el instanceof HTMLElement && (tag.includes('-') || ['div','span'].includes(tag))) {
+        const group = el.closest('[role="radiogroup"]');
+        if (!group || !['true','false'].includes(desired) || (mutate && desired !== 'true'))
+          return reject();
+        const members = () => Array.from(group.querySelectorAll('[role="radio"]'))
+          .filter(item => item.closest('[role="radiogroup"]') === group);
+        const peers = members();
+        const checked = item => item.getAttribute('aria-checked');
+        const valid = () => {
+          if (!stable() || el.closest('[role="radiogroup"]') !== group ||
+              el.closest('a,button,label,summary,[disabled],[readonly],[contenteditable]') ||
+              el.hasAttribute('href') || el.isContentEditable) return false;
+          const current = members();
+          return current.length === peers.length && peers.includes(el) &&
+            peers.every((item,i) => item === current[i] && ['true','false'].includes(checked(item))) &&
+            peers.filter(item => checked(item) === 'true').length <= 1;
+        };
+        if (!valid()) return reject();
+        const verify = () => valid() && checked(el) === desired;
+        const success = {status:'equal',verify,ariaRadio:true};
+        if (verify()) return success;
+        if (!mutate) return reject();
+        HTMLElement.prototype.click.call(el);
+        await new Promise(resolve => setTimeout(resolve, 0));
+        return verify() ? success : unknown();
+      }
       let equal, set;
       if (tag === 'select' && el instanceof HTMLSelectElement && !el.multiple) {
         const normalize = value => String(value).trim().replace(/\s+/g,' ');
@@ -5722,7 +5749,7 @@ try {
     try {
       const result = await call('Runtime.callFunctionOn', {
         objectId,functionDeclaration:nativeFormOperation.toString(),
-        arguments:[{value:request.text_value},{value:request.op === 'set_native_value'},{value:before.origin}],
+        arguments:[{value:request.text_value},{value:request.op === 'set_native_value'},{value:before.origin},{value:expected.role}],
         returnByValue:false,awaitPromise:true,
       });
       if (result.exceptionDetails || !result.result || typeof result.result.objectId !== 'string')
@@ -5731,6 +5758,13 @@ try {
       const status = await outcomeRead('function(){return this.status;}');
       if (status === 'rejected' || status === 'different') throw new Error('element-contract');
       if (status !== 'equal') throw new Error('protocol');
+      if (expected.role === 'radio' && await outcomeRead('function(){return this.ariaRadio === true;}')) {
+        const backendNodeId = Number(expected.backend_node_id);
+        const tree = await call('Accessibility.getPartialAXTree',{backendNodeId,fetchRelatives:false});
+        const ax = tree.nodes.find(n => n.backendDOMNodeId === backendNodeId && !n.ignored);
+        const value = ax?.properties?.find(p => p.name === 'checked')?.value?.value;
+        if (String(value) !== request.text_value) throw new Error('protocol');
+      }
       const state = await readState();
       if (state.origin !== before.origin || state.main_frame_id !== before.main_frame_id ||
           state.loader_id !== before.loader_id || state.navigation_entry_id !== before.navigation_entry_id ||

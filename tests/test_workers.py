@@ -9016,7 +9016,16 @@ class NativeFormChromiumTests(unittest.TestCase):
 document.querySelector('select').addEventListener('change',()=>{
  document.querySelectorAll('input')[document.querySelectorAll('input').length-1].value++;
 });
-</script></form><form id=alternate></form>""", encoding="utf-8")
+</script></form><form id=alternate></form>
+<div role=radiogroup>
+<x-choice role=radio tabindex=0 aria-checked=true>Earlier</x-choice>
+<x-choice role=radio tabindex=0 aria-checked=false onclick="this.previousElementSibling.setAttribute('aria-checked','false');this.setAttribute('aria-checked','true');this.dataset.clicked=this.dataset.clicked?'twice':'once';if(this.dataset.clicked==='twice')this.remove()">Later</x-choice>
+<x-choice role=radio tabindex=0 aria-checked=false disabled>Unavailable</x-choice>
+<x-choice role=radio tabindex=0 aria-checked=false>Unresponsive</x-choice>
+<x-choice role=radio tabindex=0 aria-checked=false onclick="this.replaceWith(this.cloneNode(true))">Replaced</x-choice>
+<x-choice role=radio aria-checked=false>Duplicate</x-choice>
+<x-choice role=radio aria-checked=false>Duplicate</x-choice>
+</div>""", encoding="utf-8")
             handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=directory)
             server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
             thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -9073,6 +9082,18 @@ document.querySelector('select').addEventListener('change',()=>{
                     self.assertLess(time.monotonic(), ready_deadline, ready)
                     time.sleep(.1)
 
+                operation("verify_native_value", "radio", "Later", "false")
+                operation("set_native_value", "radio", "Later", "true")
+                operation("set_native_value", "radio", "Later", "true")
+                operation("verify_native_value", "radio", "Later", "true")
+                operation("verify_native_value", "radio", "Earlier", "false")
+                for name in ("Unavailable", "Unresponsive", "Replaced"):
+                    operation("set_native_value", "radio", name, "true", False)
+                duplicate = call("read_state", "radio", "Duplicate")["state"]
+                self.assertEqual(len(duplicate["elements"]), 2)
+                self.assertFalse(call("set_native_value", "radio", "Duplicate",
+                                      expected_state=duplicate, expected_element=duplicate["elements"][0],
+                                      text_value="true")["ok"])
                 fields = [
                     ("combobox", "Visibility", "Private"),
                     ("textbox", "Title", "Example"),
