@@ -5485,6 +5485,10 @@ class DecisionReviewReconciliationTests(unittest.TestCase):
                 '{"type":"text","data":"dict\\":\\"BLOCK\\",\\"findings\\":[{}]}{}"} junk\n'
                 '{"type":"error","message":"stream reset"}'
             )},
+            "all_lines_malformed_stream": {"stdout_tail": (
+                '{"type":"text","data":"{\\"ver"} junk\n'
+                '{"type":"text","data":"dict\\":\\"BLOCK\\",\\"findings\\":[{}]}"} junk'
+            )},
             "deeply_nested_detail": {"stdout_tail": (
                 '{"type":"error","detail":' + '{"x":' * 500 + '1' + '}' * 500 + '}'
             )},

@@ -2736,8 +2736,9 @@ def _event_text_groups(tail: str) -> list[str] | None:
     Split fragments of one text (e.g. top-level Grok text.data) are rejoined
     without contamination by other event types or by nested fields that
     share a leaf name. Iterative, depth-bounded traversal; None when the
-    output is nested beyond the bound, has duplicate members, or mixes JSON
-    events with undecodable lines.
+    output is nested beyond the bound, has duplicate members, has a
+    JSON-shaped line that does not decode, or mixes JSON events with
+    undecodable lines.
     """
     groups: dict[tuple[str, tuple[str, ...]], list[str]] = {}
     decoded_lines = 0
@@ -2752,6 +2753,11 @@ def _event_text_groups(tail: str) -> list[str] | None:
             # extractor rejects such streams, so never call them retryable.
             return None
         except (ValueError, RecursionError):
+            if line.lstrip().startswith(("{", "[")):
+                # A JSON-shaped line that does not decode is an
+                # unreconstructable event, even when no line decodes: it may
+                # hold a fragment of a verdict split across events.
+                return None
             undecodable_lines += 1
             continue
         decoded_lines += 1
