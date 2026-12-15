@@ -4764,6 +4764,52 @@ class WorkAcquireTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requires scoped_writer_actor"):
             work_acquire.acquire_work(params)
 
+    def test_expired_controller_requires_existing_retained_checkout(self) -> None:
+        params = self.parameters()
+        params.pop("scoped_writer_actor")
+        params["retention_until_unix"] = 100
+        acquire = Mock()
+        with self.assertRaisesRegex(ValueError, "must be in the future"):
+            work_acquire.acquire_work(params, acquire_resources_fn=acquire)
+        with patch.object(work_acquire.checkouts, "_now", return_value=50):
+            inputs, stored = self.store_lane(params)
+        with self.assertRaisesRegex(RuntimeError, "retained physical checkout"):
+            work_acquire.acquire_work(params, acquire_resources_fn=acquire)
+        acquire.assert_not_called()
+        path = self.state / f"{inputs['lane_id']}.json"
+        self.assertEqual(work_acquire._read_state(path), stored)
+
+    def test_renewed_controller_reuses_identity_and_guard_with_new_leases(self) -> None:
+        params = self.parameters()
+        params.pop("scoped_writer_actor")
+        params["retention_until_unix"] = 100
+        with patch.object(work_acquire.checkouts, "_now", return_value=50):
+            inputs, stored = self.store_lane(params)
+        prior = {
+            "result_state": "CREATED",
+            "durable_receipt_sha256": "b" * 64,
+            "post_state": {"target_registered": True, "target_path_exists": True},
+        }
+        path = self.state / f"{inputs['lane_id']}.json"
+        work_acquire._write_state(path, {**stored, "worktree_receipt": prior})
+        snapshot = {"lifecycle_retention_until_unix": self.retention}
+        ensure = Mock()
+        with (
+            patch.object(work_acquire, "_continuation_preimage", return_value=snapshot),
+            patch.object(work_acquire, "_continuation_authorization_guard") as guard,
+        ):
+            result = work_acquire.acquire_work(
+                params, acquire_resources_fn=self.acquire, ensure_worktree_fn=ensure,
+                inspect_resource_fn=Mock(), release_resources_fn=Mock(), runner=Mock(),
+            )
+        guard.assert_called_once_with(snapshot)
+        ensure.assert_not_called()
+        self.assertEqual(result["lane_id"], inputs["lane_id"])
+        self.assertEqual(result["decision"], "CONTINUE_EXISTING")
+        self.assertEqual(result["inputs"]["retention_until_unix"], 100)
+        self.assertEqual(result["continuation_preimage"], snapshot)
+        self.assertEqual(result["lease_receipt"]["owner_id"], inputs["lease_owner_id"])
+
     def test_identical_retry_reuses_lane_identity(self) -> None:
         ensure = Mock(return_value={
             "result_state": "ALREADY_CORRECT",

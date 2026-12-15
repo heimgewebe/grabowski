@@ -6086,7 +6086,9 @@ def acquire_work(
     read_writer_status_fn: Callable[[str], dict[str, Any]] = _read_scoped_writer_status,
     audit_fn: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-    inputs = _normalize(parameters)
+    deadline = parameters.get("retention_until_unix") if isinstance(parameters, dict) else None
+    expired = type(deadline) is int and 0 <= deadline <= checkouts._now()
+    inputs = _normalize(parameters, require_fresh_retention=not expired)
     writer_argv = inputs.pop("_scoped_writer_argv")
     lane_id = inputs["lane_id"]
     inputs_sha256 = _sha(inputs)
@@ -6113,6 +6115,23 @@ def acquire_work(
                 "historical_receipt_sha256": existing["receipt_sha256"],
                 "durable_receipt_path": str(receipt_path), "replayed": True,
             }
+        # The original deadline is part of the lane hash. Only an exact, retained
+        # controller checkout may use it for lookup after a lifecycle renewal.
+        retained = None
+        if expired:
+            if (
+                existing is None or existing.get("state") != "ready"
+                or inputs["scoped_writer"] is not None
+                or existing.get("writer_job") or existing.get("writer_start")
+                or existing.get("checkout_handoff")
+                or _pending_source_publication(existing) is not None
+            ):
+                raise ValueError("retention_until_unix must be in the future")
+            retained = _continuation_preimage(
+                existing, inputs, existing.get("lifecycle_source") or lifecycle_source, runner
+            )
+            if retained is None:
+                raise RuntimeError("expired lane requires a retained physical checkout")
         if existing is not None and (pending_publication := _pending_source_publication(existing)) is not None:
             try:
                 checkout = Path(inputs["target_path"])
@@ -6675,7 +6694,7 @@ def acquire_work(
                 )
 
         try:
-            continuation_preimage = _continuation_preimage(
+            continuation_preimage = retained if expired else _continuation_preimage(
                 existing, inputs, lifecycle_source, runner
             )
         except Exception as exc:
