@@ -1808,7 +1808,7 @@ class BureauPickupTests(unittest.TestCase):
         return value
 
     def current_registry_revision_proof(
-        self, binding, intent, *, coordination_root=None
+        self, binding, intent, *, coordination_root=None, successor_dir=None
     ):
         if binding["identity"].get("kind") == "explicit-registry-root":
             return {
@@ -1823,6 +1823,7 @@ class BureauPickupTests(unittest.TestCase):
             binding,
             intent,
             coordination_root=coordination_root,
+            successor_dir=successor_dir,
         )
 
     def bound_activity_status(
@@ -2500,7 +2501,7 @@ class BureauPickupTests(unittest.TestCase):
         identity["binding_sha256"] = pickup._sha256(identity)
         return pickup._registry_binding_from_identity(identity)
 
-    def orphan_recovery_documents(self, *, keys=None, repository=None):
+    def orphan_recovery_documents(self, *, keys=None, repository=None, file_scope=False):
         task = {
             "schema_version": 1,
             "id": "TEST-T001",
@@ -2514,6 +2515,11 @@ class BureauPickupTests(unittest.TestCase):
             "state": "active",
             "current_plan": {"repository": "test", "path": "plan.md"},
         }
+        if file_scope:
+            task["execution"] = {
+                "working_repository": str(self.root / "repository"),
+                "grabowski_resources": keys,
+            }
         revision = json.loads(json.dumps(task))
         revision.pop("state", None)
         intent = self.intent(keys or ["path:/tmp/orphan-recovery-placeholder"])
@@ -2533,7 +2539,7 @@ class BureauPickupTests(unittest.TestCase):
         return task, initiative, intent
 
     def write_orphan_recovery_journal(
-        self, stored_binding, intent, stored_request, *, lease_metadata="a" * 64
+        self, stored_binding, intent, stored_request, *, lease_metadata="a" * 64, task=None
     ):
         run_dir = pickup._run_directory(intent["run_id"])
         pickup._write_bound_json(
@@ -2596,6 +2602,7 @@ class BureauPickupTests(unittest.TestCase):
             "task_sha256": intent["task_sha256"],
             "plan_sha256": intent["plan_sha256"],
             "claim_intent": intent,
+            **({"task": task} if task else {}),
         }
         run = {
             "run_id": intent["run_id"],
@@ -2650,7 +2657,7 @@ class BureauPickupTests(unittest.TestCase):
             "blocking": False,
         }
 
-    def orphan_recovery_fixture(self, *, keys=None, request_task_id="TEST-T001"):
+    def orphan_recovery_fixture(self, *, keys=None, request_task_id="TEST-T001", file_scope=False):
         keys = keys or []
         repository = (
             keys[0].removeprefix("repo:")
@@ -2658,7 +2665,7 @@ class BureauPickupTests(unittest.TestCase):
             else None
         )
         task, initiative, intent = self.orphan_recovery_documents(
-            keys=keys, repository=repository
+            keys=keys, repository=repository, file_scope=file_scope
         )
         old_root = self.root / "old-registry"
         current_root = self.root / "current-registry"
@@ -2722,7 +2729,7 @@ class BureauPickupTests(unittest.TestCase):
         )
         current_request = {**stored_request, "registry_root": str(current_root)}
         run_dir, acquisition, journal_identity = self.write_orphan_recovery_journal(
-            stored_binding, intent, stored_request
+            stored_binding, intent, stored_request, task=task if file_scope else None
         )
         orphaned = self.orphan_recovery_coordination(
             intent, journal_identity, state="orphaned"
@@ -2950,8 +2957,12 @@ class BureauPickupTests(unittest.TestCase):
                             renewed.append(pickup._lease_snapshot(row))
                     pickup.resources.release_resources(owner, keys, expected_leases=renewed)
 
-    def _exercise_scope_transport(self, keys, *, mixed):
-        f = self.orphan_recovery_fixture(keys=keys)
+    def test_orphan_scope_one_reviewed_file_lost_reply_and_recovery(self):
+        keys = [f"path:{self.root}/repository/{name}" for name in ("a.py", "z.py")]
+        self._exercise_scope_transport(keys, mixed=False, additive=True)
+
+    def _exercise_scope_transport(self, keys, *, mixed, additive=False):
+        f = self.orphan_recovery_fixture(keys=keys, file_scope=additive)
         prior, status = f["intent"], f["orphaned"]
         status["lease"] = {"status": "terminal-released-or-expired"}
         status["stored_lease_binding"] = {
@@ -2973,6 +2984,41 @@ class BureauPickupTests(unittest.TestCase):
             "required_resource_keys": keys,
         }
         successor = {**prior, "operator_approval": {"orphan_scope_amendment": transition}}
+        addition = None
+        if additive:
+            revised = json.loads(json.dumps(f["task"]))
+            extra = f"path:{self.root}/repository/docs/generated/operator-context.v1.json"
+            revised["execution"]["grabowski_resources"].append(extra)
+            keys = sorted([*keys, extra])
+            authority = {"kind": "bureau-state-store-task-specs", "revision": 2}
+            for drift in (
+                {**revised, "goal": "other goal"},
+                {**revised, "execution": {**revised["execution"],
+                 "grabowski_resources": [*keys, extra]}},
+                {**revised, "execution": {**revised["execution"],
+                 "grabowski_resources": [*prior["required_resource_keys"], "path:/elsewhere"]}},
+            ):
+                with self.assertRaisesRegex(pickup.BureauPickupError, "task-drift"):
+                    pickup._file_successor_proof(f["run_dir"], prior, drift, authority)
+            addition = pickup._file_successor_proof(f["run_dir"], prior, revised, authority)
+            self.assertEqual([extra], addition["added_resource_keys"])
+            self.assertEqual(spec, addition["previous_spec_sha256"])
+            spec = pickup._sha256(revised)
+            with sqlite3.connect(self.coordination_root / "bureau.sqlite3") as test_store:
+                test_store.execute(
+                    "INSERT INTO task_spec_revisions VALUES(?,?,?,?,?,?,?)",
+                    (revised["id"], 2, 1, spec, json.dumps(revised),
+                     "operator-intake-reviewed-proposal", "2026-09-01T00:00:00Z"),
+                )
+                test_store.execute(
+                    "UPDATE task_specs SET current_revision=2, spec_sha256=? WHERE task_id=?",
+                    (spec, revised["id"]),
+                )
+            for field in ("same_scope", "previous_lease_binding_sha256", "orphan_observed_at_unix"):
+                del transition[field]
+            transition.update(addition, task_spec_sha256=spec,
+                              publication_idempotency_key="operator-intake:" + "1" * 64)
+            successor.update(required_resource_keys=keys, task_sha256=addition["task_sha256"])
         successor.pop("intent_sha256")
         claim = successor["intent_sha256"] = pickup._sha256(successor)
         amendment = {**transition, "intent_sha256": claim}
@@ -2982,7 +3028,22 @@ class BureauPickupTests(unittest.TestCase):
         for field, drift in (("lease_owner_id", "foreign"), ("required_resource_keys", keys[:1])):
             altered = {**preview, "intent": {**successor, field: drift}}
             with self.assertRaisesRegex(pickup.BureauPickupError, "orphan-scope-preview-drift"):
-                pickup._checked_scope_preview(altered, prior, run, spec, head, "d" * 64)
+                pickup._checked_scope_preview(altered, prior, run, spec, head, "d" * 64, addition)
+        if additive:
+            for bad in ({"previous_spec_sha256": "8" * 64}, {"task_revision": 3},
+                        {"publication_idempotency_key": "not-reviewed"}):
+                bad_transition = {**transition, **bad}
+                bad_intent = {**successor, "operator_approval": {
+                    "orphan_scope_amendment": bad_transition,
+                }}
+                del bad_intent["intent_sha256"]
+                bad_claim = bad_intent["intent_sha256"] = pickup._sha256(bad_intent)
+                material = {**bad_transition, "intent_sha256": bad_claim}
+                wrong = {**preview, "intent": bad_intent, "amendment": {
+                    **material, "amendment_sha256": pickup._sha256(material),
+                }}
+                with self.assertRaisesRegex(pickup.BureauPickupError, "orphan-scope-preview-drift"):
+                    pickup._checked_scope_preview(wrong, prior, run, spec, head, "d" * 64, addition)
         owner = prior["lease_owner_id"]
         # A previous repair must remain intact without being replayed for the new claim.
         history = {}
@@ -3019,7 +3080,8 @@ class BureauPickupTests(unittest.TestCase):
         binding = {"owner_id": owner, "resource_keys": keys,
                    "lease_snapshots": [pickup._lease_snapshot(row) for row in leases]}
         active = self.orphan_recovery_coordination(
-            successor, {**f["journal_identity"], "envelope_sha256": "e" * 64},
+            successor, {**f["journal_identity"], "envelope_sha256": "e" * 64,
+                        "task_sha256": successor["task_sha256"]},
             state="assigned", error=None,
         )
         active["stored_lease_binding"] = binding
@@ -3033,6 +3095,7 @@ class BureauPickupTests(unittest.TestCase):
             pass
 
         def invoke(args, **kw):
+            self.assertEqual(prior["task_sha256"], args[args.index("--expected-task-sha256") + 1])
             if "--scope-amendment-apply" in args and len(calls) == 1:
                 raise InterruptedBeforeDispatch
             calls.append(args)

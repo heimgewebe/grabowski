@@ -4159,11 +4159,54 @@ def _task_spec_revision_sha256(task: dict[str, Any]) -> str:
     return _sha256(revision)
 
 
+def _file_successor_proof(directory, intent, task, authority):
+    """Constrain an additive preview. Only Bureau can issue the successor."""
+    # Only an unamended, path-only assignment can take one direct file successor.
+    # Bureau revalidates the parent and reviewed publication before any lease effect.
+    commit = _read_bound_json(directory / "commit-result.json", label="commit-result")
+    before = commit["envelope"].get("task")
+    if (
+        not isinstance(before, dict) or before.get("id") != intent["task_id"]
+        or _task_spec_revision_sha256(before) != intent["task_sha256"]
+        or intent.get("operator_approval", {}).get("orphan_scope_amendment")
+        or authority.get("kind") != "bureau-state-store-task-specs"
+        or authority["revision"] < 2
+    ):
+        raise BureauPickupError("orphan-recovery-task-drift")
+    old = before.get("execution", {}).get("grabowski_resources")
+    new = task.get("execution", {}).get("grabowski_resources")
+    repo = before.get("execution", {}).get("working_repository")
+    if (
+        not isinstance(old, list) or not old or not isinstance(new, list)
+        or not isinstance(repo, str) or not Path(repo).is_absolute() or repo == "/"
+        or repo != (intent.get("workspace") or {}).get("repository")
+        or len(new) != len(old) + 1 or new[:-1] != old
+        or any(not isinstance(k, str) or not k.startswith(f"path:{repo}/")
+               or str(Path(k[5:])) != k[5:] or ".." in Path(k[5:]).parts
+               or ".git" in Path(k[5:]).parts for k in new)
+        or len(set(new)) != len(new) or sorted(old) != intent["required_resource_keys"]
+    ):
+        raise BureauPickupError("orphan-recovery-task-drift")
+    prior, revised = json.loads(json.dumps([before, task]))
+    revised["execution"]["grabowski_resources"] = old
+    for spec in (prior, revised):
+        if isinstance(spec.get("metadata"), dict):
+            spec["metadata"].pop("operator_intake", None)
+    if _task_spec_revision_sha256(prior) != _task_spec_revision_sha256(revised):
+        raise BureauPickupError("orphan-recovery-task-drift")
+    return {
+        "task_sha256": _task_spec_revision_sha256(task),
+        "previous_spec_sha256": _sha256(before), "task_revision": authority["revision"],
+        "added_resource_keys": new[-1:], "required_resource_keys": sorted(new),
+    }
+
+
 def _current_registry_revision_proof(
     current_binding: RegistryBinding,
     intent: dict[str, Any],
     *,
     coordination_root: str | None = None,
+    successor_dir: Path | None = None,
 ) -> dict[str, Any]:
     identity = _validate_registry_binding_identity(current_binding["identity"])
     if identity.get("kind") != "canonical-registry-binding":
@@ -4199,6 +4242,11 @@ def _current_registry_revision_proof(
     if not isinstance(plan, dict):
         raise BureauPickupError("orphan-recovery-plan-invalid")
     plan_sha256 = _sha256(plan)
+    addition = None
+    if task_sha256 != intent.get("task_sha256") and successor_dir is not None:
+        addition = _file_successor_proof(successor_dir, intent, task, task_authority)
+        # CAS still addresses the original run, not the new TaskSpec.
+        task_sha256 = intent["task_sha256"]
     if task_sha256 != intent.get("task_sha256"):
         raise BureauPickupError(
             "orphan-recovery-task-drift",
@@ -4230,6 +4278,7 @@ def _current_registry_revision_proof(
         "plan_sha256": plan_sha256,
         "task_state": task_state,
         "task_authority": task_authority,
+        **({"file_successor": addition} if addition else {}),
     }
 
 
@@ -4245,6 +4294,11 @@ def _journal_run_identity(run_dir: Path, intent: dict[str, Any]) -> dict[str, An
         if confirmed is None or confirmed["intent"] != intent:
             raise BureauPickupError("orphan-scope-journal-drift")
         envelope_sha256 = confirmed["envelope_sha256"]
+        # Verify the root against its own commit. A reviewed amendment may
+        # legitimately change the task hash but never the run or plan.
+        if run.get("task_sha256") != envelope["claim_intent"]["task_sha256"]:
+            raise BureauPickupError("orphan-scope-journal-drift")
+        run = {**run, "task_sha256": intent["task_sha256"]}
     workspace = intent.get("workspace")
     expected = {
         "run_id": intent["run_id"],
@@ -5521,6 +5575,7 @@ def _scope_confirmation(run_dir, envelope_sha256=None):
             "run_id": run_dir.name, "previous_intent_sha256": claim,
             "previous_envelope_sha256": envelope_sha256,
         })
+        _check_scope_link(prior, confirmed["intent"], envelope_sha256)
         prior = confirmed["intent"]
         envelope_sha256 = confirmed["envelope_sha256"]
     return confirmed
@@ -5532,8 +5587,33 @@ def _scope_document(run_dir: Path, label: str) -> dict[str, Any]:
         return _read_bound_json(run_dir / f"{label}.json", label=label)
     return confirmed[label]
 
+def _check_scope_link(prior, successor, envelope):
+    transition = successor["operator_approval"]["orphan_scope_amendment"]
+    keys = prior["required_resource_keys"]
+    added = transition.get("added_resource_keys")
+    changed = prior["task_sha256"] != successor["task_sha256"]
+    if (
+        transition.get("previous_task_sha256") != prior["task_sha256"]
+        or transition.get("task_sha256") != successor["task_sha256"]
+        or transition.get("previous_intent_sha256") != prior["intent_sha256"]
+        or transition.get("previous_envelope_sha256") != envelope
+        or successor["intent_sha256"] != _sha256({
+            k: v for k, v in successor.items() if k != "intent_sha256"
+        })
+        or not isinstance(added, list) or len(added) != int(changed)
+        or successor["required_resource_keys"] != sorted(keys + added)
+        or transition.get("required_resource_keys") != successor["required_resource_keys"]
+        or (changed and (
+            "same_scope" in transition or not added[0].startswith("path:")
+            or not re.fullmatch(r"operator-intake:[0-9a-f]{64}",
+                                transition.get("publication_idempotency_key") or "")
+        ))
+    ):
+        raise BureauPickupError("orphan-scope-journal-drift")
+
+
 def _checked_scope_preview(
-    preview, original, run, spec, head, binding_sha,
+    preview, original, run, spec, head, binding_sha, addition=None,
 ):
     if preview.get("status") != "scope-amendment-preview":
         raise BureauPickupError("orphan-scope-preview-rejected",
@@ -5553,11 +5633,25 @@ def _checked_scope_preview(
         "previous_task_sha256": run["task_sha256"], "task_sha256": run["task_sha256"],
         "required_resource_keys": original["required_resource_keys"], "intent_sha256": claim,
     }
+    baseline = original
+    if addition:
+        if (
+            "same_scope" in amendment or "previous_lease_binding_sha256" in amendment
+            or not re.fullmatch(r"operator-intake:[0-9a-f]{64}",
+                                amendment.get("publication_idempotency_key") or "")
+        ):
+            raise BureauPickupError("orphan-scope-preview-drift")
+        del expected["same_scope"], expected["previous_lease_binding_sha256"]
+        expected.update(addition)
+        baseline = {**original, "task_sha256": addition["task_sha256"],
+                    "required_resource_keys": addition["required_resource_keys"]}
+    elif amendment.get("same_scope") is not True:
+        raise BureauPickupError("orphan-scope-preview-drift")
     if (
-        not binding_sha or not spec or amendment.get("same_scope") is not True
+        not binding_sha or not spec
         or preview["approval_decision"].get("allowed") is not True
         or any(amendment.get(k) != v for k, v in expected.items())
-        or successor != {**original, "intent_sha256": claim,
+        or successor != {**baseline, "intent_sha256": claim,
                          "operator_approval": successor["operator_approval"]}
         or claim == original["intent_sha256"]
         or claim != _sha256({k: v for k, v in successor.items() if k != "intent_sha256"})
@@ -5582,16 +5676,18 @@ def _confirmed_scope(run_dir, original, identity, status):
          "previous_envelope_sha256": identity["envelope_sha256"], "run_id": run_dir.name},
     )
     successor, acquisition = pending["intent"], pending["acquisition"]
+    _check_scope_link(original, successor, identity["envelope_sha256"])
     _validate_acquisition(acquisition)
     envelope = status["run"]["envelope_sha256"]
     if (
         not SHA256_RE.fullmatch(envelope) or envelope == identity["envelope_sha256"]
         or binding["owner_id"] != original["lease_owner_id"]
-        or binding["resource_keys"] != original["required_resource_keys"]
+        or binding["resource_keys"] != successor["required_resource_keys"]
+        or acquisition["claim_intent_sha256"] != successor["intent_sha256"]
         or generation != [_lease_snapshot(row) for row in acquisition["leases"]]
     ):
         raise BureauPickupError("orphan-scope-generation-drift")
-    revised = {**identity, "envelope_sha256": envelope}
+    revised = {**identity, "envelope_sha256": envelope, "task_sha256": successor["task_sha256"]}
     _validate_resumed_run(status, successor, acquisition, revised)
     return {**pending, "envelope_sha256": envelope}
 
@@ -5756,6 +5852,7 @@ def _resume_same_scope(request, binding, candidate, revision, guard, observe):
     successor, digest = _checked_scope_preview(
         invoke("--scope-amendment-preview"), original, run, spec, head[0],
         candidate["coordination"]["stored_lease_binding"]["lease_binding_sha256"],
+        revision.get("file_successor"),
     )
     keys = successor["required_resource_keys"]
     groups = _preflight_acquisition_groups(successor, request)
@@ -5808,6 +5905,8 @@ def _resume_same_scope(request, binding, candidate, revision, guard, observe):
             resources.release_resources(owner, keys, expected_leases=generation)
             raise
     # The journal write itself may have raced with an expiry or a replacement.
+    if revision.get("file_successor") and guard() != run:
+        raise BureauPickupError("orphan-scope-pre-apply-run-drift")
     current = resources.inspect_resources(keys)
     if sorted(current) != keys or [_lease_snapshot(current[k]) for k in keys] != generation:
         raise BureauPickupError("orphan-scope-pre-apply-generation-drift")
@@ -5954,10 +6053,24 @@ def _recover_selected_orphan(
     acquisition = candidate["acquisition"]
     journal_identity = candidate["journal_identity"]
     ancestry = _registry_successor_proof(candidate["stored_binding"], current_binding)
+    already_resumed = candidate.get("already_resumed") is True
+    initial = candidate["coordination"]
+    changed = already_resumed and initial["claim_intent_sha256"] != intent["intent_sha256"]
+    expired = (
+        not already_resumed and request["task_id"] == intent["task_id"]
+        and request["approval_level"] == "operator" and request["create_workspace"]
+        and initial.get("lease", {}).get("status") == "terminal-released-or-expired"
+        and journal_identity["workspace_path"] and intent["required_resource_keys"]
+        and _scope_recovery_keys_supported(intent)
+    )
+    options = {}
+    if (
+        (expired or changed) and request["task_id"] == intent["task_id"]
+        and request["approval_level"] == "operator" and request["create_workspace"]
+    ):
+        options["successor_dir"] = candidate["run_dir"]
     revision = _current_registry_revision_proof(
-        current_binding,
-        intent,
-        coordination_root=request["coordination_root"],
+        current_binding, intent, coordination_root=request["coordination_root"], **options,
     )
     # Registry ancestry remains anchored to the immutable original journal.
     registry_candidate = candidate
@@ -5982,7 +6095,6 @@ def _recover_selected_orphan(
         registry_candidate, current_binding, ancestry, revision
     )
     _assert_registry_binding(current_binding)
-    already_resumed = candidate.get("already_resumed") is True
     pre_resume: dict[str, Any] | None = None
     run: dict[str, Any] | None = None
 
@@ -6000,10 +6112,13 @@ def _recover_selected_orphan(
         nonlocal post_lease_run, post_lease_revision
         _assert_registry_binding(current_binding)
         current_revision = _current_registry_revision_proof(
-            current_binding,
-            intent,
-            coordination_root=request["coordination_root"],
+            current_binding, intent, coordination_root=request["coordination_root"], **options,
         )
+        if (
+            ("file_successor" in revision or "file_successor" in current_revision)
+            and current_revision != revision
+        ):
+            raise BureauPickupError("orphan-recovery-task-drift")
         observed = observe()
         if _completed_orphan_reconciliation(
             candidate["run_dir"], observed, intent, acquisition,
@@ -6030,15 +6145,6 @@ def _recover_selected_orphan(
             pre_resume = observed
             run = validated
 
-    initial = candidate["coordination"]
-    changed = already_resumed and initial["claim_intent_sha256"] != intent["intent_sha256"]
-    expired = (
-        not already_resumed and request["task_id"] == intent["task_id"]
-        and request["approval_level"] == "operator" and request["create_workspace"]
-        and initial.get("lease", {}).get("status") == "terminal-released-or-expired"
-        and journal_identity["workspace_path"] and intent["required_resource_keys"]
-        and _scope_recovery_keys_supported(intent)
-    )
     if changed or expired:
         def guard():
             _guard_recovery_authority(post_effect=False)
@@ -6052,6 +6158,14 @@ def _recover_selected_orphan(
                 request, current_binding, candidate, revision, guard, observe,
             )
         confirmed = _confirmed_scope(candidate["run_dir"], intent, journal_identity, readback)
+        addition = revision.get("file_successor")
+        if addition or confirmed["intent"]["task_sha256"] != intent["task_sha256"]:
+            amendment = confirmed["intent"]["operator_approval"]["orphan_scope_amendment"]
+            if (
+                not addition or any(amendment.get(k) != v for k, v in addition.items())
+                or amendment["task_spec_sha256"] != revision["task_authority"]["spec_sha256"]
+            ):
+                raise BureauPickupError("orphan-scope-generation-drift")
         confirmed.pop("receipt_sha256")
         receipt = _orphan_recovery_write_receipt(
             _scope_confirmation_path(candidate["run_dir"], intent), confirmed,
