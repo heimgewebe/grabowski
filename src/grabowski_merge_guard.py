@@ -4311,7 +4311,7 @@ def repository_policy_ci_probe(
         or base_update_guard.get("repository") != repo_slug
         or base_update_guard.get("base_branch") != base_branch
         or is_cross_repository is not False
-        or merge_state != "CLEAN"
+        or merge_state not in ("CLEAN", "UNSTABLE")
         or not isinstance(repo_slug, str)
         or re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo_slug) is None
         or type(pr_number) is not int or pr_number < 1
@@ -4366,6 +4366,10 @@ def repository_policy_ci_probe(
             "local_validation_task_id": local_validation_task_id,
         })
         return probe
+
+    # Optional hosted failures may coexist with valid local evidence only.
+    if merge_state != "CLEAN":
+        return block("repository_policy_ci_route_not_eligible")
 
     try:
         names = _repository_policy_expected_checks(

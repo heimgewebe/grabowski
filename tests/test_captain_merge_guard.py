@@ -3690,6 +3690,28 @@ class InfraLocalValidationAuthorityTests(unittest.TestCase):
         newer, _ = self.probe(local_validation_task_id=self.task)
         self.assertNotEqual(result["binding_sha256"], newer["binding_sha256"])
 
+    def test_unstable_requires_explicit_local_authority(self):
+        local = {"merge_state": "UNSTABLE", "local_validation_task_id": self.task}
+        result, verify = self.probe(**local)
+        self.assertEqual("green", result["status"])
+        self.assertEqual(merge_guard.REPOSITORY_LOCAL_VALIDATION_CI_SOURCE, result["source"])
+        verify.assert_called_once()
+        for overrides in (
+            {"merge_state": "BLOCKED"},
+            {"merge_state": "DIRTY"},
+            {"local_validation_task_id": None},
+            {"required_checks": {"status": "green", "required_check_count": 1,
+                                 "required_check_names": ["validate"]}},
+        ):
+            with self.subTest(overrides=overrides):
+                result, verify = self.probe(**(local | overrides))
+                self.assertEqual("blocked", result["status"])
+                verify.assert_not_called()
+        self.policy = None
+        hosted, verify = self.probe(merge_state="UNSTABLE")
+        self.assertEqual(["repository_policy_ci_route_not_eligible"], hosted["errors"])
+        verify.assert_not_called()
+
     def test_missing_receipt_and_hosted_required_checks_never_fall_back(self):
         cases = (
             {},
