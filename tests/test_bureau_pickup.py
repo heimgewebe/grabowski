@@ -2906,12 +2906,22 @@ class BureauPickupTests(unittest.TestCase):
                 with self.assertRaisesRegex(pickup.BureauPickupError, "guard-checkout-drift"):
                     acquire(assessor)
                 linked["head"] = transition["workspace_head"]
+                previous = None
                 for state in ("managed_active_attention", "unclassified_clean"):
                     linked["lifecycle_state"] = state
-                    acquired = acquire(assessor)
+                    with mock.patch.object(pickup.resources, "_now", return_value=now):
+                        acquired = acquire(assessor)
                     snapshots = [pickup._lease_snapshot(row) for row in acquired["leases"]]
                     self.assertEqual(keys, [row["resource_key"] for row in snapshots])
                     self.assertNotEqual(original["metadata_sha256"], snapshots[-1]["metadata_sha256"])
+                    if previous is not None:
+                        for old, new in zip(previous, snapshots):
+                            self.assertEqual(old["acquired_at_unix"], new["acquired_at_unix"])
+                            self.assertNotEqual(old["metadata_sha256"], new["metadata_sha256"])
+                        with self.assertRaises(RuntimeError):
+                            pickup.resources.release_resources(owner, keys, expected_leases=previous)
+                        self.assertEqual(keys, sorted(pickup.resources.inspect_resources(keys)))
+                    previous = snapshots
                     pickup.resources.release_resources(owner, keys, expected_leases=snapshots)
 
     def _exercise_scope_transport(self, keys, *, mixed):

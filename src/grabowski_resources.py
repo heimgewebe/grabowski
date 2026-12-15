@@ -6561,8 +6561,13 @@ def acquire_resources(
     _work_lane_no_renew_preserved: bool = False,
     _commit_precondition: Any | None = None,
     _user_systemd_stop_recovery_fence_id: str | None = None,
+    _bureau_scope_generation: bool = False,
 ) -> dict[str, Any]:
     owner = _owner(owner_id)
+    if _bureau_scope_generation and (
+        BUREAU_RUN_OWNER_RE.fullmatch(owner) is None or not callable(_commit_precondition)
+    ):
+        raise ValueError("scope generation requires a guarded Bureau run")
     task_owner_match = re.fullmatch(r"task:([0-9a-f]{24})", owner)
     keys = normalize_resource_keys(resource_keys)
     if any(key.startswith("gate:github-merge:") for key in keys):
@@ -6876,6 +6881,11 @@ def acquire_resources(
             persisted_metadata = dict(sanitized_metadata)
             if nonconflict_exception is not None:
                 persisted_metadata["nonconflict_exception"] = nonconflict_exception
+            if _bureau_scope_generation:
+                # A released group may be reacquired by the same run in the
+                # same second. Keep a single fresh server nonce per group.
+                # Live reentry below preserves the stored metadata and hash.
+                persisted_metadata[SERVER_LEASE_GENERATION_NONCE_KEY] = os.urandom(16).hex()
             metadata_json, metadata_sha256 = _metadata(persisted_metadata)
             requested_identity_metadata = _lease_identity_metadata(
                 persisted_metadata,

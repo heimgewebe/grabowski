@@ -5711,6 +5711,7 @@ def _acquire_scope_generation(
                 ttl_seconds=group["ttl_seconds"], metadata=group["metadata"],
                 nonconflict_proof=group["nonconflict_proof"], _commit_precondition=precondition,
                 admission_assessor=assessor if name.startswith("repo:") else None,
+                _bureau_scope_generation=True,
             )
             _validate_acquired_group(owner, group, result)
             held.update({row["resource_key"]: _lease_snapshot(row) for row in result["leases"]})
