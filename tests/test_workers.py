@@ -8028,6 +8028,36 @@ globalThis.fetch = async () => ({
             self.assertNotIn(value, json.dumps(outcome))
             self.assertNotIn(value, json.dumps([call.args[0] for call in audit.call_args_list]))
 
+    def test_browser_target_value_is_complete_and_absent_from_audit(self) -> None:
+        worker = self._running_browser(port=9766)
+        selection = {"role": "textbox", "name_contains": "Memo",
+                     "expected_origin": "https://example.invalid"}
+        before = self._semantic_state_payload(
+            origin=selection["expected_origin"], elements=[{
+                "backend_node_id": "201", "role": "textbox", "name": "Memo",
+            }],
+        )
+        before["state"]["observation_filter"] = selection
+        detail = {"value": "A  B\n" * 200}
+        with patch.object(workers.operator, "_require_operator_capability"), patch.object(
+            workers.operator, "_require_operator_mutation"
+        ) as mutate, patch.object(
+            workers, "_observe", return_value=self._running_observation()
+        ), patch.object(
+            workers, "_run_node_browser_semantic", side_effect=[before, before, dict(before, detail=detail)]
+        ), patch.object(workers.base, "_append_audit_with_digest", return_value="a" * 64) as audit:
+            outcome = workers.grabowski_browser_worker_semantic(
+                worker["worker_id"], "act", action_kind="read_value", observation_filter=selection)
+        self.assertTrue(outcome["ok"], outcome)
+        self.assertEqual(outcome.pop("target_detail"), detail)
+        self.assertEqual(outcome["effect_state"], "not_applicable")
+        mutate.assert_not_called()
+        self.assertNotIn("A  B", repr(outcome))
+        self.assertNotIn("A  B", repr(audit.call_args_list))
+        with self.assertRaises(ValueError):
+            workers._normalize_browser_observation_filter(
+                {"role": "visual", "expected_origin": selection["expected_origin"], "x": "-1", "y": "2"})
+
     def test_exact_pointer_gateway_resolves_and_revalidates_target(self) -> None:
         for index, (action, role, effect) in enumerate((
             ("click_gridcell", "gridcell", "network_navigation"),
@@ -8688,7 +8718,6 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
             "origin-drift": "target-identity",
             "interrupted-client": "client-transport",
             "command-timeout": "cdp-timeout",
-            "response-limit": "response-limit",
             "websocket-close": "browser-transport",
         }
         for scenario in ("denied", "origin-drift", "interrupted-client", "command-timeout",
@@ -8916,8 +8945,12 @@ globalThis.WebSocket=FixtureWebSocket;
                             # Inject an oversized provider response into the actual
                             # semantic/framing path; not a claim about live page size.
                             (root / "large-response").write_text("1")
-                            self.assertIsNone(exchange({**common, "op": "read_state"}))
-                            self.assertEqual(process.wait(timeout=5), 1)
+                            self.assertEqual(exchange({**common, "op": "read_state"}), {
+                                "schema_version": 1, "ok": False, "result_code": "protocol", "state": None})
+                            (root / "large-response").unlink()
+                            self.assertEqual(exchange({"op": "attachment_status"}), {"ready": True})
+                            self.assertEqual(exchange({**common, "op": "read_state"})["state"], observed_state)
+                            self.assertIsNone(process.poll())
                             commands = (root / "commands").read_text().splitlines()
                             self.assertNotIn("Page.navigate", commands)
                             self.assertNotIn("Browser.close", commands)
@@ -9024,6 +9057,31 @@ class NativeFormChromiumTests(unittest.TestCase):
             root = Path(directory)
             (root / "index.html").write_text("""<!doctype html><meta charset=utf-8>
 <title>Native form fixture</title>
+<button type=button style="position:fixed;left:0;top:0;width:95px;z-index:2"
+ onclick="count('Point');this.remove()">Point test</button>
+<label><textarea aria-label="Extended memo" style="position:fixed;right:5px;top:5px;z-index:2"></textarea></label>
+<button type=button onclick="for(const el of document.querySelectorAll('.privacy-example'))el.remove();this.remove()">Clear examples</button>
+<span class=privacy-example id=indirect style="position:absolute;top:2110px">API token</span>
+<input class=privacy-example aria-labelledby=indirect value=fixture-only style="position:absolute;top:2100px">
+<button type=button aria-label="Seal widget" onclick="document.getElementById('host').attachShadow({mode:'closed'}).innerHTML='<input autocomplete=one-time-code>';this.remove()">Seal widget</button>
+<div id=host></div>
+<button type=button onclick="const field=document.getElementById('custom-field');field.hidden=!field.hidden;
+ this.textContent=field.hidden?'Show sample':'Hide sample'">Show sample</button>
+<div id=custom-field role=textbox aria-label="Secret token display" hidden
+ style="position:fixed;left:120px;top:80px">fixture-only</div>
+<button type=button onclick="const field=document.getElementById('sample-display');field.hidden=!field.hidden;
+ this.textContent=field.hidden?'Show internals':'Hide internals'">Show internals</button>
+<button type=button onclick="const field=document.getElementById('outside');field.hidden=!field.hidden;
+ this.textContent=field.hidden?'Show overflow':'Hide overflow'">Show overflow</button>
+<div id=outside role=textbox aria-label="API token" hidden
+ style="position:absolute;left:680px;top:100px;width:10px;text-indent:-200px">fixture-only</div>
+<sample-display id=sample-display hidden style="position:fixed;left:120px;top:80px">fixture-only</sample-display>
+<script>
+customElements.define('sample-display',class extends HTMLElement {
+  constructor(){super(); const ax=this.attachInternals();ax.role='textbox';ax.ariaLabel='API key'}
+});
+</script>
+<script>document.querySelector('textarea').value='a  b'.repeat(100)</script>
 <style>demo-button,demo-radio{display:block;width:130px;height:25px}</style>
 <div role=tree><div role=treeitem tabindex=0 aria-selected=false onclick="count('Tree');this.setAttribute('aria-selected','true')">Tree</div>
 <div role=treeitem aria-selected=false aria-disabled=true onclick="count('Blocked')">Blocked</div></div>
@@ -9048,7 +9106,7 @@ function count(id){let p=document.createElement('p');p.role='heading';p.innerTex
 <label>Second <input type=radio name=choice></label>
 <label>Locked <input disabled></label>
 <label>Readonly <input readonly></label>
-<label>Password <input type=password></label>
+<label class=privacy-example style="position:absolute;top:2000px">Password <input type=password></label>
 <label>Duplicate <input></label><label>Duplicate <input></label>
 <label>Changing <input onchange="this.replaceWith(this.cloneNode())"></label>
 <label>Moved field <input oninput="this.setAttribute('form','alternate')" onchange="document.getElementById('drift-events').value++"></label>
@@ -9132,6 +9190,70 @@ document.querySelector('select').addEventListener('change',()=>{
                     self.assertLess(time.monotonic(), ready_deadline, ready)
                     time.sleep(.1)
 
+                # Read full field contents without copying them to the snapshot.
+                def target(op, role, name, **more):
+                    observed = call("read_state", role, name)
+                    self.assertTrue(observed["ok"], observed)
+                    state = observed["state"]
+                    self.assertEqual(len(state["elements"]), 1, state)
+                    return call(op, role, name, expected_state=state,
+                                expected_element=state["elements"][0], **more)
+
+                self.assertEqual(target("read_value", "textbox", "Extended memo")["detail"],
+                                 {"value": "a  b" * 100})
+                self.assertFalse(target("read_value", "textbox", "Password")["ok"])
+                private = target("read_value", "textbox", "API token")
+                self.assertFalse(private["ok"])
+                self.assertNotIn("fixture-only", json.dumps(private))
+                self.assertEqual(target("read_value", "combobox", "Visibility")["detail"],
+                                 {"selected": [{"label": "Public", "value": "Public"}]})
+                operation("set_native_value", "textbox", "Password", "dummy", False)
+                self.assertTrue(target("click_button", "button", "Clear examples")["ok"])
+                self.assertTrue(target("mouse_move", "button", "Point test")["ok"])
+                visual = {"role": "visual", "expected_origin": origin, "x": "26", "y": "12"}
+                point = call("read_state", "", "", observation_filter=visual)["state"]
+                args = dict(observation_filter=visual, expected_state=point,
+                            expected_element=point["elements"][0])
+                view = call("inspect_view", "", "", **args)
+                self.assertTrue(view["ok"], view)
+                self.assertTrue(view["detail"]["jpeg"].startswith("/9j/"))
+                self.assertTrue(call("mouse_click", "", "", **args)["ok"])
+                self.assertEqual(len(call("read_state", "heading", "Effect Point")["state"]["elements"]), 1)
+                self.assertFalse(call("mouse_click", "", "", **args)["ok"])
+                self.assertTrue(target("mouse_click", "textbox", "Extended memo")["ok"])
+                self.assertTrue(target("key_press", "textbox", "Extended memo", text_value="End")["ok"])
+                self.assertFalse(target("key_press", "textbox", "Extended memo", text_value="Enter")["ok"])
+                self.assertTrue(target("click_button", "button", "Show sample")["ok"])
+                nearby = call("read_state", "", "", observation_filter=visual)["state"]
+                args = dict(observation_filter=visual, expected_state=nearby,
+                            expected_element=nearby["elements"][0])
+                blocked = call("inspect_view", "", "", **args)
+                self.assertEqual(blocked["result_code"], "element-contract")
+                self.assertNotIn("detail", blocked)
+                self.assertTrue(target("click_button", "button", "Hide sample")["ok"])
+                self.assertTrue(call("inspect_view", "", "", **args)["ok"])
+                self.assertTrue(target("click_button", "button", "Show internals")["ok"])
+                def nearby_crop():
+                    current = call("read_state", "", "", observation_filter=visual)["state"]
+                    return call("inspect_view", "", "", observation_filter=visual, expected_state=current,
+                                expected_element=current["elements"][0])
+                masked = nearby_crop()
+                self.assertEqual(masked["result_code"], "element-contract")
+                self.assertNotIn("detail", masked)
+                self.assertTrue(target("click_button", "button", "Hide internals")["ok"])
+                self.assertTrue(nearby_crop()["ok"])
+                self.assertTrue(target("click_button", "button", "Show overflow")["ok"])
+                overflow = nearby_crop()
+                self.assertEqual(overflow["result_code"], "element-contract")
+                self.assertNotIn("detail", overflow)
+                self.assertTrue(target("click_button", "button", "Hide overflow")["ok"])
+                self.assertTrue(nearby_crop()["ok"])
+                self.assertTrue(target("click_button", "button", "Seal widget")["ok"])
+                protected = target("inspect_view", "textbox", "Extended memo")
+                self.assertFalse(protected["ok"])
+                self.assertEqual(protected["result_code"], "element-contract")
+                self.assertNotIn("detail", protected)
+
                 for role, name, op, expected, clicks in (
                     ("treeitem", "Tree", "click_treeitem", True, 1),
                     ("treeitem", "Blocked", "click_treeitem", False, 0),
@@ -9184,7 +9306,6 @@ document.querySelector('select').addEventListener('change',()=>{
                 operation("set_native_value", "spinbutton", "Count", "99", False)
                 operation("set_native_value", "textbox", "Locked", "x", False)
                 operation("set_native_value", "textbox", "Readonly", "x", False)
-                operation("set_native_value", "textbox", "Password", "dummy", False)
                 operation("set_native_value", "textbox", "Changing", "x", False)
                 operation("set_native_value", "textbox", "Moved field", "x", False)
                 operation("set_native_value", "textbox", "Changed type", "x", False)

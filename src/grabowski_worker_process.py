@@ -573,6 +573,7 @@ const attachedOperations = new Set([
   'read_state', 'navigate', 'activate', 'scroll_into_view', 'click_button',
   'click_treeitem', 'click_gridcell', 'hover_button', 'fill_text', 'press_enter',
   'set_native_value', 'verify_native_value',
+  'read_value', 'inspect_view', 'mouse_move', 'mouse_click', 'key_press',
 ]);
 const attachedPageMethods = new Set([
   'Page.getFrameTree', 'Page.createIsolatedWorld', 'Runtime.evaluate',
@@ -581,7 +582,7 @@ const attachedPageMethods = new Set([
   'Accessibility.getPartialAXTree', 'DOM.resolveNode', 'Runtime.releaseObject',
   'Page.navigate', 'Runtime.enable', 'Page.enable', 'DOM.enable',
   'Accessibility.enable', 'Runtime.callFunctionOn', 'Input.dispatchMouseEvent',
-  'Input.insertText', 'Input.dispatchKeyEvent',
+  'Input.insertText', 'Input.dispatchKeyEvent', 'Page.captureScreenshot',
 ]);
 
 function readPrivateAttachmentFile(filename, limit, privateMode = true) {
@@ -849,6 +850,7 @@ async function runPersonalAttachment(bindingPath) {
       let wire = Buffer.alloc(0);
       let accepted = false;
       let executing = false;
+      let readOnly = false;
       let responded = false;
       let timer = setTimeout(() => client.destroy(), 5000);
       client.on('close', () => {
@@ -863,7 +865,11 @@ async function runPersonalAttachment(bindingPath) {
         clearTimeout(timer);
         const line = JSON.stringify(payload) + '\n';
         if (Buffer.byteLength(line) > 65536) {
-          if (executing) stop(1, 'response-limit');
+          // Overlong reads are local projection errors. No effect is in flight.
+          if (executing && readOnly) {
+            responded = true;
+            client.end(JSON.stringify({schema_version:1,ok:false,result_code:'protocol',state:null})+'\n');
+          } else if (executing) stop(1, 'response-limit');
           else client.destroy();
           return;
         }
@@ -905,7 +911,11 @@ async function runPersonalAttachment(bindingPath) {
           }
           const allowed = new Set(['schema_version', 'port', 'timeout_ms', 'op',
             'observation_filter', 'expected_state', 'expected_element', 'text_value', 'navigation_target']);
-          if (busy || !ready || !attachedOperations.has(request.op) ||
+          if (busy) {
+            respond({schema_version:1, ok:false, result_code:'transport', state:null});
+            return;
+          }
+          if (!ready || !attachedOperations.has(request.op) ||
               request.schema_version !== 1 || request.port !== identity.port ||
               !Number.isInteger(request.timeout_ms) || request.timeout_ms < 5000 ||
               request.timeout_ms > 30000 || Object.keys(request).some(k => !allowed.has(k))) {
@@ -914,6 +924,7 @@ async function runPersonalAttachment(bindingPath) {
           }
           busy = true;
           executing = true;
+          readOnly = ['read_state','read_value','inspect_view','verify_native_value'].includes(request.op);
           clearTimeout(timer);
           timer = setTimeout(() => stop(1, 'request-timeout'), request.timeout_ms + 3000);
           const outcome = await runSemantic(request, transport);

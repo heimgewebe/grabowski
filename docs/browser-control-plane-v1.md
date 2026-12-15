@@ -1,5 +1,36 @@
 # Browser Control Plane v1
 
+## Gezielte Beobachtung und Bedienung
+
+Bei `grabowski_browser_worker_semantic` bindet `expected_origin` die Auswahl
+an den geöffneten Tab. Für ein benanntes Ziel dienen `role` und der exakte
+Name in `name_contains`. Für ein unbeschriftetes Ziel liefert
+`{"role":"visual","expected_origin":"https://example.org","x":"320","y":"200"}`
+den Treffer in CSS-Pixeln relativ zum sichtbaren Fenster. Die Koordinaten
+sind Dezimalstrings. Ein verdecktes oder ersetztes Ziel neu beobachten.
+
+1. Mit `observe` Snapshot und Element ermitteln.
+2. Mit `act` denselben Filter und beide IDs verwenden. `inspect_view` liefert
+   in `target_detail` den JPEG-Ausschnitt als Base64 sowie Lage und Größe
+   in CSS-Pixeln. Der Ausschnitt ist höchstens 640 × 400 Pixel groß.
+   Bei erkannten Zugangsfeldern oder eingebetteten Dokumenten im Ausschnitt
+   wird kein Bild ausgegeben. Bilder und Werte vertraulich behandeln.
+3. `read_value` liefert den vollständigen Wert eines Formularfelds, bei
+   Auswahlfeldern alle ausgewählten Optionen. Für eindeutige benannte Felder
+   kann der Server die IDs selbst ermitteln. Die Ausgabe ist auf 48000 Bytes
+   begrenzt. Zu große Antworten scheitern ohne abgeschnittenen Erfolgswert.
+4. `mouse_move` und `mouse_click` adressieren den Treffer. Für `key_press`
+   muss das Element den Fokus besitzen. `text_value` nimmt Pfeiltasten
+   (etwa `ArrowDown`), Home, End, PageUp, PageDown, Escape oder Tab an.
+   Texteingabe und Formularänderungen laufen über die bestehenden Aktionen.
+   Nach der Bedienung die fachliche Wirkung separat prüfen. Bei unklarem
+   Ausgang keine Wiederholung ohne neuen Befund.
+
+Eine wiederverwendete persönliche Verbindung behält ihre ursprüngliche
+Laufzeit. `remaining_seconds` gibt die verbleibende Zeit zum Abrufzeitpunkt
+an. Ein übergroßes Leseergebnis beendet die Verbindung nicht. Bei ungeklärtem
+Schreibausgang bleiben die bisherigen Schutzmaßnahmen wirksam.
+
 ## Zweck
 
 Die Browser-Control-Plane hält die dauerhafte Browserautorität in Grabowski und trennt sie von einem einzelnen Browser, Transportprotokoll oder Vendor-MCP. Sie ergänzt den bestehenden Browser-Worker-Lifecycle, ersetzt ihn aber nicht.
