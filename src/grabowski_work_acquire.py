@@ -4874,55 +4874,251 @@ def _require_same_checkout_import_leases(
             raise RuntimeError("same-checkout object import successor lease generation drifted")
 
 
-def _import_same_checkout_successor_object(
-    inputs: dict[str, Any], *, before_fetch: Callable[[], None],
+def _exact_import_object_present(repo: Path, head: str) -> bool:
+    observed = _git_runner(repo, ["--no-replace-objects", "cat-file", "-t", head])
+    if observed.get("timed_out") is True or observed.get("stdout_truncated") is True:
+        raise RuntimeError("exact object observation failed")
+    if observed.get("returncode") == 0:
+        if str(observed.get("stdout", "")).strip() != "commit":
+            raise RuntimeError("exact import object is not a commit")
+        return True
+    if observed.get("returncode") not in {1, 128}:
+        raise RuntimeError("exact object observation failed")
+    return False
+
+
+class _ExactRemoteObjectDrift(RuntimeError):
+    def __init__(self, observed_head: str) -> None:
+        super().__init__("exact object import remote head drifted")
+        self.observed_head = observed_head
+
+
+class _FreshBaseImportObsolete(RuntimeError):
+    def __init__(self, resolution: dict[str, Any]) -> None:
+        super().__init__("fresh base import target absent after verified remote drift")
+        self.resolution = resolution
+
+
+def _materialize_exact_remote_object(
+    inputs: dict[str, Any], *, source_branch: str,
+    before_fetch: Callable[[], None], reuse_present: bool = False,
 ) -> None:
-    """Import only an exact already observed PR head, never refs or a worktree."""
-    # Share the existing native SSH-target validation and pinning contract.
+    """Shared, pinned, ref-isolated exact object transport; caller owns admission."""
     import grabowski_grips as grips
 
     repo = Path(inputs["repo"])
-    branch, head = inputs["branch"], inputs["base_head"]
-    if branch in {"main", "master"}:
-        raise RuntimeError("same-checkout object import requires a non-protected PR branch")
+    branch, head = source_branch, inputs["base_head"]
     receipt: dict[str, Any] = {"checks": []}
     runner = grips._default_command_runner
     remote = grips._validate_remote_materialization_target(repo, "origin", receipt, runner)
     shallow = runner(repo, ["rev-parse", "--is-shallow-repository"])
     if shallow.get("returncode") != 0 or str(shallow.get("stdout", "")).strip() != "false":
-        raise RuntimeError("same-checkout object import requires a non-shallow repository")
-    if grips._remote_materialization_head(
+        raise RuntimeError("exact object import requires a non-shallow repository")
+    observed_head = grips._remote_materialization_head(
         repo, remote, branch, receipt, runner, "remote_head_before", head,
-    ) != head:
-        raise RuntimeError("same-checkout object import remote head drifted")
-    pinned, config = grips._remote_materialization_pinned_target(remote)
-    # The caller owns the successor lock and writer barrier. Persist intent
-    # after transport preflight, but before the first possible object write.
-    before_fetch()
-    fetch = runner(repo, [
-        "-c", config,
-        "-c", "protocol.ext.allow=never",
-        "-c", "fetch.writeCommitGraph=false",
-        "-c", "gc.auto=0",
-        "-c", "maintenance.auto=false",
-        "fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
-        "--no-prune", "--refmap=", "--upload-pack=git-upload-pack", pinned, head,
-    ])
-    if fetch.get("returncode") != 0 or fetch.get("timed_out") is True:
-        raise RuntimeError("same-checkout exact object import failed")
-    observed = _git_runner(repo, ["--no-replace-objects", "cat-file", "-t", head])
-    if (
-        observed.get("returncode") != 0
-        or observed.get("timed_out") is True
-        or observed.get("stdout_truncated") is True
-        or str(observed.get("stdout", "")).strip() != "commit"
-    ):
-        raise RuntimeError("same-checkout exact successor commit was not materialized")
+    )
+    if observed_head != head:
+        raise _ExactRemoteObjectDrift(observed_head)
+    if not (reuse_present and _exact_import_object_present(repo, head)):
+        pinned, config = grips._remote_materialization_pinned_target(remote)
+        # Persist intent after transport preflight, before any possible object write.
+        before_fetch()
+        fetch = runner(repo, [
+            "-c", config,
+            "-c", "protocol.ext.allow=never",
+            "-c", "fetch.writeCommitGraph=false",
+            "-c", "gc.auto=0",
+            "-c", "maintenance.auto=false",
+            "fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+            "--no-prune", "--refmap=", "--upload-pack=git-upload-pack", pinned, head,
+        ])
+        if fetch.get("returncode") != 0 or fetch.get("timed_out") is True:
+            raise RuntimeError("exact object import failed")
+        if not _exact_import_object_present(repo, head):
+            raise RuntimeError("exact commit was not materialized")
     if grips._remote_materialization_head(
         repo, remote, branch, receipt, runner, "remote_head_after_import", head,
         effect_started=True,
     ) != head:
-        raise RuntimeError("same-checkout object import remote head changed during fetch")
+        raise RuntimeError("exact object import remote head changed during fetch")
+
+
+def _import_same_checkout_successor_object(
+    inputs: dict[str, Any], *, before_fetch: Callable[[], None],
+) -> None:
+    """Import only an exact already observed PR head, never refs or a worktree."""
+    branch = inputs["branch"]
+    if branch in {"main", "master"}:
+        raise RuntimeError("same-checkout object import requires a non-protected PR branch")
+    _materialize_exact_remote_object(inputs, source_branch=branch, before_fetch=before_fetch)
+
+
+def _fresh_base_import_record(
+    record: dict[str, Any] | None, inputs: dict[str, Any],
+) -> dict[str, Any] | None:
+    journal = (record or {}).get("object_import")
+    if not isinstance(journal, dict) or journal.get("kind") != "fresh_protected_base":
+        return None
+    if (
+        journal.get("inputs_sha256") != _sha(inputs)
+        or journal.get("target_head") != inputs["base_head"]
+        or journal.get("source_branch") != "main"
+        or journal.get("state") not in {"pending", "verified"}
+        or not isinstance(journal.get("preimage"), dict)
+        or type(journal.get("attempt_count")) is not int
+        or journal["attempt_count"] < 0
+    ):
+        raise RuntimeError("fresh base object import journal binding differs")
+    if (record or {}).get("state") == "ready" and journal["state"] != "verified":
+        raise RuntimeError("ready work lane has an unresolved base object import")
+    return journal
+
+
+def _fresh_base_import_preimage(inputs: dict[str, Any]) -> dict[str, Any]:
+    """Prove that the requested worktree/branch has not been created."""
+    repo, target = Path(inputs["repo"]), Path(inputs["target_path"])
+    branch = inputs["branch"]
+    if branch in {"main", "master"} or os.path.lexists(target):
+        raise RuntimeError("fresh base object import requires an absent non-protected worktree")
+
+    def read(argv: list[str], expected_returncode: int = 0) -> str:
+        observed = _git_runner(repo, argv)
+        if (
+            observed.get("returncode") != expected_returncode
+            or observed.get("timed_out") is True
+            or observed.get("stdout_truncated") is True
+        ):
+            raise RuntimeError("fresh base object import preimage cannot be established")
+        return str(observed.get("stdout", ""))
+
+    if Path(read(["rev-parse", "--show-toplevel"]).strip()).resolve(strict=True) != repo:
+        raise RuntimeError("fresh base object import repository root differs")
+    entries = worktree_ensure._parse_worktrees(read(["worktree", "list", "--porcelain"]))
+    if any(
+        worktree_ensure._same_path(str(entry.get("path", "")), target)
+        or entry.get("branch") == branch
+        for entry in entries
+    ):
+        raise RuntimeError("fresh base object import target or branch is registered")
+    read(["show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], expected_returncode=1)
+    return {
+        "physical_checkout": physical_checkout.capture_physical_checkout_identity(repo),
+        "canonical_head": read(["rev-parse", "--verify", "HEAD"]).strip(),
+        "target_path": str(target), "branch": branch,
+    }
+
+
+def _fresh_base_import_scope_matches(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    # The canonical HEAD is historical observation, not checkout identity.
+    # Retain it in the original journal without binding recovery to its value.
+    return (
+        {key: value for key, value in left.items() if key != "canonical_head"}
+        == {key: value for key, value in right.items() if key != "canonical_head"}
+    )
+
+
+def _fresh_base_import_has_inner_receipt(
+    inputs: dict[str, Any], lifecycle_source: dict[str, str],
+) -> bool:
+    ensure_inputs = worktree_ensure._normalize_inputs(_ensure_parameters(inputs, lifecycle_source))
+    with worktree_ensure._locked_receipt(ensure_inputs["idempotency_key"]) as (path, _):
+        return worktree_ensure._read_receipt(path) is not None
+
+
+def _materialize_fresh_base_object(
+    inputs: dict[str, Any], acquired: dict[str, Any], lifecycle_source: dict[str, str],
+    previous: dict[str, Any] | None, persist: Callable[[dict[str, Any]], None],
+) -> dict[str, Any]:
+    """Import only the exact live origin/main base, before any checkout intent."""
+    ensure_inputs = worktree_ensure._normalize_inputs(_ensure_parameters(inputs, lifecycle_source))
+    # Same existing lane/checkout/resource barriers as successor object import.
+    # An inner receipt delegates recovery to the native existing-effect path;
+    # it never authorizes fresh creation here.
+    with worktree_ensure._locked_receipt(ensure_inputs["idempotency_key"]) as (path, _):
+        if worktree_ensure._read_receipt(path) is not None:
+            raise RuntimeError("fresh base import cannot precede an existing worktree receipt")
+        with checkouts._operation_lock(), closing(resources._database()) as resource_guard:
+            resource_guard.execute("BEGIN IMMEDIATE")
+            _require_same_checkout_import_leases(resource_guard, inputs, acquired)
+            preimage = _fresh_base_import_preimage(inputs)
+            if previous is not None and not _fresh_base_import_scope_matches(
+                previous["preimage"], preimage,
+            ):
+                raise RuntimeError("fresh base object import preimage drifted")
+            journal = dict(previous) if previous is not None else {
+                "kind": "fresh_protected_base", "inputs_sha256": _sha(inputs),
+                "source_branch": "main", "target_head": inputs["base_head"],
+                "preimage": preimage, "attempt_count": 0,
+                "initial_lease_receipt_sha256": _sha(acquired),
+                "initial_preserved_lease_snapshots": [
+                    _lease_snapshot(row, owner_id=inputs["lease_owner_id"])
+                    for row in acquired["leases"]
+                    if row["resource_key"] in acquired["preserved"]
+                ],
+            }
+
+            def before_fetch() -> None:
+                nonlocal journal
+                if journal.get("state") == "verified":
+                    # A lost previously verified object is not permission to
+                    # overwrite the original journal or silently fetch again.
+                    raise RuntimeError("verified fresh base object no longer readable")
+                journal = {
+                    **journal, "state": "pending", "attempt_count": journal["attempt_count"] + 1,
+                    "last_fetch_intent_at_unix": int(time.time()),
+                    "last_fetch_lease_receipt_sha256": _sha(acquired),
+                    "last_readback": "target_absent",
+                }
+                persist(journal)
+
+            repo = Path(inputs["repo"])
+            head = inputs["base_head"]
+            # The journal binds the exact commit to the original authorized
+            # protected source. A local object-only readback needs no new
+            # remote authorization; actual fetches still use the pinned gate.
+            if previous is None or not _exact_import_object_present(repo, head):
+                try:
+                    _materialize_exact_remote_object(
+                        inputs, source_branch="main", before_fetch=before_fetch,
+                        reuse_present=True,
+                    )
+                except _ExactRemoteObjectDrift as exc:
+                    if previous is None:
+                        raise
+                    _require_same_checkout_import_leases(resource_guard, inputs, acquired)
+                    observed_preimage = _fresh_base_import_preimage(inputs)
+                    if not _fresh_base_import_scope_matches(preimage, observed_preimage):
+                        raise RuntimeError("fresh base object import preimage changed") from exc
+                    if not _exact_import_object_present(repo, head):
+                        # No checkout/branch was created; other transferred
+                        # objects are not proven absent. Preserve the journal.
+                        raise _FreshBaseImportObsolete({
+                            "state": "obsolete",
+                            "journal_sha256": _sha(previous),
+                            "target_head": head,
+                            "observed_remote_head": exc.observed_head,
+                            "exact_object_present": False,
+                            "checkout_effect_observed": False,
+                            "other_object_effects": "not_established",
+                            "preimage": observed_preimage,
+                            "lease_receipt_sha256": _sha(acquired),
+                        }) from exc
+            _require_same_checkout_import_leases(resource_guard, inputs, acquired)
+            if not _fresh_base_import_scope_matches(
+                _fresh_base_import_preimage(inputs), preimage,
+            ):
+                raise RuntimeError("fresh base object import preimage changed")
+            if not _exact_import_object_present(repo, head):
+                raise RuntimeError("exact fresh base object readback failed")
+            if previous is not None and previous["state"] == "verified":
+                return previous
+            verified = {
+                **journal, "state": "verified",
+                "last_readback": "exact_commit_present_and_bound",
+                "readback_at_unix": int(time.time()),
+            }
+            persist(verified)
+            return verified
 
 
 def _derive_same_checkout_handoff(
@@ -5557,7 +5753,7 @@ def _recover_interrupted_ensure(
         (not (pending_absence or pending_denial) and (
             existing.get("error_class") not in {
                 "ResourceSchemaInventoryChanged", "CHECKOUT_HANDOFF_PENDING",
-                "CHECKOUT_OBJECT_IMPORT_PENDING",
+                "CHECKOUT_OBJECT_IMPORT_PENDING", "FRESH_BASE_OBJECT_IMPORT_VERIFIED",
             }
             or existing.get("effect_observed") is not None
             or existing.get("worktree_receipt") is not None
@@ -5974,7 +6170,9 @@ def acquire_work(
             lifecycle_source = existing.get("lifecycle_source") or _lifecycle_source(inputs)
         if (
             existing is not None and existing.get("state") == "blocked"
-            and existing.get("error_class") == "VERIFIED_CREATE_ABSENT"
+            and existing.get("error_class") in {
+                "VERIFIED_CREATE_ABSENT", "FRESH_BASE_IMPORT_OBSOLETE",
+            }
             and existing.get("effect_observed") is False
             and (existing.get("compensation") or {}).get("state") == "complete"
         ):
@@ -6027,7 +6225,23 @@ def acquire_work(
                 "durable_receipt_path": str(receipt_path),
                 "replayed": True,
             }
-        if existing is not None and existing.get("state") == "outcome_unknown":
+        fresh_import = _fresh_base_import_record(existing, inputs)
+        fresh_import_reentry = (
+            existing is not None and existing.get("state") == "outcome_unknown"
+            and existing.get("error_class") in {
+                "FRESH_BASE_OBJECT_IMPORT_PENDING", "FRESH_BASE_OBJECT_IMPORT_VERIFIED",
+            }
+            and fresh_import is not None
+            and existing.get("effect_observed") is None
+            and existing.get("authority") is None
+            and existing.get("compensation") is None
+            and existing.get("acquisition") is None
+            and existing.get("worktree_receipt") is None
+            and predecessor is None and prior_handoff is None
+            and existing_writer_job is None and existing_writer_start is None
+            and not _fresh_base_import_has_inner_receipt(inputs, lifecycle_source)
+        )
+        if existing is not None and existing.get("state") == "outcome_unknown" and not fresh_import_reentry:
             recovered = _recover_interrupted_ensure(
                 existing, inputs, lifecycle_source, receipt_path,
                 inspect_resource_fn=inspect_resource_fn,
@@ -6092,8 +6306,8 @@ def acquire_work(
             **({"source_publication": existing["source_publication"]}
                if existing is not None and "source_publication" in existing else {}),
             **({"object_import": existing["object_import"]}
-               if prior_handoff is not None and isinstance(existing.get("object_import"), dict)
-               else {}),
+               if (prior_handoff is not None or fresh_import is not None)
+               and isinstance(existing.get("object_import"), dict) else {}),
             **(
                 {"writer_job": existing_writer_job}
                 if existing_writer_job is not None
@@ -6521,16 +6735,144 @@ def acquire_work(
                 "compensation": None, "next_action": "reconcile_checkout_handoff",
             })
         ensure_parameters = _ensure_parameters(inputs, lifecycle_source, handoff)
+        fresh_import_attempted = False
+
+        def fresh_import_payload(journal: dict[str, Any]) -> dict[str, Any]:
+            pending = journal["state"] == "pending"
+            return {
+                **base_record, "state": "outcome_unknown", "decision": "HARD_BLOCK",
+                "authority": None, "lease_receipt": acquired, **group_evidence,
+                "object_import": journal, "effect_observed": None, "compensation": None,
+                "error_class": (
+                    "FRESH_BASE_OBJECT_IMPORT_PENDING" if pending
+                    else "FRESH_BASE_OBJECT_IMPORT_VERIFIED"
+                ),
+                "next_action": "reconcile_fresh_base_object_import",
+            }
+
+        def materialize_fresh_base() -> None:
+            nonlocal fresh_import_attempted
+            fresh_import_attempted = True
+            try:
+                verified = _materialize_fresh_base_object(
+                    inputs, acquired, lifecycle_source, fresh_import,
+                    lambda journal: _write_state(receipt_path, fresh_import_payload(journal)),
+                )
+            except Exception as exc:
+                # A pre-effect denial may use normal no-checkout-effect compensation;
+                # a journaled fetch must never be treated as an absent effect.
+                if _fresh_base_import_record(_read_state(receipt_path), inputs) is None:
+                    raise worktree_ensure.WorktreeEnsurePreflight(str(exc)) from exc
+                raise
+            base_record["object_import"] = verified
+
+        def fresh_import_failure(exc: Exception, *, pending_only: bool) -> dict[str, Any] | None:
+            if not fresh_import_attempted:
+                return None
+            journal = _fresh_base_import_record(_read_state(receipt_path), inputs)
+            if journal is None or (pending_only and journal["state"] != "pending"):
+                return None
+            record = _write_state(receipt_path, {
+                **fresh_import_payload(journal), "error": str(exc)[:2048],
+            })
+            return {**record, "durable_receipt_path": str(receipt_path), "replayed": existing is not None}
+
         try:
             if continuation_preimage is not None:
                 output = existing["worktree_receipt"]
             else:
-                output = ensure_worktree_fn(
-                    ensure_parameters,
-                    runner,
-                    inspect_resource_fn,
-                )
+                # A definite acquisition conflict may have left an older
+                # unresolved object import in an otherwise blocked receipt.
+                # Never turn the now-local object into unchecked authority.
+                if fresh_import_reentry or (
+                    fresh_import is not None and fresh_import["state"] == "pending"
+                ):
+                    materialize_fresh_base()
+                try:
+                    output = ensure_worktree_fn(ensure_parameters, runner, inspect_resource_fn)
+                except worktree_ensure.WorktreeEnsurePreflight as exc:
+                    if (
+                        handoff is not None or predecessor is not None
+                        or fresh_import_attempted
+                        or str(exc) != "base_head is not the exact readable commit requested"
+                    ):
+                        raise
+                    materialize_fresh_base()
+                    output = ensure_worktree_fn(ensure_parameters, runner, inspect_resource_fn)
+        except _FreshBaseImportObsolete as exc:
+            # The original lane owns the import journal. On a proven
+            # obsolete target release its exact attempt generations, not
+            # unrelated leases that were preserved by the initial acquire.
+            journal = fresh_import
+            if journal is None or _sha(journal) != exc.resolution["journal_sha256"]:
+                raise RuntimeError("fresh base obsolete readback journal differs") from exc
+            initial_preserved = journal.get("initial_preserved_lease_snapshots")
+            if initial_preserved is None:
+                original = (existing or {}).get("lease_receipt")
+                if not isinstance(original, dict) or _sha(original) != journal["initial_lease_receipt_sha256"]:
+                    fenced = fresh_import_failure(exc, pending_only=False)
+                    if fenced is not None:
+                        return fenced
+                    raise
+                initial_preserved = [
+                    _lease_snapshot(row, owner_id=inputs["lease_owner_id"])
+                    for row in original["leases"]
+                    if row["resource_key"] in original["preserved"]
+                ]
+            initial_by_key = {row["resource_key"]: row for row in initial_preserved}
+            release_groups = []
+            for group in acquisitions:
+                # The native compensation path first restores exact
+                # preserved renewals, then releases the recorded snapshots.
+                restored = {
+                    row["resource_key"]: row
+                    for row in (group.get("preserved_renewal") or {}).get("original_leases", [])
+                }
+                snapshots = [
+                    restored.get(row["resource_key"], _lease_snapshot(row, owner_id=inputs["lease_owner_id"]))
+                    for row in group["receipt"]["leases"]
+                ]
+                release_groups.append({
+                    **group,
+                    "attempt_lease_snapshots": [
+                        row for row in snapshots
+                        if row["resource_key"] not in initial_by_key
+                        or not _same_handoff_lease_generation(initial_by_key[row["resource_key"]], row)
+                    ],
+                })
+            resolved = {
+                **base_record, "object_import": journal,
+                "fresh_import_resolution": exc.resolution,
+                "error_class": "FRESH_BASE_IMPORT_OBSOLETE",
+                "error": str(exc), "authority": None,
+                "effect_observed": False,
+            }
+            compensation, complete = _compensate_acquisitions(
+                owner_id=inputs["lease_owner_id"], plan=acquisition_plan,
+                acquisitions=release_groups, release_resources_fn=release_resources_fn,
+                receipt_path=receipt_path, base_record=resolved, lease_receipt=acquired,
+            )
+            record = _write_state(receipt_path, {
+                **resolved, "state": "blocked" if complete else "outcome_unknown",
+                "decision": "AUTO_PREPARE_FAILED" if complete else "HARD_BLOCK",
+                "lease_receipt": acquired, **group_evidence,
+                "compensation": compensation,
+                "next_action": (
+                    "plan_new_lane_after_obsolete_base" if complete
+                    else "reconcile_lease_compensation_before_retry"
+                ),
+            })
+            if audit_fn is not None:
+                audit_fn({
+                    "operation": "work-acquire", "lane_id": lane_id,
+                    "state": record["state"], "inputs_sha256": inputs_sha256,
+                    "effect_observed": False, "fresh_import_resolution": exc.resolution,
+                })
+            return {**record, "durable_receipt_path": str(receipt_path), "replayed": existing is not None}
         except worktree_ensure.WorktreeEnsurePreflight as exc:
+            fenced = fresh_import_failure(exc, pending_only=True)
+            if fenced is not None:
+                return fenced
             if handoff is not None and "advance_from_head" in handoff:
                 record = _write_state(receipt_path, {
                     **base_record, "state": "outcome_unknown", "decision": "HARD_BLOCK",
@@ -6584,6 +6926,9 @@ def acquire_work(
                 })
             return {**record, "durable_receipt_path": str(receipt_path), "replayed": existing is not None}
         except Exception as exc:
+            fenced = fresh_import_failure(exc, pending_only=False)
+            if fenced is not None:
+                return fenced
             record = _write_state(
                 receipt_path,
                 {

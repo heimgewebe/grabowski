@@ -176,5 +176,55 @@ class IntentReplacementRoundtripTests(unittest.TestCase):
         )
 
 
+class LocalCallerIdentityTests(unittest.TestCase):
+    def test_unregistered_mutation_denied_before_dispatch(self):
+        import grabowski_mcp as server
+        with mock.patch.object(server, "_transport_connector_identity", return_value=None), \
+             mock.patch.object(server, "_transport_connector_identity_required", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "identity is required"):
+                server._transport_authorize_connector_tool(None, "grabowski_task_start", {})
+            with self.assertRaisesRegex(RuntimeError, "identity is required"):
+                server._transport_authorize_connector_tool(None, "grip_run", {
+                    "name": "transport-roundtrip", "allow_mutation": True,
+                })
+
+    def test_nabu_limits_both_carrier_and_actual_target(self):
+        import hashlib
+        import grabowski_connector_policy as rules
+        import grabowski_mcp as server
+        objective, desc = "Ein konkreter lokaler Auftrag", "Ein messbares Ergebnis"
+        oid = "goo-nabu-" + hashlib.sha256((objective + "\n" + desc).encode()).hexdigest()[:20]
+        op = {"name": "operator-obligation-open", "allow_mutation": True,
+              "parameters": {"obligation_id": oid, "objective": objective,
+                             "acceptance": [{"id": "result", "description": desc}]}}
+        p = {"action": "begin", "target_tool_name": "grip_run", "target_arguments": op}
+        outer = {"name": "transport-roundtrip", "parameters": p, "allow_mutation": True}
+        policy = {"mode": "allowlist", "allowed_tools": ["grip_run", "grabowski_status",
+                  "grabowski_task_start"], "enforced": True}
+        with mock.patch.object(server, "_transport_connector_identity", return_value="nabu"), \
+             mock.patch.object(server, "_transport_registered_tool_names", return_value=set()), \
+             mock.patch.object(rules, "load_policy", return_value=policy):
+            def check(name, args):
+                return server._transport_authorize_connector_tool(None, name, args)
+            self.assertTrue(check("grabowski_status", {"view": "minimal"}))
+            self.assertTrue(check("grip_run", op))
+            self.assertTrue(check("grip_run", outer))
+            p.update(action="execute", challenge_receipt_sha256="b" * 64)
+            self.assertTrue(check("grip_run", outer))
+            for bad in [dict(op, name="branch-publish"), dict(op, profile="operator"),
+                        dict(op, parameters=dict(op["parameters"], objective="Anderer Auftrag")),
+                        dict(op, name="operator-obligation-close",
+                             parameters={"obligation_id": "goo-foreign-abcdef"}),
+                        dict(outer, parameters=dict(p))]:
+                p["target_arguments"] = bad
+                with self.assertRaisesRegex(RuntimeError, "not authorized"):
+                    check("grip_run", outer)
+            p.update(target_tool_name="grabowski_task_start", target_arguments={"argv": ["sh"]})
+            with self.assertRaisesRegex(RuntimeError, "not authorized"):
+                check("grip_run", outer)
+            with self.assertRaisesRegex(RuntimeError, "not authorized"):
+                check("grabowski_task_start", p["target_arguments"])
+
+
 if __name__ == "__main__":
     unittest.main()
