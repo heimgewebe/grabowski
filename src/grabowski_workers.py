@@ -5158,42 +5158,18 @@ async function visualElement(identity, selection) {
 
 const sensitiveName = /password|passwort|passcode|secret|token|otp|api[\s_-]*key|einmalcode|(?:^|[\s_-])pin\b/i;
 
-// AX names can come from ElementInternals, not from reflected DOM attributes.
-// Check the whole crop in the same isolated world. Missing geometry is not
-// evidence that an identified secret is outside the viewport.
-async function checkAccessibleTargets(ctx, crop, selected) {
+// ElementInternals can supply names without reflected DOM attributes.
+// Bounds are not a proof of pixel isolation: overflow, shadows and transforms
+// may paint even an offscreen widget into the crop. Never return pixels
+// with a known sensitive AX source anywhere in the document.
+async function checkAccessibleTargets(image, selected) {
   const {nodes}=await call('Accessibility.getFullAXTree');
   if (!Array.isArray(nodes) || !nodes.length || nodes.length>80000)
     throw new Error('protocol');
-  const examined=new Set();
   for (const node of nodes) {
-    if (!sensitiveName.test(node.name?.value||'') &&
-        !sensitiveName.test(node.description?.value||'')) continue;
-    // Chromium exposes text fragments without their own DOM node.
-    // Bind these to their owning static text, preserving the geometry check.
-    const id=node.backendDOMNodeId ?? (node.role?.value==='InlineTextBox'
-      ? nodes.find(p=>p.nodeId===node.parentId && p.role?.value==='StaticText')?.backendDOMNodeId
-      : undefined);
-    if (id===selected) throw new Error('element-contract');
-    if (!crop || examined.has(id)) continue;
-    if (!Number.isSafeInteger(id) || id<=0 || examined.size>=64) throw new Error('element-contract');
-    examined.add(id);
-    const resolved=await call('DOM.resolveNode',{backendNodeId:id,executionContextId:ctx});
-    const objectId=resolved.object?.objectId;
-    if (!objectId) throw new Error('element-contract');
-    try {
-      const probe=await call('Runtime.callFunctionOn',{objectId,returnByValue:true,
-        arguments:[{value:crop}],functionDeclaration:function(c) {
-          const n=this.nodeType===3 ? this.parentElement : this;
-          if (!n || !n.isConnected || n.ownerDocument!==document ||
-              !(n instanceof Element) || scrollX+c.left!==c.pageX || scrollY+c.top!==c.pageY)
-            return false;
-          const b=n.getBoundingClientRect();
-          return b.width>0 && b.height>0 && (b.right<=c.left || b.bottom<=c.top ||
-            b.left>=c.left+c.width || b.top>=c.top+c.height);
-        }.toString()});
-      if (probe.exceptionDetails || probe.result?.value!==true) throw new Error('element-contract');
-    } finally { await call('Runtime.releaseObject',{objectId}); }
+    if (!image && node.backendDOMNodeId!==selected) continue;
+    if (sensitiveName.test(node.name?.value||'') ||
+        sensitiveName.test(node.description?.value||'')) throw new Error('element-contract');
   }
 }
 
@@ -5260,7 +5236,15 @@ function inspectBoundTarget(origin, point, mode, accessibleName, sensitivePatter
       if (n.shadowRoot) roots.push(n.shadowRoot);
       // Any element can label a private value, including custom widgets
       // and display:contents wrappers. Do not prefilter by tag or role.
-      if (!n.matches('iframe,frame,object,embed') && !secret(n)) continue;
+      if (secret(n)) {
+        // Only display:none prevents even positioned or overflowing children
+        // from painting. A zero-sized box or visibility:hidden cannot prove it.
+        let parent=n;
+        while (parent && getComputedStyle(parent).display!=='none')
+          parent=parent.parentElement || parent.getRootNode().host;
+        if (!parent) return null;
+      }
+      if (!n.matches('iframe,frame,object,embed')) continue;
       if (getComputedStyle(n).display==='contents') return null;
       const b=n.getBoundingClientRect();
       if (b.width && b.height && b.right>left && b.bottom>top && b.left<left+width &&
@@ -5328,7 +5312,7 @@ async function boundInteraction() {
       arguments:[before.origin,point,request.op,expected.name,sensitiveName.source].map(value=>({value}))});
     if (!result.result?.value || result.exceptionDetails) throw new Error('element-contract');
     if (request.op==='inspect_view' || request.op==='read_value')
-      await checkAccessibleTargets(ctx,request.op==='inspect_view' ? result.result.value : null,
+      await checkAccessibleTargets(request.op==='inspect_view',
         Number(expected.backend_node_id));
     return result.result.value;
   };

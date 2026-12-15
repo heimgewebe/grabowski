@@ -9060,8 +9060,9 @@ class NativeFormChromiumTests(unittest.TestCase):
 <button type=button style="position:fixed;left:0;top:0;width:95px;z-index:2"
  onclick="count('Point');this.remove()">Point test</button>
 <label><textarea aria-label="Extended memo" style="position:fixed;right:5px;top:5px;z-index:2"></textarea></label>
-<span id=indirect style="position:absolute;top:2110px">API token</span>
-<input aria-labelledby=indirect value=fixture-only style="position:absolute;top:2100px">
+<button type=button onclick="for(const el of document.querySelectorAll('.privacy-example'))el.remove();this.remove()">Clear examples</button>
+<span class=privacy-example id=indirect style="position:absolute;top:2110px">API token</span>
+<input class=privacy-example aria-labelledby=indirect value=fixture-only style="position:absolute;top:2100px">
 <button type=button aria-label="Seal widget" onclick="document.getElementById('host').attachShadow({mode:'closed'}).innerHTML='<input autocomplete=one-time-code>';this.remove()">Seal widget</button>
 <div id=host></div>
 <button type=button onclick="const field=document.getElementById('custom-field');field.hidden=!field.hidden;
@@ -9070,6 +9071,10 @@ class NativeFormChromiumTests(unittest.TestCase):
  style="position:fixed;left:120px;top:80px">fixture-only</div>
 <button type=button onclick="const field=document.getElementById('sample-display');field.hidden=!field.hidden;
  this.textContent=field.hidden?'Show internals':'Hide internals'">Show internals</button>
+<button type=button onclick="const field=document.getElementById('outside');field.hidden=!field.hidden;
+ this.textContent=field.hidden?'Show overflow':'Hide overflow'">Show overflow</button>
+<div id=outside role=textbox aria-label="API token" hidden
+ style="position:absolute;left:680px;top:100px;width:10px;text-indent:-200px">fixture-only</div>
 <sample-display id=sample-display hidden style="position:fixed;left:120px;top:80px">fixture-only</sample-display>
 <script>
 customElements.define('sample-display',class extends HTMLElement {
@@ -9101,7 +9106,7 @@ function count(id){let p=document.createElement('p');p.role='heading';p.innerTex
 <label>Second <input type=radio name=choice></label>
 <label>Locked <input disabled></label>
 <label>Readonly <input readonly></label>
-<label style="position:absolute;top:2000px">Password <input type=password></label>
+<label class=privacy-example style="position:absolute;top:2000px">Password <input type=password></label>
 <label>Duplicate <input></label><label>Duplicate <input></label>
 <label>Changing <input onchange="this.replaceWith(this.cloneNode())"></label>
 <label>Moved field <input oninput="this.setAttribute('form','alternate')" onchange="document.getElementById('drift-events').value++"></label>
@@ -9202,6 +9207,8 @@ document.querySelector('select').addEventListener('change',()=>{
                 self.assertNotIn("fixture-only", json.dumps(private))
                 self.assertEqual(target("read_value", "combobox", "Visibility")["detail"],
                                  {"selected": [{"label": "Public", "value": "Public"}]})
+                operation("set_native_value", "textbox", "Password", "dummy", False)
+                self.assertTrue(target("click_button", "button", "Clear examples")["ok"])
                 self.assertTrue(target("mouse_move", "button", "Point test")["ok"])
                 visual = {"role": "visual", "expected_origin": origin, "x": "26", "y": "12"}
                 point = call("read_state", "", "", observation_filter=visual)["state"]
@@ -9234,6 +9241,12 @@ document.querySelector('select').addEventListener('change',()=>{
                 self.assertEqual(masked["result_code"], "element-contract")
                 self.assertNotIn("detail", masked)
                 self.assertTrue(target("click_button", "button", "Hide internals")["ok"])
+                self.assertTrue(nearby_crop()["ok"])
+                self.assertTrue(target("click_button", "button", "Show overflow")["ok"])
+                overflow = nearby_crop()
+                self.assertEqual(overflow["result_code"], "element-contract")
+                self.assertNotIn("detail", overflow)
+                self.assertTrue(target("click_button", "button", "Hide overflow")["ok"])
                 self.assertTrue(nearby_crop()["ok"])
                 self.assertTrue(target("click_button", "button", "Seal widget")["ok"])
                 protected = target("inspect_view", "textbox", "Extended memo")
@@ -9293,7 +9306,6 @@ document.querySelector('select').addEventListener('change',()=>{
                 operation("set_native_value", "spinbutton", "Count", "99", False)
                 operation("set_native_value", "textbox", "Locked", "x", False)
                 operation("set_native_value", "textbox", "Readonly", "x", False)
-                operation("set_native_value", "textbox", "Password", "dummy", False)
                 operation("set_native_value", "textbox", "Changing", "x", False)
                 operation("set_native_value", "textbox", "Moved field", "x", False)
                 operation("set_native_value", "textbox", "Changed type", "x", False)
