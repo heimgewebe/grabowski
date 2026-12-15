@@ -9060,7 +9060,7 @@ class NativeFormChromiumTests(unittest.TestCase):
 <button type=button style="position:fixed;left:0;top:0;width:95px;z-index:2"
  onclick="count('Point');this.remove()">Point test</button>
 <label><textarea aria-label="Extended memo" style="position:fixed;right:5px;top:5px;z-index:2"></textarea></label>
-<span id=indirect>API token</span>
+<span id=indirect style="position:absolute;top:2110px">API token</span>
 <input aria-labelledby=indirect value=fixture-only style="position:absolute;top:2100px">
 <button type=button aria-label="Seal widget" onclick="document.getElementById('host').attachShadow({mode:'closed'}).innerHTML='<input autocomplete=one-time-code>';this.remove()">Seal widget</button>
 <div id=host></div>
@@ -9068,6 +9068,14 @@ class NativeFormChromiumTests(unittest.TestCase):
  this.textContent=field.hidden?'Show sample':'Hide sample'">Show sample</button>
 <div id=custom-field role=textbox aria-label="Secret token display" hidden
  style="position:fixed;left:120px;top:80px">fixture-only</div>
+<button type=button onclick="const field=document.getElementById('sample-display');field.hidden=!field.hidden;
+ this.textContent=field.hidden?'Show internals':'Hide internals'">Show internals</button>
+<sample-display id=sample-display hidden style="position:fixed;left:120px;top:80px">fixture-only</sample-display>
+<script>
+customElements.define('sample-display',class extends HTMLElement {
+  constructor(){super(); const ax=this.attachInternals();ax.role='textbox';ax.ariaLabel='API key'}
+});
+</script>
 <script>document.querySelector('textarea').value='a  b'.repeat(100)</script>
 <style>demo-button,demo-radio{display:block;width:130px;height:25px}</style>
 <div role=tree><div role=treeitem tabindex=0 aria-selected=false onclick="count('Tree');this.setAttribute('aria-selected','true')">Tree</div>
@@ -9093,7 +9101,7 @@ function count(id){let p=document.createElement('p');p.role='heading';p.innerTex
 <label>Second <input type=radio name=choice></label>
 <label>Locked <input disabled></label>
 <label>Readonly <input readonly></label>
-<label>Password <input type=password style="position:absolute;top:2000px"></label>
+<label style="position:absolute;top:2000px">Password <input type=password></label>
 <label>Duplicate <input></label><label>Duplicate <input></label>
 <label>Changing <input onchange="this.replaceWith(this.cloneNode())"></label>
 <label>Moved field <input oninput="this.setAttribute('form','alternate')" onchange="document.getElementById('drift-events').value++"></label>
@@ -9217,6 +9225,16 @@ document.querySelector('select').addEventListener('change',()=>{
                 self.assertNotIn("detail", blocked)
                 self.assertTrue(target("click_button", "button", "Hide sample")["ok"])
                 self.assertTrue(call("inspect_view", "", "", **args)["ok"])
+                self.assertTrue(target("click_button", "button", "Show internals")["ok"])
+                def nearby_crop():
+                    current = call("read_state", "", "", observation_filter=visual)["state"]
+                    return call("inspect_view", "", "", observation_filter=visual, expected_state=current,
+                                expected_element=current["elements"][0])
+                masked = nearby_crop()
+                self.assertEqual(masked["result_code"], "element-contract")
+                self.assertNotIn("detail", masked)
+                self.assertTrue(target("click_button", "button", "Hide internals")["ok"])
+                self.assertTrue(nearby_crop()["ok"])
                 self.assertTrue(target("click_button", "button", "Seal widget")["ok"])
                 protected = target("inspect_view", "textbox", "Extended memo")
                 self.assertFalse(protected["ok"])
