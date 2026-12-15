@@ -734,6 +734,12 @@ def agent_bootstrap(*, friction_limit: int = 100, outcome_limit: int = 200, repo
         "chronik_first": chronik_first,
         "adler_sidecar": ADLER_SIDECAR,
         "native_lane_advice": NATIVE_LANE_ADVICE,
+        "diagnostic_practice": {
+            "when": ["failure", "hang", "resource_pressure", "regression"],
+            "first": "Use current scoped evidence for the affected process, revision or CI step before edits.",
+            "host_fallback": "For missing Heim-PC data follow countercheck.diagnostics and resolved_locator.diagnosticToolkit.",
+            "verification": "Measure only gaps. Recheck the affected user path and report residual uncertainty.",
+        },
         "countercheck": {
             "authority": "advisory_only",
             "inventory": "grabowski_coding_agent_catalog.quota_pool_runtime",

@@ -10042,6 +10042,13 @@ def _agent_execution_build_plan(
     return execution_plan.validate_execution_plan(plan)
 
 
+DIAGNOSTIC_HINT = (
+    "For failures, hangs or regressions, check current evidence before edits. "
+    "For missing Heim-PC data use native reads, then host.diagnostics in the installed "
+    "Operator-Entry (diagnosticToolkit). Stay within scope. Recheck the affected path after a fix."
+)
+
+
 def _agent_execution_source_request(
     parameters: dict[str, Any],
     receipt: Receipt,
@@ -10333,7 +10340,7 @@ def _agent_execution_source_request(
         raise GripPreflightError("canonical scoped writer route binding is incomplete")
     writer_argv = _agent_execution_route_command(
         selected_writer,
-        prompt=objective,
+        prompt=DIAGNOSTIC_HINT + "\n\n" + objective,
         role="writer",
     )
     if verification_policy == "independent_review":
