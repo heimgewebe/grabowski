@@ -3788,6 +3788,57 @@ class InfraLocalValidationAuthorityTests(unittest.TestCase):
 
 
 class NativeLocalValidationReceiptTests(unittest.TestCase):
+    def test_validation_role_rejects_hidden_files_before_execution_and_attests_visibility(self):
+        import grabowski_agent_role as role
+
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory).resolve()
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(repo), *args]).decode().strip()
+            git("init", "-q")
+            makefile = repo / "Makefile"
+            makefile.write_text("validate:\n\tfalse\n")
+            git("add", "Makefile")
+            git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
+            head = git("rev-parse", "HEAD")
+            _, diff, dirty = role.current_binding(repo, head)
+            self.assertFalse(dirty)
+            output = repo / "receipt.json"
+            argv = [
+                "--role", "tests", "--repository", str(repo),
+                "--expected-head", head, "--expected-base-head", head,
+                "--expected-diff-sha256", diff, "--expected-dirty", "false",
+                "--output", str(output), "--", "make", "validate",
+            ]
+            with mock.patch.object(role, "sandbox_argv", return_value=["make", "validate"]), \
+                 mock.patch.object(role, "runtime_sandbox_argv", side_effect=lambda args: args), \
+                 mock.patch.object(role, "run_bounded_capture") as run:
+                for flag in ("assume-unchanged", "skip-worktree"):
+                    with self.subTest(flag=flag):
+                        git("update-index", "--" + flag, "Makefile")
+                        makefile.write_text("validate:\n\ttrue\n")
+                        with self.assertRaisesRegex(RuntimeError, "hidden index"):
+                            role.main(argv)
+                        run.assert_not_called()
+                        self.assertFalse(output.exists())
+                        makefile.write_text("validate:\n\tfalse\n")
+                        git("update-index", "--no-" + flag, "Makefile")
+                run.return_value = mock.Mock(
+                    returncode=1, stdout_sha256="a" * 64, stderr_sha256="b" * 64,
+                    stdout_bytes=0, stderr_bytes=0, stdout_tail="", stderr_tail="",
+                    output_limit_exceeded=False,
+                )
+                with mock.patch.object(role, "toolchain_probe", return_value={"passed": True}):
+                    self.assertEqual(1, role.main(argv))
+                run.assert_called_once()
+                self.assertEqual(role.VALIDATION_INDEX_CHECK, json.loads(output.read_text())["index_visibility"])
+                output.unlink()
+                run.side_effect = lambda *a, **kw: (
+                    git("update-index", "--assume-unchanged", "Makefile"), run.return_value
+                )[1]
+                self.assertEqual(125, role.main(argv))
+                self.assertNotIn("index_visibility", json.loads(output.read_text()))
+
     def test_native_task_receipt_is_source_and_command_bound(self):
         import grabowski_agent_role as role
         import grabowski_self_review_producer as producer
@@ -3818,6 +3869,7 @@ class NativeLocalValidationReceiptTests(unittest.TestCase):
                 "head_before": head, "head_after": head, "diff_after": diff,
                 "worktree_dirty_after": False, "argv_sha256": role.digest(command),
                 "sandbox": role.SANDBOX_LABEL, "returncode": 0,
+                "index_visibility": role.VALIDATION_INDEX_CHECK,
             }
 
             def write_receipt(changes=None):
@@ -3868,7 +3920,7 @@ class NativeLocalValidationReceiptTests(unittest.TestCase):
                     {"expected_head": "f" * 40}, {"expected_base_head": "f" * 40},
                     {"diff_after": "f" * 64}, {"worktree_dirty_after": True},
                     {"returncode": 1}, {"argv_sha256": "f" * 64},
-                    {"sandbox": "other"},
+                    {"sandbox": "other"}, {"index_visibility": None},
                 ):
                     with self.subTest(changed=changed):
                         write_receipt(changed)

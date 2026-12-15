@@ -4129,6 +4129,7 @@ def _local_validation_task_evidence(
         "head_before": head_sha, "head_after": head_sha, "diff_after": diff,
         "worktree_dirty_after": False, "argv_sha256": role.digest(command),
         "sandbox": role.SANDBOX_LABEL, "returncode": 0,
+        "index_visibility": role.VALIDATION_INDEX_CHECK,
     }
     if (
         not isinstance(digest, str) or digest != role.digest({
