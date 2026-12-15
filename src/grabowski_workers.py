@@ -625,6 +625,7 @@ PERSONAL_ATTACHMENT_OPERATIONS = frozenset({
     "read_state", "navigate", "activate", "scroll_into_view", "click_button",
     "click_treeitem", "click_gridcell", "hover_button", "fill_text", "press_enter",
     "set_native_value", "verify_native_value",
+    "read_value", "inspect_view", "mouse_move", "mouse_click", "key_press",
 })
 PERSONAL_ATTACHMENT_FILES = (
     worker_process.PERSONAL_ATTACHMENT_BINDING,
@@ -843,11 +844,13 @@ def _start_personal_attachment(origin: str, runtime_seconds: int) -> dict[str, A
         if not _is_personal_attachment(record):
             raise PermissionError("existing profile lease does not identify a personal connector")
         binding = _personal_attachment_binding(record)
-        if binding.get("origin") != origin or record["runtime_seconds"] != runtime_seconds:
-            raise ValueError("existing connector has different binding; detach first")
+        if binding.get("origin") != origin:
+            raise ValueError("existing connector has different origin; detach first")
         public = worker_status(record["worker_id"], expected_kind="browser")
         if public["state"] == "running":
-            return {"worker": public, "launcher": public["launcher"], "reused": True}
+            # The existing lease owns the deadline. Reuse never extends it.
+            return {"worker": public, "launcher": public["launcher"], "reused": True,
+                    "remaining_seconds": max(0, record["created_at_unix"] + record["runtime_seconds"] - _now())}
         raise RuntimeError("existing connector must be reconciled before new attachment")
     connection = _read_database()
     if connection is not None:
@@ -3439,7 +3442,20 @@ BROWSER_MAULWURFX_E2E_PROMPT_SHA256 = hashlib.sha256(
     BROWSER_MAULWURFX_E2E_PROMPT.encode("utf-8")
 ).hexdigest()
 
+BROWSER_TARGET_READS = frozenset({"read_value", "inspect_view"})
+BROWSER_TARGET_ACTIONS = BROWSER_TARGET_READS | {"mouse_move", "mouse_click", "key_press"}
 BROWSER_ACTION_CATALOG: dict[str, dict[str, Any]] = {
+    "read_value": {"effect_class": "read", "requires_element": True,
+                  "required_adapter_family": "cdp"},
+    "inspect_view": {"effect_class": "read", "requires_element": True,
+                  "required_adapter_family": "cdp"},
+    "mouse_move": {"effect_class": "local_ui", "requires_element": True,
+                  "required_adapter_family": "cdp"},
+    "mouse_click": {"effect_class": "network_navigation", "requires_element": True,
+                  "required_adapter_family": "cdp"},
+    "key_press": {"effect_class": "form_field_mutation", "requires_element": True,
+                  "requires_text_value": True,
+                  "required_adapter_family": "cdp"},
     "read_state": {"effect_class": "read", "requires_element": False},
     "navigate": {
         "effect_class": "network_navigation",
@@ -5101,6 +5117,173 @@ async function readNavigationIdentity() {
   };
 }
 
+// A visual selection is a CSS viewport point, never a free-standing input
+// command. Resolve it in an isolated world on each snapshot and before use.
+async function targetWorld(identity) {
+  const {executionContextId} = await call('Page.createIsolatedWorld', {
+    frameId:identity.main_frame_id, worldName:'grabowski-target'
+  });
+  if (!Number.isInteger(executionContextId)) throw new Error('protocol');
+  return executionContextId;
+}
+
+async function visualElement(identity, selection) {
+  const contextId = await targetWorld(identity);
+  const x = Number(selection.x), y = Number(selection.y);
+  if (![x,y].every(n=>Number.isSafeInteger(n) && n>=0 && n<=32767))
+    throw new Error('element-contract');
+  const response = await call('Runtime.evaluate', {
+    expression:'document.elementFromPoint('+x+','+y+')', contextId
+  });
+  const objectId = response.result?.objectId;
+  if (!objectId) return [];
+  try {
+    const {node} = await call('DOM.describeNode',{objectId,depth:0});
+    if (node?.nodeType!==1 || !Number.isSafeInteger(node.backendNodeId)) return [];
+    const proof=await call('Runtime.callFunctionOn',{objectId,returnByValue:true,
+      functionDeclaration:function(){
+        const r=this.getBoundingClientRect();
+        return [r.x,r.y,r.width,r.height,scrollX,scrollY,this.localName,
+          this.getAttribute('role'),this.getAttribute('aria-label'),
+          this.getAttribute('type'),this.getAttribute('aria-disabled'),
+          (this.textContent||'').slice(0,2048)];
+      }.toString()});
+    if (!Array.isArray(proof.result?.value)) throw new Error('stale-snapshot');
+    // Keep visual fingerprints private. Only the worker MAC leaves the gateway.
+    const visual_binding=createHash('sha256').update(JSON.stringify(proof.result.value)).digest('hex');
+    return [{backend_node_id:String(node.backendNodeId),role:'visual',name:'',visual_binding,
+             navigation_target_sha256:null}];
+  } finally { await call('Runtime.releaseObject',{objectId}); }
+}
+
+// This function is serialized into the selected document's isolated world.
+function inspectBoundTarget(origin, point, mode) {
+  const el = this;
+  if (window!==window.top || location.origin!==origin || !el.isConnected ||
+      el.ownerDocument!==document || !(el instanceof HTMLElement) ||
+      !el.getClientRects().length || !el.checkVisibility({opacityProperty:true,visibilityProperty:true}))
+    return null;
+  const secret = node => node.matches('input[type=password],input[type=hidden],input[type=file]') ||
+    /\b(username|current-password|new-password|one-time-code|webauthn|cc-[\w-]+)\b/i.test(node.autocomplete||'') ||
+    /password|passwort|passcode|secret|token|otp|(?:^|[\s_-])pin\b/i.test(
+      [node.id,node.getAttribute('name'),node.getAttribute('aria-label'),node.getAttribute('placeholder'),
+        ...Array.from(node.labels||[],l=>l.textContent)].join(' ')) ||
+    getComputedStyle(node).webkitTextSecurity!=='none' && !!getComputedStyle(node).webkitTextSecurity;
+  if (secret(el) || el.closest('[inert],[hidden],[aria-hidden=true]')) return null;
+  const r = el.getBoundingClientRect();
+  const x = point ? point.x : (Math.max(0,r.left)+Math.min(innerWidth,r.right))/2;
+  const y = point ? point.y : (Math.max(0,r.top)+Math.min(innerHeight,r.bottom))/2;
+  if (mode==='read_value') {
+    if (el.getRootNode()!==document || el.closest('[contenteditable]') && !el.isContentEditable) return null;
+    if (el instanceof HTMLSelectElement)
+      return {selected:Array.from(el.selectedOptions,o=>({value:o.value,label:o.label}))};
+    if (el instanceof HTMLInputElement && ['checkbox','radio'].includes(el.type))
+      return {checked:el.checked,indeterminate:el.indeterminate,value:el.value};
+    if (el instanceof HTMLTextAreaElement || (el instanceof HTMLInputElement &&
+        /^(text|search|email|tel|url|number|range|date|datetime-local|time|month|week|color)$/.test(el.type)))
+      return {value:el.value};
+    const role = el.getAttribute('role');
+    if (['checkbox','switch','radio'].includes(role) && /^(true|false|mixed)$/.test(el.getAttribute('aria-checked')))
+      return {checked:el.getAttribute('aria-checked')};
+    if (['slider','spinbutton'].includes(role) && el.hasAttribute('aria-valuenow'))
+      return {value:el.getAttribute('aria-valuenow')};
+    if (el.isContentEditable && !el.querySelector('*')) return {value:el.textContent};
+    return null;
+  }
+  const hit = document.elementFromPoint(x,y);
+  if (!hit || (point ? hit!==el : !el.contains(hit))) return null;
+  if (mode==='inspect_view') {
+    // Limit pixel access to this origin. Do not include foreign frames,
+    // credential widgets or opaque embedded surfaces in the crop.
+    const left=Math.max(0,Math.floor(x)-320), top=Math.max(0,Math.floor(y)-200);
+    const width=Math.min(640,innerWidth-left), height=Math.min(400,innerHeight-top);
+    if (width<=0 || height<=0 || visualViewport.scale!==1) return null;
+    const roots=[document];
+    let count=0;
+    for (const root of roots) for (const n of root.querySelectorAll('*')) {
+      if (++count>30000) return null;
+      if (n.shadowRoot) roots.push(n.shadowRoot);
+      if (!n.matches('iframe,frame,object,embed,input,textarea,[contenteditable],[autocomplete]')) continue;
+      const b=n.getBoundingClientRect();
+      if (b.width && b.height && b.right>left && b.bottom>top && b.left<left+width &&
+          b.top<top+height && (n.matches('iframe,frame,object,embed') || secret(n))) return null;
+    }
+    return {left,top,width,height,pageX:scrollX+left,pageY:scrollY+top};
+  }
+  if (hit.closest('a,area,label,iframe,object,embed,[inert],[aria-disabled=true],:disabled,[formaction]') ||
+      secret(hit) || el.getRootNode()!==document) return null;
+  const control = hit.closest('button,input,textarea,select,[role],[tabindex],[contenteditable]');
+  if (control && (secret(control) || control.matches('select,[contenteditable]') ||
+      (control instanceof HTMLButtonElement && control.type!=='button' && control.form) ||
+      (control instanceof HTMLInputElement && !/^(text|search|url|tel|email|number|button)$/.test(control.type))))
+    return null;
+  if (mode==='key_press') {
+    if (document.activeElement!==el || !el.matches('input,textarea,[role=listbox],[role=tree],[role=combobox],[role=menu]'))
+      return null;
+  }
+  if (mode==='mouse_click' && !control && !hit.closest('[onclick],li') && getComputedStyle(hit).cursor!=='pointer')
+    return null;
+  if (mode==='mouse_click' && hit.closest('form') &&
+      !control?.matches('button[type=button],input,textarea')) return null;
+  return {x,y};
+}
+
+async function boundInteraction() {
+  const before=await readState(), sel=request.observation_filter;
+  if (!sameState(before,request.expected_state)) throw new Error('stale-snapshot');
+  const expected=before.elements.find(e=>e.backend_node_id===request.expected_element?.backend_node_id);
+  if (!expected || !sel || sel.expected_origin!==before.origin ||
+      expected.role!==sel.role || (sel.name_contains && sel.name_contains!==expected.name))
+    throw new Error('element-contract');
+  const visual=sel.role==='visual';
+  const point=visual ? {x:Number(sel.x),y:Number(sel.y)} : null;
+  const ctx=await targetWorld(before);
+  const objectId=visual ? (await call('DOM.resolveNode',{
+    backendNodeId:Number(expected.backend_node_id),executionContextId:ctx
+  })).object?.objectId : await verifyElementImmediately(expected,ctx);
+  if (!objectId) throw new Error('stale-snapshot');
+  const inspect=async()=>{
+    const result=await call('Runtime.callFunctionOn',{objectId,
+      functionDeclaration:inspectBoundTarget.toString(),returnByValue:true,
+      arguments:[before.origin,point,request.op].map(value=>({value}))});
+    if (!result.result?.value || result.exceptionDetails) throw new Error('element-contract');
+    return result.result.value;
+  };
+  try {
+    const first=await inspect();
+    let detail;
+    if (request.op==='inspect_view') {
+      const {pageX:x,pageY:y,width,height,left,top}=first;
+      const shot=await call('Page.captureScreenshot',{format:'jpeg',quality:65,
+        captureBeyondViewport:false,clip:{x,y,width,height,scale:1}});
+      detail={left,top,width,height,jpeg:shot.data};
+    } else if (request.op==='read_value') {
+      detail=first;
+    } else if (request.op==='key_press') {
+      const key=request.text_value;
+      const codes={ArrowUp:38,ArrowDown:40,ArrowLeft:37,ArrowRight:39,Home:36,End:35,
+        PageUp:33,PageDown:34,Escape:27,Tab:9};
+      if (!Object.hasOwn(codes,key)) throw new Error('element-contract');
+      const event={key,code:key,windowsVirtualKeyCode:codes[key],nativeVirtualKeyCode:codes[key]};
+      await call('Input.dispatchKeyEvent',{type:'rawKeyDown',...event});
+      await call('Input.dispatchKeyEvent',{type:'keyUp',...event});
+    } else {
+      await call('Input.dispatchMouseEvent',{type:'mouseMoved',...first,button:'none',buttons:0});
+      if (request.op==='mouse_click') {
+        if (!sameState(before,await readState())) throw new Error('stale-snapshot');
+        if (JSON.stringify(first)!==JSON.stringify(await inspect())) throw new Error('stale-snapshot');
+        const event={...first,button:'left',clickCount:1};
+        await call('Input.dispatchMouseEvent',{type:'mousePressed',buttons:1,...event});
+        await call('Input.dispatchMouseEvent',{type:'mouseReleased',buttons:0,...event});
+      }
+    }
+    const state=await readState();
+    if (detail && (!sameState(state,before) || JSON.stringify(first)!==JSON.stringify(await inspect()) ||
+        Buffer.byteLength(JSON.stringify(detail))>48000)) throw new Error('stale-snapshot');
+    return {schema_version:1,ok:true,result_code:'ok',state,...(detail ? {detail} : {})};
+  } finally { try { await call('Runtime.releaseObject',{objectId}); } catch {} }
+}
+
 async function readState() {
   const identity = await readNavigationIdentity();
   const stateResponse = await call('Runtime.evaluate', {
@@ -5119,10 +5302,13 @@ async function readState() {
   const textOnly = request.observation_filter && request.observation_filter.role === 'text';
   if (request.observation_filter && request.observation_filter.expected_origin &&
       state.origin !== request.observation_filter.expected_origin) throw new Error('protocol');
-  const observation = textOnly
+  const visual = request.observation_filter?.role === 'visual';
+  const observation = visual
+    ? {elements: await visualElement(identity, request.observation_filter)}
+    : textOnly
     ? await readTextElements(identity, request.observation_filter)
     : {elements: await readElements(identity)};
-  if ((attached || textOnly || (request.observation_filter && request.observation_filter.context_scope_role)) && JSON.stringify(identity) !== JSON.stringify(await readNavigationIdentity())) {
+  if ((attached || visual || textOnly || (request.observation_filter && request.observation_filter.context_scope_role)) && JSON.stringify(identity) !== JSON.stringify(await readNavigationIdentity())) {
     throw new Error('protocol');
   }
   return {
@@ -5145,6 +5331,7 @@ function sameElements(left, right) {
       element.backend_node_id === expected.backend_node_id &&
       element.role === expected.role &&
       element.name === expected.name &&
+      element.visual_binding === expected.visual_binding &&
       JSON.stringify(element.context_binding || null) === JSON.stringify(expected.context_binding || null) &&
       element.navigation_target_sha256 === expected.navigation_target_sha256 &&
       JSON.stringify(element.interaction_state || null) ===
@@ -5308,6 +5495,8 @@ try {
   if (request.op === 'read_state') {
     const state = await readState();
     emit({schema_version: 1, ok: true, result_code: 'ok', state}, 0);
+  } else if (["read_value","inspect_view","mouse_move","mouse_click","key_press"].includes(request.op)) {
+    emit(await boundInteraction(),0);
   } else if (request.op === 'navigate') {
     const before = await readState();
     if (!sameState(before, request.expected_state)) throw new Error('stale-snapshot');
@@ -6220,6 +6409,9 @@ def _bounded_browser_elements(raw: Any) -> list[dict[str, Any]]:
                     interaction_state[key] = value
         elif role in {"gridcell", "treeitem"} and isinstance(raw_interaction, dict) and type(raw_interaction.get("selected")) is bool:
             interaction_state["selected"] = raw_interaction["selected"]
+        visual = entry.get("visual_binding")
+        if role == "visual" and (not isinstance(visual, str) or not re.fullmatch(r"[a-f0-9]{64}", visual)):
+            raise _BrowserSemanticError("protocol")
         context_binding = entry.get("context_binding")
         if "context_binding" in entry and (
             not isinstance(context_binding, dict)
@@ -6239,6 +6431,7 @@ def _bounded_browser_elements(raw: Any) -> list[dict[str, Any]]:
                 ),
                 "navigation_target_sha256": navigation_target_sha256,
                 **({"interaction_state": interaction_state} if interaction_state else {}),
+                **({"visual_binding": visual} if role == "visual" else {}),
                 **({"context_binding": context_binding} if context_binding is not None else {}),
             }
         )
@@ -6273,6 +6466,14 @@ def _normalize_browser_observation_filter(
     """Select bounded public labels or explicit origin-bound rendered text."""
     if value is None:
         return None
+    if isinstance(value, dict) and value.get("role") == "visual":
+        if set(value) != {"role", "expected_origin", "x", "y"} or any(
+            not isinstance(value[k], str) or not re.fullmatch(r"0|[1-9][0-9]{0,4}", value[k])
+            or int(value[k]) > 32767 for k in ("x", "y")
+        ):
+            raise ValueError("visual observation requires an exact origin and CSS viewport point")
+        _normalize_browser_observation_filter({"role": "text", "expected_origin": value["expected_origin"]})
+        return dict(value)
     if not isinstance(value, dict) or not value or set(value) - (BROWSER_EXACT_FILTER_KEYS | BROWSER_CONTEXT_FILTER_KEYS):
         raise ValueError("observation_filter requires role and/or name_contains")
     result: dict[str, str] = {}
@@ -6284,7 +6485,7 @@ def _normalize_browser_observation_filter(
     if "expected_origin" in value and result.get("role") != "text":
         if result.get("role") not in {"textbox", "checkbox", "radio", "combobox", "listbox",
                                        "slider", "spinbutton", "date", "datetime", "time", "month", "week",
-                                       "button", "menuitem", "gridcell", "treeitem"} or "name_contains" not in value:
+                                       "button", "menuitem", "gridcell", "treeitem", "option", "tab", "switch"} or "name_contains" not in value:
             raise ValueError("origin-bound observation requires a supported role and name")
     if result.get("role") == "text" or "expected_origin" in value:
         origin = _validate_browser_navigation_target(value.get("expected_origin"))
@@ -6541,6 +6742,19 @@ class CDPAdapter:
         raise NotImplementedError
 
 
+def _valid_field_detail(detail: dict[str, Any]) -> bool:
+    if set(detail) == {"value"}:
+        return isinstance(detail["value"], str)
+    if set(detail) == {"checked"}:
+        return detail["checked"] in ("true", "false", "mixed")
+    if set(detail) == {"checked", "indeterminate", "value"}:
+        return (type(detail["checked"]) is bool and type(detail["indeterminate"]) is bool
+                and isinstance(detail["value"], str))
+    return (set(detail) == {"selected"} and isinstance(detail["selected"], list)
+            and all(isinstance(item, dict) and set(item) == {"value", "label"}
+                    and all(isinstance(v, str) for v in item.values()) for item in detail["selected"]))
+
+
 class ChromeCDPAdapter(CDPAdapter):
     """Chrome-family CDP implementation of the private semantic adapter."""
 
@@ -6610,7 +6824,22 @@ class ChromeCDPAdapter(CDPAdapter):
         )
         if payload["ok"] is not True or not isinstance(payload.get("state"), dict):
             raise _BrowserSemanticError(payload.get("result_code") or "protocol")
-        return self._selected_state(payload["state"])
+        state = self._selected_state(payload["state"])
+        if intent["action_kind"] in BROWSER_TARGET_READS:
+            detail = payload.get("detail")
+            if not isinstance(detail, dict) or len(_canonical_json(detail).encode()) > 49152:
+                raise _BrowserSemanticError("protocol")
+            if intent["action_kind"] == "inspect_view":
+                if (set(detail) != {"jpeg", "left", "top", "width", "height"}
+                        or not isinstance(detail["jpeg"], str)
+                        or not re.fullmatch(r"/9j/[A-Za-z0-9+/]+=*", detail["jpeg"])
+                        or any(type(detail[k]) is not int or not 0 <= detail[k] <= 32768
+                               for k in ("left", "top", "width", "height"))):
+                    raise _BrowserSemanticError("protocol")
+            elif not _valid_field_detail(detail):
+                raise _BrowserSemanticError("protocol")
+            state["target_detail"] = detail
+        return state
 
     def download_audio(
         self, *, expected_state: dict[str, Any], expected_element: dict[str, Any]
@@ -7084,6 +7313,11 @@ def _browser_intent(
         raise ValueError(
             f"browser action {action_kind!r} does not accept a navigation_target"
         )
+    if action_kind == "key_press" and text_value not in (
+        "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End",
+        "PageUp", "PageDown", "Escape", "Tab",
+    ):
+        raise ValueError("unsupported target key")
     if spec.get("requires_text_value") is True:
         if (
             not isinstance(text_value, str) or (not text_value and action_kind not in BROWSER_NATIVE_FORM_ACTIONS)
@@ -7270,6 +7504,13 @@ def browser_semantic_act(
     selection = _normalize_browser_observation_filter(observation_filter)
     if selection and selection.get("role") == "text":
         raise ValueError("text observation is read-only and cannot authorize actions")
+    if selection and selection.get("role") == "visual":
+        if action_kind not in BROWSER_TARGET_ACTIONS:
+            raise ValueError("visual target cannot authorize this action")
+    elif action_kind in BROWSER_TARGET_ACTIONS:
+        if not selection or set(selection) != BROWSER_EXACT_FILTER_KEYS:
+            raise ValueError("target requires exact origin, role and name or a visual point")
+        _require_exact_browser_control_name(selection)
     contextual = bool(selection and "context_scope_role" in selection)
     if contextual and action_kind not in {"click_button", "download_audio", "hover_button"}:
         raise ValueError("context-bound actions are limited to button activation, hover and audio download")
@@ -7321,6 +7562,12 @@ def browser_semantic_act(
                 effect_state="not_started", pre_observation=pre_observation,
                 post_observation=None,
             )
+    if action_kind in BROWSER_TARGET_ACTIONS and selection and selection["role"] != "visual":
+        if (len(fresh_state["elements"]) != 1
+                or fresh_state["elements"][0]["name"] != selection["name_contains"]):
+            return _browser_outcome(action, ok=False, result_code="element_contract",
+                                    effect_state="not_started", pre_observation=pre_observation,
+                                    post_observation=None)
     expected_element: dict[str, Any] | None = None
     if intent["element_id"] is not None:
         expected_element = _browser_element_for_id(
@@ -7501,7 +7748,7 @@ def browser_semantic_act(
                 ok=False,
                 result_code=_browser_outcome_code_from_node(exc.result_code),
                 effect_state=(
-                    "not_applicable" if action_kind == "verify_native_value"
+                    "not_applicable" if action_kind in BROWSER_TARGET_READS | {"verify_native_value"}
                     else "not_started" if action_kind in BROWSER_EXACT_POINTER_ACTIONS
                     and exc.result_code in {"element-contract", "stale-snapshot"}
                     else "unknown"
@@ -7509,8 +7756,8 @@ def browser_semantic_act(
                 pre_observation=pre_observation,
                 post_observation=None,
             )
-        effect_state = "not_applicable" if action_kind == "verify_native_value" else "observed"
-    return _browser_outcome(
+        effect_state = "not_applicable" if action_kind in BROWSER_TARGET_READS | {"verify_native_value"} else "observed"
+    outcome = _browser_outcome(
         action,
         ok=True,
         result_code="ok",
@@ -7518,6 +7765,9 @@ def browser_semantic_act(
         pre_observation=pre_observation,
         post_observation=_browser_observation(identifier, post_state, handle_key),
     )
+    if action_kind in BROWSER_TARGET_READS:
+        outcome["target_detail"] = post_state["target_detail"]
+    return outcome
 
 
 def _browser_public_observation(
@@ -7577,6 +7827,9 @@ def _browser_semantic_catalog() -> dict[str, Any]:
                 "requires_text_value": spec.get("requires_text_value", False),
                 **({"semantic_target_resolvable": True, "requires_exact_origin_role_name": True}
                    if action_kind in BROWSER_NATIVE_FORM_ACTIONS | BROWSER_EXACT_POINTER_ACTIONS else {}),
+                **({"target_modes": ["exact", "visual"],
+                    "returns_target_detail": action_kind in BROWSER_TARGET_READS}
+                   if action_kind in BROWSER_TARGET_ACTIONS else {}),
                 **({"requires_exact_origin_role_name": True,
                     "artifact_lifetime": "until_worker_stop",
                     "max_artifact_bytes": BROWSER_AUDIO_DOWNLOAD_MAX_BYTES,
@@ -7866,6 +8119,13 @@ def browser_semantic_gateway(
 
     if selection and selection.get("role") == "text":
         raise ValueError("text observation is read-only and cannot authorize actions")
+    if selection and selection.get("role") == "visual":
+        if action_kind not in BROWSER_TARGET_ACTIONS:
+            raise ValueError("visual target cannot authorize this action")
+    elif action_kind in BROWSER_TARGET_ACTIONS:
+        if not selection or set(selection) != BROWSER_EXACT_FILTER_KEYS:
+            raise ValueError("target requires exact origin, role and name or a visual point")
+        _require_exact_browser_control_name(selection)
     contextual = bool(selection and "context_scope_role" in selection)
     if contextual and action_kind not in {"click_button", "download_audio", "hover_button"}:
         raise ValueError("context-bound actions are limited to button activation, hover and audio download")
@@ -7879,7 +8139,9 @@ def browser_semantic_gateway(
         raise ValueError("audio download requires an exact origin-bound button or menuitem")
     if action_kind in BROWSER_NATIVE_FORM_ACTIONS and selection and selection.get("role") in {"button", "menuitem", "gridcell", "treeitem"}:
         raise ValueError("native form action requires a field role")
-    if action_kind in BROWSER_NATIVE_FORM_ACTIONS | BROWSER_EXACT_POINTER_ACTIONS and snapshot_id is None and element_id is None:
+    if ((action_kind in BROWSER_NATIVE_FORM_ACTIONS | BROWSER_EXACT_POINTER_ACTIONS
+         or (action_kind == "read_value" and selection and selection["role"] != "visual"))
+            and snapshot_id is None and element_id is None):
         if action_kind in BROWSER_NATIVE_FORM_ACTIONS and (not selection or set(selection) != BROWSER_EXACT_FILTER_KEYS):
             raise ValueError("native form action requires exact origin, role and field name")
         fresh = browser_semantic_observe(
@@ -8070,6 +8332,8 @@ def browser_semantic_gateway(
             observation=outcome["observation"],
             target_hmac_sha256=outcome["target_hmac_sha256"],
         )
+        if action_kind in BROWSER_TARGET_READS and outcome["ok"] is True:
+            result["target_detail"] = outcome["target_detail"]
         if action_kind == "download_audio" and outcome["ok"] is True:
             result["artifact"] = outcome["artifact"]
     release_action = True
@@ -9134,6 +9398,11 @@ def grabowski_browser_worker_semantic(
     with role=text and expected_origin returns bounded rendered text from one
     top-level document snapshot, with text_coverage counts and truncation.
     Unverified text is omitted, and the snapshot cannot authorize actions.
+    For visual targets pass role=visual, expected_origin, x and y as decimal
+    CSS viewport strings. Reuse snapshot, element and filter with inspect_view
+    (JPEG crop), read_value (complete non-secret field), mouse_click, mouse_move
+    or key_press (text_value names a navigation key). Read results are in
+    target_detail. Use the same actions with exact origin, role and name_contains.
     """
     operator._require_operator_capability("browser_worker")
     return browser_semantic_gateway(
