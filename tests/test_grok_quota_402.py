@@ -175,10 +175,8 @@ class GrokQuota402Tests(unittest.TestCase):
                 amend_private_receipt(failed, events=events)
                 make_grok_job(jobs, "b00000000402", created=1787000200)
                 outcome = reconcile(jobs)
-                self.assertEqual(outcome["status"], "blocked", name)
-                self.assertIn(
-                    "decision_review_result_invalid:grabowski-job-a00000000402:InvalidReviewDocument",
-                    outcome["errors"], name,
+                fixtures.assert_unknown_failure_outcome(
+                    self, outcome, jobs, "grabowski-job-a00000000402", later_pass=True,
                 )
 
     def test_seven_command_stream_rejects_extra_or_truncated_events(self):
@@ -213,11 +211,8 @@ class GrokQuota402Tests(unittest.TestCase):
                 amend_private_receipt(failed, events=events)
                 make_grok_job(jobs, "b00000000402", created=1787000200)
                 result = reconcile(jobs)
-                self.assertEqual(result["status"], "blocked", name)
-                self.assertEqual(result["attempts"][0]["classification"], "invalid_result", name)
-                self.assertIn(
-                    "decision_review_result_invalid:grabowski-job-a00000000402:InvalidReviewDocument",
-                    result["errors"], name,
+                fixtures.assert_unknown_failure_outcome(
+                    self, result, jobs, "grabowski-job-a00000000402", later_pass=True,
                 )
                 self.assertTrue(failed.is_dir())
 
@@ -295,10 +290,8 @@ class GrokQuota402Tests(unittest.TestCase):
                 amend_private_receipt(failed, events=events)
                 make_grok_job(jobs, "b00000000402", created=1787000200)
                 out = reconcile(jobs)
-                self.assertEqual(out["status"], "blocked", name)
-                self.assertIn(
-                    "decision_review_result_invalid:grabowski-job-a00000000402:InvalidReviewDocument",
-                    out["errors"], name,
+                fixtures.assert_unknown_failure_outcome(
+                    self, out, jobs, "grabowski-job-a00000000402", later_pass=True,
                 )
 
     def test_bytes_origin_role_and_signed_stream_controls_fail_closed(self):
@@ -329,10 +322,8 @@ class GrokQuota402Tests(unittest.TestCase):
                 amend_private_receipt(failed, receipt_updates=amendment)
                 make_grok_job(jobs, "b00000000402", created=1787000200)
                 result = reconcile(jobs)
-                self.assertEqual(result["status"], "blocked", name)
-                self.assertIn(
-                    "decision_review_result_invalid:grabowski-job-a00000000402:InvalidReviewDocument",
-                    result["errors"], name,
+                fixtures.assert_unknown_failure_outcome(
+                    self, result, jobs, "grabowski-job-a00000000402", later_pass=True,
                 )
 
     def test_duplicate_json_member_is_never_accepted_as_quota_proof(self):
@@ -369,10 +360,8 @@ class GrokQuota402Tests(unittest.TestCase):
                 amend_private_receipt(failed, raw=raw)
                 make_grok_job(jobs, "b00000000402", created=1787000200)
                 result = reconcile(jobs)
-                self.assertEqual(result["status"], "blocked", name)
-                self.assertIn(
-                    "decision_review_result_invalid:grabowski-job-a00000000402:InvalidReviewDocument",
-                    result["errors"], name,
+                fixtures.assert_unknown_failure_outcome(
+                    self, result, jobs, "grabowski-job-a00000000402", later_pass=True,
                 )
 
     def test_wrong_provider_family_is_not_recognized_as_grok_quota(self):
@@ -393,8 +382,11 @@ class GrokQuota402Tests(unittest.TestCase):
                 created_at_unix=1787000200,
             )
             result = reconcile(jobs)
-            self.assertEqual(result["status"], "blocked")
-            self.assertTrue(any("decision_review_result_invalid" in error for error in result["errors"]))
+            attempt = next(a for a in result["attempts"] if a["unit"] == failed.name)
+            self.assertFalse(attempt["pre_result_quota_failure_verified"])
+            fixtures.assert_unknown_failure_outcome(
+                self, result, jobs, failed.name, later_pass=True,
+            )
 
 
 
@@ -490,8 +482,12 @@ class HistoricalGrokPreResultTests(unittest.TestCase):
             fixtures.write_private(receipt_path, json.dumps(receipt))
             self._pass(jobs, 1787000300)
             check = reconcile(jobs)
-            self.assertEqual(check["status"], "blocked")
-            self.assertTrue(any("InvalidReviewDocument" in e for e in check["errors"]))
+            # Unknown stderr is no longer a permanent block: no review document
+            # was produced, so the later PASS supersedes the failed attempt.
+            fixtures.assert_unknown_failure_outcome(
+                self, check, jobs, old.name, later_pass=True,
+            )
+            self.assertFalse(check["attempts"][0]["pre_result_cli_failure_verified"])
 
     def test_unrelated_provider_pass_does_not_supersede_old_grok(self):
         with tempfile.TemporaryDirectory() as tmp:

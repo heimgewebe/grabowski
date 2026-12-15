@@ -2691,7 +2691,49 @@ def _validated_review_role_evidence(
             result is None
             and _proven_claude_unattributed_failure_before_review(receipt, provenance)
         ),
+        "no_review_document_produced": (
+            result is None and _no_review_document_produced(receipt)
+        ),
     }
+
+
+# Raw provider output that mentions a reject verdict stays fail-closed even
+# when the review-document extraction failed: it may hide a material finding.
+_RAW_REJECT_MARKER_RE = re.compile(
+    r"REJECT_THIS_REVISION|NEEDS_CHANGE|\"verdict\"\s*:\s*\"BLOCK\""
+)
+
+
+def _no_review_document_produced(receipt: dict[str, Any]) -> bool:
+    """True when the trusted role wrapper extracted no review document at all.
+
+    The fields are written by grabowski_agent_role, not by the model: a
+    provider error before any review document yields INVALID, no findings,
+    review_document_bytes == 0 and no document digest. Writer-binding or
+    postflight violations and raw output that mentions a reject verdict are
+    excluded and remain invalid_result.
+    """
+    if (
+        receipt.get("verdict") != "INVALID"
+        or receipt.get("findings") != []
+        or receipt.get("failure_classification") not in {
+            "invalid_review_output", "review_execution_failure",
+            "environment_toolchain_failure",
+        }
+        or receipt.get("postflight_error_type") is not None
+        or type(receipt.get("review_document_bytes")) is not int
+        or receipt["review_document_bytes"] != 0
+        or receipt.get("review_document_sha256") is not None
+        or "review_refutation" in receipt
+    ):
+        return False
+    for key in ("stdout_tail", "stderr_tail", "error"):
+        value = receipt.get(key)
+        if value is not None and not isinstance(value, str):
+            return False
+        if isinstance(value, str) and _RAW_REJECT_MARKER_RE.search(value):
+            return False
+    return True
 
 
 def _finding_digests(findings: Any) -> list[str] | None:
@@ -3917,6 +3959,18 @@ def _reconcile_once(
                         attempt["pre_result_unattributed_failure_verified"] = (
                             role_evidence.get("pre_result_unattributed_failure_verified") is True
                         )
+                    elif (
+                        role_evidence is not None
+                        and role_evidence.get("no_review_document_produced") is True
+                        and attempt["terminal_status"] in _PRE_RESULT_INFRASTRUCTURE_STATUSES
+                    ):
+                        # The reviewer never produced a review document (provider
+                        # quota/auth/transport error, unknown envelope shape).
+                        # That is an infrastructure failure, not a review decision:
+                        # retryable and superseded by a later PASS in the same slot,
+                        # instead of a permanent block for every unknown envelope.
+                        attempt["classification"] = "infrastructure_error"
+                        attempt["_no_review_document"] = True
                     else:
                         attempt["classification"] = "invalid_result"
                         errors.append(f"decision_review_result_invalid:{directory.name}:InvalidReviewDocument")
@@ -3980,9 +4034,11 @@ def _reconcile_once(
                 or infrastructure_attempt.get("pre_result_cli_failure_verified") is True
                 or infrastructure_attempt.get("pre_result_auth_failure_verified") is True
                 or infrastructure_attempt.get("pre_result_unattributed_failure_verified") is True
+                or infrastructure_attempt.get("_no_review_document") is True
             ):
-                # Only authenticated pre-semantic failures can be superseded
-                # by a later independent PASS from the same provider family.
+                # Pre-semantic failures (recognized envelopes or no review
+                # document at all) can be superseded by a later independent
+                # PASS from the same provider family.
                 family = infrastructure_attempt.get("review_provider_family")
                 eligible_passes = [
                     item for item in global_independent_passes
@@ -4002,6 +4058,7 @@ def _reconcile_once(
                 or item.get("pre_result_cli_failure_verified") is True
                 or item.get("pre_result_auth_failure_verified") is True
                 or item.get("pre_result_unattributed_failure_verified") is True
+                or item.get("_no_review_document") is True
                 for item in infrastructure
             )
         )

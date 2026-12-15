@@ -644,6 +644,41 @@ def stamp_claude_oauth_expired(directory: Path, *, envelope_updates: dict | None
     stamp_claude_quota_429(directory, envelope_updates=updates, receipt_updates=receipt_updates)
 
 
+def assert_unknown_failure_outcome(
+    test: unittest.TestCase, outcome: dict, jobs: Path, unit: str,
+    *, later_pass: bool,
+) -> bool:
+    """Assert the outcome of an unrecognized reviewer failure.
+
+    A failure without any produced review document is an infrastructure
+    error: retryable, and superseded by a later PASS in the same slot. Output
+    that produced a document, findings or a raw reject marker stays
+    invalid_result. Returns True when the attempt stayed invalid_result.
+    """
+    receipt = json.loads(
+        (jobs / unit / reviews.REVIEW_ROLE_ATTEMPT_RECEIPT_NAME).read_text(encoding="utf-8")
+    )
+    attempt = next(item for item in outcome["attempts"] if item["unit"] == unit)
+    invalid = f"decision_review_result_invalid:{unit}:InvalidReviewDocument"
+    if reviews._no_review_document_produced(receipt):
+        test.assertEqual(attempt["classification"], "infrastructure_error")
+        test.assertNotIn(invalid, outcome["errors"])
+        not_superseded = [
+            error for error in outcome["errors"]
+            if error.startswith("decision_review_infrastructure_not_superseded:")
+            and error.endswith(":" + unit)
+        ]
+        if later_pass:
+            test.assertEqual(not_superseded, [])
+        else:
+            test.assertEqual(outcome["status"], "blocked")
+        return False
+    test.assertEqual(outcome["status"], "blocked")
+    test.assertEqual(attempt["classification"], "invalid_result")
+    test.assertIn(invalid, outcome["errors"])
+    return True
+
+
 class TargetedRefutationTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
@@ -1721,7 +1756,9 @@ class DecisionReviewReconciliationTests(unittest.TestCase):
                 )
                 stamp_claude_oauth_expired(failed, envelope_updates=updates)
                 outcome = self.reconcile(jobs)
-                self.assertEqual(outcome["attempts"][0]["classification"], "invalid_result")
+                assert_unknown_failure_outcome(
+                    self, outcome, jobs, "grabowski-job-a88888888888", later_pass=False,
+                )
                 self.assertFalse(outcome["attempts"][0]["pre_result_auth_failure_verified"])
 
     def test_v2_oauth_401_without_model_work_is_infrastructure_not_review(self) -> None:
@@ -1821,12 +1858,15 @@ class DecisionReviewReconciliationTests(unittest.TestCase):
                     receipt_updates=receipt_updates,
                 )
                 outcome = self.reconcile(jobs)
-                self.assertEqual(outcome["attempts"][0]["classification"], "invalid_result")
+                still_invalid = assert_unknown_failure_outcome(
+                    self, outcome, jobs, "grabowski-job-a88888888888", later_pass=False,
+                )
                 self.assertFalse(outcome["attempts"][0]["pre_result_unattributed_failure_verified"])
-                import grabowski_merge_guard as merge_guard
-                self.assertTrue(merge_guard.decision_review_blocking_errors(
-                    outcome, independent_required=False,
-                )["errors"])
+                if still_invalid:
+                    import grabowski_merge_guard as merge_guard
+                    self.assertTrue(merge_guard.decision_review_blocking_errors(
+                        outcome, independent_required=False,
+                    )["errors"])
 
     def test_v2_oauth_401_provider_switch_does_not_poison_optional_review(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -1888,11 +1928,8 @@ class DecisionReviewReconciliationTests(unittest.TestCase):
                     receipt_updates=receipt_updates,
                 )
                 outcome = self.reconcile(jobs)
-                self.assertEqual(outcome["status"], "blocked")
-                self.assertEqual(outcome["attempts"][0]["classification"], "invalid_result")
-                self.assertIn(
-                    "decision_review_result_invalid:grabowski-job-a88888888888:InvalidReviewDocument",
-                    outcome["errors"],
+                assert_unknown_failure_outcome(
+                    self, outcome, jobs, "grabowski-job-a88888888888", later_pass=False,
                 )
 
     def test_optional_failed_finalizer_only_job_has_no_published_review(self) -> None:
@@ -2492,10 +2529,8 @@ class DecisionReviewReconciliationTests(unittest.TestCase):
                     created_at_unix=1_787_000_200,
                 )
                 outcome = self.reconcile(jobs)
-                self.assertEqual(outcome["status"], "blocked")
-                self.assertIn(
-                    "decision_review_result_invalid:grabowski-job-a88888888888:InvalidReviewDocument",
-                    outcome["errors"],
+                assert_unknown_failure_outcome(
+                    self, outcome, jobs, "grabowski-job-a88888888888", later_pass=True,
                 )
 
     def test_v2_429_duplicate_json_result_cannot_hide_material_reject(self) -> None:
@@ -5342,6 +5377,79 @@ class DecisionReviewReconciliationTests(unittest.TestCase):
         attempts = {a["unit"]: a for a in outcome["attempts"]}
         self.assertEqual(attempts["grabowski-job-a66666666666"]["classification"], "invalid_result")
         self.assertEqual(attempts["grabowski-job-b77777777777"]["classification"], "pass")
+
+    def _no_document_failure(self, jobs: Path, **receipt_updates) -> Path:
+        failed = make_job(
+            jobs, suffix="a66666666666", slot="A",
+            terminal_status="failed", review_result=None,
+            review_role=True, attempt_bound=True,
+        )
+        receipt_path = failed / reviews.REVIEW_ROLE_ATTEMPT_RECEIPT_NAME
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        receipt.update({
+            "verdict": "INVALID",
+            "findings": [],
+            "returncode": 126,
+            "failure_classification": "invalid_review_output",
+            "review_document_bytes": 0,
+            "review_document_sha256": None,
+            "error": "provider returned an unrecognized error envelope",
+            "stdout_tail": '{"type":"error","error":{"type":"overloaded_error"}}',
+        })
+        receipt.update(receipt_updates)
+        receipt["receipt_sha256"] = reviews._agent_role_receipt_sha256(receipt)
+        write_private(receipt_path, json.dumps(receipt))
+        return failed
+
+    def _later_pass(self, jobs: Path) -> None:
+        make_job(
+            jobs, suffix="b77777777777", slot="A",
+            terminal_status="succeeded", review_result=None,
+            review_role=True, attempt_bound=True,
+            created_at_unix=1_787_000_200,
+        )
+
+    def test_v2_unknown_provider_failure_without_document_is_retryable(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            jobs = Path(temporary) / "jobs"
+            jobs.mkdir(mode=0o700)
+            self._no_document_failure(jobs)
+            blocked = self.reconcile(jobs)
+            self._later_pass(jobs)
+            settled = self.reconcile(jobs)
+        unit = "grabowski-job-a66666666666"
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertEqual(blocked["attempts"][0]["classification"], "infrastructure_error")
+        self.assertIn(
+            f"decision_review_infrastructure_not_superseded:a:{unit}", blocked["errors"],
+        )
+        self.assertEqual(settled["status"], "settled", settled["errors"])
+        attempts = {a["unit"]: a for a in settled["attempts"]}
+        self.assertEqual(attempts[unit]["classification"], "infrastructure_error")
+        self.assertEqual(attempts["grabowski-job-b77777777777"]["classification"], "pass")
+
+    def test_v2_failure_with_semantic_trace_stays_invalid_after_pass(self) -> None:
+        cases = {
+            "document": {"review_document_bytes": 17, "review_document_sha256": "a" * 64},
+            "findings": {"findings": [{"severity": "P1"}]},
+            "raw_reject": {"stdout_tail": "REJECT_THIS_REVISION: P1 missing check"},
+            "raw_needs_change": {"stderr_tail": '{"verdict": "NEEDS_CHANGE"}'},
+            "raw_block": {"stdout_tail": '{"verdict" : "BLOCK", "findings": []}'},
+            "writer_violation": {"failure_classification": "writer_binding_violation"},
+            "postflight": {"postflight_error_type": "OSError"},
+        }
+        for label, updates in cases.items():
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as temporary:
+                jobs = Path(temporary) / "jobs"
+                jobs.mkdir(mode=0o700)
+                self._no_document_failure(jobs, **updates)
+                self._later_pass(jobs)
+                outcome = self.reconcile(jobs)
+                self.assertEqual(outcome["status"], "blocked")
+                self.assertIn(
+                    "decision_review_result_invalid:grabowski-job-a66666666666:InvalidReviewDocument",
+                    outcome["errors"],
+                )
 
 
     def test_v2_role_prelaunch_rejects_wrong_workspace_identity_without_job_registration(self) -> None:
