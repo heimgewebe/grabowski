@@ -3463,6 +3463,19 @@ def _continuation_authorization_guard(
         yield
 
 
+def _resumable_checkout(existing: dict[str, Any]) -> bool:
+    return existing.get("state") == "ready" or (
+        existing.get("state") == "blocked"
+        and (
+            existing.get("error_class") == "WORKTREE_CONTINUATION_CONFLICT"
+            or (
+                existing.get("leases_acquired") is False
+                and (existing.get("acquisition") or {}).get("state") == "failed"
+            )
+        )
+    )
+
+
 def _continuation_preimage(
     existing: dict[str, Any] | None,
     inputs: dict[str, Any],
@@ -3471,13 +3484,7 @@ def _continuation_preimage(
 ) -> dict[str, Any] | None:
     """Bind live Git state when resuming an already prepared managed work lane."""
 
-    if not isinstance(existing, dict):
-        return None
-    resumable_continuation = existing.get("state") == "ready" or (
-        existing.get("state") == "blocked"
-        and existing.get("error_class") == "WORKTREE_CONTINUATION_CONFLICT"
-    )
-    if not resumable_continuation:
+    if not isinstance(existing, dict) or not _resumable_checkout(existing):
         return None
     prior = existing.get("worktree_receipt")
     if not isinstance(prior, dict) or prior.get("result_state") not in SUCCESS_STATES:
@@ -6086,7 +6093,9 @@ def acquire_work(
     read_writer_status_fn: Callable[[str], dict[str, Any]] = _read_scoped_writer_status,
     audit_fn: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-    inputs = _normalize(parameters)
+    deadline = parameters.get("retention_until_unix") if isinstance(parameters, dict) else None
+    expired = type(deadline) is int and 0 <= deadline <= checkouts._now()
+    inputs = _normalize(parameters, require_fresh_retention=not expired)
     writer_argv = inputs.pop("_scoped_writer_argv")
     lane_id = inputs["lane_id"]
     inputs_sha256 = _sha(inputs)
@@ -6113,6 +6122,23 @@ def acquire_work(
                 "historical_receipt_sha256": existing["receipt_sha256"],
                 "durable_receipt_path": str(receipt_path), "replayed": True,
             }
+        # The original deadline is part of the lane hash. Only an exact, retained
+        # controller checkout may use it for lookup after a lifecycle renewal.
+        retained = None
+        if expired:
+            if (
+                existing is None or not _resumable_checkout(existing)
+                or inputs["scoped_writer"] is not None
+                or existing.get("writer_job") or existing.get("writer_start")
+                or existing.get("checkout_handoff")
+                or _pending_source_publication(existing) is not None
+            ):
+                raise ValueError("retention_until_unix must be in the future")
+            retained = _continuation_preimage(
+                existing, inputs, existing.get("lifecycle_source") or lifecycle_source, runner
+            )
+            if retained is None:
+                raise RuntimeError("expired lane requires a retained physical checkout")
         if existing is not None and (pending_publication := _pending_source_publication(existing)) is not None:
             try:
                 checkout = Path(inputs["target_path"])
@@ -6319,6 +6345,10 @@ def acquire_work(
                 else {}
             ),
         }
+        if retained is not None:
+            # Keep the original ensure witness through lease conflicts. The
+            # old lease receipt and authority are deliberately not inherited.
+            base_record["worktree_receipt"] = existing["worktree_receipt"]
         metadata = _work_lane_lease_metadata(inputs, lifecycle_source)
         acquisitions: list[dict[str, Any]] = []
         for group_index, group in enumerate(acquisition_plan):
@@ -6675,7 +6705,7 @@ def acquire_work(
                 )
 
         try:
-            continuation_preimage = _continuation_preimage(
+            continuation_preimage = retained if expired else _continuation_preimage(
                 existing, inputs, lifecycle_source, runner
             )
         except Exception as exc:
