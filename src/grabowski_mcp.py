@@ -73,7 +73,7 @@ AGENT_INSTRUCTIONS_MAX_BYTES = 4_096
 AGENT_INSTRUCTION_RULES: tuple[tuple[str, str], ...] = (
     (
         "truth-hierarchy",
-        "Treat live runtime state and concrete receipts as higher-authority than prose.",
+        "Live runtime state and receipts outrank prose.",
     ),
     (
         "narrowest-typed-read-first",
@@ -84,7 +84,7 @@ AGENT_INSTRUCTION_RULES: tuple[tuple[str, str], ...] = (
     ),
     (
         "host-capability-resolution",
-        "Native typed first. Host-local/no native: grabowski_host_capability_resolve. Host not_found/non-host: declared route; host blocked: stop. Follow selected authority; reread live policy/readiness at execution; not-ready!=not-found; reuse before new infra. Discovery: no execution/setup authority/provider/model pinning.",
+        "Native typed first. Host-local/no native: grabowski_host_capability_resolve (e.g. host.diagnostics). Host not_found/non-host: declared route; host blocked: stop. Follow selected authority; reread live policy/readiness at execution; not-ready!=not-found; reuse before new infra. Discovery: no execution/setup authority/provider/model pinning.",
     ),
     (
         "mutation-preconditions",

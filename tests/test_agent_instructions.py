@@ -129,6 +129,7 @@ class AgentInstructionsTests(unittest.TestCase):
         for phrase in (
             "native typed first",
             "host-local/no native",
+            "host.diagnostics",
             "grabowski_host_capability_resolve",
             "host not_found/non-host",
             "host blocked: stop",
