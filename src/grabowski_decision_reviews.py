@@ -2697,47 +2697,61 @@ def _validated_review_role_evidence(
     }
 
 
-# Raw provider output that mentions a reject verdict stays fail-closed even
-# when the review-document extraction failed: it may hide a material finding.
-# Provider streams can carry the review JSON inside an escaped string
-# (Grok text.data: \"verdict\": \"BLOCK\"), so tolerate quotes, backslashes
-# and whitespace between the key and the verdict.
-_RAW_REJECT_MARKER_RE = re.compile(
-    r"REJECT_THIS_REVISION|NEEDS_CHANGE|verdict[\s\\\"':]*BLOCK"
-)
+# A failed attempt is only retryable when its complete provider output holds
+# no trace of a review verdict at all. Any review document under the contract
+# needs a "verdict" key, so its mere presence (after normalization) keeps the
+# attempt fail-closed. This is deliberately a presence test, not a parser:
+# it cannot be defeated by escapes, whitespace, duplicate keys or nesting.
+_VERDICT_TOKENS = ("verdict", "rejectthisrevision", "needschange")
+_UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+_MAX_STREAM_DEPTH = 64
 
 
-class _AllMembers(dict):
-    """JSON object keeping every member value, including duplicate keys."""
+def _normalized(text: str) -> str:
+    for _ in range(4):
+        decoded = _UNICODE_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
+        decoded = decoded.replace("\\", "")
+        if decoded == text:
+            break
+        text = decoded
+    return re.sub(r"[^0-9a-z]", "", text.casefold())
 
 
-def _all_members(pairs: list[tuple[str, Any]]) -> _AllMembers:
-    members = _AllMembers()
-    for key, value in pairs:
-        members.setdefault(key, []).append(value)
-    return members
+def _event_text_groups(tail: str) -> list[str] | None:
+    """Concatenate string values per (event type, key) in stream order.
+
+    Split fragments of one text (e.g. Grok text.data) are rejoined without
+    contamination by other event types. Iterative, depth-bounded traversal;
+    None when the output is nested beyond the bound.
+    """
+    groups: dict[tuple[str, str], list[str]] = {}
+    for line in tail.splitlines():
+        try:
+            event = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        event_type = event.get("type") if isinstance(event, dict) else None
+        label = event_type if isinstance(event_type, str) else ""
+        stack: list[tuple[Any, str, int]] = [(event, "", 0)]
+        while stack:
+            value, key, depth = stack.pop()
+            if depth > _MAX_STREAM_DEPTH:
+                return None
+            if isinstance(value, str):
+                groups.setdefault((label, key), []).append(value)
+            elif isinstance(value, dict):
+                stack.extend((item, str(name), depth + 1) for name, item in reversed(list(value.items())))
+            elif isinstance(value, list):
+                stack.extend((item, key, depth + 1) for item in reversed(value))
+    return ["".join(values) for values in groups.values()]
 
 
-def _json_string_values(value: Any, out: dict[str, list[str]], key: str = "") -> None:
-    if isinstance(value, str):
-        out.setdefault(key, []).append(value)
-    elif isinstance(value, _AllMembers):
-        for name, items in value.items():
-            for item in items:
-                _json_string_values(item, out, str(name))
-    elif isinstance(value, list):
-        for item in value:
-            _json_string_values(item, out, key)
+def _complete_output_mentions_verdict(receipt: dict[str, Any]) -> bool | None:
+    """True when the complete provider output contains any verdict token.
 
-
-def _complete_output_mentions_reject(receipt: dict[str, Any]) -> bool | None:
-    """Scan the complete provider output for a reject verdict.
-
-    Returns None when the receipt does not hold the complete output (the
-    bounded tail was truncated): that is substantial provider output, not a
-    pure infrastructure failure. Otherwise scans the raw text and, per JSON
-    key, the concatenated string values of all JSON lines, so a verdict split
-    across stream events or escaped inside a JSON string is still found.
+    None when the receipt does not hold the complete output (bounded tail
+    truncated) or the output is nested beyond the bound: that is substantial
+    or unusual provider output, not a pure infrastructure failure.
     """
     texts: list[str] = []
     for tail_key, bytes_key in (("stdout_tail", "stdout_bytes"), ("stderr_tail", "stderr_bytes")):
@@ -2751,62 +2765,19 @@ def _complete_output_mentions_reject(receipt: dict[str, Any]) -> bool | None:
             or len(tail.encode("utf-8")) != size
         ):
             return None
+        groups = _event_text_groups(tail)
+        if groups is None:
+            return None
         texts.append(tail)
-        # Stream events carry one text in pieces under the same key (e.g.
-        # Grok text.data): join each key's values in stream order.
-        strings: dict[str, list[str]] = {}
-        for line in tail.splitlines():
-            try:
-                _json_string_values(
-                    json.loads(line, object_pairs_hook=_all_members), strings,
-                )
-            except (ValueError, RecursionError):
-                continue
-        texts.extend("".join(values) for values in strings.values())
+        texts.extend(groups)
     error = receipt.get("error")
     if error is not None:
         if not isinstance(error, str):
             return None
         texts.append(error)
     return any(
-        _RAW_REJECT_MARKER_RE.search(text) or _embedded_non_pass_verdict(text)
-        for text in texts
+        token in _normalized(text) for text in texts for token in _VERDICT_TOKENS
     )
-
-
-def _has_non_pass_verdict(value: Any) -> bool:
-    # Every member is kept (duplicate keys included); a non-string verdict is
-    # malformed and counts as reject evidence as well.
-    if isinstance(value, _AllMembers):
-        for verdict in value.get("verdict", []):
-            if not isinstance(verdict, str) or verdict not in {"PASS", "PASS_THIS_REVISION"}:
-                return True
-        return any(
-            _has_non_pass_verdict(item) for items in value.values() for item in items
-        )
-    if isinstance(value, list):
-        return any(_has_non_pass_verdict(item) for item in value)
-    return False
-
-
-def _embedded_non_pass_verdict(text: str) -> bool:
-    """JSON-decode every embedded object; any non-PASS verdict is evidence.
-
-    Decoding normalizes escapes (e.g. "BL\\u004fCK") and arbitrary
-    whitespace that a lexical pattern can miss.
-    """
-    decoder = json.JSONDecoder(object_pairs_hook=_all_members)
-    index = text.find("{")
-    while index != -1:
-        try:
-            value, _end = decoder.raw_decode(text, index)
-        except (ValueError, RecursionError):
-            pass
-        else:
-            if _has_non_pass_verdict(value):
-                return True
-        index = text.find("{", index + 1)
-    return False
 
 
 def _no_review_document_produced(receipt: dict[str, Any]) -> bool:
@@ -2816,7 +2787,7 @@ def _no_review_document_produced(receipt: dict[str, Any]) -> bool:
     model: a provider error before any review document yields INVALID, no
     findings, review_document_bytes == 0 and no document digest. Writer-binding
     or postflight violations, truncated output and output that mentions a
-    reject verdict anywhere are excluded and remain invalid_result.
+    verdict trace anywhere are excluded and remain invalid_result.
     """
     if (
         receipt.get("verdict") != "INVALID"
@@ -2832,7 +2803,7 @@ def _no_review_document_produced(receipt: dict[str, Any]) -> bool:
         or "review_refutation" in receipt
     ):
         return False
-    return _complete_output_mentions_reject(receipt) is False
+    return _complete_output_mentions_verdict(receipt) is False
 
 
 def _finding_digests(findings: Any) -> list[str] | None:

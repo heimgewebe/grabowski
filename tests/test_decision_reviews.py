@@ -5464,6 +5464,15 @@ class DecisionReviewReconciliationTests(unittest.TestCase):
             "block_wide_whitespace": {"stdout_tail": (
                 '{"type":"text","data":"{\\"verdict\\"' + " " * 40 + ': \\"BLOCK\\"}"}'
             )},
+            "block_split_with_thought_between": {"stdout_tail": (
+                '{"type":"text","data":"{\\"ver"}\n'
+                '{"type":"thought","data":"Check \\"security\\" first"}\n'
+                '{"type":"text","data":"dict\\":\\"BLOCK\\",\\"findings\\":[{}]}"}\n'
+                '{"type":"error","message":"stream reset"}'
+            )},
+            "deeply_nested_detail": {"stdout_tail": (
+                '{"type":"error","detail":' + '{"x":' * 500 + '1' + '}' * 500 + '}'
+            )},
             "writer_violation": {"failure_classification": "writer_binding_violation"},
             "postflight": {"postflight_error_type": "OSError"},
         }
