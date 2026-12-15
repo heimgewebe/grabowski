@@ -2825,10 +2825,25 @@ def _app_staged_release_supported(live: dict[str, str]) -> bool:
                  or re.search(rb"\bnative-testboot\b", outcome.stdout) is not None))
 
 
+def _automatic_retry_reason(now: datetime | None = None) -> str:
+    """Hourly retry window for a failed phase in scheduled convergence.
+
+    Without it, one failed build or release task with an unchanged identity
+    (same package, system and previous profile) was returned on every tick
+    and blocked convergence until the next reboot. The Task owner only
+    reuses a reason once and only supersedes a known *failed* task, never an
+    unknown effect; a deliberate rollback stays held (rollback_held).
+    """
+    hour = (now or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime("%Y-%m-%dT%HZ")
+    return f"automatic hourly retry of a failed native release phase ({hour})"
+
+
 def app_release(operator: Any, parameters: dict[str, str] | None,
                 *, privileged: Any = None) -> dict[str, Any]:
     retry_reason = _app_retry_reason(parameters)
     automatic = parameters == {"automatic": "true"}
+    if automatic:
+        retry_reason = _automatic_retry_reason()
     operator._require_operator_mutation("power_execute", host="heim-pc")
     if operator._trusted_owner_mode() is not True:
         raise PermissionError("native application update requires trusted owner")
