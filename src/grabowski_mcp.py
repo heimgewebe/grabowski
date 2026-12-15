@@ -168,8 +168,8 @@ AGENT_INSTRUCTION_RULES: tuple[tuple[str, str], ...] = (
     (
         "selective-repoground-retrieval",
         "Git first: code/diffs/pins/history/cross-repo; no RepoGround "
-        "preflight. Published S1/snapshot/gaps: optional revision-pinned "
-        "RepoGround read; check manifest/artifact/pack/evidence SHA. "
+        "preflight. Optional revision-pinned RepoGround read: history only; "
+        "check manifest/artifact/pack/evidence SHA. "
         "No bundle=unknown; historical!=live; S1!=runtime; Git fallback."
     ),
 )
@@ -5857,7 +5857,18 @@ def _transport_authorize_connector_tool(
     """Enforce the principal-bound tool policy before any domain tool runs."""
     connector_id = _transport_connector_identity(ctx)
     if connector_id is None:
+        if _transport_connector_identity_required():
+            tool = getattr(mcp, "_tool_manager", None)
+            lookup = getattr(tool, "get_tool", None)
+            registered = lookup(tool_name) if callable(lookup) else None
+            if (_transport_tool_read_only_hint(registered) is not True
+                    and not _transport_exact_argument_read_only_call(tool_name, arguments)):
+                raise RuntimeError("stable transport connector identity is required")
         return None
+    if connector_id == "nabu" and not grabowski_connector_policy.nabu_allowed(
+        tool_name, arguments, lambda: grabowski_status(view="minimal", ctx=ctx)
+    ):
+        raise RuntimeError("transport connector nabu is not authorized for this action")
     try:
         policy = grabowski_connector_policy.load_policy(
             _TRANSPORT_CONNECTOR_IDENTITY_ROOT,
@@ -10734,8 +10745,8 @@ def _repoground_agent_freshness_admission_error(
         "freshness_reason": freshness.get("reason"),
         "expected_commits": list(expected),
         "bundle_commit": bundle_commit,
-        "route": "targeted_build_or_live_fallback",
-        "targeted_build_recommended": True,
+        "route": "live_fallback",
+        "targeted_build_recommended": False,
         "live_fallback_allowed": True,
         "mutation_boundary": {
             "writes": [],
@@ -15692,6 +15703,36 @@ def _grip_run_core(
                 "error_class": type(exc).__name__,
                 "does_not_establish": ["convergence_gate_result_audit_completion"],
             }
+    # Reuse the existing Chronik outbox only at an explicitly mutation-enabled
+    # assessment or an already-audited completed-obligation gate attempt.
+    # A missing capture is a historical evidence gap, never a new close gate
+    # and never a reason to retry a potentially completed effect.
+    if allow_mutation and (
+        name == "convergence-assess"
+        or (name == "operator-obligation-close"
+            and dispatch_parameters.get("outcome") == "completed"
+            and result.get("gate_audit", {}).get("status") == "complete")
+    ):
+        import grabowski_chronik
+
+        try:
+            gate_record = None
+            audit_sha = None
+            if name == "operator-obligation-close":
+                gate_record = _operator_obligation_gate_result_record(
+                    dispatch_parameters, result,
+                    attempt_audit_sha256=gate_attempt_audit_sha256,
+                )
+                audit_sha = result["gate_audit"]["result_audit_sha256"]
+            result["convergence_history"] = grabowski_chronik.capture_convergence_knowledge(
+                result, outbox_root=grabowski_chronik.state_root() / "grabowski" / "chronik-outbox",
+                host=platform.node(), gate_record=gate_record, gate_audit_sha256=audit_sha,
+            )
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            result["convergence_history"] = {
+                "classification": "capture_missing_or_invalid",
+                "error_class": type(exc).__name__, "ledger_verified": False,
+            }
     if name == "captain-run" and allow_mutation and captain_actor_identity is not None and captain_intent_audit is not None:
         try:
             completion = _captain_audit_completion(
@@ -15713,54 +15754,6 @@ def _grip_run_core(
                 "error_code": _captain_audit_completion_error_code(exc),
                 "does_not_establish": ["audited_execution_completion"],
             }
-    if name == "captain-run" and allow_mutation:
-        actions = dispatch_parameters.get("actions")
-        captain_pr_merge = (
-            isinstance(actions, list)
-            and len(actions) == 1
-            and isinstance(actions[0], dict)
-            and actions[0].get("action") == "pr-merge"
-        )
-        if captain_pr_merge:
-            completion = (
-                result.get("captain_audit", {}).get("completion")
-                if isinstance(result.get("captain_audit"), dict)
-                else None
-            )
-            completion_sha256 = (
-                completion.get("audit_record_sha256")
-                if isinstance(completion, dict)
-                else None
-            )
-            if (
-                isinstance(completion_sha256, str)
-                and re.fullmatch(r"[0-9a-f]{64}", completion_sha256) is not None
-            ):
-                result["repoground_freshness_followup"] = {
-                    "kind": "grabowski.repoground_post_merge_followup",
-                    "schema_version": 1,
-                    "status": "durable_pending",
-                    "reason": "captain_audit_completion_persisted",
-                    "captain_audit_completion_sha256": completion_sha256,
-                    "reconciler": "grabowski-repoground-post-merge-reconcile.timer",
-                    "does_not_establish": [
-                        "job_started",
-                        "freshness_converged",
-                        "future_branch_freshness",
-                    ],
-                }
-            else:
-                result["repoground_freshness_followup"] = {
-                    "kind": "grabowski.repoground_post_merge_followup",
-                    "schema_version": 1,
-                    "status": "schedule_error",
-                    "reason": "captain_audit_completion_unavailable",
-                    "does_not_establish": [
-                        "job_started",
-                        "freshness_failed",
-                        "merge_failure",
-                    ],
-                }
     return result
 
 

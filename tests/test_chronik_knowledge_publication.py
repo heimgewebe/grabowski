@@ -145,6 +145,110 @@ class PublicationTests(unittest.TestCase):
         self.assertNotIn("invalid statement", json.dumps(result))
 
 
+class ConvergenceKnowledgeTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.outbox = Path(self.temp.name) / "outbox"
+        self.outbox.mkdir(mode=0o700)
+
+    @staticmethod
+    def result(output, status="passed", grip="convergence-assess"):
+        receipt = {
+            "grip": {"name": grip}, "status": status,
+            "ended_at": "2026-12-13T07:51:00Z",
+            "output_sha256": chronik._sha256_bytes(chronik._canonical_bytes(output)),
+        }
+        digest = chronik._sha256_bytes(chronik._canonical_bytes(receipt))
+        receipt["receipt_sha256"] = digest
+        return {"receipt": receipt, "receipt_sha256": digest,
+                "status": status, "output": output}
+
+    @classmethod
+    def assessment(cls, status="terminally_closed"):
+        allowed = status == "terminally_closed"
+        return cls.result({
+            "kind": "grabowski.convergence_assessment",
+            "request_path": "/private/not-for-ledger.json",
+            "request_sha256": "a" * 64, "protocol_head": "b" * 40,
+            "assessment": {"status": status, "profile_sha256": "c" * 64,
+                           "assessment_id": "private-user-claim"},
+            "closure_allowed": allowed,
+            "decision": "allow_closure" if allowed else "block_closure",
+        }, "passed" if allowed else "blocked")
+
+    def capture(self, result, **kwargs):
+        return chronik.capture_convergence_knowledge(
+            result, outbox_root=self.outbox, host="heim-pc", **kwargs,
+        )
+
+    def read_event(self, receipt):
+        return json.loads((self.outbox / "knowledge" /
+                           (receipt["event_id"][7:] + ".json")).read_text())
+
+    def test_positive_and_negative_evaluations_are_distinct_observations(self):
+        first = self.capture(self.assessment())
+        second = self.capture(self.assessment("conflicting_evidence"))
+        self.assertNotEqual(first["event_id"], second["event_id"])
+        self.assertFalse(first["ledger_verified"])
+        self.assertTrue(first["new"])
+        positive = self.read_event(first)
+        negative = self.read_event(second)
+        self.assertIn("terminally_closed", positive["statement"])
+        self.assertIn("conflicting_evidence", negative["statement"])
+        self.assertEqual("observed", positive["epistemic_status"])
+        self.assertEqual("convergence-assess", positive["source"]["component"])
+        self.assertEqual({"host": "heim-pc", "component": "convergence-assess"},
+                         positive["subject"])
+        self.assertNotIn("/private/", json.dumps(positive))
+        self.assertNotIn("private-user-claim", json.dumps(positive))
+
+    def test_exact_replay_is_idempotent(self):
+        result = self.assessment()
+        first = self.capture(result)
+        second = self.capture(result)
+        self.assertEqual(first["event_id"], second["event_id"])
+        self.assertEqual(first["outbox_sha256"], second["outbox_sha256"])
+        self.assertFalse(second["new"])
+        self.assertEqual(1, len(list((self.outbox / "knowledge").glob("*.json"))))
+
+    def test_tampered_output_or_receipt_never_captured(self):
+        result = self.assessment()
+        result["output"]["assessment"]["status"] = "blocked"
+        with self.assertRaisesRegex(ValueError, "receipt binding"):
+            self.capture(result)
+        result = self.assessment()
+        result["receipt"]["ended_at"] = "2026-12-14T07:51:00Z"
+        with self.assertRaisesRegex(ValueError, "receipt binding"):
+            self.capture(result)
+        self.assertFalse((self.outbox / "knowledge").exists())
+
+    def test_preflight_failure_is_not_an_assessment(self):
+        receipt = self.capture(self.result({"error": "private-path"}, "blocked"))
+        self.assertEqual("not_required", receipt["classification"])
+        self.assertFalse((self.outbox / "knowledge").exists())
+
+    def test_gate_capture_distinguishes_actual_close_from_assessment(self):
+        result = self.result({"convergence_gate_outcome": "pass"},
+                             grip="operator-obligation-close")
+        gate = {"operation": "operator-obligation-convergence-gate-result",
+                "requested_outcome": "completed", "convergence_gate_outcome": "pass",
+                "grip_receipt_sha256": result["receipt_sha256"],
+                "convergence_receipt_sha256": "e" * 64,
+                "close_file_sha256": "f" * 64}
+        captured = self.capture(result, gate_record=gate, gate_audit_sha256="d" * 64)
+        event = self.read_event(captured)
+        self.assertEqual("operator-obligation-convergence-gate-result",
+                         event["source"]["component"])
+        self.assertIn("audited close decision, not a standalone assessment",
+                      event["statement"])
+        self.assertIn("grabowski-audit:" + "d" * 64, event["evidence_refs"])
+        self.assertIn("sha256:" + "e" * 64, event["evidence_refs"])
+        with self.assertRaisesRegex(ValueError, "audit identity"):
+            self.capture(result, gate_record={**gate, "grip_receipt_sha256": "0" * 64},
+                         gate_audit_sha256="d" * 64)
+
+
 class InstalledChronikIntegrationTests(unittest.TestCase):
     def test_isolated_real_capture_import_get(self):
         # The repository's full suite uses a disposable HOME and skips this
@@ -206,6 +310,47 @@ class InstalledChronikIntegrationTests(unittest.TestCase):
             conflict = publish({**record, "statement": "Different payload."})
             self.assertEqual(conflict["status"], "identity_conflict")
             self.assertEqual(len(list((outbox / "knowledge").glob("*.json"))), 1)
+
+            # Exercise the actual native producer, import and existing global
+            # component/host selectors, without touching the production ledger.
+            recorded = [
+                chronik.capture_convergence_knowledge(
+                    ConvergenceKnowledgeTests.assessment(status),
+                    outbox_root=outbox, host=host,
+                )
+                for status, host in (
+                    ("terminally_closed", "heim-pc"),
+                    ("conflicting_evidence", "commonserver"),
+                )
+            ]
+            self.assertTrue(all(not item["ledger_verified"] for item in recorded))
+            imported = execute([
+                str(runtime), "-I", str(repo / "tools" / "knowledge_ledger.py"),
+                "--data-dir", str(data), "--outbox-root", str(outbox),
+                "import-pending",
+            ], repo)
+            self.assertEqual(imported["returncode"], 0, imported["stderr"])
+
+            def convergence_search(*extra):
+                response = execute([
+                    str(runtime), "-I", str(repo / "tools" / "knowledge_ledger.py"),
+                    "--data-dir", str(data), "search",
+                    "--component", "convergence-assess",
+                    "--knowledge-type", "operation", *extra,
+                ], repo)
+                self.assertEqual(response["returncode"], 0, response["stderr"])
+                return json.loads(response["stdout"])
+
+            global_result = convergence_search()
+            self.assertEqual(2, global_result["matching_count"])
+            self.assertEqual({item["event_id"] for item in recorded},
+                             {item["event"]["event_id"] for item in global_result["events"]})
+            self.assertTrue(global_result["ledger_snapshot"]["integrity_valid"])
+            local_result = convergence_search("--host", "heim-pc")
+            self.assertEqual(1, local_result["matching_count"])
+            self.assertEqual(recorded[0]["event_id"],
+                             local_result["events"][0]["event"]["event_id"])
+            self.assertEqual(0, convergence_search("--host", "no-host")["matching_count"])
 
 
 def real_schema_dependencies_available():

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import socket
 import stat
 import time
@@ -12,6 +14,7 @@ from typing import Any
 import uuid
 
 import grabowski_blockade_authority as blockade_authority
+import grabowski_connector_policy as connector_policy
 import grabowski_fleet as fleet
 import grabowski_fleet_mutation as fleet_mutation
 import grabowski_mcp as base
@@ -40,6 +43,14 @@ NATIVE_DAY2_STAGE_OPERATION = "native-nix-day2-stage"
 NATIVE_DAY2_OBSERVE_OPERATION = "native-nix-day2-observe"
 NATIVE_DAY2_PROMOTE_OPERATION = "native-nix-day2-promote"
 NATIVE_APP_RELEASE_OPERATION = "native-nix-app-release"
+NATIVE_CHRONIK_RELEASE_OPERATION = "native-chronik-outbox-release"
+MUSE_ENROLLMENT_OPERATION = "muse-operator-enroll"
+MUSE_REVOCATION_OPERATION = "muse-operator-revoke"
+_MUSE_CONFIRMATIONS = {MUSE_ENROLLMENT_OPERATION: "enroll-muse-read-only",
+                       MUSE_REVOCATION_OPERATION: "revoke-muse"}
+_MUSE_PRINCIPAL = "muse-operator"
+_MUSE_UNITS = ("grabowski-transport-ingress-muse-operator.service",
+               "grabowski-external-connector-muse-operator.service")
 BACKUP_NTFS_CHECK_OPERATION = "backup-ntfs-check"
 BACKUP_NTFS_CLEAR_DIRTY_OPERATION = "backup-ntfs-clear-dirty"
 BACKUP_SMART_READ_OPERATION = "backup-smart-read"
@@ -107,6 +118,8 @@ RESERVED_TYPED_OPERATIONS = frozenset(
         NATIVE_DAY2_OBSERVE_OPERATION,
         NATIVE_DAY2_PROMOTE_OPERATION,
         NATIVE_APP_RELEASE_OPERATION,
+        NATIVE_CHRONIK_RELEASE_OPERATION,
+        *_MUSE_CONFIRMATIONS,
         BLOCKADE_AUTHORITY_HARDEN_OPERATION,
         ROOTBROKER_AUTHORITY_REFRESH_OPERATION,
         PLATFORM_CONNECTOR_CAPTURE_OPERATION,
@@ -1715,6 +1728,257 @@ def _maulwurf_recovery_operation_list() -> dict[str, Any]:
     }
 
 
+def _muse_lifecycle_plan(operation: str, parameters: dict[str, str] | None) -> dict[str, Any]:
+    expected = {"confirmation": _MUSE_CONFIRMATIONS[operation]}
+    if parameters is not None and parameters != expected:
+        raise ValueError("Muse operation requires its exact fixed confirmation")
+    enroll = operation == MUSE_ENROLLMENT_OPERATION
+    return {
+        "name": operation,
+        "description": ("Enroll only the separate Muse principal with an enforced status-only policy."
+                        if enroll else "Revoke only the separate Muse principal's credentials."),
+        "parameter_names": ["confirmation"],
+        "confirmation": expected["confirmation"],
+        "effect": "fixed_principal_credential_lifecycle",
+        "steps": ["authenticate enrolled primary owner",
+                  "validate existing private roots and enforcement",
+                  "require native units and publish complete credentials atomically"
+                  if enroll else "remove internal capability before external credential and policy"],
+        "principal": _MUSE_PRINCIPAL,
+        "does_not_establish": ["service activation", "remote client authentication",
+                               "operator work acceptance", "service shutdown"],
+    }
+
+
+def _require_muse_owner_admission(operation: str, parameters: dict[str, str],
+                                  ctx: base.Context | None) -> None:
+    if ctx is None:
+        raise PermissionError("Muse lifecycle requires authenticated primary owner")
+    authorization = base._transport_authorize_connector_tool(
+        ctx, "grabowski_operation_run", {"operation": operation, "parameters": parameters})
+    if (not isinstance(authorization, dict)
+            or authorization.get("connector_id") != "primary"
+            or authorization.get("read_only_only") is not False
+            or authorization.get("policy_enforced") is not True
+            or authorization.get("policy_mode") not in {"unrestricted", "allowlist"}
+            or operator._trusted_owner_mode() is not True):
+        raise PermissionError("Muse lifecycle requires authenticated primary owner")
+    operator._require_operator_mutation("terminal_execute", host="heim-pc")
+    base._require_capability("file_write")
+    base._require_capability("secret_use")
+
+
+def _muse_paths() -> tuple[Path, Path, Path]:
+    root = base._TRANSPORT_CONNECTOR_IDENTITY_ROOT
+    if root != HOME / ".local/state/grabowski/transport-connectors":
+        raise PermissionError("Muse enrollment requires canonical connector root")
+    external = root.parent / "external-connectors"
+    connector_policy._validate_private_root(root)
+    connector_policy._validate_private_root(external)
+    if not connector_policy.enforcement_required(root):
+        raise PermissionError("Muse enrollment requires enforced connector policies")
+    return (root / f"{_MUSE_PRINCIPAL}.token", external / f"{_MUSE_PRINCIPAL}.token",
+            root / f"{_MUSE_PRINCIPAL}{connector_policy.POLICY_SUFFIX}")
+
+
+def _require_muse_native_units() -> None:
+    # Native systemd configuration owns service installation and activation.
+    # This operation neither installs units nor opens a listener or a Funnel.
+    import grabowski_read_surface as read_surface
+    for unit in _MUSE_UNITS:
+        result = read_surface._run_read(
+            ["systemctl", "--user", "show", unit, "--no-pager",
+             "--property=LoadState", "--property=FragmentPath", "--property=DropInPaths"],
+            cwd=HOME, timeout_seconds=30)
+        properties = operator._parse_show(result.get("stdout", ""))
+        if result.get("returncode") != 0 or properties.get("LoadState") != "loaded":
+            raise RuntimeError("native Muse units are not loaded")
+        fragment = properties.get("FragmentPath")
+        if not fragment:
+            raise RuntimeError("native Muse unit has no versioned fragment")
+        for value in [fragment, *properties.get("DropInPaths", "").split()]:
+            path = Path(value).resolve(strict=True)
+            observed = path.stat()
+            if (not path.is_relative_to(Path("/nix/store"))
+                    or not stat.S_ISREG(observed.st_mode)
+                    or observed.st_uid != 0 or observed.st_mode & 0o022):
+                raise RuntimeError("Muse unit binding is not immutable native configuration")
+
+
+def _muse_private_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    # Never adopt or remove unsafe existing files, including symlinks.
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+        raise RuntimeError("Muse credential entry is unsafe")
+    return info.st_dev, info.st_ino
+
+
+def _muse_publish_private(path: Path, payload: bytes,
+                          created: list[tuple[Path, tuple[int, int]]]) -> None:
+    # Publish only a fully written file, never a partial *.token that would
+    # invalidate the shared connector identity inventory. Native no-replace
+    # rename has no hardlink window and cannot overwrite an existing secret.
+    from grabowski_text_artifact_reconcile import _rename_entry_noreplace
+    import tempfile
+    descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+                         | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        # A private directory created exclusively for this call owns the
+        # staging entry, even if an interrupted write leaves a partial file.
+        with tempfile.TemporaryDirectory(prefix="muse-enrollment-", dir=path.parent) as stage:
+            temporary = Path(stage) / "credential.pending"
+            base._write_private_create_only(temporary, payload)
+            identity = _muse_private_identity(temporary)
+            if identity is None:
+                raise RuntimeError("Muse credential staging failed")
+            source_descriptor = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+                                        | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                _rename_entry_noreplace(source_descriptor, temporary.name,
+                                        descriptor, path.name)
+                # Record ownership before any fsync, descriptor close or
+                # staging cleanup can fail after the successful rename.
+                created.append((path, identity))
+                os.fsync(descriptor)
+            finally:
+                os.close(source_descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _muse_remove_private(path: Path, identity: tuple[int, int]) -> None:
+    if _muse_private_identity(path) != identity:
+        raise RuntimeError("Muse credential entry changed; reconcile before retry")
+    path.unlink()
+    base._fsync_directory(path.parent)
+
+
+class _MuseEnrollmentRollbackError(RuntimeError):
+    """Some owned entries could not safely be rolled back."""
+
+
+def _muse_enroll(paths: tuple[Path, Path, Path]) -> dict[str, Any]:
+    internal, external, policy = paths
+    if any(_muse_private_identity(path) is not None for path in paths):
+        raise RuntimeError("Muse credential state exists; no implicit replacement or retry")
+    if not base._transport_connector_identity_required():
+        raise PermissionError("Muse enrollment requires enforced transport identity")
+    manager = getattr(base.mcp, "_tool_manager", None)
+    if (manager is None or base._transport_tool_read_only_hint(
+            manager.get_tool("grabowski_status")) is not True):
+        raise RuntimeError("Muse bootstrap status tool is not explicitly read-only")
+    _require_muse_native_units()
+    enrolled = {token for _, token in base._transport_enrolled_connector_capabilities()}
+    internal_value = secrets.token_urlsafe(48)
+    external_value = secrets.token_urlsafe(48)
+    if internal_value == external_value or {internal_value, external_value} & enrolled:
+        raise RuntimeError("Muse credential independence check failed")
+    document = {"schema_version": 2, "connector_id": _MUSE_PRINCIPAL,
+                "mode": "allowlist", "read_only_only": True,
+                "allowed_tools": ["grabowski_status"], "gateway_tools": []}
+    created: list[tuple[Path, tuple[int, int]]] = []
+    try:
+        # The internal authority becomes visible last, after policy and
+        # independent external credential have been durably published.
+        for path, data in ((policy, base._canonical_json_line(document)),
+                           (external, (external_value + "\n").encode("ascii")),
+                           (internal, (internal_value + "\n").encode("ascii"))):
+            _muse_publish_private(path, data, created)
+        observed = connector_policy.load_policy(policy.parent, _MUSE_PRINCIPAL,
+                                                 registered_tools=base._transport_registered_tool_names())
+        if observed != {**document, "enforced": True}:
+            raise RuntimeError("Muse policy readback mismatch")
+        if (connector_policy._read_private_file(external, maximum_bytes=256)
+                != (external_value + "\n").encode("ascii")
+                or dict(base._transport_enrolled_connector_capabilities()).get(_MUSE_PRINCIPAL)
+                != internal_value):
+            raise RuntimeError("Muse credential readback mismatch")
+    except Exception as failure:
+        incomplete = []
+        for path, identity in reversed(created):
+            kind = "internal" if path == internal else "external" if path == external else "policy"
+            try:
+                # A surviving or unobservable internal identity must retain
+                # its restrictive policy, even when other cleanup is possible.
+                if path == policy and _muse_private_identity(internal) is not None:
+                    raise RuntimeError("Muse internal credential remains")
+                _muse_remove_private(path, identity)
+            except Exception:
+                incomplete.append(kind)
+        if incomplete:
+            raise _MuseEnrollmentRollbackError(
+                "Muse enrollment rollback incomplete: " + ", ".join(incomplete)
+                + "; reconcile before retry") from failure
+        raise
+    return {"credentials_provisioned": True, "read_only_only": True,
+            "allowed_tools": ["grabowski_status"], "service_activation_performed": False}
+
+
+def _muse_revoke(paths: tuple[Path, Path, Path]) -> dict[str, Any]:
+    entries = [(path, _muse_private_identity(path)) for path in paths]
+    # The internal identity disappears first; a cached external gateway token
+    # cannot authorize a new call at the canonical operator after this point.
+    entry_status = {}
+    for kind, (path, identity) in zip(("internal", "external", "policy"), entries):
+        if identity is not None:
+            _muse_remove_private(path, identity)
+            entry_status[kind] = "removed"
+        else:
+            entry_status[kind] = "already_absent"
+    if any(_muse_private_identity(path) is not None for path in paths):
+        raise RuntimeError("Muse revocation readback mismatch")
+    if any(principal == _MUSE_PRINCIPAL
+           for principal, _ in base._transport_enrolled_connector_capabilities()):
+        raise RuntimeError("Muse internal authority is still enrolled")
+    return {"credentials_revoked": "removed" in entry_status.values(),
+            "credentials_absent": True, "credential_entries": entry_status,
+            "service_shutdown_performed": False,
+            "requires_native_service_shutdown_and_client_revocation_readback": True}
+
+
+def _run_muse_lifecycle(operation: str, parameters: dict[str, str] | None,
+                        ctx: base.Context | None) -> dict[str, Any]:
+    plan = _muse_lifecycle_plan(operation, parameters)
+    if parameters != {"confirmation": plan["confirmation"]}:
+        raise ValueError("Muse operation requires its exact fixed confirmation")
+    _require_muse_owner_admission(operation, parameters, ctx)
+    paths = _muse_paths()
+    for path in paths:
+        base._require_blockade_allows_mutation("file_write", path=str(path))
+    lock_path = paths[0].parent / ".muse-operator-enrollment.lock"
+    descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC
+                         | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        opened = os.fstat(descriptor)
+        linked = _muse_private_identity(lock_path)
+        if linked != (opened.st_dev, opened.st_ino) or opened.st_size != 0:
+            raise RuntimeError("Muse enrollment lock is unsafe")
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        base._append_audit({"operation": operation, "principal": _MUSE_PRINCIPAL,
+                            "phase": "admitted", "timestamp_unix": int(time.time())})
+        try:
+            outcome = (_muse_enroll(paths) if operation == MUSE_ENROLLMENT_OPERATION
+                       else _muse_revoke(paths))
+        except Exception as failure:
+            audit = {"operation": operation, "principal": _MUSE_PRINCIPAL,
+                     "phase": "failed", "timestamp_unix": int(time.time())}
+            if isinstance(failure, _MuseEnrollmentRollbackError):
+                audit["rollback_status"] = "incomplete"
+            base._append_audit(audit)
+            raise
+        base._append_audit({"operation": operation, "principal": _MUSE_PRINCIPAL,
+                            "phase": "complete", "timestamp_unix": int(time.time()), **outcome})
+        return {"operation": operation, "principal": _MUSE_PRINCIPAL, **outcome,
+                "success": True, "secret_material_returned": False,
+                "does_not_establish": plan["does_not_establish"]}
+    finally:
+        os.close(descriptor)
+
+
 @mcp.tool(name="grabowski_operation_list", annotations=READ_ONLY)
 def grabowski_operation_list() -> dict[str, Any]:
     """List validated named operations."""
@@ -1784,6 +2048,20 @@ def grabowski_operation_list() -> dict[str, Any]:
         "step_count": len(app_release_plan["steps"]), "typed_builtin": True,
         "effect": app_release_plan["effect"],
     }
+    import grabowski_chronik_outbox_release as chronik_release
+    release_plan = chronik_release.plan(None)
+    operations[NATIVE_CHRONIK_RELEASE_OPERATION] = {
+        "description": release_plan["description"],
+        "parameters": release_plan["parameter_names"],
+        "step_count": len(release_plan["steps"]), "typed_builtin": True,
+        "effect": release_plan["effect"],
+    }
+    for name in _MUSE_CONFIRMATIONS:
+        muse_plan = _muse_lifecycle_plan(name, None)
+        operations[name] = {"description": muse_plan["description"],
+                            "parameters": muse_plan["parameter_names"],
+                            "step_count": len(muse_plan["steps"]), "typed_builtin": True,
+                            "effect": muse_plan["effect"]}
     operations[FLEET_MUTATION_OPERATION] = {
         "description": "Atomically mutate one validated Fleet host with CAS, receipt and readback.",
         "parameters": [
@@ -1876,6 +2154,11 @@ def grabowski_operation_plan(operation: str,
     if operation == NATIVE_APP_RELEASE_OPERATION:
         import grabowski_native_receipt as native_receipt
         return native_receipt.app_release_plan(parameters)
+    if operation == NATIVE_CHRONIK_RELEASE_OPERATION:
+        import grabowski_chronik_outbox_release as chronik_release
+        return chronik_release.plan(parameters)
+    if operation in _MUSE_CONFIRMATIONS:
+        return _muse_lifecycle_plan(operation, parameters)
     if operation == FLEET_MUTATION_OPERATION:
         return fleet_mutation.plan_registry_mutation(parameters)["public"]
     if operation == BLOCKADE_AUTHORITY_HARDEN_OPERATION:
@@ -1941,7 +2224,26 @@ def grabowski_operation_run(operation: str,
         return native_receipt.promote(operator, privileged, parameters)
     if operation == NATIVE_APP_RELEASE_OPERATION:
         import grabowski_native_receipt as native_receipt
+        if parameters == {"automatic": "true"}:
+            # Existing scheduled reconciliation is only a wake-up. The native
+            # domain operation independently checks immutable owner opt-in.
+            return native_receipt.app_release(operator, parameters, privileged=privileged)
         return native_receipt.app_release(operator, parameters)
+    if operation == NATIVE_CHRONIK_RELEASE_OPERATION:
+        import grabowski_chronik_outbox_release as chronik_release
+        checked = chronik_release.parameters_checked(parameters)
+        authorization = base._transport_authorize_connector_tool(
+            ctx, "grabowski_operation_run", {"operation": operation, "parameters": checked})
+        if (not isinstance(authorization, dict)
+                or authorization.get("connector_id") != "primary"
+                or authorization.get("read_only_only") is not False
+                or authorization.get("policy_enforced") is not True
+                or authorization.get("policy_mode") not in {"unrestricted", "allowlist"}
+                or operator._trusted_owner_mode() is not True):
+            raise PermissionError("Chronik release requires authenticated primary operator")
+        return chronik_release.run(operator, checked)
+    if operation in _MUSE_CONFIRMATIONS:
+        return _run_muse_lifecycle(operation, parameters, ctx)
     if operation == FLEET_MUTATION_OPERATION:
         return _run_fleet_registry_mutation(parameters)
     if operation == BLOCKADE_AUTHORITY_HARDEN_OPERATION:

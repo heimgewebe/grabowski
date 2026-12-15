@@ -840,6 +840,74 @@ class NativeAdapterTests(unittest.TestCase):
                 rr.native_json(path, "result_sha256")
 
 
+class NativeConnectionTests(unittest.TestCase):
+    def _run(self, root, *, credential_mode):
+        from contextlib import asynccontextmanager
+        from types import ModuleType
+
+        token_path = root / "primary.token"
+        token = "A" * 64
+        if credential_mode is not None:
+            token_path.write_text(token + "\n", encoding="ascii")
+            token_path.chmod(credential_mode)
+        opened = []
+        session = SimpleNamespace(initialize=AsyncMock())
+        reconcile = AsyncMock(return_value={"status": "observed"})
+
+        @asynccontextmanager
+        async def transport(url, *, headers):
+            opened.append((url, headers))
+            yield object(), object(), None
+
+        @asynccontextmanager
+        async def client_session(reader, writer):
+            yield session
+
+        mcp_module = ModuleType("mcp")
+        mcp_module.ClientSession = client_session
+        client_module = ModuleType("mcp.client")
+        http_module = ModuleType("mcp.client.streamable_http")
+        http_module.streamablehttp_client = transport
+        checkpoint = root / "checkpoint.json"
+        with (
+            patch.dict(sys.modules, {
+                "mcp": mcp_module, "mcp.client": client_module,
+                "mcp.client.streamable_http": http_module,
+            }),
+            patch.object(rr, "CHECKPOINT", checkpoint),
+            patch.object(rr, "AUTO_REFRESH_CONNECTOR_TOKEN_PATH", token_path),
+            patch.object(rr, "Checkpoint", return_value=rr.Checkpoint(checkpoint)),
+            patch.object(rr, "reconcile", reconcile),
+        ):
+            result = asyncio.run(rr.run())
+        return result, opened, session, reconcile, token
+
+    def test_native_connection_uses_existing_private_owner_ingress(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result, opened, session, reconcile, token = self._run(
+                Path(tmp), credential_mode=0o600,
+            )
+        self.assertEqual(result, {"status": "observed"})
+        self.assertEqual(opened, [(
+            "http://127.0.0.1:18180/mcp",
+            {"X-Grabowski-Ingress-Auth": token},
+        )])
+        session.initialize.assert_awaited_once()
+        reconcile.assert_awaited_once()
+
+    def test_native_connection_fails_closed_without_private_credential(self):
+        for mode in (None, 0o644):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                result, opened, session, reconcile, _ = self._run(
+                    Path(tmp), credential_mode=mode,
+                )
+                self.assertEqual(result["status"], "blocked")
+                self.assertTrue(result["degraded"])
+                self.assertEqual(opened, [])
+                session.initialize.assert_not_awaited()
+                reconcile.assert_not_awaited()
+
+
 class NativePackagingTests(unittest.TestCase):
     def test_reconciler_is_in_native_runtime_source_contract(self):
         root = Path(__file__).resolve().parents[1]

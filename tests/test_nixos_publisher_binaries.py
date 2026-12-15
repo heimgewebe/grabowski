@@ -149,6 +149,10 @@ class NixosPublisherBinariesTests(unittest.TestCase):
     def test_operator_push_ignores_untrusted_path(self) -> None:
         operator = _load_operator_module()
         with __import__("tempfile").TemporaryDirectory() as directory:
+            # Publication admission now reads the actual Git checkout before dispatch.
+            operator.subprocess.run(
+                [operator._trusted_git_cli_path(), "init", "-q", directory], check=True,
+            )
             with (
                 patch.object(operator, "_require_operator_mutation"),
                 patch.object(operator, "_guard_git"),

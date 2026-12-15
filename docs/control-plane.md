@@ -4,6 +4,81 @@
 
 Diese Stufe ergänzt den bestehenden MCP-Vertrag, ohne einen neuen Connector-Snapshot vorauszusetzen. Die vorhandene Fähigkeit `terminal_execute` ruft dafür typisierte lokale CLIs auf.
 
+
+### Durable local Chronik outbox release transactions
+
+The existing owner-delegated Chronik Runbook #321 scope has a bounded native
+operation `native-chronik-outbox-release`. Its exact input is the expected
+active commit, target protected-main commit, compatible tested revision,
+existing native compatibility task ID and its lifecycle receipt digest. The
+existing revocable grant is read from the authoritative Bureau TaskSpec.
+There is no new approval store, task registry, receipt store or scheduler.
+Never replay a historical rollout to manufacture evidence.
+
+For a genuinely necessary new release, use the fixed immutable worker's
+`--compatibility <revision> <export-sha256> <interpreter-build-sha256>`
+entrypoint through the existing persistent task API. The installed module's
+`compatibility_argv`, `compatibility_identity`, `archive` and `interpreter`
+helpers derive the exact native argv and operation identity from the reviewed
+source and current immutable interpreter build. Use `resume_policy=never`.
+This worker executes the real capture/import/get/compact CLI sequence only in
+an isolated temporary data root. A successful native terminal receipt must
+contain the actual invocation and bounded observed test result, not a task
+label or an arbitrary digest. A docs-only successor may reuse that proof
+only if the complete runtime export inventory remains byte/mode-identical.
+This isolated regression is never production acceptance.
+
+Use `grabowski_operation_plan` and `grabowski_operation_run` with that exact
+input. Only the authenticated primary operator may launch the mutating
+worker. Native TaskStore launch admission persists the exact non-secret
+preimage and a server-owned admission marker before dispatch, owns the seven
+release/repository/unit leases, and binds a stable operation identity to the
+old/new commit pair. The worker revalidates the actual systemd-user task,
+admission, grant, leases and preimage; generic task argv cannot synthesize
+the admission. A changed evidence reference cannot authorize a duplicate.
+TaskStore lookup and the native mutation lock are admitted before access.
+An operation identity without the server-owned launch marker is a
+reconciliation conflict, never a reusable task or launch authority.
+The seven leases use the existing `service:user-systemd:<unit>` namespace
+so the typed unit mutations and uncertainty fences exclude overlap.
+
+All supported current writers must hold the existing writer/compaction flock
+and the native release leases. The worker stages under its task-specific
+temporary path and publishes a complete verified directory using Linux
+renameat2 NOREPLACE. The link transition uses EXCHANGE under that fence,
+retains and checks the displaced inode, and never discards an unexpected
+foreign entry. A noncooperating same-UID actor is outside the fence's guarantee:
+foreign observations require reconciliation, not a blind retry. Only
+confirmed task-owned timer stop generations may be restored. After durable
+intent capture, exact timer generation, unit identity, leases and pending
+jobs are checked again. The native blocking systemd anchor-job identity and
+the changed monotonic generation must match that dispatch; a successful
+no-op stop does not establish ownership. Pending jobs and consumer
+quiescence are verified at the transition edge. The first possible
+timer start ends automatic release rollback; thereafter reconcile the actual
+consumer/ledger state without repeating an uncertain timer effect.
+
+The worker confirms critical before-effect observations are present and
+fsynced in the existing private managed stdout file. At terminalization
+TaskStore retains bounded actual non-secret phase observations and their
+source digest inside its existing terminal projection and lifecycle receipt,
+before normal stdout cleanup can remove the file. Partial or absent output
+remains explicitly partial or unavailable. Read the original task ID and
+its existing lifecycle receipt; inspect actual current, owned staging/link
+identities and timer generations against the captured intents. Cleanup or
+compensation of an interrupted effect requires fresh native admission and
+exact readback of that original task; never retry the original switch or
+delete an unbound artifact. This is native operational evidence, not
+tamper-proof attestation against arbitrary same-UID actors.
+
+Only the authorized release directory, current link and temporarily coordinated
+timer states may change. The prior release, interpreter, unit files and
+ledger are retained. Final production acceptance still requires an actual
+normal capture/import/get and independently authenticated Bureau evidence.
+A completed task, isolated test or no-change result does not establish that
+acceptance.
+
+
 ## Fleet
 
 Die Registry liegt unter `~/.config/grabowski/fleet.json`; das versionierte Beispiel ist `config/fleet.example.json`.

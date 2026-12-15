@@ -16,6 +16,9 @@ import socket
 import sqlite3
 import stat
 import sys
+import struct
+import threading
+import grabowski_worker_process as worker_process
 import time
 import uuid
 from typing import Any
@@ -350,6 +353,9 @@ def _browser_profile(
         profile.mkdir(parents=True, exist_ok=False, mode=0o700)
         return profile, True
     candidate = _normalized_browser_profile_candidate(persistent_profile)
+    personal = worker_process.personal_chrome_profile(operator.HOME)
+    if candidate == personal or personal in candidate.parents or candidate in personal.parents:
+        raise PermissionError("Personal Chrome is owner-launched; use attach_origin")
     if (
         not allow_managed_operator_profile
         and _browser_profile_overlaps_managed_root(candidate)
@@ -615,9 +621,271 @@ def _browser_adapter_launch_argv(
     ]
 
 
+PERSONAL_ATTACHMENT_OPERATIONS = frozenset({
+    "read_state", "navigate", "activate", "scroll_into_view", "click_button",
+    "click_treeitem", "click_gridcell", "hover_button", "fill_text", "press_enter",
+    "set_native_value", "verify_native_value",
+})
+PERSONAL_ATTACHMENT_FILES = (
+    worker_process.PERSONAL_ATTACHMENT_BINDING,
+    worker_process.PERSONAL_ATTACHMENT_SCRIPT,
+    worker_process.PERSONAL_ATTACHMENT_SOCKET,
+    worker_process.PERSONAL_VERIFIER_SOCKET,
+)
+
+
+def _is_personal_attachment(record: dict[str, Any]) -> bool:
+    return (record.get("kind") == "browser"
+            and record.get("profile_path") == str(worker_process.personal_chrome_profile(operator.HOME)))
+
+
+def _personal_attachment_binding(record: dict[str, Any]) -> dict[str, Any]:
+    directory = Path(record["config_path"]).parent
+    if directory != WORKER_STATE / "instances" / record["worker_id"]:
+        raise PermissionError("personal connector directory identity differs")
+    argv = json.loads(record.get("argv_json") or "[]")
+    if len(argv) != 4 or argv[1:] != [
+        str(directory / worker_process.PERSONAL_ATTACHMENT_SCRIPT),
+        "--personal-attach",
+        str(directory / worker_process.PERSONAL_ATTACHMENT_BINDING),
+    ]:
+        raise PermissionError("personal connector launch identity differs")
+    binding = worker_process.read_personal_attachment_binding(
+        directory / worker_process.PERSONAL_ATTACHMENT_BINDING, operator.HOME
+    )
+    if (binding["identity"]["launcher"] != record["executable"]
+            or binding["identity"]["port"] != record["port"]):
+        raise PermissionError("personal connector browser identity differs")
+    return binding
+
+
+def _personal_attachment_leases(record: dict[str, Any]) -> None:
+    for resource in (f"port:{record['port']}", f"browser-profile:{record['profile_path']}"):
+        lease = resources.inspect_resource(resource, read_only=True)
+        if lease is None or lease.get("owner_id") != f"worker:{record['worker_id']}":
+            raise PermissionError("personal connector lease is no longer owned")
+
+
+def _personal_attachment_peer(record: dict[str, Any], conn: socket.socket) -> int:
+    pid, uid, _gid = struct.unpack("3i", conn.getsockopt(
+        socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+    if uid != os.geteuid() or pid <= 0:
+        raise PermissionError("personal connector peer owner differs")
+    cgroups = Path(f"/proc/{pid}/cgroup").read_text().splitlines()
+    if not any(record["unit"] in line.rsplit(":", 1)[-1].split("/") for line in cgroups):
+        raise PermissionError("personal connector peer is not its native worker unit")
+    return pid
+
+
+def _serve_personal_identity(
+    server: socket.socket, endpoint: Path, endpoint_metadata: os.stat_result,
+    record: dict[str, Any], expected: dict[str, Any], deadline: float,
+) -> None:
+    """One bounded read-only verification channel in the existing host runtime.
+
+    Only the exact native worker unit can connect. No caller path, process,
+    command or locator is accepted or returned. Closing either peer or losing
+    the immutable attachment binding terminates the channel, never Chrome.
+    """
+    digest = hashlib.sha256((_canonical_json(expected) + "\n").encode("utf-8")).hexdigest()
+    try:
+        with server:
+            server.settimeout(0.5)
+            conn = None
+            while time.monotonic() < deadline:
+                if not os.path.samestat(endpoint.lstat(), endpoint_metadata):
+                    return
+                try:
+                    candidate, _ = server.accept()
+                except TimeoutError:
+                    continue
+                try:
+                    pid = _personal_attachment_peer(record, candidate)
+                    peer = worker_process.personal_verifier_identity(pid)
+                except (OSError, RuntimeError, ValueError, KeyError):
+                    candidate.close()
+                    continue
+                conn = candidate
+                break
+            if conn is None:
+                return
+            # One authenticated connected FD for the entire connector lifetime.
+            # Do not silently reconnect after lost verification authority.
+            server.close()
+            with conn:
+                conn.settimeout(0.5)
+                wire = bytearray()
+                while time.monotonic() < deadline:
+                    if not os.path.samestat(endpoint.lstat(), endpoint_metadata):
+                        return
+                    try:
+                        chunk = conn.recv(worker_process._PERSONAL_VERIFIER_MAX_LINE - len(wire))
+                    except TimeoutError:
+                        continue
+                    if not chunk:
+                        return
+                    wire.extend(chunk)
+                    if b"\n" not in wire:
+                        if len(wire) >= worker_process._PERSONAL_VERIFIER_MAX_LINE:
+                            return
+                        continue
+                    match = worker_process._PERSONAL_VERIFIER_REQUEST.fullmatch(wire)
+                    if not match or match[1] != digest.encode("ascii"):
+                        return
+                    if (_personal_attachment_peer(record, conn) != pid
+                            or worker_process.personal_verifier_identity(pid) != peer):
+                        return
+                    _personal_attachment_leases(record)
+                    if _personal_attachment_binding(record) != expected:
+                        return
+                    if time.monotonic() >= deadline:
+                        return
+                    conn.sendall(b"verified " + match[2] + b"\n")
+                    wire.clear()
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        # The worker treats EOF as a terminal failure. Do not log private
+        # identity fields or create a recovery/authorization fallback.
+        return
+
+
+def _start_personal_identity_verifier(record: dict[str, Any], binding: dict[str, Any]) -> None:
+    directory = Path(record["config_path"]).parent
+    worker_process._owner_directory(directory)
+    if not _is_personal_attachment(record) or binding.get("verifier") != worker_process.personal_verifier_identity():
+        raise PermissionError("personal verifier launch binding differs")
+    endpoint = directory / worker_process.PERSONAL_VERIFIER_SOCKET
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        # The instance directory is private 0700 before bind; publish a
+        # private socket before listen without changing process-global umask.
+        server.bind(str(endpoint))
+        os.chmod(endpoint, 0o600)
+        metadata = endpoint.lstat()
+        if (not stat.S_ISSOCK(metadata.st_mode) or metadata.st_uid != os.getuid()
+                or stat.S_IMODE(metadata.st_mode) != 0o600):
+            raise PermissionError("personal verifier socket identity differs")
+        server.listen(1)
+        deadline = time.monotonic() + int(record["runtime_seconds"])
+        threading.Thread(
+            target=_serve_personal_identity,
+            args=(server, endpoint, metadata, dict(record), binding, deadline),
+            name="personal-chrome-native-verifier", daemon=True,
+        ).start()
+    except BaseException:
+        server.close()
+        raise
+
+
+def _personal_attachment_request(record: dict[str, Any], request: dict[str, Any], *, timeout_seconds: int) -> dict[str, Any]:
+    _personal_attachment_binding(record)
+    if request.get("op") not in PERSONAL_ATTACHMENT_OPERATIONS | {"attachment_status"}:
+        raise PermissionError("operation is not supported on personal attachments")
+    directory = Path(record["config_path"]).parent
+    endpoint = directory / worker_process.PERSONAL_ATTACHMENT_SOCKET
+    metadata = endpoint.lstat()
+    if (not stat.S_ISSOCK(metadata.st_mode) or metadata.st_uid != os.geteuid()
+            or metadata.st_mode & 0o077):
+        raise PermissionError("personal connector socket metadata is unsafe")
+    _personal_attachment_leases(record)
+    data = _canonical_json(request)
+    mac = hmac.new(_browser_semantic_handle_key(record), b"personal-attachment-v1:" + data.encode("utf-8"), hashlib.sha256).hexdigest()
+    wire = (_canonical_json({"request": data, "mac": mac}) + "\n").encode("utf-8")
+    if len(wire) > 262144:
+        raise ValueError("personal connector request exceeds bound")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(timeout_seconds)
+        conn.connect(str(endpoint))
+        _personal_attachment_peer(record, conn)
+        conn.sendall(wire)
+        received = bytearray()
+        deadline = time.monotonic() + timeout_seconds
+        while len(received) <= 65536 and b"\n" not in received:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("personal connector response expired")
+            conn.settimeout(remaining)
+            block = conn.recv(min(8192, 65537 - len(received)))
+            if not block:
+                break
+            received.extend(block)
+    if len(received) > 65536 or not received.endswith(b"\n") or received.count(b"\n") != 1:
+        raise RuntimeError("personal connector returned no bounded receipt")
+    payload = json.loads(received)
+    if not isinstance(payload, dict):
+        raise RuntimeError("personal connector receipt is invalid")
+    return payload
+
+
+def _personal_attachment_health(record: dict[str, Any]) -> dict[str, Any]:
+    try:
+        _personal_attachment_binding(record)
+        endpoint = Path(record["config_path"]).parent / worker_process.PERSONAL_ATTACHMENT_SOCKET
+        if not endpoint.exists():
+            return {"state": "awaiting-user-consent-or-target"}
+        result = _personal_attachment_request(record, {"op": "attachment_status"}, timeout_seconds=2)
+        return {"state": "ready" if result.get("ready") is True else "target_unavailable"}
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        return {"state": "target_unavailable"}
+
+
+def _start_personal_attachment(origin: str, runtime_seconds: int) -> dict[str, Any]:
+    origin = _validate_browser_navigation_target(origin)
+    parsed = urlsplit(origin)
+    if origin != f"{parsed.scheme}://{parsed.netloc}" or len(origin) > 512:
+        raise ValueError("attach_origin must be an exact HTTP(S) origin without path")
+    profile = worker_process.personal_chrome_profile(operator.HOME)
+    lease = resources.inspect_resource(f"browser-profile:{profile}")
+    if lease is not None:
+        owner = lease.get("owner_id", "")
+        if not owner.startswith("worker:"):
+            raise PermissionError("personal Chrome profile already has another lease owner")
+        record = _row(owner.removeprefix("worker:"))
+        if not _is_personal_attachment(record):
+            raise PermissionError("existing profile lease does not identify a personal connector")
+        binding = _personal_attachment_binding(record)
+        if binding.get("origin") != origin or record["runtime_seconds"] != runtime_seconds:
+            raise ValueError("existing connector has different binding; detach first")
+        public = worker_status(record["worker_id"], expected_kind="browser")
+        if public["state"] == "running":
+            return {"worker": public, "launcher": public["launcher"], "reused": True}
+        raise RuntimeError("existing connector must be reconciled before new attachment")
+    connection = _read_database()
+    if connection is not None:
+        try:
+            rows = connection.execute(
+                "SELECT worker_id FROM workers WHERE profile_path=? AND state IN ('launching','running','interrupted')",
+                (str(profile),),
+            ).fetchall()
+        finally:
+            connection.close()
+        if rows:
+            raise RuntimeError("previous personal connector requires terminal reconciliation")
+    binary = _configured_canonical_chrome()
+    if binary is None:
+        raise RuntimeError("canonical Chrome Stable executable is not declared")
+    identity = worker_process.personal_chrome_identity(operator.HOME, binary)
+    node = shutil.which("node")
+    if not node or not Path(node).is_absolute() or not os.access(node, os.X_OK):
+        raise RuntimeError("Node.js is required for personal Chrome attachment")
+    identifier = uuid.uuid4().hex[:20]
+    directory = WORKER_STATE / "instances" / identifier
+    argv = [node, str(directory / worker_process.PERSONAL_ATTACHMENT_SCRIPT), "--personal-attach",
+            str(directory / worker_process.PERSONAL_ATTACHMENT_BINDING)]
+    config = {"schema_version": 1, "kind": "browser-attachment", "argv": argv,
+              "environment": {"HOME": str(operator.HOME)}, "xvfb_argv": None, "worker_id": identifier}
+    return _start(kind="browser", executable=binary, argv=argv, config=config, profile_path=profile,
+                  port=identity["port"], display_number=None,
+                  lease_keys=[f"port:{identity['port']}", f"browser-profile:{profile}"],
+                  ephemeral_paths=[], runtime_seconds=runtime_seconds, writable_paths=[WORKER_STATE],
+                  attachment_binding={"schema_version": 2, "identity": identity, "origin": origin,
+                                      "verifier": worker_process.personal_verifier_identity()})
+
+
+
 def _browser_native_close(record: dict[str, Any]) -> bool:
     return (
         record.get("kind") == "browser"
+        and not _is_personal_attachment(record)
         and "--remote-debugging-pipe" in json.loads(record.get("argv_json") or "[]")
     )
 
@@ -654,6 +922,8 @@ def _browser_profile_identity(profile_path: str | None) -> str | None:
 
 
 def _browser_profile_scope_kind(record: dict[str, Any]) -> str:
+    if _is_personal_attachment(record):
+        return "personal-chrome-attachment"
     mode = _browser_profile_mode(record)
     if mode == "ephemeral":
         return "worker-ephemeral"
@@ -669,6 +939,10 @@ def _browser_profile_scope_kind(record: dict[str, Any]) -> str:
 
 
 def _browser_control_recovery(record: dict[str, Any], control_state: str) -> dict[str, Any]:
+    if _is_personal_attachment(record):
+        return {"required": control_state == "target_unavailable", "supported": True,
+                "action": "detach-and-request-new-consent" if control_state == "target_unavailable" else "none",
+                "profile_reusable": True}
     if control_state == "process_stopping":
         return {"required": False, "supported": True, "action": "none",
                 "profile_reusable": False}
@@ -695,6 +969,8 @@ def _browser_control_recovery(record: dict[str, Any], control_state: str) -> dic
 def _browser_cdp_target_health(
     record: dict[str, Any], *, require_single: bool = False
 ) -> dict[str, Any]:
+    if _is_personal_attachment(record):
+        return _personal_attachment_health(record)
     adapter = _browser_record_adapter(record)
     if adapter.get("protocol") != "cdp":
         return {"state": "not_applicable"}
@@ -743,6 +1019,12 @@ def _browser_control_plane(record: dict[str, Any]) -> dict[str, Any]:
     runtime_contract = _browser_adapter_runtime_contract(
         adapter, port=record.get("port")
     )
+    attached = _is_personal_attachment(record)
+    if attached:
+        runtime_contract = {**runtime_contract,
+            "endpoint": {**runtime_contract["endpoint"], "port": None},
+            "capabilities": ["consent-bound-attachment", "exclusive-profile-lease",
+                             "selected-page-semantic-gateway", "disconnect-without-browser-close"]}
     profile_path = record.get("profile_path")
     profile_mode = _browser_profile_mode(record)
     profile_identity = _browser_profile_identity(profile_path)
@@ -779,7 +1061,8 @@ def _browser_control_plane(record: dict[str, Any]) -> dict[str, Any]:
         },
         "intent": {
             "kind": "browser-session",
-            "effect_class": "managed-runtime-process",
+            "effect_class": "managed-runtime-connection" if attached else "managed-runtime-process",
+            **({"browser_owned_by_worker": False} if attached else {}),
         },
         "adapter": {
             "id": adapter["adapter_id"],
@@ -1068,7 +1351,7 @@ def _public(record: dict[str, Any]) -> dict[str, Any]:
         "executable": record["executable"],
         "argv": operator._redact_argv(json.loads(record["argv_json"])),
         "profile_path": record["profile_path"],
-        "port": record["port"],
+        "port": None if _is_personal_attachment(record) else record["port"],
         "display_number": record["display_number"],
         "runtime_seconds": record["runtime_seconds"],
         "created_at_unix": record["created_at_unix"],
@@ -1301,6 +1584,22 @@ def _browser_audio_artifact(directory: Path, guid: Any, received_bytes: Any) -> 
 def _cleanup_browser_private_artifacts(record: dict[str, Any]) -> dict[str, Any]:
     directory = WORKER_STATE / "instances" / record["worker_id"]
     result = _cleanup_browser_bidi_session_file(directory)
+    if _is_personal_attachment(record):
+        for name in PERSONAL_ATTACHMENT_FILES:
+            path = directory / name
+            try:
+                metadata = path.lstat()
+                expected_type = (stat.S_ISSOCK if name in (worker_process.PERSONAL_ATTACHMENT_SOCKET,
+                                 worker_process.PERSONAL_VERIFIER_SOCKET) else stat.S_ISREG)
+                if not expected_type(metadata.st_mode) or metadata.st_uid != os.geteuid():
+                    raise PermissionError("personal connector artifact identity differs")
+                path.unlink()
+                result["removed"].append(str(path))
+            except FileNotFoundError:
+                result["already_absent"].append(str(path))
+            except OSError:
+                result["errors"].append({"path": str(path), "error": "personal connector cleanup failed"})
+                result["status"] = "partial"
     try:
         audio = _browser_audio_directory(record)
         metadata = audio.lstat()
@@ -1853,7 +2152,7 @@ def _observe(record: dict[str, Any], *, periodic: bool = False) -> dict[str, Any
     # A refused TCP connection alone cannot prove that the profile-owning
     # child has stopped writing. Unavailable or incomplete native status
     # must keep the existing owner and reject new browser actions.
-    native_status_unknown = native_close and (
+    native_status_unknown = (native_close or _is_personal_attachment(record)) and (
         result["returncode"] != 0
         or result.get("timed_out") is True
         or result.get("stdout_truncated") is True
@@ -1897,6 +2196,7 @@ def _start(
     ephemeral_paths: list[Path],
     runtime_seconds: int,
     writable_paths: list[Path],
+    attachment_binding: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     worker_id = config.pop("worker_id")
     directory = _worker_directory(worker_id)
@@ -1904,6 +2204,13 @@ def _start(
     try:
         if kind == "browser":
             _write_browser_semantic_handle_key(directory)
+        if attachment_binding is not None:
+            if (kind != "browser" or config.get("kind") != "browser-attachment"
+                    or profile_path != worker_process.personal_chrome_profile(operator.HOME)
+                    or profile_path in ephemeral_paths):
+                raise PermissionError("invalid personal attachment launch binding")
+            _write_private_action_file(directory / worker_process.PERSONAL_ATTACHMENT_SCRIPT, BROWSER_SEMANTIC_NODE_SOURCE)
+            _write_private_action_file(directory / worker_process.PERSONAL_ATTACHMENT_BINDING, _canonical_json(attachment_binding) + "\n")
         config_path = _write_config(directory, config)
     except Exception:
         for path in reversed(ephemeral_paths):
@@ -1942,6 +2249,8 @@ def _start(
                 ttl_seconds=min(resources.MAX_TTL_SECONDS, runtime_seconds + 300),
                 metadata={"worker_id": worker_id, "kind": kind},
             )
+            if attachment_binding is not None:
+                _start_personal_identity_verifier(record, attachment_binding)
             _insert(record)
             launcher = operator._run(
                 _launch_argv(record, writable_paths),
@@ -2842,6 +3151,8 @@ def browser_stored_form_action(
             or public.get("control_plane", {}).get("outcome", {}).get("control_state") == "process_stopping"):
         raise RuntimeError("browser worker is not running or is stopping")
     record = _row(identifier)
+    if _is_personal_attachment(record):
+        raise PermissionError("stored-form actions are not supported on personal attachments")
     if not isinstance(record.get("port"), int):
         raise RuntimeError("browser worker has no CDP port")
     port_lease = resources.inspect_resource(f"port:{record['port']}", read_only=True)
@@ -3142,6 +3453,12 @@ BROWSER_ACTION_CATALOG: dict[str, dict[str, Any]] = {
         "required_element_role": "button",
         "required_adapter_family": "cdp",
     },
+    "click_treeitem": {
+        "effect_class": "network_navigation",
+        "requires_element": True,
+        "required_element_role": "treeitem",
+        "required_adapter_family": "cdp",
+    },
     "click_gridcell": {
         "effect_class": "network_navigation",
         "requires_element": True,
@@ -3219,7 +3536,7 @@ BROWSER_OBSERVATION_ROLES = frozenset({
     "option", "slider", "spinbutton", "switch", "tab", "menuitem", "treeitem",
     "heading", "date", "datetime", "time", "month", "week", "gridcell",
 })
-BROWSER_EXACT_POINTER_ACTIONS = frozenset({"click_gridcell", "hover_button"})
+BROWSER_EXACT_POINTER_ACTIONS = frozenset({"click_gridcell", "click_treeitem", "hover_button"})
 BROWSER_NATIVE_FORM_ACTIONS = frozenset({"set_native_value", "verify_native_value"})
 BROWSER_SEMANTIC_RESULT_CODES = {
     "ok",
@@ -3265,9 +3582,12 @@ _BROWSER_NODE_RESULT_TO_OUTCOME = {
 }
 BROWSER_SEMANTIC_NODE_SOURCE = r"""
 import fs from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual, randomBytes } from 'node:crypto';
+import net from 'node:net';
+import path from 'node:path';
 
-const request = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
+async function runSemantic(request, attached = null) {
+let attachedResult = null;
 let ws = null;
 let nextId = 1;
 let receiptEmitted = false;
@@ -3324,6 +3644,7 @@ const semanticRoles = new Set([
 function emit(payload, status = 0) {
   if (receiptEmitted) return;
   receiptEmitted = true;
+  if (attached) { attachedResult = payload; return; }
   const line = JSON.stringify(payload) + '\n';
   process.exitCode = status;
   const finish = () => {
@@ -3373,6 +3694,7 @@ async function connect(url) {
 }
 
 async function call(method, params = {}) {
+  if (attached) return attached.call(method, params, request.timeout_ms);
   if (!ws || ws.readyState !== WebSocket.OPEN) throw new Error('transport');
   const id = nextId++;
   return await new Promise((resolve, reject) => {
@@ -4716,7 +5038,7 @@ async function readElements(identity) {
     // They affect private snapshot identity but are not returned as raw state to callers.
     const interactionState = role === 'button'
       ? await readButtonInteractionState(node.backendDOMNodeId, node.properties) : {};
-    if (role === 'gridcell') {
+    if (role === 'gridcell' || role === 'treeitem') {
       const selected = (node.properties || []).find(property => property.name === 'selected')?.value?.value;
       if (typeof selected === 'boolean') interactionState.selected = selected;
     }
@@ -4770,13 +5092,14 @@ async function readState() {
   if (stateResponse.exceptionDetails) throw new Error('protocol');
   const state = stateResponse.result ? stateResponse.result.value : undefined;
   if (!state || typeof state.origin !== 'string') throw new Error('protocol');
+  if (attached && state.origin !== attached.origin) throw new Error('protocol');
   const textOnly = request.observation_filter && request.observation_filter.role === 'text';
   if (request.observation_filter && request.observation_filter.expected_origin &&
       state.origin !== request.observation_filter.expected_origin) throw new Error('protocol');
   const observation = textOnly
     ? await readTextElements(identity, request.observation_filter)
     : {elements: await readElements(identity)};
-  if ((textOnly || (request.observation_filter && request.observation_filter.context_scope_role)) && JSON.stringify(identity) !== JSON.stringify(await readNavigationIdentity())) {
+  if ((attached || textOnly || (request.observation_filter && request.observation_filter.context_scope_role)) && JSON.stringify(identity) !== JSON.stringify(await readNavigationIdentity())) {
     throw new Error('protocol');
   }
   return {
@@ -4927,6 +5250,14 @@ async function performCorrelatedNavigation(before, navigationTarget) {
 }
 
 try {
+  if (attached) {
+    attached.setEventHandler((message) => {
+      if (message.method === 'Page.navigatedWithinDocument' && typeof message.params?.frameId === 'string') {
+        sameDocumentNavigations.push({frame_id: message.params.frameId});
+        if (sameDocumentNavigations.length > 16) sameDocumentNavigations.shift();
+      }
+    });
+  } else {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), request.timeout_ms);
   const response = await fetch(`http://127.0.0.1:${request.port}/json/list`, {signal: controller.signal});
@@ -4945,6 +5276,7 @@ try {
   if (matches.length !== 1) throw new Error('target-discovery');
 
   await connect(matches[0].webSocketDebuggerUrl);
+  }
   await call('Runtime.enable');
   await call('Page.enable');
   await call('DOM.enable');
@@ -5083,17 +5415,18 @@ try {
         audioDownload.begins !== 1) throw new Error('protocol');
     emit({schema_version: 1, ok: true, result_code: 'ok', state,
       audio_download: {guid: audioDownload.guid, bytes: audioDownload.completed, disarmed: true}}, 0);
-  } else if (['click_gridcell','hover_button'].includes(request.op)) {
+  } else if (['click_gridcell','click_treeitem','hover_button'].includes(request.op)) {
     const before = await readState();
     if (!sameState(before, request.expected_state)) throw new Error('stale-snapshot');
     const filter = request.observation_filter || {};
     const expected = request.expected_element;
     const gridcell = request.op === 'click_gridcell';
-    const role = gridcell ? 'gridcell' : 'button';
+    const treeitem = request.op === 'click_treeitem';
+    const role = treeitem ? 'treeitem' : gridcell ? 'gridcell' : 'button';
     if (!filter.expected_origin || before.origin !== filter.expected_origin ||
         filter.role !== role || !expected || expected.role !== role ||
         !filter.name_contains || expected.name.length >= 160 || expected.name !== filter.name_contains ||
-        (gridcell && filter.context_scope_role) || !sameElements(before.elements, [expected])) {
+        ((gridcell || treeitem) && filter.context_scope_role) || !sameElements(before.elements, [expected])) {
       throw new Error('element-contract');
     }
     const world = await call('Page.createIsolatedWorld', {
@@ -5126,6 +5459,14 @@ try {
       const r = el.getBoundingClientRect(), x = r.left + r.width/2, y = r.top + r.height/2;
       if (!r.width || !r.height || x < 0 || y < 0 || x >= innerWidth || y >= innerHeight ||
           !el.contains(document.elementFromPoint(x,y))) return null;
+      if (action === 'click_treeitem') {
+        if (el.getAttribute('role') !== 'treeitem' || !el.closest('[role=tree]') ||
+            el.closest('form,a,button,input,label,select,textarea,summary,[disabled],[readonly],[contenteditable],[aria-readonly=true]') ||
+            el.hasAttribute('href') || el.isContentEditable ||
+            el.getAttribute('aria-selected') !== 'false') return null;
+        HTMLElement.prototype.click.call(el);
+        return {clicked:true};
+      }
       if (action === 'click_gridcell') {
         if (el.getAttribute('role') !== 'gridcell' || !el.closest('[role=grid],[role=treegrid]')) return null;
         // A label's native default action can forward a click to an
@@ -5152,16 +5493,21 @@ try {
         if (response.exceptionDetails) throw new Error('protocol');
         return response.result?.value;
       };
-      if (gridcell) {
-        const clicked = await invoke('click_gridcell');
+      if (gridcell || treeitem) {
+        if (treeitem && expected.interaction_state?.selected !== false) throw new Error('element-contract');
+        const clicked = await invoke(request.op);
         if (!clicked || clicked.clicked !== true) throw new Error('element-contract');
         const deadline = Date.now() + Math.min(request.timeout_ms,6000);
         while (Date.now() <= deadline) {
           const state = await readState();
           if (state.origin !== before.origin || state.main_frame_id !== before.main_frame_id ||
               state.loader_id !== before.loader_id) throw new Error('navigation-uncorrelated');
-          const dismissed = state.elements.length === 0 &&
+          const dismissed = gridcell && state.elements.length === 0 &&
             (await invoke('verify_dismissed'))?.dismissed === true;
+          if (treeitem && (state.navigation_entry_id !== before.navigation_entry_id ||
+              state.elements.length !== 1 || state.elements[0].backend_node_id !== expected.backend_node_id ||
+              state.elements[0].name !== expected.name || state.elements[0].role !== role))
+            throw new Error('navigation-uncorrelated');
           if (dismissed || (state.elements.length === 1 &&
               state.elements[0].backend_node_id === expected.backend_node_id &&
               state.elements[0].name === expected.name && state.elements[0].role === role &&
@@ -5209,8 +5555,69 @@ try {
     if (contextual && (request.op !== 'click_button' || before.elements.length !== 1 ||
         expectedElement.name !== request.observation_filter.name_contains ||
         !sameElements(before.elements,[expectedElement]))) throw new Error('element-contract');
-    const objectId = await verifyElementImmediately(expectedElement);
+    // ElementInternals can supply the AX button role without a role attribute.
+    // Scope the extra path to exact, top-level, non-form custom elements.
+    const buttonNode = request.op === 'click_button' && request.observation_filter?.expected_origin
+      ? (await call('DOM.describeNode',{backendNodeId:Number(expectedElement.backend_node_id),depth:0})).node
+      : null;
+    const custom = buttonNode?.localName?.includes('-') &&
+      !buttonNode.attributes?.some((key,i) => i % 2 === 0 && key === 'role');
+    let worldId;
+    if (custom) {
+      const filter = request.observation_filter || {};
+      if (!filter.expected_origin || filter.expected_origin !== before.origin ||
+          filter.role !== 'button' || !filter.name_contains || expectedElement.name.length >= 160 ||
+          filter.name_contains !== expectedElement.name || !sameElements(before.elements,[expectedElement]))
+        throw new Error('element-contract');
+      const world = await call('Page.createIsolatedWorld', {
+        frameId:before.main_frame_id,worldName:'grabowski-exact-pointer'
+      });
+      worldId = world.executionContextId;
+      if (!Number.isInteger(worldId)) throw new Error('protocol');
+      if (!sameState(before,await readState())) throw new Error('stale-snapshot');
+    }
+    const objectId = await verifyElementImmediately(expectedElement,worldId);
     try {
+      if (custom) {
+        function activateCustom(origin) {
+          const el = this;
+          if (!(el instanceof HTMLElement) || !el.localName.includes('-') ||
+              !el.isConnected || el.getRootNode() !== document || window !== window.top ||
+              location.origin !== origin || el.hasAttribute('href') || el.isContentEditable ||
+              el.hasAttribute('role') ||
+              el.matches(':disabled') || el.closest('form,a,button,input,label,select,textarea,summary,[form],[disabled],[readonly],[hidden],[inert],[contenteditable],[aria-hidden=true],[aria-disabled=true],[aria-readonly=true]') ||
+              getComputedStyle(el).visibility !== 'visible' ||
+              !el.checkVisibility({opacityProperty:true,visibilityProperty:true})) return false;
+          const r = el.getBoundingClientRect();
+          if (!r.width || !r.height ||
+              !el.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2))) return false;
+          HTMLElement.prototype.click.call(el);
+          return true;
+        }
+        const effect = await call('Runtime.callFunctionOn', {
+          objectId,functionDeclaration:activateCustom.toString(),
+          arguments:[{value:before.origin}],returnByValue:true,awaitPromise:false
+        });
+        if (effect.exceptionDetails) throw new Error('protocol');
+        if (effect.result?.value !== true) throw new Error('element-contract');
+
+        const deadline = Date.now() + Math.min(request.timeout_ms, 2000);
+        let state = await readState();
+        while (sameState(before,state) && Date.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve,50));
+          state = await readState();
+        }
+        const after = state.elements[0];
+        if (state.origin !== before.origin || state.main_frame_id !== before.main_frame_id ||
+            state.loader_id !== before.loader_id || state.navigation_entry_id !== before.navigation_entry_id ||
+            state.elements.length !== 1 || after.backend_node_id !== expectedElement.backend_node_id ||
+            after.role !== 'button' || after.name !== expectedElement.name ||
+            !['pressed','expanded'].some(key => typeof after.interaction_state?.[key] === 'boolean' &&
+              after.interaction_state[key] !== expectedElement.interaction_state?.[key]))
+          throw new Error('navigation-uncorrelated');
+        emit({schema_version:1,ok:true,result_code:'ok',state},0);
+        return attachedResult;
+      }
       const ready = await call('Runtime.callFunctionOn', {
         objectId,
         functionDeclaration: "function (action) {if (!this || !this.isConnected) return false; const tag=String(this.localName||'').toLowerCase(); const type=String(this.getAttribute('type')||'').toLowerCase(); if (this.disabled || this.closest('[inert]')) return false; if (action==='click_button') return tag==='button'||(tag==='input'&&['button','submit','reset'].includes(type))||this.getAttribute('role')==='button'; const editable=tag==='textarea'||(tag==='input'&&['','text','search','email','url','tel'].includes(type)); if(!editable||this.readOnly) return false; this.focus(); const root=this.getRootNode(); const active=(root && 'activeElement' in root) ? root.activeElement : document.activeElement; if (active!==this) return false; if(action==='fill_text') this.select(); return true;}",
@@ -5285,7 +5692,7 @@ try {
     });
     if (!Number.isInteger(world.executionContextId)) throw new Error('protocol');
     const objectId = await verifyElementImmediately(expected, world.executionContextId);
-    async function nativeFormOperation(desired, mutate, origin) {
+    async function nativeFormOperation(desired, mutate, origin, role) {
       const el = this;
       const reject = () => ({status:'rejected',verify:()=>false});
       const unknown = () => ({status:'unknown',verify:()=>false});
@@ -5332,6 +5739,39 @@ try {
         return !!current && current.length === labels.length &&
           current.every((label,i)=>label.node === labels[i].node && label.text === labels[i].text);
       };
+      if (role === 'radio' && el.getAttribute('role') === 'radio' &&
+          el instanceof HTMLElement && (tag.includes('-') || ['div','span'].includes(tag))) {
+        const group = el.closest('[role="radiogroup"]');
+        if (!group || !['true','false'].includes(desired) || (mutate && desired !== 'true'))
+          return reject();
+        const members = () => Array.from(group.querySelectorAll('[role="radio"]'))
+          .filter(item => item.closest('[role="radiogroup"]') === group);
+        const peers = members();
+        const checked = item => item.getAttribute('aria-checked');
+        const valid = () => {
+          if (!stable() || el.closest('[role="radiogroup"]') !== group ||
+              el.closest('a,button,label,summary,[disabled],[readonly],[contenteditable]') ||
+              el.hasAttribute('href') || el.isContentEditable) return false;
+          const current = members();
+          return current.length === peers.length && peers.includes(el) &&
+            peers.every((item,i) => item === current[i] && ['true','false'].includes(checked(item))) &&
+            peers.filter(item => checked(item) === 'true').length <= 1;
+        };
+        if (!valid()) return reject();
+        const verify = () => valid() && checked(el) === desired;
+        const success = {status:'equal',verify,ariaRadio:true};
+        if (verify()) return success;
+        if (!mutate) return reject();
+        HTMLElement.prototype.click.call(el);
+        // Frameworks may publish the checked state on a later render.
+        // Wait only on the original peer set. Never re-dispatch the click.
+        for (let attempt = 0; attempt < 20; attempt++) {
+          await new Promise(resolve => setTimeout(resolve, 25));
+          if (!valid()) return unknown();
+          if (verify()) return success;
+        }
+        return unknown();
+      }
       let equal, set;
       if (tag === 'select' && el instanceof HTMLSelectElement && !el.multiple) {
         const normalize = value => String(value).trim().replace(/\s+/g,' ');
@@ -5396,7 +5836,7 @@ try {
     try {
       const result = await call('Runtime.callFunctionOn', {
         objectId,functionDeclaration:nativeFormOperation.toString(),
-        arguments:[{value:request.text_value},{value:request.op === 'set_native_value'},{value:before.origin}],
+        arguments:[{value:request.text_value},{value:request.op === 'set_native_value'},{value:before.origin},{value:expected.role}],
         returnByValue:false,awaitPromise:true,
       });
       if (result.exceptionDetails || !result.result || typeof result.result.objectId !== 'string')
@@ -5405,6 +5845,19 @@ try {
       const status = await outcomeRead('function(){return this.status;}');
       if (status === 'rejected' || status === 'different') throw new Error('element-contract');
       if (status !== 'equal') throw new Error('protocol');
+      if (expected.role === 'radio' && await outcomeRead('function(){return this.ariaRadio === true;}')) {
+        const backendNodeId = Number(expected.backend_node_id);
+        for (let attempt = 0; ; attempt++) {
+          const tree = await call('Accessibility.getPartialAXTree',{backendNodeId,fetchRelatives:false});
+          const ax = tree.nodes.find(n => n.backendDOMNodeId === backendNodeId && !n.ignored);
+          if (!ax || semanticRole(ax) !== 'radio') throw new Error('protocol');
+          const value = ax.properties?.find(p => p.name === 'checked')?.value?.value;
+          if (String(value) === request.text_value) break;
+          if (attempt >= 8 || await outcomeRead('function(){return this.verify();}') !== true)
+            throw new Error('protocol');
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+      }
       const state = await readState();
       if (state.origin !== before.origin || state.main_frame_id !== before.main_frame_id ||
           state.loader_id !== before.loader_id || state.navigation_entry_id !== before.navigation_entry_id ||
@@ -5519,8 +5972,10 @@ try {
   const code = ['transport', 'protocol', 'target-discovery', 'element-contract', 'navigation-error', 'navigation-uncorrelated', 'stale-snapshot', 'text-snapshot-unavailable', 'text-root-unavailable', 'text-layout-unavailable'].includes(error.message)
     ? error.message : 'protocol';
   emit({schema_version: 1, ok: false, result_code: code, state: null}, 1);
+} finally { if (attached) attached.setEventHandler(null); }
+return attachedResult;
 }
-"""
+""" + worker_process.PERSONAL_ATTACHMENT_NODE_TAIL
 
 
 class _BrowserSemanticError(RuntimeError):
@@ -5607,6 +6062,10 @@ def _run_node_browser_semantic(
     *,
     timeout_seconds: int,
 ) -> dict[str, Any]:
+    if _is_personal_attachment(record):
+        payload = _personal_attachment_request(record, request, timeout_seconds=timeout_seconds + 5)
+        execution = {"stdout": _canonical_json(payload), "returncode": 0 if payload.get("ok") is True else 1}
+        return _validate_node_browser_semantic_receipt(execution, request)
     node = shutil.which("node")
     if not node:
         raise RuntimeError("Node.js is required for browser CDP actions")
@@ -5647,6 +6106,10 @@ def _run_node_browser_semantic(
                 created_path.unlink()
             except FileNotFoundError:
                 pass
+    return _validate_node_browser_semantic_receipt(execution, request)
+
+
+def _validate_node_browser_semantic_receipt(execution: dict[str, Any], request: dict[str, Any]) -> dict[str, Any]:
     lines = [line for line in execution.get("stdout", "").splitlines() if line.strip()]
     if not lines:
         returncode = execution.get("returncode")
@@ -5723,7 +6186,7 @@ def _bounded_browser_elements(raw: Any) -> list[dict[str, Any]]:
             r"[0-9a-f]{64}", navigation_target_sha256
         ) is None:
             navigation_target_sha256 = None
-        # Only fixed button and gridcell scalar state enters the private
+        # Only fixed button, treeitem and gridcell scalar state enters the private
         # snapshot identity; no arbitrary page content is accepted.
         raw_interaction = entry.get("interaction_state")
         interaction_state: dict[str, bool | str] = {}
@@ -5732,7 +6195,7 @@ def _bounded_browser_elements(raw: Any) -> list[dict[str, Any]]:
                 value = raw_interaction.get(key)
                 if type(value) is bool or (key == "pressed" and value == "mixed"):
                     interaction_state[key] = value
-        elif role == "gridcell" and isinstance(raw_interaction, dict) and type(raw_interaction.get("selected")) is bool:
+        elif role in {"gridcell", "treeitem"} and isinstance(raw_interaction, dict) and type(raw_interaction.get("selected")) is bool:
             interaction_state["selected"] = raw_interaction["selected"]
         context_binding = entry.get("context_binding")
         if "context_binding" in entry and (
@@ -5798,7 +6261,7 @@ def _normalize_browser_observation_filter(
     if "expected_origin" in value and result.get("role") != "text":
         if result.get("role") not in {"textbox", "checkbox", "radio", "combobox", "listbox",
                                        "slider", "spinbutton", "date", "datetime", "time", "month", "week",
-                                       "button", "menuitem", "gridcell"} or "name_contains" not in value:
+                                       "button", "menuitem", "gridcell", "treeitem"} or "name_contains" not in value:
             raise ValueError("origin-bound observation requires a supported role and name")
     if result.get("role") == "text" or "expected_origin" in value:
         origin = _validate_browser_navigation_target(value.get("expected_origin"))
@@ -6688,6 +7151,8 @@ def _browser_semantic_preflight(identifier: str) -> dict[str, Any]:
     if (observation["state"] != "running"
             or observation.get("browser_control", {}).get("state") == "process_stopping"):
         raise RuntimeError("browser worker is not running or is stopping")
+    if (_is_personal_attachment(record) and observation.get("browser_control", {}).get("state") != "ready"):
+        raise RuntimeError("personal Chrome connection is not approved and ready")
     if not isinstance(record.get("port"), int):
         raise RuntimeError("browser worker has no CDP port")
     port_lease = resources.inspect_resource(f"port:{record['port']}", read_only=True)
@@ -6798,6 +7263,8 @@ def browser_semantic_act(
         required_keys = BROWSER_EXACT_FILTER_KEYS | (BROWSER_CONTEXT_FILTER_KEYS if contextual else frozenset())
         if not selection or set(selection) != required_keys:
             raise ValueError("action requires exact origin, role and name")
+        if selection["role"] == "treeitem" and action_kind != "click_treeitem":
+            raise ValueError("treeitem requires exact tree activation")
         if ((action_kind in {"download_audio", "click_button", "hover_button"}) != (selection["role"] in {"button", "menuitem"})):
             raise ValueError("action role does not match the origin-bound operation")
         if (len(pre_observation["elements"]) != 1
@@ -7362,7 +7829,7 @@ def browser_semantic_gateway(
             not selection or set(selection) != BROWSER_EXACT_FILTER_KEYS | (BROWSER_CONTEXT_FILTER_KEYS if contextual else frozenset())
             or selection["role"] not in {"button", "menuitem"}):
         raise ValueError("audio download requires an exact origin-bound button or menuitem")
-    if action_kind in BROWSER_NATIVE_FORM_ACTIONS and selection and selection.get("role") in {"button", "menuitem", "gridcell"}:
+    if action_kind in BROWSER_NATIVE_FORM_ACTIONS and selection and selection.get("role") in {"button", "menuitem", "gridcell", "treeitem"}:
         raise ValueError("native form action requires a field role")
     if action_kind in BROWSER_NATIVE_FORM_ACTIONS | BROWSER_EXACT_POINTER_ACTIONS and snapshot_id is None and element_id is None:
         if action_kind in BROWSER_NATIVE_FORM_ACTIONS and (not selection or set(selection) != BROWSER_EXACT_FILTER_KEYS):
@@ -7820,7 +8287,13 @@ def browser_start(
     operator_profile: str | None = None,
     runtime_seconds: int | None = None,
     chromedriver_executable: str | None = None,
+    attach_origin: str | None = None,
 ) -> dict[str, Any]:
+    if attach_origin is not None:
+        if any(value is not None for value in (executable, port, args, persistent_profile, operator_profile, chromedriver_executable)):
+            raise ValueError("attach_origin is exclusive with browser launch arguments")
+        runtime = operator._job_runtime(DEFAULT_OPERATOR_BROWSER_RUNTIME_SECONDS if runtime_seconds is None else runtime_seconds)
+        return _start_personal_attachment(attach_origin, runtime)
     if persistent_profile is not None and operator_profile is not None:
         raise ValueError(
             "persistent_profile and operator_profile are mutually exclusive"
@@ -8036,7 +8509,10 @@ def _browser_private_cleanup_pending(record: dict[str, Any]) -> bool:
     if record.get("kind") != "browser":
         return False
     directory = WORKER_STATE / "instances" / str(record["worker_id"])
-    for name in (BROWSER_BIDI_SESSION_NAME, BROWSER_AUDIO_DOWNLOAD_NAME):
+    names = (BROWSER_BIDI_SESSION_NAME, BROWSER_AUDIO_DOWNLOAD_NAME)
+    if _is_personal_attachment(record):
+        names += PERSONAL_ATTACHMENT_FILES
+    for name in names:
         try:
             os.lstat(directory / name)
         except FileNotFoundError:
@@ -8196,7 +8672,7 @@ def _worker_stop_locked(worker_id: str, *, expected_kind: str | None = None) -> 
         max_output_bytes=operator.DEFAULT_OUTPUT_BYTES,
     )
     stop_succeeded = result.get("outcome_unknown") is not True and result["returncode"] == 0
-    readback = _observe(record) if stop_succeeded and _browser_native_close(record) else {}
+    readback = _observe(record) if stop_succeeded and (_browser_native_close(record) or _is_personal_attachment(record)) else {}
     if readback and not _terminal_observation_confirmed(record, readback):
         state = record["state"]
         stop_succeeded = False
@@ -8519,10 +8995,11 @@ def grabowski_browser_worker_start(
     operator_profile: str | None = None,
     runtime_seconds: int | None = None,
     chromedriver_executable: str | None = None,
+    attach_origin: str | None = None,
 ) -> dict[str, Any]:
     """Start Chrome/CDP, optionally with a named persistent operator profile.
 
-    operator_profile resolves only below the dedicated managed profile root and is
+    attach_origin attaches to one owner-started tab at the exact HTTP(S) origin in the\n    dedicated personal Chrome profile. Enable remote debugging manually in Chrome,\n    approve the native connection dialog, then check worker status. Stop detaches\n    the connector only. It never closes the personal browser. Launch arguments\n    are forbidden in attachment mode.\n\n    operator_profile resolves only below the dedicated managed profile root and is
     mutually exclusive with a raw persistent_profile. Named operator profiles use
     a bounded six-hour default runtime when runtime_seconds is omitted. Omit both
     executable and port to ensure a named operator profile on demand: resolve the
@@ -8544,6 +9021,7 @@ def grabowski_browser_worker_start(
         operator_profile=operator_profile,
         runtime_seconds=runtime_seconds,
         chromedriver_executable=chromedriver_executable,
+        attach_origin=attach_origin,
     )
     _audit("browser-worker-start", result)
     return result

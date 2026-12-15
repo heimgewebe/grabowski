@@ -5330,6 +5330,12 @@ def _validate_argv(argv: list[str], *, cwd: Path | None = None) -> list[str]:
             f"({merge_bypass_reason}); use Captain pr-merge so live review, CI and "
             "decision-bound review reconciliation gates cannot be bypassed"
         )
+    source_bypass_reason = merge_authority.direct_source_write_bypass_reason(argv)
+    if source_bypass_reason is not None:
+        raise PermissionError(
+            f"unbound GitHub source publication is blocked ({source_bypass_reason}); "
+            "use the native branch-publish operation on the current writer checkout"
+        )
     if executable in PRIVILEGE_ESCALATORS and not trusted_owner:
         raise PermissionError(
             f"Privilege escalation is not available through Grabowski: "
@@ -9236,6 +9242,11 @@ def grabowski_git(
         command = _git_server_read_command(path, read_shape)
         environment = _git_server_read_environment()
     elif subcommand == "push":
+        from grabowski_work_acquire import controller_publication_lane
+        import grabowski_checkouts as checkouts
+
+        if controller_publication_lane(checkouts._git_top_level(path)) is not None:
+            raise PermissionError("managed controller source publication requires native branch-publish")
         remote, _source, _destination = _parse_safe_push_arguments(_command_arguments)
         command_prefix = [
             _trusted_git_cli_path(),
@@ -9577,6 +9588,12 @@ def grabowski_github(
             "direct pull-request merge through grabowski_github is blocked "
             f"({bypass_reason}); use Captain pr-merge so live review, CI and "
             "decision-bound review reconciliation gates cannot be bypassed"
+        )
+    source_bypass_reason = merge_authority.github_source_write_bypass_reason(arguments)
+    if source_bypass_reason is not None:
+        raise PermissionError(
+            f"unbound GitHub source publication is blocked ({source_bypass_reason}); "
+            "use the native branch-publish operation on the current writer checkout"
         )
     observation_repository = _github_observation_transport_repository(
         {
@@ -10059,9 +10076,13 @@ def _abort_user_systemd_pre_effect(
 def _user_systemd_reconcile_durable_uncertainty(
     resources: Any,
     resource_keys: list[str],
+    *,
+    expected_fence_id: str | None = None,
 ) -> dict[str, Any] | None:
     fence = resources.user_systemd_uncertainty_status(resource_keys)
-    if fence is None:
+    if fence is None or (
+        expected_fence_id is not None and fence["fence_id"] != expected_fence_id
+    ):
         return None
 
     try:
@@ -10141,6 +10162,7 @@ def _user_systemd_reconcile_durable_uncertainty(
             fence["fence_id"],
             outcome="terminal_readback",
             evidence_sha256=_user_systemd_evidence_sha256(reconciliation),
+            expected_reconciliation_fence=fence,
         )
     except Exception as exc:
         return {
@@ -10324,6 +10346,19 @@ def _run_mutating_user_systemd_unit(
     if unit_file_config_root is not None:
         lease_metadata["unit_file_config_root"] = str(unit_file_config_root)
     owner_id = f"operator:user-systemd-{uuid.uuid4().hex}"
+    # A unit-file action acquires the config subtree, not merely this unit.
+    # Reconcile only the actual overlapping fences before atomic acquisition.
+    # Any live, pending, changed or newly created fence remains authoritative.
+    if unit_file_config_root is not None:
+        for overlap in resources.user_systemd_uncertainties_for_acquisition(
+            resource_keys, owner_id=owner_id, metadata=lease_metadata
+        ):
+            if overlap["unit"] != name:
+                _user_systemd_reconcile_durable_uncertainty(
+                    resources,
+                    [f"service:user-systemd:{overlap['unit']}"],
+                    expected_fence_id=overlap["fence_id"],
+                )
     acquire_kwargs: dict[str, Any] = {}
     if recovering_prior_fence:
         acquire_kwargs["_user_systemd_stop_recovery_fence_id"] = recovery_fence[
@@ -10707,11 +10742,31 @@ def grabowski_user_service(
         "enable",
         "disable",
         "logs",
+        "reconcile",
     }
     if action not in allowed:
         raise ValueError(f"action must be one of {sorted(allowed)}")
     if action not in {"status", "logs"}:
         _require_operator_mutation("user_service_control", service=name)
+        if action == "reconcile":
+            # Reuse the readback/CAS reconciler without dispatching a service action.
+            import grabowski_resources as resources
+
+            name = _require_fully_qualified_user_systemd_unit(name)
+            prior = _user_systemd_reconcile_durable_uncertainty(
+                resources, [f"service:user-systemd:{name}"]
+            )
+            return {
+                "unit": name,
+                "action": action,
+                "status": (
+                    "no_active_fence_observed" if prior is None
+                    else "blocked" if prior["blocked"]
+                    else "reconciled"
+                ),
+                "service_action_dispatched": False,
+                "fence_reconciliation": prior,
+            }
         return _run_mutating_user_systemd_unit(name, action)
 
     if action == "logs":

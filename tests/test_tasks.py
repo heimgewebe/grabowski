@@ -5184,6 +5184,7 @@ class TaskTests(unittest.TestCase):
                 cwd=str(self.root),
                 runtime_seconds=60,
                 resource_keys=[key],
+                effect_profile="read_only",
             )
         with sqlite3.connect(self.resource_database) as connection:
             metadata = json.loads(
@@ -5194,11 +5195,96 @@ class TaskTests(unittest.TestCase):
         self.assertIs(metadata["scope_manifest_complete"], True)
         self.assertEqual(metadata["scope_manifest"]["repository"], str(self.root))
         self.assertEqual(metadata["scope_manifest"]["paths"], [str(self.root)])
+        self.assertEqual(metadata["scope_manifest"]["effects"], ["write"])
         self.assertIsNone(result["audit"]["implicit_workspace_resource_key"])
         self.assertRegex(
             result["audit"]["repository_scope_manifest_sha256"],
             r"^[0-9a-f]{64}$",
         )
+
+    def test_native_chronik_release_source_read_scope_remains_exclusive(self) -> None:
+        import grabowski_chronik_outbox_release as release
+
+        parameters = {
+            "expected_current": "1" * 40,
+            "target_revision": "2" * 40,
+            "compatible_revision": "2" * 40,
+            "compatibility_evidence_sha256": "a" * 64,
+            "compatibility_task_id": "b" * 24,
+        }
+        grant = {"revision": 5}
+        with patch.object(release, "HOME", self.root), patch.object(
+            release, "REPO", self.root
+        ), patch.object(
+            release, "ROOT", self.root / "chronik-releases"
+        ), patch.object(release, "grant", return_value=grant), patch.object(
+            tasks.fleet, "fleet_host", return_value=LOCAL_HOST
+        ), patch.object(tasks, "_dispatch", return_value=_launcher()), patch.object(
+            tasks.base, "_append_audit"
+        ), patch.object(
+            tasks, "_require_recovery_gate", return_value={"checked_at_unix": 160}
+        ), patch.object(
+            tasks.resources.work_admission, "require_repository_admission",
+            side_effect=AssertionError("native source read must not enter writer admission"),
+        ) as writer_admission:
+            argv = release.task_argv({"parameters": parameters, "grant": grant})
+            kwargs = {
+                "host": "heim-pc",
+                "argv": argv,
+                "cwd": str(self.root),
+                "runtime_seconds": 60,
+                "resume_policy": "never",
+                "resource_keys": release.keys(),
+                "operation_identity": release.identity(parameters),
+            }
+            with self.assertRaisesRegex(PermissionError, "native operation ingress"):
+                tasks.grabowski_task_start(**kwargs)
+
+            # A normalized launch that no longer matches the admitted argv must
+            # fail before acquiring the source-read lease or any runtime lease.
+            with patch.object(
+                tasks, "_bind_managed_cargo_environment",
+                return_value=[*argv, "drift"],
+            ):
+                with self.assertRaisesRegex(PermissionError, "native launch binding changed"):
+                    tasks.grabowski_task_start(**kwargs, _chronik_release_authorized=True)
+            self.assertIsNone(resources.inspect_resource("repo:" + str(self.root)))
+
+            writer_key = "path:" + str(self.root / "writer.py")
+            resources.acquire_resources(
+                "foreign-writer", [writer_key], purpose="fixture writer", ttl_seconds=60,
+            )
+            with self.assertRaises(resources.ResourceConflict):
+                tasks.grabowski_task_start(**kwargs, _chronik_release_authorized=True)
+            resources.release_resources("foreign-writer", [writer_key])
+
+            result = tasks.grabowski_task_start(**kwargs, _chronik_release_authorized=True)
+            writer_admission.assert_not_called()
+            with self.assertRaises(resources.ResourceConflict):
+                resources.acquire_resources(
+                    "foreign-writer", [writer_key], purpose="fixture writer", ttl_seconds=60,
+                )
+
+        with sqlite3.connect(self.resource_database) as connection:
+            rows = connection.execute(
+                "SELECT resource_key, metadata_json FROM leases WHERE owner_id=?",
+                (result["task"]["lease_owner_id"],),
+            ).fetchall()
+        self.assertEqual(sorted(key for key, _ in rows), kwargs["resource_keys"])
+        scope = json.loads(dict(rows)["repo:" + str(self.root)])["scope_manifest"]
+        self.assertEqual(scope["effects"], ["read"])
+        self.assertEqual(scope["paths"], [str(self.root)])
+        # A scoped nonconflict proof must not treat a whole-source reader as
+        # disjoint from a writer inside that source.
+        comparison = tasks.nonconflict.evaluate_scope_manifests(
+            scope, {
+                **scope, "task_id": "foreign", "branch": "other",
+                "worktree": str(self.root.parent / "other-worktree"),
+                "effects": ["write"], "paths": [str(self.root / "writer.py")],
+            },
+        )
+        self.assertEqual(comparison["decision"], "deny")
+        self.assertIn("paths", comparison["blocker_axes"])
 
     def test_broad_repository_task_path_with_scope_marker_is_attested(self) -> None:
         for marker in ("branch", "operation"):

@@ -192,7 +192,12 @@ Ohne diese Option bleibt die Read-only-Anforderung bestehen; für Maulwurf X
 ändert sich nichts.
 
 Der Operator-Modus verlangt eine private, erzwungene Schema-2-Policy mit
-`mode=allowlist`, `read_only_only=false` und leerer Liste `gateway_tools`.
+`mode=allowlist` und leerer Liste `gateway_tools`. Für die erste lesende
+Muse-Abnahme akzeptiert er ausschließlich `read_only_only=true` mit der
+exakten Allowlist `["grabowski_status"]`. Die spätere ausdrücklich
+autorisierte Operator-Allowlist verwendet `read_only_only=false`; die
+Gateway-Projektion ist erst nach dem regulären nativen Dienstreload aktuell.
+Die kanonische Runtime prüft die tatsächliche Principal-Policy bei jedem Call.
 Er übernimmt ausschließlich ausdrücklich freigegebene reguläre Tools.
 Keine automatische Freigabe sämtlicher Tools, keine Vererbung aus `primary`,
 kein lokaler Proposal-Sink und keine Ausnahme von der autoritativen Operator-,
@@ -216,6 +221,52 @@ reale Client-Abnahme, danach explizite Operator-Allowlist und reguläre
 Arbeitsoperation mit Principal-Audit. Getrennten Widerruf sowie unveränderte
 Eigentümer-Recovery nachweisen. Keine öffentliche Operator-Freigabe allein
 aufgrund erfolgreicher lokaler Tests.
+
+### Lokaler, fester Credential-Lifecycle für Muse
+
+Die beiden typisierten Namen in der vorhandenen Operations-Oberfläche sind
+`muse-operator-enroll` (Confirmation `enroll-muse-read-only`) und
+`muse-operator-revoke` (Confirmation `revoke-muse`). Nur der tatsächlich
+authentisierte, enrollte Primary-Owner mit erzwungener Policy, aktivem
+Mutation-/Secret-/Datei-Capability-Vertrag und intakter Auditkette kann sie
+ausführen. Keine vom Aufrufer wählbaren Pfade, Principals, Secretwerte oder
+Tool-Allowlisten; kein allgemeiner Secret-Proxy. Der Plan ist rein lesend.
+
+Enrollment verlangt bereits geladene, unveränderliche native NixOS-Units
+`grabowski-transport-ingress-muse-operator.service` und
+`grabowski-external-connector-muse-operator.service`, einschließlich
+ihrer nativen Drop-ins, sowie die bestehenden privaten kanonischen
+Credential-Verzeichnisse und Identity-/Policy-Enforcementmarker.
+Die Unit-Installation, Loopback-Portbindung, TLS-Transport und Aktivierung
+gehören **ausschließlich** zum vorhandenen nativen NixOS-/App-Lifecycle.
+Das Enrollment erzeugt keine Units, Listener, Funnel oder public DNS.
+Fehlende native Units blockieren vor der Credential-Erzeugung.
+
+Die beiden Credential-Werte werden unabhängig lokal erzeugt. Policy und
+externes Credential werden vor der internen Capability mit privatem
+Create-only-Staging und atomarer No-replace-Publikation veröffentlicht.
+Nur eine vollständige interne `.token`-Datei darf im gemeinsamen
+Principal-Inventar erscheinen. Vorhandene oder teilweise provisionierte
+Muse-Einträge werden nicht überschrieben; bei eindeutigem Fehler werden
+nur die durch diesen Aufruf erzeugten Einträge anhand ihrer Dateiidentität
+zurückgenommen. Unklares Ergebnis erfordert lokales Readback vor einer
+erneuten Aktion. Der Audit und das Ergebnis enthalten keine Credentialbytes,
+keine Digestwerte der Secrets und keine Ausgabe an den Remote-Client.
+Der persönliche Muse übernimmt nur das externe Credential über seinen
+tatsächlich vorhandenen sicheren Client-Credential-Store; interne
+Capability und Primary-Credentials bleiben lokal.
+
+Der separate Widerruf entfernt zuerst die interne Muse-Capability, dann
+externes Credential und Policy, ohne andere Principals zu verändern.
+Er behauptet damit keinen Dienststopp und keine Client-E2E-Abnahme.
+Die nativen Muse-Dienste und der autorisierte Transport werden zusätzlich
+regulär deaktiviert; der abgewiesene echte Muse-Client und der weiter
+funktionierende Primary-Owner sind nachzuweisen. Eine Unterbrechung wird
+mit dem beobachteten lokalen Zustand reconciled, nicht mit einer
+automatischen Rotation.
+
+Diese produktspezifische Muse-Operation autorisiert keine Familiengewebe-
+oder ntfy-Credential-Erzeugung.
 
 ## Fail-closed-Aktivierung
 

@@ -266,7 +266,7 @@ class AgentInstructionsTests(unittest.TestCase):
             "git first",
             "code/diffs/pins/history/cross-repo",
             "no repoground preflight",
-            "published s1/snapshot/gaps",
+            "history only",
             "optional revision-pinned",
             "repoground read",
             "check manifest/artifact/pack/evidence sha",

@@ -4445,7 +4445,7 @@ def _workspace_scope_identity(workspace: str) -> tuple[str, str]:
 
 
 def _whole_repository_scope_manifest(
-    resource_key: str, task_id: str
+    resource_key: str, task_id: str, *, source_read_only: bool = False
 ) -> dict[str, Any]:
     if not resource_key.startswith("repo:"):
         raise ValueError("repository resource must use repo:<absolute-path> syntax")
@@ -4460,7 +4460,8 @@ def _whole_repository_scope_manifest(
             "head": head,
             "branch": branch,
             "worktree": workspace,
-            "effects": ["write"],
+            "effects": ["read"] if source_read_only else ["write"],
+            # Keep full-root conflict coverage even for a native source reader.
             "paths": [workspace],
             "components": [],
             "runtime_resources": [],
@@ -8812,6 +8813,29 @@ def _set_state(
         launcher = selected_launcher
 
     if _is_terminal_state(state):
+        # The existing lifecycle receipt outlives managed stdout cleanup.
+        # Only the native admitted release or exact immutable compatibility
+        # worker may contribute this bounded non-secret observation.
+        selected_launcher = launcher if launcher is not None else json.loads(current["launcher_json"])
+        command = json.loads(current["argv_json"])
+        if selected_launcher.get("chronik_release_admission") is not None or (
+            len(command) == 8 and command[1:3] == ["-I", "-B"]
+            and command[4] == "--compatibility"
+            and Path(command[3]).name == "grabowski_chronik_outbox_release.py"
+        ):
+            import grabowski_chronik_outbox_release as chronik_release
+            try:
+                retained = chronik_release.retained_observations(current, selected_launcher)
+            except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                # Evidence absence cannot prevent native terminalization or
+                # lease release, and must never manufacture acceptance.
+                retained = {"schema_version": 1, "kind": "grabowski.chronik_release_terminal_evidence",
+                            "task_id": identifier, "status": "unavailable",
+                            "error_type": type(exc).__name__}
+            if retained is not None:
+                observation = dict(observation if observation is not None else
+                                   json.loads(current.get("last_observation_json") or "{}"))
+                observation["chronik_release_terminal_evidence"] = retained
         projection = _terminal_projection(
             current,
             state,
@@ -9703,6 +9727,8 @@ def grabowski_task_start(
     force_new_reason: str = "",
     effect_profile: str | None = None,
     _retry_context: dict[str, Any] | None = None,
+    *,
+    _chronik_release_authorized: bool = False,
 ) -> dict[str, Any]:
     """Start one persistent local or fleet task in its own systemd unit.
 
@@ -9730,6 +9756,24 @@ def grabowski_task_start(
     labels never establish read safety on their own.
     """
     target = fleet.fleet_host(host)
+    # The private flag is never exposed by the MCP task_start wrapper. The
+    # typed operation ingress owns primary-connector admission. A generic
+    # caller cannot produce the native release launch marker from argv.
+    chronik_release_admission = None
+    if _chronik_release_authorized or (
+        "--apply" in argv and any(Path(x).name in {
+            "grabowski_chronik_outbox_release", "grabowski_chronik_outbox_release.py"
+        } for x in argv)
+    ):
+        if _chronik_release_authorized is not True:
+            raise PermissionError("Chronik release requires the native operation ingress")
+        import grabowski_chronik_outbox_release as chronik_release
+        if target.get("transport") != "local" or target.get("target") != "local":
+            raise PermissionError("Chronik release requires the local host")
+        chronik_release_admission = chronik_release.admission_for_task(
+            argv, host=host, cwd=cwd, resource_keys=resource_keys,
+            resume_policy=resume_policy, operation_identity=operation_identity,
+        )
     executor_request: dict[str, str] | None = None
     executor_intent: dict[str, Any] | None = None
     executor_authority_contract: dict[str, Any] | None = None
@@ -9957,11 +10001,6 @@ def grabowski_task_start(
     )
     lease_owner = _lease_owner(task_id)
     repository_resource = _task_repository_resource(task_resources)
-    repository_scope_manifest = (
-        _whole_repository_scope_manifest(repository_resource, task_id)
-        if repository_resource is not None
-        else None
-    )
     normalized_route_evidence: dict[str, Any] | None = None
     if route_evidence is not None:
         import grabowski_agent_workspace as agent_workspace
@@ -10272,6 +10311,30 @@ def grabowski_task_start(
     attempt = 1
     unit = _task_unit(task_id, attempt)
     now = _now()
+    task_output_managed_from_attempt = (
+        1
+        if target["transport"] == "local" and execution_backend == "systemd-user"
+        else None
+    )
+    # The private native admission, not a caller effect label, attests the
+    # source read. Verify the final launch binding before acquiring leases.
+    if chronik_release_admission is not None and (
+        chronik_release_admission["argv_sha256"] != argv_sha256
+        or chronik_release_admission["resource_keys"] != task_resources
+        or repository_resource != "repo:" + str(chronik_release.REPO)
+        or execution_backend != "systemd-user"
+        or systemd_scope != "user"
+        or task_output_managed_from_attempt != 1
+    ):
+        raise PermissionError("Chronik release native launch binding changed")
+    repository_scope_manifest = (
+        _whole_repository_scope_manifest(
+            repository_resource, task_id,
+            source_read_only=chronik_release_admission is not None,
+        )
+        if repository_resource is not None
+        else None
+    )
     lease_result = None
     lease_metadata = None
     if task_resources:
@@ -10293,11 +10356,6 @@ def grabowski_task_start(
             ),
             metadata=lease_metadata,
         )
-    task_output_managed_from_attempt = (
-        1
-        if target["transport"] == "local" and execution_backend == "systemd-user"
-        else None
-    )
     task_output_remote_home = (
         target.get("task_home")
         if target["transport"] == "ssh" and execution_backend == "systemd-user"
@@ -10335,6 +10393,8 @@ def grabowski_task_start(
             {
                 "pending": True,
                 command_identity.TASK_TERMINAL_JOURNAL_BINDING: True,
+                **({"chronik_release_admission": chronik_release_admission}
+                   if chronik_release_admission is not None else {}),
                 **(
                     {TASK_OUTPUT_LAUNCHER_BINDING_KEY: task_output_managed_from_attempt}
                     if task_output_managed_from_attempt is not None
@@ -10676,6 +10736,8 @@ def grabowski_task_start(
     launcher = {
         **_launch(record),
         command_identity.TASK_TERMINAL_JOURNAL_BINDING: True,
+        **({"chronik_release_admission": chronik_release_admission}
+           if chronik_release_admission is not None else {}),
         **(
             {
                 TASK_OUTPUT_REMOTE_TARGET_BINDING_KEY: task_output_remote_target,

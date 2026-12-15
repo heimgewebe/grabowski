@@ -174,12 +174,14 @@ def _load_gateway_policy(
             or policy.get("enforced") is not True
             or policy.get("mode") != "allowlist"
             or policy.get("schema_version") != 2
-            or policy.get("read_only_only") is not False
+            or (policy.get("read_only_only") is not False
+                and not (policy.get("read_only_only") is True
+                         and policy.get("allowed_tools") == ["grabowski_status"]))
             or policy.get("gateway_tools") != []
         ):
             raise GatewayConfigurationError(
                 "operator mode requires the separately enrolled Muse principal "
-                "with an enforced schema-2 operator allowlist and no local gateway tools"
+                "with an enforced schema-2 operator allowlist (or status-only bootstrap) and no local gateway tools"
             )
     elif (
         policy.get("enforced") is not True

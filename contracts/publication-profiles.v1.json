@@ -1,11 +1,11 @@
 {
   "canonical_contract": {
     "path": "config/runtime-entrypoint.json",
-    "sha256": "dadc962e1a1c578d085ed311ec714515a8eceea7bbed41902e018c0634390aac"
+    "sha256": "e2431ad8e387fa31f51eff48cb60b7f27e834e17009bc495d002581d0c74fec3"
   },
   "capability_catalog": {
     "path": "contracts/capability-catalog.v1.json",
-    "sha256": "341ae7597d6e864f9f77d067f5692adfcda19e3f2578debee89f03b2f5b6eab6"
+    "sha256": "fdaf6f9ee4726fba62f1e6d12473f8734670565d2b6cffb93dfefbc0437b1541"
   },
   "counts": {
     "core": 25,
