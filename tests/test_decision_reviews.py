@@ -5453,6 +5453,14 @@ class DecisionReviewReconciliationTests(unittest.TestCase):
                 '{"type":"text","data":"{\\"verdict\\": \\"BL\\\\u004fCK\\", '
                 '\\"findings\\": [{}]}{\\"verdict\\": \\"PASS\\"}"}'
             )},
+            "block_duplicate_key": {"stdout_tail": (
+                '{"type":"text","data":"{\\"verdict\\":\\"BL\\\\u004fCK\\",'
+                '\\"verdict\\":\\"PASS\\",\\"findings\\":[{}]}"}'
+            )},
+            "non_string_verdict": {"stdout_tail": (
+                '{"type":"text","data":"{\\"verdict\\":[],\\"findings\\":[]}'
+                '{\\"verdict\\":\\"PASS\\",\\"findings\\":[]}"}'
+            )},
             "block_wide_whitespace": {"stdout_tail": (
                 '{"type":"text","data":"{\\"verdict\\"' + " " * 40 + ': \\"BLOCK\\"}"}'
             )},

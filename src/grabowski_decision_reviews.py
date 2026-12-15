@@ -2707,12 +2707,24 @@ _RAW_REJECT_MARKER_RE = re.compile(
 )
 
 
+class _AllMembers(dict):
+    """JSON object keeping every member value, including duplicate keys."""
+
+
+def _all_members(pairs: list[tuple[str, Any]]) -> _AllMembers:
+    members = _AllMembers()
+    for key, value in pairs:
+        members.setdefault(key, []).append(value)
+    return members
+
+
 def _json_string_values(value: Any, out: dict[str, list[str]], key: str = "") -> None:
     if isinstance(value, str):
         out.setdefault(key, []).append(value)
-    elif isinstance(value, dict):
-        for name, item in value.items():
-            _json_string_values(item, out, str(name))
+    elif isinstance(value, _AllMembers):
+        for name, items in value.items():
+            for item in items:
+                _json_string_values(item, out, str(name))
     elif isinstance(value, list):
         for item in value:
             _json_string_values(item, out, key)
@@ -2745,7 +2757,9 @@ def _complete_output_mentions_reject(receipt: dict[str, Any]) -> bool | None:
         strings: dict[str, list[str]] = {}
         for line in tail.splitlines():
             try:
-                _json_string_values(json.loads(line), strings)
+                _json_string_values(
+                    json.loads(line, object_pairs_hook=_all_members), strings,
+                )
             except (ValueError, RecursionError):
                 continue
         texts.extend("".join(values) for values in strings.values())
@@ -2761,11 +2775,15 @@ def _complete_output_mentions_reject(receipt: dict[str, Any]) -> bool | None:
 
 
 def _has_non_pass_verdict(value: Any) -> bool:
-    if isinstance(value, dict):
-        verdict = value.get("verdict")
-        if verdict is not None and verdict not in {"PASS", "PASS_THIS_REVISION"}:
-            return True
-        return any(_has_non_pass_verdict(item) for item in value.values())
+    # Every member is kept (duplicate keys included); a non-string verdict is
+    # malformed and counts as reject evidence as well.
+    if isinstance(value, _AllMembers):
+        for verdict in value.get("verdict", []):
+            if not isinstance(verdict, str) or verdict not in {"PASS", "PASS_THIS_REVISION"}:
+                return True
+        return any(
+            _has_non_pass_verdict(item) for items in value.values() for item in items
+        )
     if isinstance(value, list):
         return any(_has_non_pass_verdict(item) for item in value)
     return False
@@ -2777,7 +2795,7 @@ def _embedded_non_pass_verdict(text: str) -> bool:
     Decoding normalizes escapes (e.g. "BL\\u004fCK") and arbitrary
     whitespace that a lexical pattern can miss.
     """
-    decoder = json.JSONDecoder()
+    decoder = json.JSONDecoder(object_pairs_hook=_all_members)
     index = text.find("{")
     while index != -1:
         try:
