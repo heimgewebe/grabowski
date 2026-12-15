@@ -2562,6 +2562,230 @@ class WorktreeEnsureTests(unittest.TestCase):
                     self.assertEqual("ready", replay["state"])
                     self.assertEqual(result["object_import"], replay["object_import"])
 
+    def test_native_fresh_lane_materializes_exact_protected_base_object(self) -> None:
+        import grabowski_work_acquire as acquire
+
+        cases = (
+            "normal", "drift_before", "reply_lost", "crash", "absent_first",
+            "drift_after", "expired", "ensure_interrupted", "target_conflict",
+            "verified_remote_drift", "absent_drift", "post_inner_receipt", "canonical_advance",
+        )
+        for case in cases:
+            with self.subTest(case=case):
+                provider = self.root / f"fresh-provider-{case}"
+                remote = self.root / f"fresh-remote-{case}.git"
+                self._git(self.repo, "clone", "--no-hardlinks", str(self.repo), str(provider))
+                self._git(provider, "config", "user.email", "tests@example.invalid")
+                self._git(provider, "config", "user.name", "Grabowski Tests")
+                (provider / "README.md").write_text(f"protected main {case}\n")
+                self._git(provider, "add", "README.md")
+                self._git(provider, "commit", "-m", f"protected main {case}")
+                head = self._git(provider, "rev-parse", "HEAD").stdout.strip()
+                self._git(provider, "init", "--bare", str(remote))
+                self._git(provider, "push", str(remote), "HEAD:refs/heads/main")
+                missing = subprocess.run(
+                    ["git", "-C", str(self.repo), "cat-file", "-t", head],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertNotEqual(0, missing.returncode)
+                if case == "drift_before":
+                    self._git(remote, "update-ref", "refs/heads/main", self.head)
+                target = self.worktree_root / f"fresh-{case}"
+                params = {
+                    "source_kind": "github_issue", "source_id": "test/repo#41",
+                    "controller_actor": "test:controller", "repo": str(self.repo),
+                    "base_head": head, "branch": f"feat/fresh-{case}",
+                    "target_path": str(target), "purpose": "fresh protected base fixture",
+                    "artifact_class": "implementation-worktree",
+                    "retention_until_unix": self.retention_until,
+                    "idempotency_key": f"fresh-protected-base-{case}", "ttl_seconds": 3600,
+                }
+                if case == "target_conflict":
+                    target.mkdir()
+                    (target / "sentinel").write_text("foreign checkout must stay")
+                refs_before = self._git(
+                    self.repo, "for-each-ref", "--format=%(objectname) %(refname)",
+                ).stdout
+                fetch_head_path = self.repo / ".git" / "FETCH_HEAD"
+                fetch_head_before = fetch_head_path.read_bytes() if fetch_head_path.exists() else None
+                original_runner = grips._default_command_runner
+                fetches: list[list[str]] = []
+                ensure_calls = 0
+
+                def advance_remote():
+                    (provider / "README.md").write_text(f"new protected main {case}\n")
+                    self._git(provider, "add", "README.md")
+                    self._git(provider, "commit", "-m", "protected main advances")
+                    next_head = self._git(provider, "rev-parse", "HEAD").stdout.strip()
+                    self._git(provider, "push", str(remote), "HEAD:refs/heads/main")
+                    self.assertNotEqual(head, next_head)
+                    return next_head
+
+                def ensure(parameters, runner, inspect_resource, **kwargs):
+                    nonlocal ensure_calls
+                    ensure_calls += 1
+                    if case in {"ensure_interrupted", "verified_remote_drift", "canonical_advance"} and ensure_calls == 2:
+                        journal = acquire._read_state(pending_path)
+                        self.assertEqual("FRESH_BASE_OBJECT_IMPORT_VERIFIED", journal["error_class"])
+                        self.assertEqual("verified", journal["object_import"]["state"])
+                        self.assertFalse(target.exists())
+                        raise SystemExit("lost before inner ensure")
+                    output = worktree_ensure.ensure_worktree(
+                        parameters, runner, inspect_resource,
+                        assess_admission=lambda **kw: {
+                            "decision": "execute",
+                            "system_convergence_plan": worktree_ensure.work_admission.plan_system_convergence(
+                                parameters["system_convergence"]
+                            ),
+                        },
+                        record_friction=self._record_friction, resolve_friction=self._resolve_friction,
+                        **kwargs,
+                    )
+                    if case == "post_inner_receipt" and ensure_calls == 2:
+                        self.assertTrue(target.exists())
+                        self.assertTrue(acquire._fresh_base_import_has_inner_receipt(
+                            acquire._normalize(params), acquire._read_state(pending_path)["lifecycle_source"],
+                        ))
+                        raise SystemExit("lost after persisted inner ensure receipt")
+                    return output
+
+                def fixture_transport(repo, argv, **kwargs):
+                    # Only transport identity is supplied by the isolated provider.
+                    # Git really imports the commit; no worktree or ref is mocked.
+                    if "fetch" in argv:
+                        fetches.append(argv)
+                        journal = acquire._read_state(pending_path)
+                        self.assertEqual("FRESH_BASE_OBJECT_IMPORT_PENDING", journal["error_class"])
+                        self.assertEqual("outcome_unknown", journal["state"])
+                        self.assertIsNone(journal["effect_observed"])
+                        self.assertIsNone(journal.get("authority"))
+                        self.assertEqual("fresh_protected_base", journal["object_import"]["kind"])
+                        self.assertEqual("pending", journal["object_import"]["state"])
+                        self.assertEqual(head, journal["object_import"]["target_head"])
+                        self.assertEqual("main", journal["object_import"]["source_branch"])
+                        self.assertEqual(len(fetches), journal["object_import"]["attempt_count"])
+                        self.assertFalse(target.exists())
+                        self.assertEqual(head, argv[-1])
+                        self.assertIn("--no-write-fetch-head", argv)
+                        self.assertIn("--refmap=", argv)
+                        if case in {"absent_first", "absent_drift"} and len(fetches) == 1:
+                            return {"returncode": 1, "timed_out": True, "stdout": "", "stderr": ""}
+                    result = subprocess.run(
+                        ["git", "-C", str(repo), *argv],
+                        capture_output=True, text=True, check=False,
+                    )
+                    if "fetch" in argv:
+                        self.assertEqual(0, result.returncode, result.stderr)
+                        self.assertEqual(refs_before, self._git(
+                            self.repo, "for-each-ref", "--format=%(objectname) %(refname)",
+                        ).stdout)
+                        self.assertEqual(self.head, self._git(self.repo, "rev-parse", "HEAD").stdout.strip())
+                        self.assertEqual(
+                            fetch_head_before,
+                            fetch_head_path.read_bytes() if fetch_head_path.exists() else None,
+                        )
+                        self.assertFalse(target.exists())
+                        if len(fetches) == 1:
+                            if case == "crash":
+                                raise SystemExit("lost fetch reply")
+                            if case in {"reply_lost", "expired"}:
+                                return {"returncode": 1, "timed_out": True, "stdout": "", "stderr": ""}
+                            if case == "drift_after":
+                                advance_remote()
+                    return {"returncode": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
+
+                with patch.dict(os.environ, {
+                    "GRABOWSKI_WORK_LANE_ROOT": str(self.root / "lanes"),
+                    "GRABOWSKI_WORKTREE_ENSURE_RECEIPT_ROOT": str(self.receipt_root),
+                    "GROSSER_ADLER_STATE_ROOT": str(self.root / "adler-native"),
+                }), patch.object(
+                    grips, "_validate_remote_materialization_target", return_value=str(remote),
+                ), patch.object(grips, "_default_command_runner", side_effect=fixture_transport):
+                    lane_id = acquire._normalize(params)["lane_id"]
+                    pending_path = acquire._state_root() / f"{lane_id}.json"
+
+                    def invoke():
+                        return acquire.acquire_work(params, ensure_worktree_fn=ensure, runner=original_runner)
+
+                    if case in {
+                        "crash", "ensure_interrupted", "verified_remote_drift",
+                        "post_inner_receipt", "canonical_advance",
+                    }:
+                        with self.assertRaises(SystemExit):
+                            invoke()
+                        result = acquire._read_state(pending_path)
+                    else:
+                        result = invoke()
+
+                    if case in {"drift_before", "target_conflict"}:
+                        self.assertEqual("blocked", result["state"], result)
+                        self.assertEqual([], fetches)
+                        self.assertFalse(result["effect_observed"])
+                        self.assertFalse(acquire._terminal_lane_resource_observation(result)[2])
+                        if case == "target_conflict":
+                            self.assertEqual("foreign checkout must stay", (target / "sentinel").read_text())
+                        continue
+
+                    if case != "normal":
+                        self.assertEqual("outcome_unknown", result["state"], result)
+                        expected_error = (
+                            "FRESH_BASE_OBJECT_IMPORT_VERIFIED" if case in {
+                                "ensure_interrupted", "verified_remote_drift",
+                                "post_inner_receipt", "canonical_advance",
+                            }
+                            else "FRESH_BASE_OBJECT_IMPORT_PENDING"
+                        )
+                        self.assertEqual(expected_error, result["error_class"])
+                        self.assertIsNone(result["effect_observed"])
+                        self.assertIsNone(result.get("compensation"))
+                        self.assertTrue(acquire._terminal_lane_resource_observation(result)[2])
+                        self.assertEqual(case == "post_inner_receipt", target.exists())
+                        original_journal = result["object_import"]
+                        initial = original_journal["initial_lease_receipt_sha256"]
+                        if case in {"verified_remote_drift", "absent_drift"}:
+                            next_head = advance_remote()
+                        if case == "canonical_advance":
+                            self._git(self.repo, "commit", "--allow-empty", "-m", "canonical main advances")
+                            self.assertNotEqual(self.head, self._git(self.repo, "rev-parse", "HEAD").stdout.strip())
+                        if case == "absent_drift":
+                            denied = invoke()
+                            self.assertEqual("blocked", denied["state"], denied)
+                            self.assertEqual("FRESH_BASE_IMPORT_OBSOLETE", denied["error_class"])
+                            self.assertIsNone(denied.get("authority"))
+                            self.assertFalse(target.exists())
+                            self.assertEqual(1, len(fetches))
+                            self.assertEqual(original_journal, denied["object_import"])
+                            self.assertEqual(next_head, denied["fresh_import_resolution"]["observed_remote_head"])
+                            self.assertFalse(denied["fresh_import_resolution"]["exact_object_present"])
+                            self.assertEqual("not_established", denied["fresh_import_resolution"]["other_object_effects"])
+                            self.assertFalse(acquire._terminal_lane_resource_observation(denied)[2])
+                            replay = invoke()
+                            self.assertEqual(denied["receipt_sha256"], replay["receipt_sha256"])
+                            self.assertEqual(1, len(fetches))
+                            continue
+                        if case == "expired":
+                            expiry = max(row["expires_at_unix"] for row in result["lease_receipt"]["leases"])
+                            with patch.object(acquire.time, "time", return_value=expiry + 1):
+                                result = invoke()
+                        else:
+                            result = invoke()
+                        self.assertEqual(initial, result["object_import"]["initial_lease_receipt_sha256"])
+                        if original_journal["state"] == "verified":
+                            self.assertEqual(original_journal, result["object_import"])
+
+                    self.assertEqual("ready", result["state"], result.get("error"))
+                    self.assertEqual(2 if case == "absent_first" else 1, len(fetches))
+                    self.assertEqual("verified", result["object_import"]["state"])
+                    self.assertEqual(
+                        "exact_commit_present_and_bound", result["object_import"]["last_readback"],
+                    )
+                    self.assertEqual(head, self._git(target, "rev-parse", "HEAD").stdout.strip())
+                    self.assertEqual("", self._git(target, "status", "--porcelain").stdout)
+                    replay = invoke()
+                    self.assertEqual("ready", replay["state"], replay.get("error"))
+                    self.assertEqual(result["object_import"], replay["object_import"])
+                    self.assertEqual(2 if case == "absent_first" else 1, len(fetches))
+
     def test_native_source_publication_serializes_existing_lane_and_recovers_lost_reply(self) -> None:
         import threading
 
