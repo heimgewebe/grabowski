@@ -8238,6 +8238,8 @@ def rebind_same_owner_resources(
     if _commit_precondition is not None and not callable(_commit_precondition):
         raise ValueError("_commit_precondition must be callable")
     normalized_metadata = dict(metadata)
+    if SERVER_LEASE_GENERATION_NONCE_KEY in normalized_metadata:
+        raise ValueError("metadata lease generation nonce is server-owned")
     if "lease_mode" in normalized_metadata:
         raise ValueError("metadata.lease_mode is not an authority surface")
     if "work_admission" in normalized_metadata:
@@ -8311,6 +8313,25 @@ def rebind_same_owner_resources(
                     )
                 observed_rows[key] = row
                 observed_metadata_by_key[key] = observed_metadata
+
+            # A same-owner repair extends the original generation. Never
+            # invent a nonce, take one from the caller or join two groups.
+            nonce_key = SERVER_LEASE_GENERATION_NONCE_KEY
+            if BUREAU_RUN_OWNER_RE.fullmatch(owner) and any(
+                nonce_key in row for row in observed_metadata_by_key.values()
+            ):
+                nonce = observed_metadata_by_key[keys[0]].get(nonce_key)
+                if (
+                    not isinstance(nonce, str) or not re.fullmatch(r"[a-f0-9]{32}", nonce)
+                    or any(
+                        observed_metadata_by_key[key].get(nonce_key) != nonce
+                        or observed_rows[key]["metadata_sha256"] != original_by_key[key]["metadata_sha256"]
+                        for key in keys
+                    )
+                ):
+                    raise RuntimeError("Journaled Bureau lease generation differs")
+                persisted_metadata = {**persisted_metadata, nonce_key: nonce}
+                metadata_json, metadata_sha256 = _metadata(persisted_metadata)
 
             if any(
                 item["metadata_sha256"] != metadata_sha256 for item in original

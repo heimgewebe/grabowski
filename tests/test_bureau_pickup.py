@@ -2922,7 +2922,33 @@ class BureauPickupTests(unittest.TestCase):
                             pickup.resources.release_resources(owner, keys, expected_leases=previous)
                         self.assertEqual(keys, sorted(pickup.resources.inspect_resources(keys)))
                     previous = snapshots
-                    pickup.resources.release_resources(owner, keys, expected_leases=snapshots)
+                    by_key = {row["resource_key"]: row for row in snapshots}
+                    renewed = []
+                    for group in groups:
+                        subset = group["resource_keys"]
+                        old = [by_key[k] for k in subset]
+                        options = dict(
+                            purpose=f"Bureau coordinated pickup {run['run_id']} group {group['name']}",
+                            ttl_seconds=group["ttl_seconds"], metadata=group["metadata"],
+                            expected_current_leases=old, expected_original_leases=old,
+                        )
+                        rebind = pickup.resources.rebind_same_owner_resources
+                        nonce_key = pickup.resources.SERVER_LEASE_GENERATION_NONCE_KEY
+                        with self.assertRaisesRegex(ValueError, "server-owned"):
+                            rebind(owner, subset, **{**options, "metadata": {nonce_key: "a" * 32}})
+                        with self.assertRaisesRegex(RuntimeError, "generation differs"):
+                            rebind(owner, subset, **{**options, "expected_original_leases": [
+                                {**row, "metadata_sha256": "f" * 64} for row in old
+                            ]})
+                        with mock.patch.object(pickup.resources, "_now",
+                                               return_value=old[0]["expires_at_unix"] + 1):
+                            result = rebind(owner, subset, **options)
+                        for row in result["leases"]:
+                            before = by_key[row["resource_key"]]
+                            self.assertEqual(row["metadata_sha256"], before["metadata_sha256"])
+                            self.assertGreater(row["expires_at_unix"], before["expires_at_unix"])
+                            renewed.append(pickup._lease_snapshot(row))
+                    pickup.resources.release_resources(owner, keys, expected_leases=renewed)
 
     def _exercise_scope_transport(self, keys, *, mixed):
         f = self.orphan_recovery_fixture(keys=keys)
