@@ -156,13 +156,16 @@ class Grok47QuotaTests(unittest.TestCase):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as temp:
                 jobs = Path(temp) / "jobs"
                 jobs.mkdir(mode=0o700)
-                make_failed(jobs, **kwargs)
+                failed = make_failed(jobs, **kwargs)
                 result = reconcile(jobs)
                 self.assertEqual(result["status"], "blocked", name)
-                self.assertEqual(result["attempts"][0]["classification"], "invalid_result", name)
-                from grabowski_merge_guard import decision_review_blocking_errors
-                optional = decision_review_blocking_errors(result, independent_required=False)
-                self.assertTrue(optional["errors"], name)
+                self.assertFalse(result["attempts"][0]["pre_result_quota_failure_verified"], name)
+                if fixtures.assert_unknown_failure_outcome(
+                    self, result, jobs, failed.name, later_pass=False,
+                ):
+                    from grabowski_merge_guard import decision_review_blocking_errors
+                    optional = decision_review_blocking_errors(result, independent_required=False)
+                    self.assertTrue(optional["errors"], name)
 
     def test_wrong_model_route_never_validates_foreign_quota_message(self):
         with tempfile.TemporaryDirectory() as temp:
