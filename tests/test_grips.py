@@ -8367,7 +8367,7 @@ class GripFoundationTests(unittest.TestCase):
                 "-p",
                 "--safe-mode",
                 "--no-session-persistence",
-                "Implement the bounded source request",
+                grips.DIAGNOSTIC_HINT + "\n\nImplement the bounded source request",
             ]
             workspace = types.SimpleNamespace(
                 _lane_workspace_identity=Mock(return_value=(workspace_id, workspace_id)),
@@ -8471,6 +8471,8 @@ class GripFoundationTests(unittest.TestCase):
         create_kwargs = workspace.grabowski_agent_workspace_create.call_args.kwargs
         self.assertEqual(lane_id, create_kwargs["lane_id"])
         self.assertEqual(lane_receipt, create_kwargs["expected_lane_receipt_sha256"])
+        self.assertIn("host.diagnostics", create_kwargs["writer_argv"][-1])
+        self.assertIn("before edits", create_kwargs["writer_argv"][-1])
         self.assertEqual(writer_command, create_kwargs["writer_argv"])
         continuation.assert_called_once()
 
