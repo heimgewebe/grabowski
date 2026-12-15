@@ -5805,6 +5805,18 @@ def _recover_selected_orphan(
         root = _read_bound_json(directory / "intent.json", label="intent")
         registry_candidate = {**candidate, "intent": root,
                               "journal_identity": _journal_run_identity(directory, root)}
+    # A legacy singleton predates amendments. Validate it before any lease effect.
+    legacy_path = candidate["run_dir"] / "orphan-recovery.json"
+    if os.path.lexists(legacy_path):
+        initial_claim = registry_candidate["intent"]
+        _orphan_recovery_receipt(legacy_path, {
+            "schema_version": SCHEMA_VERSION,
+            "kind": "grabowski_bureau_pickup_orphan_recovery",
+            "status": "resumed-existing-assignment",
+            "run_id": initial_claim["run_id"], "task_id": initial_claim["task_id"],
+            "worker_id": initial_claim["worker_id"],
+            "claim_intent_sha256": initial_claim["intent_sha256"],
+        })
     binding_receipt = _ensure_registry_binding_recovery_receipt(
         registry_candidate, current_binding, ancestry, revision
     )
@@ -5995,14 +6007,6 @@ def _recovery_success(
         key: value for key, value in success.items()
         if key not in {"response_loss_recovered", "resume_effect_skipped_already_active"}
     }
-    legacy_path = candidate["run_dir"] / "orphan-recovery.json"
-    if os.path.lexists(legacy_path):
-        _orphan_recovery_receipt(legacy_path, {
-            key: success[key] for key in (
-                "schema_version", "kind", "status", "run_id", "task_id",
-                "worker_id", "claim_intent_sha256",
-            )
-        })
     success_path = candidate["run_dir"] / (
         f"orphan-recovery-{_sha256(stable_success)}.json"
     )

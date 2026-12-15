@@ -2793,6 +2793,15 @@ class BureauPickupTests(unittest.TestCase):
                 allow_expired_rebind=True,
             )
         history = {p: p.read_bytes() for p in f["run_dir"].glob("orphan-lease-*.json")}
+        legacy = f["run_dir"] / "orphan-recovery.json"
+        pickup._orphan_recovery_write_receipt(legacy, {
+            "schema_version": pickup.SCHEMA_VERSION,
+            "kind": "grabowski_bureau_pickup_orphan_recovery",
+            "status": "resumed-existing-assignment",
+            "run_id": prior["run_id"], "task_id": prior["task_id"],
+            "worker_id": prior["worker_id"], "claim_intent_sha256": prior["intent_sha256"],
+        })
+        history[legacy] = legacy.read_bytes()
         self.assertTrue(any("attempt-" in p.name for p in history))
         leases = [self.lease(k, owner, "c" * 64) for k in keys]
         binding = {"owner_id": owner, "resource_keys": keys,
@@ -2862,6 +2871,10 @@ class BureauPickupTests(unittest.TestCase):
             self.assertEqual(2, len(calls))
         directory = f["run_dir"]
         self.assertTrue(all(p.read_bytes() == raw for p, raw in history.items()))
+        successes = list(directory.glob("orphan-recovery-*.json"))
+        self.assertTrue(successes)
+        for path in successes:
+            pickup._orphan_recovery_receipt(path, {"claim_intent_sha256": claim})
         self.assertTrue(list(directory.glob(f"scope-{claim}-orphan-lease-recovery-live-*.json")))
         self.assertEqual(prior, pickup._read_bound_json(directory / "intent.json", label="intent"))
         self.assertEqual(successor, pickup._scope_document(directory, "intent"))
