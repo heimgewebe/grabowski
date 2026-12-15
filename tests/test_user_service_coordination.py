@@ -1388,6 +1388,107 @@ class UserServiceCoordinationTests(unittest.TestCase):
         resources.user_systemd_uncertainty_status.assert_not_called()
         resources.acquire_resources.assert_not_called()
 
+    def test_reconcile_only_uses_terminal_readback_and_cas_without_dispatch(self) -> None:
+        unit = "isolated-reconcile.service"
+        for mode in ("live", "pending", "terminal"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
+                database = Path(temporary) / "resources.sqlite3"
+                fragment = str(Path(temporary) / unit)
+                keys = [f"service:user-systemd:{unit}", f"path:{fragment}"]
+                owner = "operator:user-systemd-reconcile-fixture"
+                with (
+                    patch.object(real_resources, "RESOURCE_DB", database),
+                    patch.dict(sys.modules, {"grabowski_resources": real_resources}),
+                    patch.object(operator, "_require_operator_capability"),
+                    patch.object(operator, "_require_operator_mutation") as admission,
+                    patch.object(
+                        operator, "_run",
+                        return_value=_result(stdout=_reconciliation(
+                            fragment=fragment,
+                            job="42" if mode == "pending" else "",
+                            active_state="inactive",
+                        )),
+                    ) as run,
+                ):
+                    lease = real_resources.acquire_resources(
+                        owner, keys, purpose="isolated reconcile fixture",
+                        ttl_seconds=120, metadata={"unit": unit, "action": "start"},
+                    )
+                    fence = real_resources.prepare_user_systemd_uncertainty_fence(
+                        owner, keys, expected_leases=lease["leases"],
+                        unit=unit, action="start",
+                    )
+                    real_resources.update_user_systemd_uncertainty_fence(
+                        fence["fence_id"], phase="preexisting_job",
+                    )
+                    if mode != "live":
+                        real_resources.release_resources(
+                            owner, keys, expected_leases=lease["leases"],
+                        )
+                    admission.reset_mock()
+                    result = operator.grabowski_user_service(unit, "reconcile")
+                    self.assertEqual(result["unit"], unit)
+                    self.assertEqual(result["action"], "reconcile")
+                    self.assertIs(result["service_action_dispatched"], False)
+                    self.assertEqual(
+                        admission.call_args_list[0],
+                        call("user_service_control", service=unit),
+                    )
+                    admission.assert_any_call("resource_lease")
+                    prior = result["fence_reconciliation"]
+                    self.assertEqual(prior["fence"]["fence_id"], fence["fence_id"])
+                    if mode == "live":
+                        run.assert_not_called()
+                        self.assertEqual(
+                            sorted(prior["live_lease_resource_keys"]), sorted(keys)
+                        )
+                    else:
+                        run.assert_called_once()
+                        self.assertEqual(
+                            run.call_args.args[0][:4], ["systemctl", "--user", "show", unit]
+                        )
+                    if mode == "terminal":
+                        self.assertEqual(result["status"], "reconciled")
+                        self.assertEqual(
+                            prior["fence"]["clearance"]["outcome"], "terminal_readback"
+                        )
+                        self.assertIsNone(real_resources.user_systemd_uncertainty_status(keys))
+                        self.assertFalse(real_resources.inspect_resources(keys))
+                        run.reset_mock()
+                        repeated = operator.grabowski_user_service(unit, "reconcile")
+                        self.assertEqual(repeated["status"], "no_active_fence_observed")
+                        self.assertIsNone(repeated["fence_reconciliation"])
+                        self.assertIs(repeated["service_action_dispatched"], False)
+                        run.assert_not_called()
+                    else:
+                        self.assertEqual(result["status"], "blocked")
+                        active = real_resources.user_systemd_uncertainty_status(keys)
+                        self.assertEqual(active["fence_id"], fence["fence_id"])
+                        self.assertEqual(active["owner_id"], owner)
+                        self.assertEqual(
+                            bool(real_resources.inspect_resources(keys)), mode == "live"
+                        )
+
+    def test_reconcile_only_requires_mutation_admission_and_qualified_unit(self) -> None:
+        resources = _fake_resources()
+        with (
+            patch.dict(sys.modules, {"grabowski_resources": resources}),
+            patch.object(operator, "_require_operator_capability"),
+            patch.object(
+                operator, "_require_operator_mutation", side_effect=PermissionError("denied")
+            ) as admission,
+            patch.object(operator, "_run") as run,
+        ):
+            with self.assertRaises(PermissionError):
+                operator.grabowski_user_service("demo.service", "reconcile")
+            admission.assert_called_once_with("user_service_control", service="demo.service")
+            admission.side_effect = None
+            with self.assertRaisesRegex(ValueError, "fully qualified"):
+                operator.grabowski_user_service("demo", "reconcile")
+            resources.user_systemd_uncertainty_status.assert_not_called()
+            resources.acquire_resources.assert_not_called()
+            run.assert_not_called()
+
     def test_fragment_path_nonzero_is_rejected(self) -> None:
         with patch.object(
             operator,
