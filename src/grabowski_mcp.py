@@ -5857,7 +5857,18 @@ def _transport_authorize_connector_tool(
     """Enforce the principal-bound tool policy before any domain tool runs."""
     connector_id = _transport_connector_identity(ctx)
     if connector_id is None:
+        if _transport_connector_identity_required():
+            tool = getattr(mcp, "_tool_manager", None)
+            lookup = getattr(tool, "get_tool", None)
+            registered = lookup(tool_name) if callable(lookup) else None
+            if (_transport_tool_read_only_hint(registered) is not True
+                    and not _transport_exact_argument_read_only_call(tool_name, arguments)):
+                raise RuntimeError("stable transport connector identity is required")
         return None
+    if connector_id == "nabu" and not grabowski_connector_policy.nabu_allowed(
+        tool_name, arguments, lambda: grabowski_status(view="minimal", ctx=ctx)
+    ):
+        raise RuntimeError("transport connector nabu is not authorized for this action")
     try:
         policy = grabowski_connector_policy.load_policy(
             _TRANSPORT_CONNECTOR_IDENTITY_ROOT,
