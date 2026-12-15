@@ -4067,11 +4067,13 @@ def _local_validation_task_evidence(
         raise ValueError("local validation task id invalid")
     row = producer._task_row(producer.TASK_DB, task_id)
     argv = json.loads(row["argv_json"])
+    # Match the recorded invocation of the imported role. The guard never launches it.
+    role_prefix = ["-I", "-B", "-m", role.__name__]
     if (
         not isinstance(argv, list) or len(argv) < 22
         or any(type(arg) is not str for arg in argv)
         or not _trusted_local_validation_interpreter(argv[0])
-        or argv[1:5] != ["-I", "-B", "-m", "grabowski_agent_role"]
+        or argv[1:5] != role_prefix
     ):
         raise ValueError("local validation task is not a trusted isolated native role")
     worktree = Path(row["cwd"])
@@ -4099,7 +4101,7 @@ def _local_validation_task_evidence(
     if _SHA40_RE.fullmatch(tree) is None or tree != canonical_tree:
         raise ValueError("local validation source tree mismatch")
     prefix = [
-        argv[0], "-I", "-B", "-m", "grabowski_agent_role",
+        argv[0], *role_prefix,
         "--role", "tests", "--repository", str(real),
         "--expected-head", head_sha, "--expected-base-head", base_sha,
         "--expected-diff-sha256", diff, "--expected-dirty", "false", "--output",
