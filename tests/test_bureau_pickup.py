@@ -2746,7 +2746,103 @@ class BureauPickupTests(unittest.TestCase):
         }
 
     def test_expired_same_scope_native_transport_and_lost_reply(self):
-        keys = ["host:test", "path:/tmp/orphan-scope"]
+        self._exercise_scope_transport(["host:test", "path:/tmp/orphan-scope"], mixed=False)
+
+    def test_orphan_scope_keeps_exact_repo_guard_and_paths(self):
+        repo = self.root / "repository"
+        keys = [f"path:{repo}/a", f"path:{repo}/b", f"repo:{repo}"]
+        self._exercise_scope_transport(keys, mixed=True)
+
+    def test_orphan_scope_rejects_foreign_or_unbounded_groups(self):
+        for keys in (
+            ["repo:/repo"], ["path:/repo/a", "repo:/other"],
+            ["path:/repo/../elsewhere", "repo:/repo"],
+            ["path:/repo/a", "repo:/repo", "repo:/second"],
+            ["path:/repo/a", "repo:/repo:branch:other"],
+        ):
+            self.assertFalse(pickup._scope_recovery_keys_supported({
+                "required_resource_keys": keys, "workspace": {"repository": "/repo"},
+            }))
+
+    def test_orphan_scope_partial_acquisition_compensates_exact_generation(self):
+        owner, run = "bureau-run:test", {"run_id": "test"}
+        root = self.root / "repository"
+        keys = [f"path:{root}/file", f"repo:{root}"]
+        successor = {"required_resource_keys": keys, "lease_owner_id": owner}
+        groups = [{"name": name, "resource_keys": [key], "metadata": {},
+                   "ttl_seconds": 60, "nonconflict_proof": None}
+                  for name, key in [(keys[1], keys[1]), ("other", keys[0])]]
+        directory = self.orphan_recovery_fixture(keys=keys)["run_dir"]
+        first = self.lease(keys[1], owner)
+        for drift in (False, True):
+            live = {}
+
+            def acquire(who, subset, **kwargs):
+                kwargs["_commit_precondition"]()
+                if subset == keys[:1]:
+                    raise RuntimeError("foreign path reservation")
+                live[keys[1]] = {**first, "updated_at_unix": 2} if drift else first
+                return {"owner_id": who, "leases": [first]}
+
+            with (
+                mock.patch.object(pickup.resources, "inspect_resources", return_value=live),
+                mock.patch.object(pickup.resources, "acquire_resources", side_effect=acquire),
+                mock.patch.object(pickup.resources, "release_resources") as release,
+                self.assertRaisesRegex(pickup.BureauPickupError if drift else RuntimeError,
+                                       "precondition-drift" if drift else "foreign path"),
+            ):
+                pickup._acquire_scope_generation(
+                    successor, groups, lambda: run, run, directory, "a" * 64, {},
+                )
+            release.assert_called_once_with(owner, keys[1:],
+                                            expected_leases=[pickup._lease_snapshot(first)])
+
+    def test_orphan_scope_interrupted_group_requires_exact_recorded_guard(self):
+        owner, run = "bureau-run:test", {"run_id": "test"}
+        root = self.root / "repository"
+        path, repo = f"path:{root}/file", f"repo:{root}"
+        successor = {**run, "required_resource_keys": [path, repo], "lease_owner_id": owner,
+                     "intent_sha256": "c" * 64, "task_id": "task"}
+        groups = [{"name": name, "resource_keys": [key], "metadata": {},
+                   "ttl_seconds": 60, "nonconflict_proof": None}
+                  for name, key in [(repo, repo), ("other", path)]]
+        directory = self.orphan_recovery_fixture(keys=[path, repo])["run_dir"]
+        live, calls = {}, []
+
+        def acquire(who, subset, **kwargs):
+            kwargs["_commit_precondition"]()
+            calls.append(subset)
+            if len(calls) == 2:
+                raise KeyboardInterrupt
+            key, = subset
+            live[key] = self.lease(key, who)
+            return {"owner_id": who, "leases": [live[key]]}
+
+        def resume(digest="a" * 64):
+            return pickup._acquire_scope_generation(
+                successor, groups, lambda: run, run, directory, digest, dict(live),
+            )
+
+        with (
+            mock.patch.object(pickup.resources, "inspect_resources", return_value=live),
+            mock.patch.object(pickup.resources, "acquire_resources", side_effect=acquire),
+            mock.patch.object(pickup.resources, "release_resources") as release,
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                resume()
+            original = live[repo]
+            with self.assertRaises(pickup.BureauPickupError):
+                resume("b" * 64)
+            live[repo] = {**original, "updated_at_unix": original["updated_at_unix"] + 1}
+            with self.assertRaises(pickup.BureauPickupError):
+                resume()
+            live[repo] = original
+            result = resume()
+            self.assertEqual([[repo], [path], [path]], calls)
+            self.assertEqual([live[path], original], result["leases"])
+            release.assert_not_called()
+
+    def _exercise_scope_transport(self, keys, *, mixed):
         f = self.orphan_recovery_fixture(keys=keys)
         prior, status = f["intent"], f["orphaned"]
         status["lease"] = {"status": "terminal-released-or-expired"}
@@ -2776,23 +2872,25 @@ class BureauPickupTests(unittest.TestCase):
                 pickup._checked_scope_preview(altered, prior, run, spec, head, "d" * 64)
         owner = prior["lease_owner_id"]
         # A previous repair must remain intact without being replayed for the new claim.
-        old = f["acquisition"]["leases"]
-        expired = [{**row, "expires_at_unix": int(time.time()) - 1} for row in old]
-        repaired = [{**row, "updated_at_unix": int(time.time())} for row in old]
-        with (
-            mock.patch.object(pickup.resources, "inspect_resource",
-                              side_effect=[None, None, *repaired]),
-            mock.patch.object(pickup, "_persisted_resource_lease", side_effect=expired),
-            mock.patch.object(pickup.resources, "rebind_same_owner_resources",
-                              return_value={"owner_id": owner, "resource_keys": keys,
-                                            "metadata_sha256": old[0]["metadata_sha256"],
-                                            "leases": repaired}),
-        ):
-            pickup._reacquire_orphaned_assignment_leases(
-                prior, f["stored_request"], f["acquisition"], f["run_dir"],
-                allow_expired_rebind=True,
-            )
-        history = {p: p.read_bytes() for p in f["run_dir"].glob("orphan-lease-*.json")}
+        history = {}
+        if not mixed:
+            old = f["acquisition"]["leases"]
+            expired = [{**row, "expires_at_unix": int(time.time()) - 1} for row in old]
+            repaired = [{**row, "updated_at_unix": int(time.time())} for row in old]
+            with (
+                mock.patch.object(pickup.resources, "inspect_resource",
+                                  side_effect=[None, None, *repaired]),
+                mock.patch.object(pickup, "_persisted_resource_lease", side_effect=expired),
+                mock.patch.object(pickup.resources, "rebind_same_owner_resources",
+                                  return_value={"owner_id": owner, "resource_keys": keys,
+                                                "metadata_sha256": old[0]["metadata_sha256"],
+                                                "leases": repaired}),
+            ):
+                pickup._reacquire_orphaned_assignment_leases(
+                    prior, f["stored_request"], f["acquisition"], f["run_dir"],
+                    allow_expired_rebind=True,
+                )
+            history = {p: p.read_bytes() for p in f["run_dir"].glob("orphan-lease-*.json")}
         legacy = f["run_dir"] / "orphan-recovery.json"
         pickup._orphan_recovery_write_receipt(legacy, {
             "schema_version": pickup.SCHEMA_VERSION,
@@ -2802,7 +2900,8 @@ class BureauPickupTests(unittest.TestCase):
             "worker_id": prior["worker_id"], "claim_intent_sha256": prior["intent_sha256"],
         })
         history[legacy] = legacy.read_bytes()
-        self.assertTrue(any("attempt-" in p.name for p in history))
+        if not mixed:
+            self.assertTrue(any("attempt-" in p.name for p in history))
         leases = [self.lease(k, owner, "c" * 64) for k in keys]
         binding = {"owner_id": owner, "resource_keys": keys,
                    "lease_snapshots": [pickup._lease_snapshot(row) for row in leases]}
@@ -2812,7 +2911,8 @@ class BureauPickupTests(unittest.TestCase):
         )
         active["stored_lease_binding"] = binding
         for row in leases:
-            row["purpose"] = f"Bureau coordinated pickup {run['run_id']} group other"
+            group = row["resource_key"] if row["resource_key"].startswith("repo:") else "other"
+            row["purpose"] = f"Bureau coordinated pickup {run['run_id']} group {group}"
         calls = []
         live = {}
 
@@ -2832,11 +2932,14 @@ class BureauPickupTests(unittest.TestCase):
             raise TimeoutError
 
         def acquire(bound_owner, bound_keys, **kw):
-            self.assertEqual((owner, keys), (bound_owner, bound_keys))
+            self.assertEqual(owner, bound_owner)
+            self.assertIn(bound_keys, [keys[-1:], keys[:-1]] if mixed else [keys])
             self.assertEqual(claim, kw["metadata"]["claim_intent_sha256"])
             kw["_commit_precondition"]()
-            live.update({row["resource_key"]: row for row in leases})
-            return {"owner_id": owner, "leases": leases}
+            subset = [row for row in leases if row["resource_key"] in bound_keys]
+            self.assertTrue(all(row["purpose"] == kw["purpose"] for row in subset))
+            live.update({row["resource_key"]: row for row in subset})
+            return {"owner_id": owner, "leases": subset}
 
         with (
             mock.patch.object(pickup.bureau, "_git_identity_lines",
@@ -2863,7 +2966,7 @@ class BureauPickupTests(unittest.TestCase):
                 self.assertEqual((run["run_id"], claim),
                                  (result["run_id"], result["claim_intent_sha256"]))
             self.assertEqual(3, len(calls))
-            effect.assert_called_once()
+            self.assertEqual(2 if mixed else 1, effect.call_count)
             rebind.assert_not_called()
             active.update(blocking=True, lease={"status": "active-binding-drift"})
             with mock.patch.object(pickup, "_reacquire_orphaned_assignment_leases",
