@@ -7995,6 +7995,7 @@ globalThis.fetch = async () => ({
     def test_exact_pointer_gateway_resolves_and_revalidates_target(self) -> None:
         for index, (action, role, effect) in enumerate((
             ("click_gridcell", "gridcell", "network_navigation"),
+            ("click_treeitem", "treeitem", "network_navigation"),
             ("hover_button", "button", "local_ui"),
         )):
             with self.subTest(action=action):
@@ -8986,7 +8987,20 @@ class NativeFormChromiumTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "index.html").write_text("""<!doctype html><meta charset=utf-8>
-<title>Native form fixture</title><form>
+<title>Native form fixture</title>
+<style>demo-button,demo-radio{display:block;width:130px;height:25px}</style>
+<div role=tree><div role=treeitem tabindex=0 aria-selected=false onclick="count('Tree');this.setAttribute('aria-selected','true')">Tree</div>
+<div role=treeitem aria-selected=false aria-disabled=true onclick="count('Blocked')">Blocked</div></div>
+<demo-button aria-pressed=false aria-label="Implicit" onclick="count('Implicit');this.setAttribute('aria-pressed','true')">Implicit</demo-button>
+<demo-button aria-disabled=true aria-label="Forbidden" onclick="count('Forbidden')">Forbidden</demo-button>
+<form><demo-button aria-label="FormOnly" onclick="count('FormOnly')">FormOnly</demo-button></form>
+<div role=radiogroup><demo-radio role=radio aria-checked=false onclick="count('Delayed');setTimeout(()=>this.setAttribute('aria-checked','true'),160)">Delayed</demo-radio></div>
+<div role=radiogroup><demo-radio role=radio aria-checked=false onclick="count('Gone');this.replaceWith(this.cloneNode(true))">Gone</demo-radio></div>
+<script>
+customElements.define('demo-button',class extends HTMLElement{constructor(){super();this.attachInternals().role='button'}});
+function count(id){let p=document.createElement('p');p.role='heading';p.innerText='Effect '+id;document.body.appendChild(p)}
+</script>
+<form>
 <label>Visibility <select required><option>Public</option><option>Private</option></select></label>
 <label>Title <input required></label>
 <label>Notes <textarea></textarea></label>
@@ -9082,6 +9096,25 @@ document.querySelector('select').addEventListener('change',()=>{
                     self.assertLess(time.monotonic(), ready_deadline, ready)
                     time.sleep(.1)
 
+                for role, name, op, expected, clicks in (
+                    ("treeitem", "Tree", "click_treeitem", True, 1),
+                    ("treeitem", "Blocked", "click_treeitem", False, 0),
+                    ("button", "Implicit", "click_button", True, 1),
+                    ("button", "Forbidden", "click_button", False, 0),
+                    ("button", "FormOnly", "click_button", False, 0),
+                    ("radio", "Delayed", "set_native_value", True, 1),
+                    ("radio", "Gone", "set_native_value", False, 1),
+                ):
+                    with self.subTest(widget=name):
+                        state = call("read_state", role, name)["state"]
+                        self.assertEqual(len(state["elements"]), 1)
+                        extra = {"text_value": "true"} if role == "radio" else {}
+                        result = call(op, role, name, expected_state=state,
+                                      expected_element=state["elements"][0], **extra)
+                        self.assertEqual(result["ok"], expected, result)
+                        effects = call("read_state", "heading", "Effect " + name)
+                        self.assertEqual(len(effects["state"]["elements"]), clicks)
+                operation("verify_native_value", "radio", "Delayed", "true")
                 operation("verify_native_value", "radio", "Later", "false")
                 operation("set_native_value", "radio", "Later", "true")
                 operation("set_native_value", "radio", "Later", "true")
