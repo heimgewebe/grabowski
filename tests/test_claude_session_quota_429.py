@@ -105,10 +105,8 @@ class SessionQuotaV2Tests(unittest.TestCase):
                 authenticated_quota(jobs, message)
                 later_independent_pass(jobs)
                 out = reconcile(jobs)
-                self.assertEqual(out["status"], "blocked")
-                self.assertIn(
-                    "decision_review_result_invalid:grabowski-job-a88888888888:InvalidReviewDocument",
-                    out["errors"],
+                fixtures.assert_unknown_failure_outcome(
+                    self, out, jobs, "grabowski-job-a88888888888", later_pass=True,
                 )
 
     def test_quota_regex_rejects_prefix_even_for_future_search_callers(self):
@@ -142,10 +140,8 @@ class SessionQuotaV2Tests(unittest.TestCase):
                                     receipt_updates=receipt)
                 later_independent_pass(jobs)
                 out = reconcile(jobs)
-                self.assertEqual(out["status"], "blocked")
-                self.assertIn(
-                    "decision_review_result_invalid:grabowski-job-a88888888888:InvalidReviewDocument",
-                    out["errors"],
+                fixtures.assert_unknown_failure_outcome(
+                    self, out, jobs, "grabowski-job-a88888888888", later_pass=True,
                 )
 
     def test_older_claude_pass_must_not_supersede_later_session_quota(self):
