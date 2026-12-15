@@ -2703,7 +2703,7 @@ def _validated_review_role_evidence(
 # (Grok text.data: \"verdict\": \"BLOCK\"), so tolerate quotes, backslashes
 # and whitespace between the key and the verdict.
 _RAW_REJECT_MARKER_RE = re.compile(
-    r"REJECT_THIS_REVISION|NEEDS_CHANGE|verdict[\s\\\"':]{0,16}BLOCK"
+    r"REJECT_THIS_REVISION|NEEDS_CHANGE|verdict[\s\\\"':]*BLOCK"
 )
 
 
@@ -2754,7 +2754,41 @@ def _complete_output_mentions_reject(receipt: dict[str, Any]) -> bool | None:
         if not isinstance(error, str):
             return None
         texts.append(error)
-    return any(_RAW_REJECT_MARKER_RE.search(text) for text in texts)
+    return any(
+        _RAW_REJECT_MARKER_RE.search(text) or _embedded_non_pass_verdict(text)
+        for text in texts
+    )
+
+
+def _has_non_pass_verdict(value: Any) -> bool:
+    if isinstance(value, dict):
+        verdict = value.get("verdict")
+        if verdict is not None and verdict not in {"PASS", "PASS_THIS_REVISION"}:
+            return True
+        return any(_has_non_pass_verdict(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_has_non_pass_verdict(item) for item in value)
+    return False
+
+
+def _embedded_non_pass_verdict(text: str) -> bool:
+    """JSON-decode every embedded object; any non-PASS verdict is evidence.
+
+    Decoding normalizes escapes (e.g. "BL\\u004fCK") and arbitrary
+    whitespace that a lexical pattern can miss.
+    """
+    decoder = json.JSONDecoder()
+    index = text.find("{")
+    while index != -1:
+        try:
+            value, _end = decoder.raw_decode(text, index)
+        except (ValueError, RecursionError):
+            pass
+        else:
+            if _has_non_pass_verdict(value):
+                return True
+        index = text.find("{", index + 1)
+    return False
 
 
 def _no_review_document_produced(receipt: dict[str, Any]) -> bool:

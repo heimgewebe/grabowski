@@ -5449,6 +5449,13 @@ class DecisionReviewReconciliationTests(unittest.TestCase):
                 '{"type":"error","message":"stream reset"}'
             )},
             "truncated_tail": {"stdout_bytes": 50_000},
+            "block_unicode_escaped": {"stdout_tail": (
+                '{"type":"text","data":"{\\"verdict\\": \\"BL\\\\u004fCK\\", '
+                '\\"findings\\": [{}]}{\\"verdict\\": \\"PASS\\"}"}'
+            )},
+            "block_wide_whitespace": {"stdout_tail": (
+                '{"type":"text","data":"{\\"verdict\\"' + " " * 40 + ': \\"BLOCK\\"}"}'
+            )},
             "writer_violation": {"failure_classification": "writer_binding_violation"},
             "postflight": {"postflight_error_type": "OSError"},
         }
