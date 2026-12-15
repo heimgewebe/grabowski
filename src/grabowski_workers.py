@@ -5157,22 +5157,35 @@ async function visualElement(identity, selection) {
 }
 
 // This function is serialized into the selected document's isolated world.
-function inspectBoundTarget(origin, point, mode) {
+function inspectBoundTarget(origin, point, mode, accessibleName) {
   const el = this;
   if (window!==window.top || location.origin!==origin || !el.isConnected ||
       el.ownerDocument!==document || !(el instanceof HTMLElement) ||
       !el.getClientRects().length || !el.checkVisibility({opacityProperty:true,visibilityProperty:true}))
     return null;
+  function sensitiveLabel(node) {
+    const labels = [node.id,node.getAttribute('name'),node.getAttribute('aria-label'),
+      node.getAttribute('placeholder'),node.title, node === el ? accessibleName : '',
+      ...Array.from(node.labels||[],l=>l.textContent)];
+    const refs = (node.getAttribute('aria-labelledby')||'').trim();
+    if (refs) {
+      for (const id of refs.split(/\s+/)) {
+        const label = node.getRootNode().getElementById?.(id);
+        if (!label || label.hasAttribute('aria-labelledby')) return true;
+        labels.push(label.textContent,label.getAttribute('aria-label'),label.title);
+      }
+    }
+    return /password|passwort|passcode|secret|token|otp|api[\s_-]*key|einmalcode|(?:^|[\s_-])pin\b/i.test(labels.join(' '));
+  }
   const secret = node => node.matches('input[type=password],input[type=hidden],input[type=file]') ||
     /\b(username|current-password|new-password|one-time-code|webauthn|cc-[\w-]+)\b/i.test(node.autocomplete||'') ||
-    /password|passwort|passcode|secret|token|otp|(?:^|[\s_-])pin\b/i.test(
-      [node.id,node.getAttribute('name'),node.getAttribute('aria-label'),node.getAttribute('placeholder'),
-        ...Array.from(node.labels||[],l=>l.textContent)].join(' ')) ||
+    sensitiveLabel(node) ||
     getComputedStyle(node).webkitTextSecurity!=='none' && !!getComputedStyle(node).webkitTextSecurity;
   if (secret(el) || el.closest('[inert],[hidden],[aria-hidden=true]')) return null;
   const r = el.getBoundingClientRect();
   const x = point ? point.x : (Math.max(0,r.left)+Math.min(innerWidth,r.right))/2;
   const y = point ? point.y : (Math.max(0,r.top)+Math.min(innerHeight,r.bottom))/2;
+  if (point && document.elementFromPoint(x,y)!==el) return null;
   if (mode==='read_value') {
     if (el.getRootNode()!==document || el.closest('[contenteditable]') && !el.isContentEditable) return null;
     if (el instanceof HTMLSelectElement)
@@ -5210,7 +5223,10 @@ function inspectBoundTarget(origin, point, mode) {
     }
     return {left,top,width,height,pageX:scrollX+left,pageY:scrollY+top};
   }
-  if (hit.closest('a,area,label,iframe,object,embed,[inert],[aria-disabled=true],:disabled,[formaction]') ||
+  const label=hit.closest('label');
+  const button=hit.closest('button');
+  if ((label && label.control!==hit) || (button?.form && button.type!=='button')) return null;
+  if (hit.closest('a,area,iframe,object,embed,[inert],[aria-disabled=true],:disabled,[formaction]') ||
       secret(hit) || el.getRootNode()!==document) return null;
   const control = hit.closest('button,input,textarea,select,[role],[tabindex],[contenteditable]');
   if (control && (secret(control) || control.matches('select,[contenteditable]') ||
@@ -5228,6 +5244,24 @@ function inspectBoundTarget(origin, point, mode) {
   return {x,y};
 }
 
+// DOM traversal from the page cannot see closed author roots. CDP can.
+async function requireInspectablePage() {
+  const {root}=await call('DOM.getDocument',{depth:-1,pierce:true});
+  if (!root || root.nodeType!==9) throw new Error('protocol');
+  const pending=[root];
+  let count=0;
+  while (pending.length) {
+    const node=pending.pop();
+    if (++count>80000 || node.shadowRootType==='closed') throw new Error('element-contract');
+    if (node.shadowRootType==='user-agent') continue;
+    if (node.childNodeCount && node.children?.length!==node.childNodeCount)
+      throw new Error('protocol');
+    for (const child of node.children||[]) pending.push(child);
+    for (const shadow of node.shadowRoots||[]) pending.push(shadow);
+    if (node.contentDocument) pending.push(node.contentDocument);
+  }
+}
+
 async function boundInteraction() {
   const before=await readState(), sel=request.observation_filter;
   if (!sameState(before,request.expected_state)) throw new Error('stale-snapshot');
@@ -5243,9 +5277,10 @@ async function boundInteraction() {
   })).object?.objectId : await verifyElementImmediately(expected,ctx);
   if (!objectId) throw new Error('stale-snapshot');
   const inspect=async()=>{
+    if (request.op==='inspect_view') await requireInspectablePage();
     const result=await call('Runtime.callFunctionOn',{objectId,
       functionDeclaration:inspectBoundTarget.toString(),returnByValue:true,
-      arguments:[before.origin,point,request.op].map(value=>({value}))});
+      arguments:[before.origin,point,request.op,expected.name].map(value=>({value}))});
     if (!result.result?.value || result.exceptionDetails) throw new Error('element-contract');
     return result.result.value;
   };
@@ -5278,8 +5313,9 @@ async function boundInteraction() {
       }
     }
     const state=await readState();
-    if (detail && (!sameState(state,before) || JSON.stringify(first)!==JSON.stringify(await inspect()) ||
-        Buffer.byteLength(JSON.stringify(detail))>48000)) throw new Error('stale-snapshot');
+    if (detail && (!sameState(state,before) || JSON.stringify(first)!==JSON.stringify(await inspect())))
+      throw new Error('stale-snapshot');
+    if (detail && Buffer.byteLength(JSON.stringify(detail))>48000) throw new Error('protocol');
     return {schema_version:1,ok:true,result_code:'ok',state,...(detail ? {detail} : {})};
   } finally { try { await call('Runtime.releaseObject',{objectId}); } catch {} }
 }
@@ -7811,6 +7847,12 @@ def _browser_semantic_catalog() -> dict[str, Any]:
     return {
         "schema_version": 1,
         "operations": list(BROWSER_SEMANTIC_GATEWAY_OPERATIONS),
+        "target_selection": {
+            "visual": {"required": ["expected_origin", "role", "x", "y"],
+                       "role": "visual", "coordinates": "decimal CSS viewport strings"},
+            "exact": {"required": sorted(BROWSER_EXACT_FILTER_KEYS)},
+            "read_result": "target_detail", "image_format": "jpeg_base64",
+        },
         "context_selection": {"scope_roles": sorted(BROWSER_CONTEXT_SCOPE_ROLES),
                               "actions": ["click_button", "download_audio", "hover_button"],
                               "requires_exact_visible_text": True},
@@ -9398,11 +9440,6 @@ def grabowski_browser_worker_semantic(
     with role=text and expected_origin returns bounded rendered text from one
     top-level document snapshot, with text_coverage counts and truncation.
     Unverified text is omitted, and the snapshot cannot authorize actions.
-    For visual targets pass role=visual, expected_origin, x and y as decimal
-    CSS viewport strings. Reuse snapshot, element and filter with inspect_view
-    (JPEG crop), read_value (complete non-secret field), mouse_click, mouse_move
-    or key_press (text_value names a navigation key). Read results are in
-    target_detail. Use the same actions with exact origin, role and name_contains.
     """
     operator._require_operator_capability("browser_worker")
     return browser_semantic_gateway(

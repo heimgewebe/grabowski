@@ -9059,7 +9059,11 @@ class NativeFormChromiumTests(unittest.TestCase):
 <title>Native form fixture</title>
 <button type=button style="position:fixed;left:0;top:0;width:95px;z-index:2"
  onclick="count('Point');this.remove()">Point test</button>
-<textarea aria-label="Extended memo" style="position:fixed;right:5px;top:5px;z-index:2"></textarea>
+<label><textarea aria-label="Extended memo" style="position:fixed;right:5px;top:5px;z-index:2"></textarea></label>
+<span id=indirect>API token</span>
+<input aria-labelledby=indirect value=fixture-only style="position:absolute;top:2100px">
+<button type=button aria-label="Seal widget" onclick="document.getElementById('host').attachShadow({mode:'closed'}).innerHTML='<input autocomplete=one-time-code>';this.remove()">Seal widget</button>
+<div id=host></div>
 <script>document.querySelector('textarea').value='a  b'.repeat(100)</script>
 <style>demo-button,demo-radio{display:block;width:130px;height:25px}</style>
 <div role=tree><div role=treeitem tabindex=0 aria-selected=false onclick="count('Tree');this.setAttribute('aria-selected','true')">Tree</div>
@@ -9181,6 +9185,9 @@ document.querySelector('select').addEventListener('change',()=>{
                 self.assertEqual(target("read_value", "textbox", "Extended memo")["detail"],
                                  {"value": "a  b" * 100})
                 self.assertFalse(target("read_value", "textbox", "Password")["ok"])
+                private = target("read_value", "textbox", "API token")
+                self.assertFalse(private["ok"])
+                self.assertNotIn("fixture-only", json.dumps(private))
                 self.assertEqual(target("read_value", "combobox", "Visibility")["detail"],
                                  {"selected": [{"label": "Public", "value": "Public"}]})
                 self.assertTrue(target("mouse_move", "button", "Point test")["ok"])
@@ -9197,6 +9204,11 @@ document.querySelector('select').addEventListener('change',()=>{
                 self.assertTrue(target("mouse_click", "textbox", "Extended memo")["ok"])
                 self.assertTrue(target("key_press", "textbox", "Extended memo", text_value="End")["ok"])
                 self.assertFalse(target("key_press", "textbox", "Extended memo", text_value="Enter")["ok"])
+                self.assertTrue(target("click_button", "button", "Seal widget")["ok"])
+                protected = target("inspect_view", "textbox", "Extended memo")
+                self.assertFalse(protected["ok"])
+                self.assertEqual(protected["result_code"], "element-contract")
+                self.assertNotIn("detail", protected)
 
                 for role, name, op, expected, clicks in (
                     ("treeitem", "Tree", "click_treeitem", True, 1),
