@@ -2258,7 +2258,8 @@ class WorktreeEnsureTests(unittest.TestCase):
                     self._git(target, "reset", "--hard", remote_head)
                 (target / "README.md").write_text("published follow-up after closeout\n")
                 self._git(target, "add", "README.md")
-                self._git(target, "commit", "-m", "published follow-up after closeout")
+                # Cases share an object store and may unlink the tip within one Git timestamp second.
+                self._git(target, "commit", "-m", "published follow-up after closeout" + suffix)
                 remote_head = self._git(target, "rev-parse", "HEAD").stdout.strip()
                 if remote_only:
                     # Synthetic Git fixture: provider has the descendant object,
