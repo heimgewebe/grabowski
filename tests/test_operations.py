@@ -89,12 +89,17 @@ class MuseCredentialLifecycleTests(unittest.TestCase):
         ):
             self.stack.enter_context(patch.object(module, name, value))
         # CI imports the MCP stub, which has no registered tools. Supply only
-        # the two tools used by this fixture, including the read-only annotation;
+        # the tools used by this fixture, including their effect annotations;
         # the real connector identity and policy checks still run.
         registry = {
             "grabowski_operation_run": SimpleNamespace(annotations=SimpleNamespace(readOnlyHint=False)),
             "grabowski_status": SimpleNamespace(annotations=SimpleNamespace(readOnlyHint=True)),
         }
+        for names, read_only in ((operations._MUSE_OPERATOR_READ_TOOLS, True),
+                                 (operations._MUSE_OPERATOR_WRITE_TOOLS, False)):
+            registry.update({name: SimpleNamespace(
+                annotations=SimpleNamespace(readOnlyHint=read_only)) for name in names})
+        self.registry = registry
         self.stack.enter_context(patch.object(operations.base, "mcp", SimpleNamespace(
             _tool_manager=SimpleNamespace(_tools=registry, get_tool=registry.get))))
         self.stack.enter_context(patch.object(operations.operator, "_trusted_owner_mode", return_value=True))
@@ -115,6 +120,58 @@ class MuseCredentialLifecycleTests(unittest.TestCase):
             return operations.grabowski_operation_run(
                 operations.MUSE_ENROLLMENT_OPERATION,
                 {"confirmation": "enroll-muse-read-only"}, self.primary_ctx)
+
+    def enroll_read_write(self):
+        with patch.object(operations.secrets, "token_urlsafe",
+                          side_effect=["I" * 64, "E" * 64]):
+            return operations.grabowski_operation_run(
+                operations.MUSE_READ_WRITE_ENROLLMENT_OPERATION,
+                {"confirmation": "enroll-muse-read-write"}, self.primary_ctx)
+
+    def test_operator_mode_uses_fixed_read_and_write_tools_without_inheriting_primary(self):
+        from types import SimpleNamespace
+        result = self.enroll_read_write()
+        self.assertFalse(result["read_only_only"])
+        self.assertFalse(result["secret_material_returned"])
+        self.assertFalse(result["service_activation_performed"])
+        doc = json.loads(self.policy.read_text())
+        self.assertFalse(doc["read_only_only"])
+        self.assertEqual(doc["gateway_tools"], [])
+        self.assertEqual(doc["allowed_tools"], [
+            "grabowski_friction_record", "grabowski_friction_summary", "grabowski_status",
+        ])
+        muse = SimpleNamespace(request_context=SimpleNamespace(request=SimpleNamespace(
+            headers={operations.base._TRANSPORT_CONNECTOR_CAPABILITY_HEADER: "I" * 64})))
+        for name in doc["allowed_tools"]:
+            authorization = operations.base._transport_authorize_connector_tool(muse, name)
+            self.assertEqual(authorization["connector_id"], "muse-operator")
+            self.assertIs(authorization["read_only_only"], False)
+        with self.assertRaises((PermissionError, RuntimeError)):
+            operations.base._transport_authorize_connector_tool(muse, "grabowski_operation_run")
+        for name in ("grabowski_secret_get", "grabowski_bureau_task_find",
+                     "grabowski_bureau_task_propose"):
+            with self.assertRaises((PermissionError, RuntimeError)):
+                operations.base._transport_authorize_connector_tool(muse, name)
+        self.assertTrue(self.revoke()["credentials_absent"])
+        self.assertEqual(self.primary_path.read_text(), self.primary)
+
+    def test_operator_mode_missing_tool_fails_before_generating_credentials(self):
+        del self.registry["grabowski_friction_record"]
+        with patch.object(operations.secrets, "token_urlsafe") as generate:
+            with self.assertRaisesRegex(RuntimeError, "effect mismatch: grabowski_friction_record"):
+                operations.grabowski_operation_run(
+                    operations.MUSE_READ_WRITE_ENROLLMENT_OPERATION,
+                    {"confirmation": "enroll-muse-read-write"}, self.primary_ctx)
+            generate.assert_not_called()
+        self.assertTrue(all(not p.exists() for p in self.paths))
+
+    def test_operator_confirmation_is_not_interchangeable(self):
+        with patch.object(operations.secrets, "token_urlsafe") as generate:
+            with self.assertRaisesRegex(ValueError, "exact fixed confirmation"):
+                operations.grabowski_operation_run(
+                    operations.MUSE_READ_WRITE_ENROLLMENT_OPERATION,
+                    {"confirmation": "enroll-muse-read-only"}, self.primary_ctx)
+            generate.assert_not_called()
 
     def revoke(self):
         return operations.grabowski_operation_run(
@@ -759,6 +816,7 @@ class BackupNtfsOperationTests(unittest.TestCase):
                         operations.NATIVE_APP_RELEASE_OPERATION,
                         operations.NATIVE_CHRONIK_RELEASE_OPERATION,
                         operations.MUSE_ENROLLMENT_OPERATION,
+                        operations.MUSE_READ_WRITE_ENROLLMENT_OPERATION,
                         operations.MUSE_REVOCATION_OPERATION,
                     },
                     set(missing["operations"]),
