@@ -2814,8 +2814,14 @@ class BureauPickupTests(unittest.TestCase):
         for row in leases:
             row["purpose"] = f"Bureau coordinated pickup {run['run_id']} group other"
         calls = []
+        live = {}
+
+        class InterruptedBeforeDispatch(BaseException):
+            pass
 
         def invoke(args, **kw):
+            if "--scope-amendment-apply" in args and len(calls) == 1:
+                raise InterruptedBeforeDispatch
             calls.append(args)
             if "--scope-amendment-preview" in args:
                 self.assertFalse(kw["mutation"])
@@ -2829,27 +2835,34 @@ class BureauPickupTests(unittest.TestCase):
             self.assertEqual((owner, keys), (bound_owner, bound_keys))
             self.assertEqual(claim, kw["metadata"]["claim_intent_sha256"])
             kw["_commit_precondition"]()
+            live.update({row["resource_key"]: row for row in leases})
             return {"owner_id": owner, "leases": leases}
 
         with (
             mock.patch.object(pickup.bureau, "_git_identity_lines",
                               side_effect=lambda *a: [head] if "rev-parse" in a else []),
             mock.patch.object(pickup, "_coordination_status",
-                              side_effect=lambda *a, **k: active if len(calls) == 2 else status),
+                              side_effect=lambda *a, **k: active if len(calls) == 3 else status),
             mock.patch.object(pickup.bureau, "_invoke_bureau", side_effect=invoke),
-            mock.patch.object(pickup.resources, "inspect_resources", return_value={}),
+            mock.patch.object(pickup.resources, "inspect_resources", return_value=live),
             mock.patch.object(pickup.resources, "inspect_resource",
                               side_effect=lambda key: leases[keys.index(key)]),
             mock.patch.object(pickup.resources, "acquire_resources", side_effect=acquire) as effect,
             mock.patch.object(pickup.resources, "rebind_same_owner_resources") as rebind,
         ):
+            with self.assertRaises(InterruptedBeforeDispatch):
+                pickup._recover_orphaned_journal_before_claim(
+                    f["current_request"], f["current_binding"], pickup._sha256(f["current_request"])
+                )
+            self.assertEqual(1, len(calls))
+            self.assertEqual(keys, sorted(live))
             for _ in range(2):
                 result = pickup._recover_orphaned_journal_before_claim(
                     f["current_request"], f["current_binding"], pickup._sha256(f["current_request"])
                 )
                 self.assertEqual((run["run_id"], claim),
                                  (result["run_id"], result["claim_intent_sha256"]))
-            self.assertEqual(2, len(calls))
+            self.assertEqual(3, len(calls))
             effect.assert_called_once()
             rebind.assert_not_called()
             active.update(blocking=True, lease={"status": "active-binding-drift"})
@@ -2868,7 +2881,7 @@ class BureauPickupTests(unittest.TestCase):
             self.assertEqual(claim, again["acquisition"]["claim_intent_sha256"])
             self.assertEqual("e" * 64, again["journal_identity"]["envelope_sha256"])
             self.assertFalse(again["already_resumed"])
-            self.assertEqual(2, len(calls))
+            self.assertEqual(3, len(calls))
         directory = f["run_dir"]
         self.assertTrue(all(p.read_bytes() == raw for p, raw in history.items()))
         successes = list(directory.glob("orphan-recovery-*.json"))

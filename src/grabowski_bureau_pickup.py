@@ -5631,25 +5631,49 @@ def _resume_same_scope(request, binding, candidate, revision, guard, observe):
         if guard() != run or resources.inspect_resources(keys):
             raise BureauPickupError("orphan-scope-precondition-drift")
 
-    result = resources.acquire_resources(
-        owner, keys, purpose=f"Bureau coordinated pickup {run['run_id']} group other",
-        ttl_seconds=group["ttl_seconds"], metadata=group["metadata"],
-        nonconflict_proof=group["nonconflict_proof"], _commit_precondition=precondition,
-    )
-    _validate_acquired_group(owner, group, result)
-    acquisition = _acquisition_record(successor, [
-        {"group": "other", "resource_keys": keys, "result": result}
-    ], {})
-    generation = [_lease_snapshot(row) for row in acquisition["leases"]]
-    try:
-        _orphan_recovery_write_receipt(directory / f"orphan-scope-{_sha256(generation)}.json", {
+    live = resources.inspect_resources(keys)
+    if live:
+        # A previous process may have journaled acquisition but never reached apply.
+        # Only the exact recorded generation and a fresh identical preview can resume.
+        if sorted(live) != keys or any(row["owner_id"] != owner for row in live.values()):
+            raise BureauPickupError("orphan-scope-pending-ownership-drift")
+        generation = [_lease_snapshot(live[key]) for key in keys]
+        pending = _orphan_recovery_receipt(directory / f"orphan-scope-{_sha256(generation)}.json", {
             "run_id": run["run_id"], "previous_intent_sha256": original["intent_sha256"],
             "previous_envelope_sha256": identity["envelope_sha256"],
-            "amendment_sha256": digest, "intent": successor, "acquisition": acquisition,
         })
-    except Exception:
-        resources.release_resources(owner, keys, expected_leases=generation)
-        raise
+        acquisition = pending["acquisition"]
+        _validate_acquisition(acquisition)
+        if (
+            acquisition["owner_id"] != owner or acquisition["resource_keys"] != keys
+            or acquisition["claim_intent_sha256"] != pending["intent"]["intent_sha256"]
+            or generation != [_lease_snapshot(row) for row in acquisition["leases"]]
+            or guard() != run
+        ):
+            raise BureauPickupError("orphan-scope-pending-generation-drift")
+        if pending["intent"] != successor or pending["amendment_sha256"] != digest:
+            resources.release_resources(owner, keys, expected_leases=generation)
+            raise BureauPickupError("orphan-scope-pending-preview-drift")
+    else:
+        result = resources.acquire_resources(
+            owner, keys, purpose=f"Bureau coordinated pickup {run['run_id']} group other",
+            ttl_seconds=group["ttl_seconds"], metadata=group["metadata"],
+            nonconflict_proof=group["nonconflict_proof"], _commit_precondition=precondition,
+        )
+        _validate_acquired_group(owner, group, result)
+        acquisition = _acquisition_record(successor, [
+            {"group": "other", "resource_keys": keys, "result": result}
+        ], {})
+        generation = [_lease_snapshot(row) for row in acquisition["leases"]]
+        try:
+            _orphan_recovery_write_receipt(directory / f"orphan-scope-{_sha256(generation)}.json", {
+                "run_id": run["run_id"], "previous_intent_sha256": original["intent_sha256"],
+                "previous_envelope_sha256": identity["envelope_sha256"],
+                "amendment_sha256": digest, "intent": successor, "acquisition": acquisition,
+            })
+        except Exception:
+            resources.release_resources(owner, keys, expected_leases=generation)
+            raise
     try:
         reply = invoke("--scope-amendment-apply", digest)
     except Exception:
