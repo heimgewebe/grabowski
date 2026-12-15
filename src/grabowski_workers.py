@@ -5216,10 +5216,13 @@ function inspectBoundTarget(origin, point, mode, accessibleName) {
     for (const root of roots) for (const n of root.querySelectorAll('*')) {
       if (++count>30000) return null;
       if (n.shadowRoot) roots.push(n.shadowRoot);
-      if (!n.matches('iframe,frame,object,embed,input,textarea,[contenteditable],[autocomplete]')) continue;
+      // Any element can label a private value, including custom widgets
+      // and display:contents wrappers. Do not prefilter by tag or role.
+      if (!n.matches('iframe,frame,object,embed') && !secret(n)) continue;
+      if (getComputedStyle(n).display==='contents') return null;
       const b=n.getBoundingClientRect();
       if (b.width && b.height && b.right>left && b.bottom>top && b.left<left+width &&
-          b.top<top+height && (n.matches('iframe,frame,object,embed') || secret(n))) return null;
+          b.top<top+height) return null;
     }
     return {left,top,width,height,pageX:scrollX+left,pageY:scrollY+top};
   }

@@ -9064,6 +9064,10 @@ class NativeFormChromiumTests(unittest.TestCase):
 <input aria-labelledby=indirect value=fixture-only style="position:absolute;top:2100px">
 <button type=button aria-label="Seal widget" onclick="document.getElementById('host').attachShadow({mode:'closed'}).innerHTML='<input autocomplete=one-time-code>';this.remove()">Seal widget</button>
 <div id=host></div>
+<button type=button onclick="const field=document.getElementById('custom-field');field.hidden=!field.hidden;
+ this.textContent=field.hidden?'Show sample':'Hide sample'">Show sample</button>
+<div id=custom-field role=textbox aria-label="Secret token display" hidden
+ style="position:fixed;left:120px;top:80px">fixture-only</div>
 <script>document.querySelector('textarea').value='a  b'.repeat(100)</script>
 <style>demo-button,demo-radio{display:block;width:130px;height:25px}</style>
 <div role=tree><div role=treeitem tabindex=0 aria-selected=false onclick="count('Tree');this.setAttribute('aria-selected','true')">Tree</div>
@@ -9204,6 +9208,15 @@ document.querySelector('select').addEventListener('change',()=>{
                 self.assertTrue(target("mouse_click", "textbox", "Extended memo")["ok"])
                 self.assertTrue(target("key_press", "textbox", "Extended memo", text_value="End")["ok"])
                 self.assertFalse(target("key_press", "textbox", "Extended memo", text_value="Enter")["ok"])
+                self.assertTrue(target("click_button", "button", "Show sample")["ok"])
+                nearby = call("read_state", "", "", observation_filter=visual)["state"]
+                args = dict(observation_filter=visual, expected_state=nearby,
+                            expected_element=nearby["elements"][0])
+                blocked = call("inspect_view", "", "", **args)
+                self.assertEqual(blocked["result_code"], "element-contract")
+                self.assertNotIn("detail", blocked)
+                self.assertTrue(target("click_button", "button", "Hide sample")["ok"])
+                self.assertTrue(call("inspect_view", "", "", **args)["ok"])
                 self.assertTrue(target("click_button", "button", "Seal widget")["ok"])
                 protected = target("inspect_view", "textbox", "Extended memo")
                 self.assertFalse(protected["ok"])
