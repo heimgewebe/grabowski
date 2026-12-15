@@ -2718,13 +2718,14 @@ def _normalized(text: str) -> str:
 
 
 def _event_text_groups(tail: str) -> list[str] | None:
-    """Concatenate string values per (event type, key) in stream order.
+    """Concatenate string values per (event type, full key path) in order.
 
-    Split fragments of one text (e.g. Grok text.data) are rejoined without
-    contamination by other event types. Iterative, depth-bounded traversal;
-    None when the output is nested beyond the bound.
+    Split fragments of one text (e.g. top-level Grok text.data) are rejoined
+    without contamination by other event types or by nested fields that
+    share a leaf name. Iterative, depth-bounded traversal; None when the
+    output is nested beyond the bound.
     """
-    groups: dict[tuple[str, str], list[str]] = {}
+    groups: dict[tuple[str, tuple[str, ...]], list[str]] = {}
     for line in tail.splitlines():
         try:
             event = json.loads(line)
@@ -2732,17 +2733,20 @@ def _event_text_groups(tail: str) -> list[str] | None:
             continue
         event_type = event.get("type") if isinstance(event, dict) else None
         label = event_type if isinstance(event_type, str) else ""
-        stack: list[tuple[Any, str, int]] = [(event, "", 0)]
+        stack: list[tuple[Any, tuple[str, ...], int]] = [(event, (), 0)]
         while stack:
-            value, key, depth = stack.pop()
+            value, path, depth = stack.pop()
             if depth > _MAX_STREAM_DEPTH:
                 return None
             if isinstance(value, str):
-                groups.setdefault((label, key), []).append(value)
+                groups.setdefault((label, path), []).append(value)
             elif isinstance(value, dict):
-                stack.extend((item, str(name), depth + 1) for name, item in reversed(list(value.items())))
+                stack.extend(
+                    (item, (*path, str(name)), depth + 1)
+                    for name, item in reversed(list(value.items()))
+                )
             elif isinstance(value, list):
-                stack.extend((item, key, depth + 1) for item in reversed(value))
+                stack.extend((item, (*path, "[]"), depth + 1) for item in reversed(value))
     return ["".join(values) for values in groups.values()]
 
 
