@@ -4810,6 +4810,50 @@ class WorkAcquireTests(unittest.TestCase):
         self.assertEqual(result["continuation_preimage"], snapshot)
         self.assertEqual(result["lease_receipt"]["owner_id"], inputs["lease_owner_id"])
 
+    def test_expired_controller_can_retry_definite_conflict_and_guard_drift(self) -> None:
+        params = self.parameters()
+        params.pop("scoped_writer_actor")
+        params["retention_until_unix"] = 100
+        with patch.object(work_acquire.checkouts, "_now", return_value=50):
+            inputs, stored = self.store_lane(params)
+        prior = {
+            "result_state": "CREATED",
+            "durable_receipt_sha256": "b" * 64,
+            "post_state": {"target_registered": True, "target_path_exists": True},
+            "lifecycle": {"checkout_key": "a" * 64, "physical_checkout": PHYSICAL},
+        }
+        path = self.state / f"{inputs['lane_id']}.json"
+        work_acquire._write_state(path, {**stored, "worktree_receipt": prior})
+        ensure = Mock()
+
+        def run(acquire):
+            return work_acquire.acquire_work(
+                params, acquire_resources_fn=acquire, ensure_worktree_fn=ensure,
+                inspect_resource_fn=Mock(), release_resources_fn=self.release, runner=Mock(),
+            )
+
+        snapshot = {"lifecycle_retention_until_unix": self.retention}
+        with patch.object(work_acquire, "_continuation_preimage", return_value=snapshot):
+            conflict = run(Mock(side_effect=PermissionError("busy")))
+            self.assertEqual(conflict["state"], "blocked")
+            self.assertEqual(conflict["worktree_receipt"], prior)
+            self.assertFalse(conflict["leases_acquired"])
+            with patch.object(
+                work_acquire, "_continuation_authorization_guard",
+                side_effect=RuntimeError("checkout drift"),
+            ):
+                drift = run(self.acquire)
+            self.assertEqual(drift["state"], "blocked")
+            self.assertEqual(drift["worktree_receipt"], prior)
+            self.assertEqual(drift["compensation"]["state"], "complete")
+            with patch.object(work_acquire, "_continuation_authorization_guard") as guard:
+                result = run(self.acquire)
+        guard.assert_called_once_with(snapshot)
+        self.assertEqual(result["lane_id"], inputs["lane_id"])
+        self.assertEqual(result["decision"], "CONTINUE_EXISTING")
+        self.assertEqual(result["worktree_receipt"], prior)
+        ensure.assert_not_called()
+
     def test_identical_retry_reuses_lane_identity(self) -> None:
         ensure = Mock(return_value={
             "result_state": "ALREADY_CORRECT",

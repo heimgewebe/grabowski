@@ -3463,6 +3463,19 @@ def _continuation_authorization_guard(
         yield
 
 
+def _resumable_checkout(existing: dict[str, Any]) -> bool:
+    return existing.get("state") == "ready" or (
+        existing.get("state") == "blocked"
+        and (
+            existing.get("error_class") == "WORKTREE_CONTINUATION_CONFLICT"
+            or (
+                existing.get("leases_acquired") is False
+                and (existing.get("acquisition") or {}).get("state") == "failed"
+            )
+        )
+    )
+
+
 def _continuation_preimage(
     existing: dict[str, Any] | None,
     inputs: dict[str, Any],
@@ -3471,13 +3484,7 @@ def _continuation_preimage(
 ) -> dict[str, Any] | None:
     """Bind live Git state when resuming an already prepared managed work lane."""
 
-    if not isinstance(existing, dict):
-        return None
-    resumable_continuation = existing.get("state") == "ready" or (
-        existing.get("state") == "blocked"
-        and existing.get("error_class") == "WORKTREE_CONTINUATION_CONFLICT"
-    )
-    if not resumable_continuation:
+    if not isinstance(existing, dict) or not _resumable_checkout(existing):
         return None
     prior = existing.get("worktree_receipt")
     if not isinstance(prior, dict) or prior.get("result_state") not in SUCCESS_STATES:
@@ -6120,7 +6127,7 @@ def acquire_work(
         retained = None
         if expired:
             if (
-                existing is None or existing.get("state") != "ready"
+                existing is None or not _resumable_checkout(existing)
                 or inputs["scoped_writer"] is not None
                 or existing.get("writer_job") or existing.get("writer_start")
                 or existing.get("checkout_handoff")
@@ -6338,6 +6345,10 @@ def acquire_work(
                 else {}
             ),
         }
+        if retained is not None:
+            # Keep the original ensure witness through lease conflicts. The
+            # old lease receipt and authority are deliberately not inherited.
+            base_record["worktree_receipt"] = existing["worktree_receipt"]
         metadata = _work_lane_lease_metadata(inputs, lifecycle_source)
         acquisitions: list[dict[str, Any]] = []
         for group_index, group in enumerate(acquisition_plan):
