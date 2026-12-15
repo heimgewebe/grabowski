@@ -2775,6 +2775,25 @@ class BureauPickupTests(unittest.TestCase):
             with self.assertRaisesRegex(pickup.BureauPickupError, "orphan-scope-preview-drift"):
                 pickup._checked_scope_preview(altered, prior, run, spec, head, "d" * 64)
         owner = prior["lease_owner_id"]
+        # A previous repair must remain intact without being replayed for the new claim.
+        old = f["acquisition"]["leases"]
+        expired = [{**row, "expires_at_unix": int(time.time()) - 1} for row in old]
+        repaired = [{**row, "updated_at_unix": int(time.time())} for row in old]
+        with (
+            mock.patch.object(pickup.resources, "inspect_resource",
+                              side_effect=[None, None, *repaired]),
+            mock.patch.object(pickup, "_persisted_resource_lease", side_effect=expired),
+            mock.patch.object(pickup.resources, "rebind_same_owner_resources",
+                              return_value={"owner_id": owner, "resource_keys": keys,
+                                            "metadata_sha256": old[0]["metadata_sha256"],
+                                            "leases": repaired}),
+        ):
+            pickup._reacquire_orphaned_assignment_leases(
+                prior, f["stored_request"], f["acquisition"], f["run_dir"],
+                allow_expired_rebind=True,
+            )
+        history = {p: p.read_bytes() for p in f["run_dir"].glob("orphan-lease-*.json")}
+        self.assertTrue(any("attempt-" in p.name for p in history))
         leases = [self.lease(k, owner, "c" * 64) for k in keys]
         binding = {"owner_id": owner, "resource_keys": keys,
                    "lease_snapshots": [pickup._lease_snapshot(row) for row in leases]}
@@ -2842,6 +2861,8 @@ class BureauPickupTests(unittest.TestCase):
             self.assertFalse(again["already_resumed"])
             self.assertEqual(2, len(calls))
         directory = f["run_dir"]
+        self.assertTrue(all(p.read_bytes() == raw for p, raw in history.items()))
+        self.assertTrue(list(directory.glob(f"scope-{claim}-orphan-lease-recovery-live-*.json")))
         self.assertEqual(prior, pickup._read_bound_json(directory / "intent.json", label="intent"))
         self.assertEqual(successor, pickup._scope_document(directory, "intent"))
         self.assertEqual("e" * 64, pickup._journal_run_identity(directory, successor)["envelope_sha256"])

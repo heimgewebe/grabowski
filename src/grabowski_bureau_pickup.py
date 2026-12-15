@@ -5019,6 +5019,7 @@ def _orphan_lease_attempt(
     identity: dict[str, Any],
     plans: list[dict[str, Any]],
     before: list[dict[str, Any]],
+    *, prefix: str = "",
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """Bind dispatch to exact snapshots, retaining every prior attempt.
 
@@ -5030,20 +5031,20 @@ def _orphan_lease_attempt(
     receipt_identity = {
         **identity, "kind": "grabowski_bureau_pickup_orphan_lease_recovery",
     }
-    old_receipt = run_dir / "orphan-lease-recovery.json"
+    old_receipt = run_dir / f"{prefix}orphan-lease-recovery.json"
     if os.path.lexists(old_receipt):
         _orphan_recovery_receipt(old_receipt, receipt_identity)
-    elif any(re.fullmatch(r"orphan-lease-effect-\d+\.json", p.name)
-             for p in run_dir.glob("orphan-lease-effect-*.json")):
+    elif any(re.fullmatch(r"orphan-lease-effect-\d+\.json", p.name.removeprefix(prefix))
+             for p in run_dir.glob(f"{prefix}orphan-lease-effect-*.json")):
         raise BureauPickupError("orphan-recovery-legacy-effect-uncertain")
 
     pending = []
     completed = []
     bound_child_names: set[str] = set()
-    for path in sorted(run_dir.glob("orphan-lease-attempt-*.json")):
+    for path in sorted(run_dir.glob(f"{prefix}orphan-lease-attempt-*.json")):
         attempt = _orphan_recovery_receipt(path, base)
         digest = attempt["receipt_sha256"]
-        if path.name != f"orphan-lease-attempt-{digest}.json":
+        if path.name != f"{prefix}orphan-lease-attempt-{digest}.json":
             raise BureauPickupError("orphan-recovery-attempt-identity-drift")
         initial = _orphan_lease_generation(
             attempt.get("before"), identity, identity["resource_keys"]
@@ -5067,7 +5068,7 @@ def _orphan_lease_attempt(
                 or not set(keys).issubset(group["resource_keys"])
             ):
                 raise BureauPickupError("orphan-recovery-attempt-scope-drift")
-            effect_path = run_dir / f"orphan-lease-effect-{digest}-{index:02d}.json"
+            effect_path = run_dir / f"{prefix}orphan-lease-effect-{digest}-{index:02d}.json"
             bound_child_names.add(effect_path.name)
             if os.path.lexists(effect_path):
                 if not keys or any(outstanding):
@@ -5088,8 +5089,8 @@ def _orphan_lease_attempt(
             else:
                 outstanding.append(keys)
         generation = [expected[key] for key in identity["resource_keys"]]
-        result_path = run_dir / f"orphan-lease-recovery-{digest}.json"
-        compensation_path = run_dir / f"orphan-lease-compensation-{digest}.json"
+        result_path = run_dir / f"{prefix}orphan-lease-recovery-{digest}.json"
+        compensation_path = run_dir / f"{prefix}orphan-lease-compensation-{digest}.json"
         bound_child_names.update((result_path.name, compensation_path.name))
         if os.path.lexists(result_path):
             if any(outstanding) or os.path.lexists(compensation_path):
@@ -5109,18 +5110,18 @@ def _orphan_lease_attempt(
     # invisible history or authorize another CAS. Legacy and live-only
     # receipts have their own (non-attempt) identity formats.
     for pattern in (
-        "orphan-lease-effect-*.json",
-        "orphan-lease-recovery-*.json",
-        "orphan-lease-compensation-*.json",
+        f"{prefix}orphan-lease-effect-*.json",
+        f"{prefix}orphan-lease-recovery-*.json",
+        f"{prefix}orphan-lease-compensation-*.json",
     ):
         for child in run_dir.glob(pattern):
             if child.name in bound_child_names:
                 continue
             if (
-                re.fullmatch(r"orphan-lease-effect-\d+\.json", child.name)
-                or child.name == "orphan-lease-recovery-compensation.json"
+                re.fullmatch(r"orphan-lease-effect-\d+\.json", child.name.removeprefix(prefix))
+                or child.name.removeprefix(prefix) == "orphan-lease-recovery-compensation.json"
                 or re.fullmatch(
-                    r"orphan-lease-recovery-live-[0-9a-f]{64}\.json", child.name
+                    r"orphan-lease-recovery-live-[0-9a-f]{64}\.json", child.name.removeprefix(prefix)
                 )
             ):
                 continue
@@ -5147,7 +5148,7 @@ def _orphan_lease_attempt(
         payload = {**base, "before": before, "groups": groups}
         digest = _sha256(payload)
         attempt = _orphan_recovery_write_receipt(
-            run_dir / f"orphan-lease-attempt-{digest}.json", payload
+            run_dir / f"{prefix}orphan-lease-attempt-{digest}.json", payload
         )
         return attempt, [], [], completed
     return None, [], [], completed
@@ -5295,8 +5296,14 @@ def _reacquire_orphaned_assignment_leases(
         [_lease_snapshot(item) for plan in plans for item in plan["live"] + plan["expired"]],
         key=lambda item: item["resource_key"],
     )
+    # Each amended claim owns its repair history. Original filenames stay valid.
+    prefix = ""
+    if intent.get("operator_approval", {}).get("orphan_scope_amendment"):
+        if not SHA256_RE.fullmatch(intent["intent_sha256"]):
+            raise BureauPickupError("orphan-scope-claim-invalid")
+        prefix = f"scope-{intent['intent_sha256']}-"
     attempt, actions, rebound_after_snapshots, completed = _orphan_lease_attempt(
-        run_dir, identity, plans, before
+        run_dir, identity, plans, before, prefix=prefix
     )
     attempt_digest = attempt["receipt_sha256"] if attempt is not None else None
 
@@ -5326,7 +5333,7 @@ def _reacquire_orphaned_assignment_leases(
             )
         assert attempt_digest is not None
         compensation = _orphan_recovery_write_receipt(
-            run_dir / f"orphan-lease-compensation-{attempt_digest}.json",
+            run_dir / f"{prefix}orphan-lease-compensation-{attempt_digest}.json",
             {**identity, **compensation, "attempt_sha256": attempt_digest,
              "kind": "grabowski_bureau_pickup_orphan_lease_compensation"},
         )
@@ -5397,7 +5404,7 @@ def _reacquire_orphaned_assignment_leases(
             }
             _orphan_rebind_transition(effect["before"], effect["after"])
             effect = _orphan_recovery_write_receipt(
-                run_dir / f"orphan-lease-effect-{attempt_digest}-{index:02d}.json",
+                run_dir / f"{prefix}orphan-lease-effect-{attempt_digest}-{index:02d}.json",
                 effect,
             )
             actions.append(
@@ -5462,7 +5469,7 @@ def _reacquire_orphaned_assignment_leases(
     generation_sha256 = _sha256(current_leases)
     if attempt_digest is None:
         matches = [prior for prior in completed if prior["lease_generation"] == current_leases]
-        live_path = run_dir / f"orphan-lease-recovery-live-{generation_sha256}.json"
+        live_path = run_dir / f"{prefix}orphan-lease-recovery-live-{generation_sha256}.json"
         if os.path.lexists(live_path):
             matches.append(_orphan_recovery_receipt(live_path, {
                 **receipt_identity, "attempt_sha256": None,
@@ -5485,7 +5492,7 @@ def _reacquire_orphaned_assignment_leases(
     }
     suffix = attempt_digest or f"live-{generation_sha256}"
     return _orphan_recovery_write_receipt(
-        run_dir / f"orphan-lease-recovery-{suffix}.json", receipt
+        run_dir / f"{prefix}orphan-lease-recovery-{suffix}.json", receipt
     )
 
 
