@@ -5615,7 +5615,63 @@ def _scope_recovery_keys_supported(intent):
     )
 
 
-def _acquire_scope_generation(successor, groups, guard, run, directory, digest, live):
+def _scope_guard_admission(candidate, successor, run):
+    """Use Bureau's proven expired guard even if the resource row was reclaimed."""
+    original = candidate["intent"]
+    workspace = original["workspace"]
+    repo = workspace["repository"]
+    key = f"repo:{repo}"
+    owner = original["lease_owner_id"]
+    transition = successor["operator_approval"]["orphan_scope_amendment"]
+    binding = candidate["coordination"]["stored_lease_binding"]
+    expired = [row for row in binding.get("lease_snapshots", []) if row["resource_key"] == key]
+    issued = [row for row in candidate["acquisition"]["leases"] if row["resource_key"] == key]
+    if (
+        len(expired) != 1 or len(issued) != 1
+        or transition.get("same_scope") is not True
+        or transition.get("previous_intent_sha256") != original["intent_sha256"]
+        or transition["previous_lease_binding_sha256"] != binding["lease_binding_sha256"]
+        or expired[0]["owner_id"] != owner or issued[0]["owner_id"] != owner
+        or expired[0]["metadata_sha256"] != issued[0]["metadata_sha256"]
+        or expired[0]["expires_at_unix"] > transition.get("orphan_observed_at_unix", -1)
+        or run["workspace_path"] != workspace["workspace_path"]
+        or run["workspace_branch"] != workspace["workspace_branch"]
+    ):
+        raise BureauPickupError("orphan-scope-guard-binding-drift")
+
+    def assess(*, requested_scope, **options):
+        path, branch = run["workspace_path"], run["workspace_branch"]
+        head = transition["workspace_head"]
+        if (
+            options["repo"] != repo or options["owner_id"] != owner
+            or requested_scope["worktree"] != path or requested_scope["branch"] != branch
+            or requested_scope["repository"] != repo
+        ):
+            raise BureauPickupError("orphan-scope-guard-target-drift")
+        inventory = work_admission._default_inventory(repo)
+        targets = [row for row in inventory["worktrees"] if row.get("path") == path]
+        if (
+            len(targets) != 1 or targets[0].get("is_main") or targets[0].get("detached")
+            or targets[0].get("branch") != branch or targets[0].get("head") != head
+            or work_admission._lifecycle_owners(targets[0]) - {owner}
+        ):
+            raise BureauPickupError("orphan-scope-guard-checkout-drift")
+        # Admission observes the retained HEAD. The original source HEAD and
+        # successor claim remain intact in the persisted lease metadata.
+        return work_admission.require_repository_admission(
+            **{**options, "target_path": path, "branch": branch,
+               "source_kind": "expired_same_owner_lease",
+               "source_id": expired[0]["metadata_sha256"]},
+            requested_scope={**requested_scope, "head": head},
+            inventory_loader=lambda _: inventory,
+        )
+
+    return assess
+
+
+def _acquire_scope_generation(
+    successor, groups, guard, run, directory, digest, live, assessor=None,
+):
     """Acquire each native group with its own proof, and bind one sorted generation."""
     keys = successor["required_resource_keys"]
     owner = successor["lease_owner_id"]
@@ -5654,6 +5710,7 @@ def _acquire_scope_generation(successor, groups, guard, run, directory, digest, 
                 owner, subset, purpose=f"Bureau coordinated pickup {run['run_id']} group {name}",
                 ttl_seconds=group["ttl_seconds"], metadata=group["metadata"],
                 nonconflict_proof=group["nonconflict_proof"], _commit_precondition=precondition,
+                admission_assessor=assessor if name.startswith("repo:") else None,
             )
             _validate_acquired_group(owner, group, result)
             held.update({row["resource_key"]: _lease_snapshot(row) for row in result["leases"]})
@@ -5737,6 +5794,7 @@ def _resume_same_scope(request, binding, candidate, revision, guard, observe):
     else:
         acquisition = _acquire_scope_generation(
             successor, groups, guard, run, directory, digest, live,
+            _scope_guard_admission(candidate, successor, run) if len(groups) > 1 else None,
         )
         generation = [_lease_snapshot(row) for row in acquisition["leases"]]
         try:

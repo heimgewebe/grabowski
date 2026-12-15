@@ -2842,15 +2842,92 @@ class BureauPickupTests(unittest.TestCase):
             self.assertEqual([live[path], original], result["leases"])
             release.assert_not_called()
 
+    def test_orphan_scope_native_guard_after_claim_change(self):
+        import subprocess
+
+        root = self.root / "repository"
+        root.mkdir()
+        key = f"repo:{root}"
+        keys = [f"path:{root}/file", key]
+        fixture = self.orphan_recovery_fixture(keys=keys)
+        prior, status = fixture["intent"], fixture["orphaned"]
+        run = status["run"]
+        owner = prior["lease_owner_id"]
+        old_group = pickup._preflight_acquisition_groups(prior, fixture["stored_request"])[0]
+        now = int(time.time())
+        with mock.patch.object(pickup.resources, "RESOURCE_DB", self.root / "leases.sqlite3"):
+            with mock.patch.object(pickup.resources, "_now", return_value=now - 100):
+                original = pickup.resources.acquire_resources(
+                    owner, [key], purpose=f"Bureau coordinated pickup {run['run_id']} group {key}",
+                    ttl_seconds=60, metadata=old_group["metadata"],
+                )["leases"][0]
+            subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True)
+            fixture["acquisition"]["leases"] = [original]
+            status["stored_lease_binding"] = {
+                "lease_binding_sha256": "d" * 64, "lease_snapshots": [pickup._lease_snapshot(original)],
+            }
+            transition = {
+                "same_scope": True, "workspace_head": "b" * 40,
+                "previous_intent_sha256": prior["intent_sha256"],
+                "previous_lease_binding_sha256": "d" * 64, "orphan_observed_at_unix": now - 1,
+            }
+            successor = {**prior, "intent_sha256": "c" * 64,
+                         "operator_approval": {"orphan_scope_amendment": transition}}
+            groups = pickup._preflight_acquisition_groups(successor, fixture["stored_request"])
+            linked = {
+                "path": run["workspace_path"], "branch": run["workspace_branch"],
+                "head": transition["workspace_head"], "is_main": False,
+                "status": {"dirty": False}, "lifecycle_state": "managed_active_attention",
+                "coordination": {"resource_leases": [], "tasks": [], "processes": []},
+            }
+            admission = pickup.work_admission
+            assessor = pickup._scope_guard_admission(
+                {**fixture, "coordination": status}, successor, run,
+            )
+            with (
+                mock.patch.object(admission, "_default_inventory", return_value={"worktrees": [linked]}),
+                mock.patch.object(admission, "_default_reconciliation", return_value={
+                    "bindings": [], "pagination": {"has_more": False},
+                    "source_snapshot": {"repository_errors": []}, "snapshot_sha256": "b" * 64,
+                }),
+            ):
+                def acquire(check):
+                    return pickup._acquire_scope_generation(
+                        successor, groups, lambda: run, run, fixture["run_dir"], "e" * 64, {}, check,
+                    )
+
+                with self.assertRaises(admission.WorkAdmissionBlocked):
+                    acquire(None)
+                linked["status"]["dirty"] = True
+                with self.assertRaises(admission.WorkAdmissionBlocked):
+                    acquire(assessor)
+                linked["status"]["dirty"] = False
+                linked["head"] = "f" * 40
+                with self.assertRaisesRegex(pickup.BureauPickupError, "guard-checkout-drift"):
+                    acquire(assessor)
+                linked["head"] = transition["workspace_head"]
+                for state in ("managed_active_attention", "unclassified_clean"):
+                    linked["lifecycle_state"] = state
+                    acquired = acquire(assessor)
+                    snapshots = [pickup._lease_snapshot(row) for row in acquired["leases"]]
+                    self.assertEqual(keys, [row["resource_key"] for row in snapshots])
+                    self.assertNotEqual(original["metadata_sha256"], snapshots[-1]["metadata_sha256"])
+                    pickup.resources.release_resources(owner, keys, expected_leases=snapshots)
+
     def _exercise_scope_transport(self, keys, *, mixed):
         f = self.orphan_recovery_fixture(keys=keys)
         prior, status = f["intent"], f["orphaned"]
         status["lease"] = {"status": "terminal-released-or-expired"}
-        status["stored_lease_binding"] = {"lease_binding_sha256": "d" * 64}
+        status["stored_lease_binding"] = {
+            "lease_binding_sha256": "d" * 64,
+            "lease_snapshots": [{**pickup._lease_snapshot(row), "expires_at_unix": 50}
+                                for row in f["acquisition"]["leases"]],
+        }
         run = status["run"]
         spec, head = pickup._sha256(f["task"]), "b" * 40
         transition = {
             "run_id": run["run_id"], "same_scope": True, "added_resource_keys": [],
+            "orphan_observed_at_unix": 60,
             "previous_intent_sha256": prior["intent_sha256"],
             "previous_lease_binding_sha256": "d" * 64, "workspace_head": head,
             "task_spec_sha256": spec, "previous_spec_sha256": spec,
