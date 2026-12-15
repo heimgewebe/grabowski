@@ -6561,8 +6561,13 @@ def acquire_resources(
     _work_lane_no_renew_preserved: bool = False,
     _commit_precondition: Any | None = None,
     _user_systemd_stop_recovery_fence_id: str | None = None,
+    _bureau_scope_generation: bool = False,
 ) -> dict[str, Any]:
     owner = _owner(owner_id)
+    if _bureau_scope_generation and (
+        BUREAU_RUN_OWNER_RE.fullmatch(owner) is None or not callable(_commit_precondition)
+    ):
+        raise ValueError("scope generation requires a guarded Bureau run")
     task_owner_match = re.fullmatch(r"task:([0-9a-f]{24})", owner)
     keys = normalize_resource_keys(resource_keys)
     if any(key.startswith("gate:github-merge:") for key in keys):
@@ -6876,6 +6881,11 @@ def acquire_resources(
             persisted_metadata = dict(sanitized_metadata)
             if nonconflict_exception is not None:
                 persisted_metadata["nonconflict_exception"] = nonconflict_exception
+            if _bureau_scope_generation:
+                # A released group may be reacquired by the same run in the
+                # same second. Keep a single fresh server nonce per group.
+                # Live reentry below preserves the stored metadata and hash.
+                persisted_metadata[SERVER_LEASE_GENERATION_NONCE_KEY] = os.urandom(16).hex()
             metadata_json, metadata_sha256 = _metadata(persisted_metadata)
             requested_identity_metadata = _lease_identity_metadata(
                 persisted_metadata,
@@ -8228,6 +8238,8 @@ def rebind_same_owner_resources(
     if _commit_precondition is not None and not callable(_commit_precondition):
         raise ValueError("_commit_precondition must be callable")
     normalized_metadata = dict(metadata)
+    if SERVER_LEASE_GENERATION_NONCE_KEY in normalized_metadata:
+        raise ValueError("metadata lease generation nonce is server-owned")
     if "lease_mode" in normalized_metadata:
         raise ValueError("metadata.lease_mode is not an authority surface")
     if "work_admission" in normalized_metadata:
@@ -8301,6 +8313,25 @@ def rebind_same_owner_resources(
                     )
                 observed_rows[key] = row
                 observed_metadata_by_key[key] = observed_metadata
+
+            # A same-owner repair extends the original generation. Never
+            # invent a nonce, take one from the caller or join two groups.
+            nonce_key = SERVER_LEASE_GENERATION_NONCE_KEY
+            if BUREAU_RUN_OWNER_RE.fullmatch(owner) and any(
+                nonce_key in row for row in observed_metadata_by_key.values()
+            ):
+                nonce = observed_metadata_by_key[keys[0]].get(nonce_key)
+                if (
+                    not isinstance(nonce, str) or not re.fullmatch(r"[a-f0-9]{32}", nonce)
+                    or any(
+                        observed_metadata_by_key[key].get(nonce_key) != nonce
+                        or observed_rows[key]["metadata_sha256"] != original_by_key[key]["metadata_sha256"]
+                        for key in keys
+                    )
+                ):
+                    raise RuntimeError("Journaled Bureau lease generation differs")
+                persisted_metadata = {**persisted_metadata, nonce_key: nonce}
+                metadata_json, metadata_sha256 = _metadata(persisted_metadata)
 
             if any(
                 item["metadata_sha256"] != metadata_sha256 for item in original

@@ -5596,6 +5596,143 @@ def _confirmed_scope(run_dir, original, identity, status):
     return {**pending, "envelope_sha256": envelope}
 
 
+def _scope_recovery_keys_supported(intent):
+    keys = intent["required_resource_keys"]
+    if all(k.startswith(("path:", "host:")) for k in keys):
+        return True
+    # Preserve the original implicit guard. A branch, a second repository,
+    # or paths outside this workspace need a different Bureau authorization.
+    repo = (intent.get("workspace") or {}).get("repository")
+    if not isinstance(repo, str) or not Path(repo).is_absolute() or repo == "/":
+        return False
+    guard = f"repo:{repo}"
+    paths = [k for k in keys if k != guard]
+    return bool(
+        keys == sorted(set(keys)) and guard in keys and paths
+        and all(k.startswith(f"path:{repo}/")
+                and ".." not in Path(k[5:]).parts
+                and str(Path(k[5:])) == k[5:] for k in paths)
+    )
+
+
+def _scope_guard_admission(candidate, successor, run):
+    """Use Bureau's proven expired guard even if the resource row was reclaimed."""
+    original = candidate["intent"]
+    workspace = original["workspace"]
+    repo = workspace["repository"]
+    key = f"repo:{repo}"
+    owner = original["lease_owner_id"]
+    transition = successor["operator_approval"]["orphan_scope_amendment"]
+    binding = candidate["coordination"]["stored_lease_binding"]
+    expired = [row for row in binding.get("lease_snapshots", []) if row["resource_key"] == key]
+    issued = [row for row in candidate["acquisition"]["leases"] if row["resource_key"] == key]
+    if (
+        len(expired) != 1 or len(issued) != 1
+        or transition.get("same_scope") is not True
+        or transition.get("previous_intent_sha256") != original["intent_sha256"]
+        or transition["previous_lease_binding_sha256"] != binding["lease_binding_sha256"]
+        or expired[0]["owner_id"] != owner or issued[0]["owner_id"] != owner
+        or expired[0]["metadata_sha256"] != issued[0]["metadata_sha256"]
+        or expired[0]["expires_at_unix"] > transition.get("orphan_observed_at_unix", -1)
+        or run["workspace_path"] != workspace["workspace_path"]
+        or run["workspace_branch"] != workspace["workspace_branch"]
+    ):
+        raise BureauPickupError("orphan-scope-guard-binding-drift")
+
+    def assess(*, requested_scope, **options):
+        path, branch = run["workspace_path"], run["workspace_branch"]
+        head = transition["workspace_head"]
+        if (
+            options["repo"] != repo or options["owner_id"] != owner
+            or requested_scope["worktree"] != path or requested_scope["branch"] != branch
+            or requested_scope["repository"] != repo
+        ):
+            raise BureauPickupError("orphan-scope-guard-target-drift")
+        inventory = work_admission._default_inventory(repo)
+        targets = [row for row in inventory["worktrees"] if row.get("path") == path]
+        if (
+            len(targets) != 1 or targets[0].get("is_main") or targets[0].get("detached")
+            or targets[0].get("branch") != branch or targets[0].get("head") != head
+            or work_admission._lifecycle_owners(targets[0]) - {owner}
+        ):
+            raise BureauPickupError("orphan-scope-guard-checkout-drift")
+        # Admission observes the retained HEAD. The original source HEAD and
+        # successor claim remain intact in the persisted lease metadata.
+        return work_admission.require_repository_admission(
+            **{**options, "target_path": path, "branch": branch,
+               "source_kind": "expired_same_owner_lease",
+               "source_id": expired[0]["metadata_sha256"]},
+            requested_scope={**requested_scope, "head": head},
+            inventory_loader=lambda _: inventory,
+        )
+
+    return assess
+
+
+def _acquire_scope_generation(
+    successor, groups, guard, run, directory, digest, live, assessor=None,
+):
+    """Acquire each native group with its own proof, and bind one sorted generation."""
+    keys = successor["required_resource_keys"]
+    owner = successor["lease_owner_id"]
+    acquired, held = [], {}
+    # Only the repository guard may precede the exact file group. Never
+    # infer ownership from a matching owner ID after a process interruption.
+    partial = {
+        "run_id": run["run_id"], "amendment_sha256": digest,
+        "groups_sha256": _sha256(groups),
+    }
+
+    def partial_path():
+        return directory / f"orphan-scope-guard-{_sha256(held)}.json"
+
+    if live:
+        if len(groups) != 2 or sorted(live) != groups[0]["resource_keys"]:
+            raise BureauPickupError("orphan-scope-pending-ownership-drift")
+        held = {k: _lease_snapshot(v) for k, v in live.items()}
+        saved = _orphan_recovery_receipt(partial_path(), partial)
+        result = saved["result"]
+        _validate_acquired_group(owner, groups[0], result)
+        if {v["resource_key"]: _lease_snapshot(v) for v in result["leases"]} != held:
+            raise BureauPickupError("orphan-scope-partial-generation-drift")
+        acquired.append({"group": groups[0]["name"], "resource_keys": sorted(live),
+                         "result": result})
+
+    def precondition():
+        observed = resources.inspect_resources(keys)
+        if guard() != run or {k: _lease_snapshot(v) for k, v in observed.items()} != held:
+            raise BureauPickupError("orphan-scope-precondition-drift")
+
+    try:
+        for group in groups[len(acquired):]:
+            name, subset = group["name"], group["resource_keys"]
+            result = resources.acquire_resources(
+                owner, subset, purpose=f"Bureau coordinated pickup {run['run_id']} group {name}",
+                ttl_seconds=group["ttl_seconds"], metadata=group["metadata"],
+                nonconflict_proof=group["nonconflict_proof"], _commit_precondition=precondition,
+                admission_assessor=assessor if name.startswith("repo:") else None,
+                _bureau_scope_generation=True,
+            )
+            _validate_acquired_group(owner, group, result)
+            held.update({row["resource_key"]: _lease_snapshot(row) for row in result["leases"]})
+            acquired.append({"group": name, "resource_keys": subset, "result": result})
+            if len(acquired) < len(groups):
+                _orphan_recovery_write_receipt(partial_path(), {**partial, "result": result})
+        if len(groups) > 1:
+            precondition()
+        # Bureau orders its binding by resource key, independently of acquisition order.
+        acquired.sort(key=lambda entry: entry["resource_keys"][0])
+        acquisition = _acquisition_record(successor, acquired, {})
+        if [row["resource_key"] for row in acquisition["leases"]] != keys:
+            raise BureauPickupError("orphan-scope-generation-order-drift")
+        return acquisition
+    except Exception:
+        if held:
+            resources.release_resources(owner, sorted(held),
+                                        expected_leases=[held[k] for k in sorted(held)])
+        raise
+
+
 def _resume_same_scope(request, binding, candidate, revision, guard, observe):
     original = candidate["intent"]
     directory = candidate["run_dir"]
@@ -5622,20 +5759,21 @@ def _resume_same_scope(request, binding, candidate, revision, guard, observe):
     )
     keys = successor["required_resource_keys"]
     groups = _preflight_acquisition_groups(successor, request)
-    if len(groups) != 1 or groups[0]["name"] != "other" or groups[0]["resource_keys"] != keys:
-        raise BureauPickupError("orphan-scope-not-single-exact-group")
-    group = groups[0]
+    expected = {"other": [k for k in keys if not k.startswith("repo:")]}
+    expected.update({k: [k] for k in keys if k.startswith("repo:")})
+    if (
+        not _scope_recovery_keys_supported(successor) or len(groups) != len(expected)
+        or {g["name"]: g["resource_keys"] for g in groups} != expected
+        or any(g.get("derived_repository_scope") for g in groups)
+    ):
+        raise BureauPickupError("orphan-scope-group-drift")
     owner = successor["lease_owner_id"]
 
-    def precondition():
-        if guard() != run or resources.inspect_resources(keys):
-            raise BureauPickupError("orphan-scope-precondition-drift")
-
     live = resources.inspect_resources(keys)
-    if live:
+    if live and sorted(live) == keys:
         # A previous process may have journaled acquisition but never reached apply.
         # Only the exact recorded generation and a fresh identical preview can resume.
-        if sorted(live) != keys or any(row["owner_id"] != owner for row in live.values()):
+        if any(row["owner_id"] != owner for row in live.values()):
             raise BureauPickupError("orphan-scope-pending-ownership-drift")
         generation = [_lease_snapshot(live[key]) for key in keys]
         pending = _orphan_recovery_receipt(directory / f"orphan-scope-{_sha256(generation)}.json", {
@@ -5655,15 +5793,10 @@ def _resume_same_scope(request, binding, candidate, revision, guard, observe):
             resources.release_resources(owner, keys, expected_leases=generation)
             raise BureauPickupError("orphan-scope-pending-preview-drift")
     else:
-        result = resources.acquire_resources(
-            owner, keys, purpose=f"Bureau coordinated pickup {run['run_id']} group other",
-            ttl_seconds=group["ttl_seconds"], metadata=group["metadata"],
-            nonconflict_proof=group["nonconflict_proof"], _commit_precondition=precondition,
+        acquisition = _acquire_scope_generation(
+            successor, groups, guard, run, directory, digest, live,
+            _scope_guard_admission(candidate, successor, run) if len(groups) > 1 else None,
         )
-        _validate_acquired_group(owner, group, result)
-        acquisition = _acquisition_record(successor, [
-            {"group": "other", "resource_keys": keys, "result": result}
-        ], {})
         generation = [_lease_snapshot(row) for row in acquisition["leases"]]
         try:
             _orphan_recovery_write_receipt(directory / f"orphan-scope-{_sha256(generation)}.json", {
@@ -5674,6 +5807,10 @@ def _resume_same_scope(request, binding, candidate, revision, guard, observe):
         except Exception:
             resources.release_resources(owner, keys, expected_leases=generation)
             raise
+    # The journal write itself may have raced with an expiry or a replacement.
+    current = resources.inspect_resources(keys)
+    if sorted(current) != keys or [_lease_snapshot(current[k]) for k in keys] != generation:
+        raise BureauPickupError("orphan-scope-pre-apply-generation-drift")
     try:
         reply = invoke("--scope-amendment-apply", digest)
     except Exception:
@@ -5900,7 +6037,7 @@ def _recover_selected_orphan(
         and request["approval_level"] == "operator" and request["create_workspace"]
         and initial.get("lease", {}).get("status") == "terminal-released-or-expired"
         and journal_identity["workspace_path"] and intent["required_resource_keys"]
-        and all(k.startswith(("path:", "host:")) for k in intent["required_resource_keys"])
+        and _scope_recovery_keys_supported(intent)
     )
     if changed or expired:
         def guard():
