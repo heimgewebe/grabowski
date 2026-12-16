@@ -658,7 +658,7 @@ async function runPersonalAttachment(bindingPath) {
         'verifier-state','verifier-timeout','cdp-timeout','cdp-protocol',
         'target-detached','browser-transport','target-identity','client-transport',
         'response-limit','request-timeout','identity-drift','request-failed',
-        'server-transport','consent-timeout','consent-or-transport']);
+        'server-transport','version-mismatch','cdp-protocol-error']);
       const label = reasons.has(reason) ? reason : 'internal';
       try { fs.writeSync(2, 'Personal Chrome connector failed: ' + phase + '/' + label + '\n'); } catch {}
     }
@@ -742,21 +742,42 @@ async function runPersonalAttachment(bindingPath) {
     const key = Buffer.from(keyText, 'hex');
     // Chrome's approval-mode WebSocket is the only supported transport.
     // No HTTP discovery, debug launch switches or automatic consent.
-    phase = 'consent';
+    phase = 'locator';
     const endpoint = await verifiedPersonalLocator();
-    const consentDeadline = performance.now() + 120000;
-    function remainingConsentMs() {
-      const remaining = Math.ceil(consentDeadline - performance.now());
-      if (remaining <= 0) throw new Error('consent-timeout');
-      return remaining;
-    }
-    ws = new WebSocket(endpoint);
+    phase = 'socket';
+    // The connector is a separate process. Keep the socket private from
+    // bind(2), even outside the service's default restrictive umask.
+    process.umask(0o177);
+    const parentMetadata = fs.lstatSync(directory);
+    if (!parentMetadata.isDirectory() || parentMetadata.uid !== process.getuid() ||
+        (parentMetadata.mode & 0o777) !== 0o700) throw new Error('attachment-directory');
+    server = net.createServer(receiveClient);
+    server.on('error', () => stop(1, 'server-transport'));
+    const socketPath = path.join(directory, '.personal-attach.sock');
     await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error('consent-timeout')), remainingConsentMs());
-      ws.addEventListener('open', () => { clearTimeout(timer); resolve(); }, {once: true});
-      ws.addEventListener('error', () => { clearTimeout(timer); reject(new Error('consent-or-transport')); }, {once: true});
-      ws.addEventListener('close', () => { clearTimeout(timer); reject(new Error('consent-or-transport')); }, {once: true});
+      server.once('error', reject);
+      server.listen(socketPath, () => {
+        try {
+          const metadata = fs.lstatSync(socketPath);
+          if (!metadata.isSocket() || metadata.uid !== process.getuid() ||
+              (metadata.mode & 0o777) !== 0o600) throw new Error('attachment-socket');
+          resolve();
+        } catch { reject(new Error('attachment-socket')); }
+      });
     });
+    // The verified worker owns one pending upgrade. A caller timeout must
+    // not strand a native dialog and solicit a second, indistinguishable one.
+    // The original unit deadline, verifier EOF and native transport still
+    // terminate the wait. No page command or re-dial while awaiting upgrade.
+    phase = 'handshake';
+    if ((await verifiedPersonalLocator()) !== endpoint) throw new Error('attachment-drift');
+    ws = new WebSocket(endpoint);
+    await new Promise(resolve => {
+      ws.addEventListener('error', () => stop(1, 'browser-transport'));
+      ws.addEventListener('close', () => stop(1, 'browser-transport'));
+      ws.addEventListener('open', resolve, {once:true});
+    });
+    phase = 'verify-upgrade';
     function command(method, params, pageSession, timeout = 10000) {
       if (stopping || ws.readyState !== WebSocket.OPEN) throw new Error('transport');
       const id = nextId++;
@@ -791,16 +812,15 @@ async function runPersonalAttachment(bindingPath) {
       }
       if (sessionId && message.sessionId === sessionId && eventHandler) eventHandler(message);
     });
-    ws.addEventListener('close', () => stop(1, 'browser-transport'));
-    ws.addEventListener('error', () => stop(1, 'browser-transport'));
     // TCP reachability does not establish approval. Require actual browser
     // protocol responses followed by an exact page session handshake.
     if ((await verifiedPersonalLocator()) !== endpoint) throw new Error('attachment-drift');
-    // Chrome may upgrade the socket before its user-approved CDP response.
-    const version = await command('Browser.getVersion', {}, null, remainingConsentMs());
-    phase = 'target';
+    // A stalled protocol reply is distinct from a pending native upgrade.
+    phase = 'version';
+    const version = await command('Browser.getVersion', {}, null, 120000);
     const packageVersion = /-google-chrome-([0-9]+(?:\.[0-9]+){3})\/bin\/google-chrome-stable$/.exec(identity.launcher);
     if (!packageVersion || version.product !== 'Chrome/' + packageVersion[1]) throw new Error('attachment-version');
+    phase = 'discovery';
     const discovery = await command('Target.getTargets', {}, null);
     function eligible(info) {
       try {
@@ -813,9 +833,11 @@ async function runPersonalAttachment(bindingPath) {
         typeof matches[0].targetId !== 'string' || !matches[0].targetId)
       throw new Error('attachment-target');
     targetId = matches[0].targetId;
+    phase = 'attach';
     const attached = await command('Target.attachToTarget', {targetId, flatten: true}, null);
     if (typeof attached.sessionId !== 'string' || !attached.sessionId) throw new Error('attachment-target');
     sessionId = attached.sessionId;
+    phase = 'target';
     const readback = await command('Target.getTargetInfo', {targetId}, null);
     if (!readback.targetInfo || readback.targetInfo.targetId !== targetId ||
         !eligible(readback.targetInfo) || (await verifiedPersonalLocator()) !== endpoint)
@@ -844,14 +866,7 @@ async function runPersonalAttachment(bindingPath) {
       },
       setEventHandler(handler) { eventHandler = handler; },
     };
-    phase = 'socket';
-    // The connector is a separate process. Keep the socket private from
-    // bind(2), even outside the service's default restrictive umask.
-    process.umask(0o177);
-    const parentMetadata = fs.lstatSync(directory);
-    if (!parentMetadata.isDirectory() || parentMetadata.uid !== process.getuid() ||
-        (parentMetadata.mode & 0o777) !== 0o700) throw new Error('attachment-directory');
-    server = net.createServer((client) => {
+    function receiveClient(client) {
       if (clients.size >= 8) { client.destroy(); return; }
       clients.add(client);
       let wire = Buffer.alloc(0);
@@ -907,13 +922,24 @@ async function runPersonalAttachment(bindingPath) {
           if (!request || typeof request !== 'object' || Array.isArray(request))
             throw new Error('attachment-auth');
         } catch { client.destroy(); return; }
+        // Never queue an early effect for dispatch after approval, even if
+        // the connection becomes ready while identity verification yields.
+        const status = request.op === 'attachment_status' && Object.keys(request).length === 1;
+        if (!ready && !status) {
+          respond({schema_version:1, ok:false, result_code:'transport', state:null});
+          return;
+        }
         try {
           if ((await verifiedPersonalLocator()) !== endpoint) throw new Error('attachment-drift');
           // Verification yields to the event loop. A caller that has
           // disappeared during that wait must not dispatch a new effect.
           // Once executing is set, the existing close handler fences it.
           if (stopping || client.destroyed || client.readableEnded || !clients.has(client)) return;
-          if (request.op === 'attachment_status' && Object.keys(request).length === 1) {
+          if (status) {
+            if (!ready) {
+              respond({ready:false, phase});
+              return;
+            }
             await checkTarget();
             respond({ready: ready && ws.readyState === WebSocket.OPEN});
             return;
@@ -947,20 +973,7 @@ async function runPersonalAttachment(bindingPath) {
           if (executing) busy = false;
         }
       });
-    });
-    server.on('error', () => stop(1, 'server-transport'));
-    const socketPath = path.join(directory, '.personal-attach.sock');
-    await new Promise((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(socketPath, () => {
-        try {
-          const metadata = fs.lstatSync(socketPath);
-          if (!metadata.isSocket() || metadata.uid !== process.getuid() ||
-              (metadata.mode & 0o777) !== 0o600) throw new Error('attachment-socket');
-          resolve();
-        } catch { reject(new Error('attachment-socket')); }
-      });
-    });
+    }
     phase = 'connected';
     ready = true;
   } catch (error) {
@@ -969,8 +982,8 @@ async function runPersonalAttachment(bindingPath) {
     stop(1, reason === 'attachment-drift' ? 'identity-drift' :
       reason === 'attachment-target' ? 'target-identity' :
       reason === 'attachment-verifier' ? 'verifier-state' :
-      reason === 'consent-timeout' ? 'consent-timeout' :
-      reason === 'consent-or-transport' ? 'consent-or-transport' : 'internal');
+      reason === 'attachment-version' ? 'version-mismatch' :
+      reason === 'protocol' ? 'cdp-protocol-error' : 'internal');
   }
 }
 

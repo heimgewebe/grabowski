@@ -720,6 +720,19 @@ gestartet sein; Referenz: [Chrome DevTools MCP – AutoConnect](https://github.c
    der native Browser-WebSocket wird nur einmal aufgebaut. Erst nach
    bestätigtem Chrome-Protokollhandshake und eindeutiger Zielsession ist der
    Connector `ready`. Bis dahin bleibt jede semantische Aktion gesperrt.
+   Der private, authentifizierte Status ist bereits während des Aufbaus
+   verfügbar. `pending-handshake` bedeutet, dass der WebSocket noch nicht
+   geöffnet ist. Das sagt nichts über eine Ablehnung oder einen sichtbaren
+   Dialog aus. Danach unterscheiden `pending-verify-upgrade`, `pending-version`,
+   `pending-discovery`, `pending-attach` und `pending-target` die erneute
+   Identitätsprüfung, Protokollantwort, Zielsuche, Anbindung und Rückprüfung.
+   Die Freigabe gehört zur ursprünglichen Verbindung. Ein erneuter Start
+   für dieselbe Origin verwendet den laufenden Worker mit seiner Restlaufzeit.
+   Die Wartezeit endet mit Transportabbruch, Verifierverlust, Stop oder
+   Ablauf der ursprünglichen Unit. Die Protokollfrist für die Versionsantwort
+   beginnt erst nach dem Upgrade. Ein Dialog für eine beendete Verbindung
+   kann keinen späteren Worker freigeben. Vor einem neuen Anschluss den
+   terminalen Status und die Freigabe von Profil und Port prüfen.
 5. Die vorhandenen snapshotgebundenen Beobachtungen und semantischen Aktionen
    arbeiten über dieselbe private Verbindung, an exakt einem Tab und einer
    Origin. Tabwechsel, Origin-Drift, Ablehnung, Widerruf, Timeout und
