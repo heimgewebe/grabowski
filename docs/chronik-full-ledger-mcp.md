@@ -31,6 +31,31 @@ neuem Ledger-Snapshot; dann bei Seite 1 neu beginnen. Bei fehlender
 Runtime, beschädigtem Ledger, Trunkierung oder unplausiblen Belegen
 wird `available=false` statt falscher Abwesenheit gemeldet.
 
+## Wissen gezielt abrufen
+
+Wähle für Wissenseinträge ausdrücklich `ledger="knowledge.ledger"`. Ohne diese
+Angabe sucht das Werkzeug weiter im Ereignisprotokoll der Agenten.
+
+- Nutze für einen bekannten Beleg `event_id="sha256:…"` mit der vollständigen
+  kanonischen ID als einzigem Suchkriterium. Prüfe `superseded_by` und lade
+  relevante Nachfolger jeweils über ihre eigene ID.
+- Grenze eine Suche mit `repo`, `host`, `subject_component`, `knowledge_type`,
+  `epistemic_status`, `since` oder `until` ein. Zeitangaben benötigen eine
+  Zeitzone. Ergänze `current_only=True`, um abgelöste Einträge auszublenden.
+  `hidden_superseded` gibt die Zahl der ausgeblendeten Einträge an.
+- Bei einzelnen mehrteiligen Diagnosefragen kann zusätzlich zur wörtlichen
+  Suche eine zweite, begrenzte Abfrage desselben Ledgers erfolgen. Beispielsweise
+  kann „fehlende Python-Module“ zum Fehlernamen `ModuleNotFoundError` führen.
+  Die Ergebnisse der wörtlichen Suche und ihre Zähler bleiben erhalten.
+
+`related_search.hints` enthält höchstens drei historische Auszüge mit ID.
+`candidate_count` zählt Treffer der verwandten Abfrage vor der lokalen Auswahl.
+`inspected` zählt die tatsächlich betrachteten Kandidaten. Der Ausschnitt kann
+Kontext auslassen. Prüfe vor einer Entscheidung den vollständigen Beleg, seine
+Nachfolger und den heutigen Primärzustand. Ein Fehler der Zusatzsuche lässt
+die wörtliche Beobachtung bestehen. Ein leerer Ausschnitt belegt keine
+Vollständigkeit.
+
 ## Abgrenzung und Betriebsanforderungen
 
 Die vorhandene Grabowski-Berechtigung `durable_job` wird unverändert
