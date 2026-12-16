@@ -5106,6 +5106,10 @@ async function readElements(identity) {
       ? await readButtonInteractionState(node.backendDOMNodeId, node.properties) : {};
     if (role === 'gridcell' || role === 'treeitem') {
       const selected = (node.properties || []).find(property => property.name === 'selected')?.value?.value;
+      if (role === 'treeitem') {
+        const expanded = (node.properties || []).find(property => property.name === 'expanded')?.value?.value;
+        if (typeof expanded === 'boolean') interactionState.expanded = expanded;
+      }
       if (typeof selected === 'boolean') interactionState.selected = selected;
     }
     elements.push({
@@ -5289,7 +5293,8 @@ function inspectBoundTarget(origin, point, mode, accessibleName, sensitivePatter
       if (b.width && b.height && b.right>left && b.bottom>top && b.left<left+width &&
           b.top<top+height) return null;
     }
-    return {left,top,width,height,pageX:scrollX+left,pageY:scrollY+top};
+    if (!Number.isFinite(devicePixelRatio) || devicePixelRatio<=0) return null;
+    return {left,top,width,height,pageX:scrollX+left,pageY:scrollY+top,dpr:devicePixelRatio};
   }
   // Bind the actual hit, including an SVG path nested inside a control.
   // Never synthesize a click on a different node underneath the pointer.
@@ -5308,12 +5313,17 @@ function inspectBoundTarget(origin, point, mode, accessibleName, sensitivePatter
     return {blocked:'unsafe-control'};
   if (link) {
     // A changed destination must invalidate the caller's visual proof.
-    if (!point || !(link instanceof HTMLAnchorElement) || !link.hasAttribute('href') ||
+    const localWidget=link.getAttribute('role')==='link' && !link.hasAttribute('href') &&
+      (point || (el===link && mode==='mouse_click'));
+    if ((!point && !localWidget) || !(link instanceof HTMLAnchorElement) ||
         link.matches('[download],[ping]') || Array.from(document.getElementsByTagName('base')).some(n=>n.hasAttribute('target')) ||
         (link.target && link.target.toLowerCase()!=='_self')) return {blocked:'unsafe-control'};
-    const url=new URL(link.href);
-    if (!/^https?:$/.test(url.protocol) || url.origin!==origin || url.username || url.password)
-      return {blocked:'unsafe-control'};
+    if (!localWidget) {
+      if (!link.hasAttribute('href')) return {blocked:'unsafe-control'};
+      const url=new URL(link.href);
+      if (!/^https?:$/.test(url.protocol) || url.origin!==origin || url.username || url.password)
+        return {blocked:'unsafe-control'};
+    }
   }
   for (let n=hit;n && n!==document.body;n=n.parentElement) {
     if (secret(n)) return {blocked:'unsafe-control'};
@@ -5404,10 +5414,16 @@ async function boundInteraction() {
     const first=await inspect();
     let detail;
     if (request.op==='inspect_view') {
-      const {pageX:x,pageY:y,width,height,left,top}=first;
-      const shot=await call('Page.captureScreenshot',{format:'jpeg',quality:65,
-        captureBeyondViewport:false,clip:{x,y,width,height,scale:1}});
-      detail={left,top,width,height,jpeg:shot.data};
+      const {pageX:x,pageY:y,width,height,left,top,dpr}=first;
+      // One JPEG pixel per CSS pixel, including fractional desktop scaling.
+      for (const quality of [65,40,22]) {
+        if (quality!==65 && JSON.stringify(first)!==JSON.stringify(await inspect()))
+          throw new Error('stale-snapshot');
+        const shot=await call('Page.captureScreenshot',{format:'jpeg',quality,
+          captureBeyondViewport:false,clip:{x,y,width,height,scale:1/dpr}});
+        detail={left,top,width,height,jpeg:shot.data};
+        if (Buffer.byteLength(JSON.stringify(detail))<=48000) break;
+      }
     } else if (request.op==='read_value') {
       detail=first;
     } else if (request.op==='key_press') {
@@ -5880,7 +5896,8 @@ try {
         if (el.getAttribute('role') !== 'treeitem' || !el.closest('[role=tree]') ||
             el.closest('form,a,button,input,label,select,textarea,summary,[disabled],[readonly],[contenteditable],[aria-readonly=true]') ||
             el.hasAttribute('href') || el.isContentEditable ||
-            el.getAttribute('aria-selected') !== 'false') return null;
+            (el.getAttribute('aria-selected') !== 'false' &&
+             (el.hasAttribute('aria-selected') || el.getAttribute('aria-expanded') !== 'false'))) return null;
         HTMLElement.prototype.click.call(el);
         return {clicked:true};
       }
@@ -5911,7 +5928,9 @@ try {
         return response.result?.value;
       };
       if (gridcell || treeitem) {
-        if (treeitem && expected.interaction_state?.selected !== false) throw new Error('element-contract');
+        if (treeitem && expected.interaction_state?.selected !== false &&
+            (expected.interaction_state?.selected !== undefined ||
+             expected.interaction_state?.expanded !== false)) throw new Error('element-contract');
         const clicked = await invoke(request.op);
         if (!clicked || clicked.clicked !== true) throw new Error('element-contract');
         const deadline = Date.now() + Math.min(request.timeout_ms,6000);
@@ -5929,7 +5948,9 @@ try {
               state.elements[0].backend_node_id === expected.backend_node_id &&
               state.elements[0].name === expected.name && state.elements[0].role === role &&
               expected.interaction_state?.selected !== true &&
-              state.elements[0].interaction_state?.selected === true)) {
+              (state.elements[0].interaction_state?.selected === true ||
+               (treeitem && expected.interaction_state?.expanded === false &&
+                state.elements[0].interaction_state?.expanded === true)))) {
             emit({schema_version:1,ok:true,result_code:'ok',state},0);
             break;
           }
@@ -6612,8 +6633,11 @@ def _bounded_browser_elements(raw: Any) -> list[dict[str, Any]]:
                 value = raw_interaction.get(key)
                 if type(value) is bool or (key == "pressed" and value == "mixed"):
                     interaction_state[key] = value
-        elif role in {"gridcell", "treeitem"} and isinstance(raw_interaction, dict) and type(raw_interaction.get("selected")) is bool:
-            interaction_state["selected"] = raw_interaction["selected"]
+        elif role in {"gridcell", "treeitem"} and isinstance(raw_interaction, dict):
+            if role == "treeitem" and type(raw_interaction.get("expanded")) is bool:
+                interaction_state["expanded"] = raw_interaction["expanded"]
+            if type(raw_interaction.get("selected")) is bool:
+                interaction_state["selected"] = raw_interaction["selected"]
         visual = entry.get("visual_binding")
         if role == "visual" and (not isinstance(visual, str) or not re.fullmatch(r"[a-f0-9]{64}", visual)):
             raise _BrowserSemanticError("protocol")
@@ -6672,12 +6696,19 @@ def _normalize_browser_observation_filter(
     if value is None:
         return None
     if isinstance(value, dict) and value.get("role") == "visual":
-        if set(value) != {"role", "expected_origin", "x", "y"} or any(
+        offsets = {"left", "top"} if "left" in value or "top" in value else set()
+        if set(value) != {"role", "expected_origin", "x", "y"} | offsets or any(
             not isinstance(value[k], str) or not re.fullmatch(r"0|[1-9][0-9]{0,4}", value[k])
-            or int(value[k]) > 32767 for k in ("x", "y")
+            or int(value[k]) > 32767 for k in {"x", "y"} | offsets
         ):
             raise ValueError("visual observation requires an exact origin and CSS viewport point")
         _normalize_browser_observation_filter({"role": "text", "expected_origin": value["expected_origin"]})
+        if offsets:
+            x, y = int(value["x"]), int(value["y"])
+            if x >= 640 or y >= 400 or max(x + int(value["left"]), y + int(value["top"])) > 32767:
+                raise ValueError("invalid crop coordinate")
+            return {"role": "visual", "expected_origin": value["expected_origin"],
+                    "x": str(x + int(value["left"])), "y": str(y + int(value["top"]))}
         return dict(value)
     if not isinstance(value, dict) or not value or set(value) - (BROWSER_EXACT_FILTER_KEYS | BROWSER_CONTEXT_FILTER_KEYS):
         raise ValueError("observation_filter requires role and/or name_contains")
@@ -6690,7 +6721,7 @@ def _normalize_browser_observation_filter(
     if "expected_origin" in value and result.get("role") != "text":
         if result.get("role") not in {"textbox", "checkbox", "radio", "combobox", "listbox",
                                        "slider", "spinbutton", "date", "datetime", "time", "month", "week",
-                                       "button", "menuitem", "gridcell", "treeitem", "option", "tab", "switch"} or "name_contains" not in value:
+                                       "button", "link", "menuitem", "gridcell", "treeitem", "option", "tab", "switch"} or "name_contains" not in value:
             raise ValueError("origin-bound observation requires a supported role and name")
     if result.get("role") == "text" or "expected_origin" in value:
         origin = _validate_browser_navigation_target(value.get("expected_origin"))
@@ -8032,7 +8063,8 @@ def _browser_semantic_catalog() -> dict[str, Any]:
         "operations": list(BROWSER_SEMANTIC_GATEWAY_OPERATIONS),
         "target_selection": {
             "visual": {"required": ["expected_origin", "role", "x", "y"],
-                       "role": "visual", "coordinates": "decimal CSS viewport strings"},
+                       "role": "visual", "coordinates": "decimal CSS viewport strings",
+                       "optional_crop_origin": ["left", "top"]},
             "exact": {"required": sorted(BROWSER_EXACT_FILTER_KEYS)},
             "read_result": "target_detail", "image_format": "jpeg_base64",
         },
