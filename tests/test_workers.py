@@ -361,7 +361,13 @@ globalThis.fetch = async () => ({
         helper_path = fixture_root / "browser-semantic-helper.mjs"
         preload_path = fixture_root / "fake-semantic-cdp.mjs"
         request_path = fixture_root / "semantic-request.json"
-        helper_path.write_text(workers.BROWSER_SEMANTIC_NODE_SOURCE, encoding="utf-8")
+        import re
+        source, count = re.subn(
+            r"await import\('/nix/store/[a-z0-9]+-playwright-core-[\d.]+/index\.mjs'\)",
+            "globalThis.testPlaywright", workers.BROWSER_SEMANTIC_NODE_SOURCE,
+        )
+        self.assertEqual(count, 1)
+        helper_path.write_text(source, encoding="utf-8")
         preload_path.write_text(
             r"""
 const scenario = process.env.GRABOWSKI_TEST_SCENARIO;
@@ -430,10 +436,6 @@ const readVisibilityOverrideFallbackScenario = scenario === 'read-visibility-ove
 const readValueRoleFallbackScenario = scenario === 'read-value-role-fallback';
 const scrollFallbackRevalidationFailureScenario = scenario === 'scroll-fallback-revalidation-failure';
 const activateTarget = 'https://private.invalid/issues';
-
-function message(target, payload) {
-  if (target.onmessage) target.onmessage({data: JSON.stringify(payload)});
-}
 
 function makeSemanticSnapshot(spec, child = null) {
   const strings = [];
@@ -799,23 +801,18 @@ function fallbackSnapshot() {
   return null;
 }
 
-class FakeWebSocket {
-  static OPEN = 1;
-
-  constructor() {
-    this.readyState = 0;
-    queueMicrotask(() => {
-      this.readyState = FakeWebSocket.OPEN;
-      if (this.onopen) this.onopen();
-    });
-  }
-
-  send(raw) {
-    const request = JSON.parse(raw);
-    const reply = (result = {}) => message(this, {id: request.id, result});
-    const fail = () => message(this, {id: request.id, error: {message: 'protocol'}});
-    const emit = (method, params = {}) => message(this, {method, params});
+import {EventEmitter} from 'node:events';
+class FakeSession extends EventEmitter {
+  send(method, params) {
+    return new Promise((resolve, reject) => {
+      const request = {method, params};
+      const reply = (result = {}) => resolve(result);
+      const fail = () => reject(new Error('protocol'));
+      const emit = (method, params = {}) => this.emit(method, params);
     switch (request.method) {
+      case 'Target.getTargetInfo':
+        reply({targetInfo:{type:'page',targetId:scenario==='read-swapped-page'?'2':'1'}});
+        return;
       case 'Runtime.enable':
       case 'Page.enable':
       case 'DOM.enable':
@@ -1239,7 +1236,7 @@ class FakeWebSocket {
         }
         if (scrollFallbackRevalidationFailureScenario) {
           if (describeCalls > 1) {
-            message(this, {id: request.id, error: {message: 'simulated describe failure'}});
+            fail();
             return;
           }
           reply({node: {
@@ -1282,8 +1279,7 @@ class FakeWebSocket {
           throw new Error('Page.navigate must not run after stale revalidation');
         }
         if (scenario === 'transport-loss') {
-          this.readyState = 3;
-          if (this.onclose) this.onclose();
+          connected = false; fail();
           return;
         }
         if (scenario === 'navigation-error') {
@@ -1308,22 +1304,28 @@ class FakeWebSocket {
       default:
         reply();
     }
-  }
-
-  close() {
-    if (this.readyState === 3) return;
-    this.readyState = 3;
-    queueMicrotask(() => {
-      if (this.onclose) this.onclose();
     });
   }
 }
 
-globalThis.WebSocket = FakeWebSocket;
-globalThis.fetch = async () => ({
+let connected = true;
+const page = {isClosed:()=>!connected};
+const context = {
+  pages:()=>scenario === 'read-two-pages' ? [page,page] : [page],
+  newCDPSession:async()=>new FakeSession(),
+};
+globalThis.testPlaywright = {chromium:{connectOverCDP:async(url, options)=>{
+  if (!options.noDefaults || !url.startsWith('ws://127.0.0.1:9222/devtools/browser/'))
+    throw new Error('invalid managed connection');
+  return {contexts:()=>[context], isConnected:()=>connected};
+}}};
+globalThis.fetch = async url => ({
   ok: true,
-  json: async () => [{
-    type: 'page',
+  json: async () => url.endsWith('/json/version') ? {
+    webSocketDebuggerUrl: 'ws://' + (scenario === 'read-remote-browser' ? 'remote.invalid' : '127.0.0.1')
+      + ':9222/devtools/browser/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+  } : [{
+    type: 'page', id:'1',
     webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/page/1',
   }],
 });
@@ -5182,6 +5184,14 @@ globalThis.fetch = async () => ({
             workers._bounded_browser_state(pre_payload["state"])["elements"][0],
         )
 
+    def test_playwright_rejects_remote_endpoint_page_replacement_and_extra_tab(self):
+        for scenario in ("read-remote-browser", "read-swapped-page", "read-two-pages"):
+            with self.subTest(scenario=scenario):
+                execution, result = self._run_browser_semantic_node(scenario)
+                self.assertNotEqual(execution.returncode, 0)
+                self.assertEqual(result["result_code"], "target-discovery")
+                self.assertIsNone(result["state"])
+
     def test_browser_semantic_node_revalidates_element_without_public_selector(self) -> None:
         source = workers.BROWSER_SEMANTIC_NODE_SOURCE
         self.assertIn("Accessibility.getFullAXTree", source)
@@ -8210,6 +8220,9 @@ globalThis.fetch = async () => ({
         self.assertEqual(before["elements"][0]["name"], "Mute")
         self.assertNotIn("interaction_state", before["elements"][0])
         self.assertNotIn("interaction_state", after["elements"][0])
+        public = workers._browser_public_observation(after)["elements"][0]
+        self.assertIs(public["expanded"], False)
+        self.assertNotIn("pressed", public)
 
     def test_semantic_toggle_state_is_bounded_and_compared_by_cdp(self) -> None:
         raw = [{
