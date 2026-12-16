@@ -200,6 +200,57 @@ class PlatformConnectorCaptureTests(unittest.TestCase):
             "agent_instructions_sha256": INSTRUCTIONS_HASH,
         }
 
+    def test_native_binding_requires_verified_active_package(self) -> None:
+        import grabowski_mcp as runtime
+
+        root = self.runtime_root(["legacy"])
+        path = root / "nixos-integrity-manifest.json"
+        native = {
+            "kind": "grabowski-nixos-immutable-runtime-integrity",
+            "release_id": RELEASE_ID,
+            "repo_head": REPO_HEAD,
+            "agent_instructions_sha256": INSTRUCTIONS_HASH,
+            "entrypoint_contract": {"expected_tools": ["native"]},
+        }
+        path.write_text(json.dumps(native), encoding="utf-8")
+        with self.assertRaises(snapshot.ClientSnapshotError):
+            snapshot._runtime_platform_binding(root)
+        verified = {
+            "completion_status": "complete",
+            "manifest_path": str(path),
+            "entrypoint_contract_identity_valid": True,
+            "agent_instructions_identity_valid": True,
+            "provenance_valid": True,
+            "release_id": RELEASE_ID,
+            "repo_head": REPO_HEAD,
+        }
+        with (
+            mock.patch.object(runtime, "DEPLOYMENT_MANIFEST", path),
+            mock.patch.object(runtime, "AGENT_INSTRUCTIONS_SHA256", INSTRUCTIONS_HASH),
+            mock.patch.object(runtime, "_deployment_metadata", return_value=verified),
+        ):
+            binding, names = snapshot._runtime_platform_binding(root)
+            self.assertEqual(names, ["native"])
+            self.assertEqual(binding["agent_instructions_sha256"], INSTRUCTIONS_HASH)
+            self.assertEqual(binding["repo_head"], REPO_HEAD)
+            self.assertEqual(binding["release_id"], RELEASE_ID)
+            for field, value in (
+                ("completion_status", "incomplete"),
+                ("manifest_path", str(root)),
+                ("provenance_valid", False),
+                ("agent_instructions_identity_valid", False),
+                ("entrypoint_contract_identity_valid", False),
+                ("repo_head", "d" * 40),
+                ("release_id", "wrong-release"),
+            ):
+                with self.subTest(field=field), mock.patch.dict(verified, {field: value}):
+                    with self.assertRaises(snapshot.ClientSnapshotError):
+                        snapshot._runtime_platform_binding(root)
+            path.unlink()
+            path.symlink_to(root / "deployment-manifest.json")
+            with self.assertRaises(snapshot.ClientSnapshotError):
+                snapshot._runtime_platform_binding(root)
+
     def test_builder_uses_runtime_manifest_binding_and_catalog_hash(self) -> None:
         artifact = self.artifact()
         observed_names, _schemas, metadata = connector_contract.parse_observed_artifact(
