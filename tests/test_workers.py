@@ -6010,7 +6010,7 @@ globalThis.fetch = async url => ({
                 )
                 if expected_count is None:
                     self.assertNotEqual(execution.returncode, 0)
-                    self.assertEqual(payload["result_code"], "protocol")
+                    self.assertEqual(payload["result_code"], "name-incomplete")
                     self.assertIsNone(payload["state"])
                 else:
                     self.assertEqual(execution.returncode, 0, execution.stderr)
@@ -6029,7 +6029,7 @@ globalThis.fetch = async url => ({
                 )
                 self.assertNotEqual(execution.returncode, 0)
                 self.assertFalse(payload["ok"])
-                self.assertEqual(payload["result_code"], "protocol")
+                self.assertEqual(payload["result_code"], "name-incomplete")
                 self.assertIsNone(payload["state"])
         execution, payload = self._run_browser_semantic_node(
             "read-name-fallback", observation_filter={"role": "button", "name_contains": "absent"}
@@ -6068,6 +6068,62 @@ globalThis.fetch = async url => ({
             workers._browser_snapshot_id("worker", state, key),
             workers._browser_snapshot_id("worker", selected, key),
         )
+
+    def test_partial_button_labels_are_positive_read_only_evidence(self) -> None:
+        worker = self._running_browser(port=9782)
+        origin = "https://example.org"
+        query = {"role": "button", "name_contains": "Target", "expected_origin": origin}
+        failure = {"ok": False, "result_code": "name-incomplete", "state": None}
+        rows = [{"backend_node_id": str(i), "role": "button", "name": label}
+                for i, label in enumerate(["", "Target", "Private sibling", "Target 2"], 1)]
+
+        def response(items, scope):
+            payload = self._semantic_state_payload(elements=items, origin=origin)
+            payload["state"]["observation_filter"] = scope
+            return payload
+
+        def read(items, selection=query, code="name-incomplete"):
+            with patch.object(workers, "_observe", return_value=self._running_observation()), patch.object(
+                workers, "_run_node_browser_semantic",
+                side_effect=[dict(failure, result_code=code), response(items, {"role": "button"})],
+            ) as transport:
+                observation = workers.browser_semantic_observe(
+                    worker["worker_id"], observation_filter=selection
+                )
+                self.assertEqual(transport.call_args.args[1]["observation_filter"], {"role": "button"})
+                return workers._browser_public_observation(observation)
+
+        heading = dict(query, role="heading")
+        self.assertEqual(workers._normalize_browser_observation_filter(heading), heading)
+        self.assertEqual(workers._browser_outcome_code_from_node("name-incomplete"), "name_incomplete")
+        view = read(rows)
+        self.assertEqual([e["name"] for e in view["elements"]], ["Target", "Target 2"])
+        self.assertEqual(view["name_coverage"], {"inspected": 4, "unnamed": 1, "read_only": True})
+        self.assertNotIn("Private sibling", json.dumps(view))
+        one = read(rows[:2])
+        with patch.object(workers, "_observe", return_value=self._running_observation()), patch.object(
+            workers, "_run_node_browser_semantic", return_value=response(rows[1:2], query)
+        ) as transport:
+            outcome = workers.browser_semantic_act(
+                worker["worker_id"], one["snapshot_id"], "click_button",
+                element_id=one["elements"][0]["element_id"], observation_filter=query,
+            )
+            self.assertEqual(outcome["result_code"], "stale_snapshot")
+            transport.assert_called_once()
+        for items, selection, code, expected in (
+            (rows[:1], query, "name-incomplete", "name-incomplete"),
+            (rows[1:], query, "name-incomplete", "name-incomplete"),
+            (rows, dict(query, expected_origin="https://other.invalid"), "name-incomplete", "name-incomplete"),
+            (rows, dict(query, context_scope_role="group", context_text_exact="Group"), "name-incomplete", "name-incomplete"),
+            (rows, query, "protocol", "protocol"),
+            (rows, query, "transport", "transport"),
+            ([dict(rows[i % 4], backend_node_id=str(i+1)) for i in range(80)], query, "name-incomplete", "name-incomplete"),
+        ):
+            with self.subTest(expected=expected, size=len(items)), self.assertRaises(
+                workers._BrowserSemanticError
+            ) as error:
+                read(items, selection, code)
+            self.assertEqual(error.exception.result_code, expected)
 
     def test_scoped_handle_requires_same_filter_and_adapter_readback(self) -> None:
         worker = self._running_browser(port=9782)
