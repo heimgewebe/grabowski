@@ -16846,6 +16846,44 @@ class TaskTests(unittest.TestCase):
                 tasks.grabowski_task_start(**retry)
             self.assertEqual(2, dispatch.call_count)
 
+    def test_completed_operation_chain_unblocks_new_release_only(self) -> None:
+        common = dict(
+            host="local", argv=["/bin/true"], cwd=str(self.root),
+            runtime_seconds=60, resume_policy="manual",
+            operation_identity=self._operation_identity_fixture(),
+        )
+        with (
+            patch.object(tasks.fleet, "fleet_host", return_value=LOCAL_HOST),
+            patch.object(tasks, "_dispatch", return_value=_launcher()) as dispatch,
+            patch.object(tasks.base, "_append_audit"),
+            patch.object(tasks, "_require_recovery_gate", return_value={"checked_at_unix": 123}),
+        ):
+            first = tasks.grabowski_task_start(**common)["task"]["task_id"]
+            current = first
+            for reason in ("first correction", "second correction"):
+                tasks._set_state(current, "failed", observation={
+                    "state": "failed", "observed_at_unix": tasks._now(),
+                })
+                current = tasks.grabowski_task_start(
+                    **common, supersedes_task_id=current, force_new_reason=reason,
+                )["task"]["task_id"]
+            source = tasks._row_raw(first)
+            self.assertFalse(tasks._completed_operation_retry_chain(source))
+            tasks._set_state(current, "completed", observation={
+                "state": "completed", "observed_at_unix": tasks._now(),
+            })
+            self.assertTrue(tasks._completed_operation_retry_chain(source))
+            self.assertFalse(tasks._completed_operation_retry_chain(
+                {**source, "lifecycle_receipt_sha256": "0" * 64}
+            ))
+            self.assertFalse(tasks._completed_operation_retry_chain(
+                {**source, "state": "outcome_unknown"}
+            ))
+            new = {**common, "operation_identity": self._operation_identity_fixture(source="c")}
+            result = tasks.grabowski_task_start(**new)
+            self.assertNotEqual(current, result["task"]["task_id"])
+            self.assertEqual(4, dispatch.call_count)
+
     def test_named_retry_preserves_operation_identity_and_reuses_successor(self) -> None:
         common = dict(
             host="local", argv=["/bin/false"], cwd=str(self.root),
