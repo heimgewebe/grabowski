@@ -14,6 +14,8 @@ AUDIT_TASK_ATTEMPT_UNIT_RE = re.compile(r".+-a(?P<attempt>[1-9][0-9]*)\.service\
 AUDIT_SIGNAL_WINDOW_SECONDS = 604_800
 AUDIT_SIGNAL_GRACE_SECONDS = 300
 AUDIT_SIGNAL_MAX_EVIDENCE_REFS = 20
+# Exact native reads are bounded independently of the size of the audit cohort.
+AUDIT_KNOWLEDGE_READBACK_LIMIT = 8
 AUDIT_SIGNAL_IDS = (
     "uncertain_outcome",
     "contract_contradiction",
@@ -1224,6 +1226,7 @@ def build_projection(
     audit_window_complete: bool = True,
     runtime_status_provider: Any = None,
     task_terminal_provider: Any = None,
+    knowledge_publication_provider: Any = None,
 ) -> dict[str, Any]:
     start_unix = as_of_unix - AUDIT_SIGNAL_WINDOW_SECONDS
     uncertain_records: list[tuple[dict[str, Any], int]] = []
@@ -1241,8 +1244,52 @@ def build_projection(
         ):
             uncertain_records.append((record, timestamp_unix))
     terminal_resolutions: list[dict[str, Any]] = []
+    publication_resolutions: list[dict[str, Any]] = []
+    publication_status: Counter[str] = Counter()
+    publication_cache: dict[tuple[str, str], dict[str, Any]] = {}
     unresolved_records: list[dict[str, Any]] = []
     for record, timestamp_unix in uncertain_records:
+        if record.get("operation") == "chronik-knowledge-publication":
+            from grabowski_chronik import knowledge_uncertainty_identity
+
+            identity = knowledge_uncertainty_identity(record)
+            observation: dict[str, Any] = {"status": "unbound_original_receipt"}
+            if identity is not None:
+                if identity in publication_cache:
+                    observation = publication_cache[identity]
+                elif not callable(knowledge_publication_provider):
+                    observation = {"status": "readback_unavailable"}
+                elif len(publication_cache) >= AUDIT_KNOWLEDGE_READBACK_LIMIT:
+                    observation = {"status": "readback_budget_exhausted"}
+                else:
+                    try:
+                        candidate = knowledge_publication_provider(*identity)
+                    except Exception:
+                        candidate = None
+                    observation = {"status": "readback_unavailable"}
+                    if (
+                        isinstance(candidate, dict)
+                        and candidate.get("event_id") == identity[0]
+                        and candidate.get("knowledge_record_sha256") == identity[1]
+                        and candidate.get("status") in {"verified", "absent", "conflict"}
+                        and _audit_sha256_valid(candidate.get("ledger_sha256"))
+                    ):
+                        observation = candidate
+                    publication_cache[identity] = observation
+            status = observation["status"]
+            publication_status[status] += 1
+            if identity is not None and status == "verified":
+                publication_resolutions.append({
+                    "resolution_kind": "verified_chronik_knowledge_publication",
+                    "event_id": identity[0],
+                    "knowledge_record_sha256": identity[1],
+                    "original_receipt_sha256": record["receipt_sha256"],
+                    "ledger_sha256": observation["ledger_sha256"],
+                    "audit_ref": _audit_record_ref(record),
+                })
+            else:
+                unresolved_records.append(record)
+            continue
         resolution = _uncertain_terminal_resolution(
             record,
             audit_timestamp_unix=timestamp_unix,
@@ -1294,9 +1341,10 @@ def build_projection(
             "partial_verified_audit_window"
             if not audit_window_complete
             else (
-                "direct_verified_audit_fields_plus_exact_task_terminality"
-                if terminal_resolutions
-                else "direct_verified_audit_fields"
+                "direct_verified_audit_fields_plus_exact_chronik_readback"
+                if publication_resolutions
+                else ("direct_verified_audit_fields_plus_exact_task_terminality"
+                      if terminal_resolutions else "direct_verified_audit_fields")
             )
         ),
         recommended_action=(
@@ -1312,9 +1360,13 @@ def build_projection(
             "window_seconds": AUDIT_SIGNAL_WINDOW_SECONDS,
             "audit_window_complete": audit_window_complete,
             "historical_observed_count": len(uncertain_records),
-            "terminally_resolved_count": len(terminal_resolutions),
+            "terminally_resolved_count": len(terminal_resolutions) + len(publication_resolutions),
             "unresolved_current_count": unresolved_count,
             "terminal_resolutions": resolution_details,
+            "knowledge_publication_status": dict(publication_status),
+            "knowledge_publication_readbacks": len(publication_cache),
+            "knowledge_publication_readback_limit": AUDIT_KNOWLEDGE_READBACK_LIMIT,
+            "knowledge_publication_resolutions": publication_resolutions[:AUDIT_SIGNAL_MAX_EVIDENCE_REFS],
         },
         does_not_establish=[
             "mutation_failure",

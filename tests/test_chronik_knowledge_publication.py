@@ -135,6 +135,56 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual(self.publish()["status"], "invalid_record_shape")
         self.assertEqual(self.capture_calls, 0)
 
+    def test_subject_shape_rejected_without_capture_or_ledger_read(self):
+        for subject in ({"pr": 42}, {"commit": "abc"}, {"pr_number": "42"},
+                        {"pr_number": True}, {"pr_number": 0}, {"repo": 7}, {}):
+            with self.subTest(subject=subject):
+                self.record["subject"] = subject
+                result = self.publish(read=lambda *_: self.fail("unexpected ledger read"))
+                self.assertEqual(result["status"], "invalid_subject")
+                self.assertFalse(result["outcome_unknown"])
+                self.assertEqual(self.capture_calls, 0)
+
+    def test_exact_canonical_validation_error_is_not_uncertainty(self):
+        for diagnostic in ("invalid subject reference", "invalid evidence reference",
+                           "subject.repo contains forbidden raw or credential-like data"):
+            with self.subTest(diagnostic=diagnostic):
+                result = self.publish(capture=lambda *_: {
+                    "returncode": 2, "stdout": "",
+                    "stderr": "chronik-knowledge: ValueError: " + diagnostic + "\n",
+                })
+                self.assertEqual(result["status"], "invalid_record")
+                self.assertFalse(result["outcome_unknown"])
+                self.assertFalse(result["queued"])
+                self.assertNotIn(diagnostic, json.dumps(result))
+
+    def test_unrecognized_or_truncated_capture_failure_remains_unknown(self):
+        for failure in (
+            {"returncode": 2, "stderr": "chronik-knowledge: ValueError: unexpected storage failure\n"},
+            {"returncode": 2, "stderr": "chronik-knowledge: ValueError: invalid evidence reference\n",
+             "stderr_truncated": True},
+            {"returncode": 2, "stderr": "chronik-knowledge: ValueError: invalid evidence reference\n",
+             "timed_out": True},
+        ):
+            result = self.publish(capture=lambda *_: failure)
+            self.assertTrue(result["outcome_unknown"])
+
+    def test_native_readback_distinguishes_absent_verified_conflict(self):
+        original = self.publish()
+        event_id = original["event_id"]
+        digest = original["record_sha256"]
+
+        def observe():
+            return chronik.knowledge_publication_readback(
+                event_id, digest, configuration=self.configuration, read_executor=self.read,
+            )
+
+        self.assertEqual(observe()["status"], "absent")
+        self.committed = self.event
+        self.assertEqual(observe()["status"], "verified")
+        self.committed = {**self.event, "statement": "Different payload."}
+        self.assertEqual(observe()["status"], "conflict")
+
     def test_invalid_content_is_not_claimed_as_queued(self):
         self.record["statement"] = ""
         result = self.publish(capture=lambda *_: {
@@ -376,8 +426,82 @@ class PublicationSchemaTests(unittest.TestCase):
         self.assertEqual(properties["statement"]["maxLength"], 900)
         self.assertEqual(properties["evidence_refs"]["maxItems"], 8)
         self.assertIn("ledger_verified", tool.description)
+        subject = properties["subject"]
+        if "$ref" in subject:
+            subject = tool.inputSchema["$defs"][subject["$ref"].split("/")[-1]]
+        self.assertEqual(set(subject["properties"]),
+                         {"repo", "host", "service", "component", "pr_number", "task_id"})
+        self.assertEqual(subject["properties"]["pr_number"]["type"], "integer")
+        self.assertFalse(subject["additionalProperties"])
         self.assertNotIn("path", properties)
         self.assertNotIn("argv", properties)
+
+    def test_transport_subject_strict_types(self):
+        from pydantic import TypeAdapter, ValidationError
+        adapter = TypeAdapter(chronik.ChronikKnowledgeSubject)
+        self.assertEqual(adapter.validate_python({"pr_number": 42}), {"pr_number": 42})
+        for subject in ({"pr": 42}, {"commit": "x"}, {"pr_number": "42"},
+                        {"pr_number": True}, {"repo": 42}):
+            with self.subTest(subject=subject), self.assertRaises(ValidationError):
+                adapter.validate_python(subject)
+
+    def test_publication_audit_does_not_overwrite_native_payload_digest(self):
+        import grabowski_tasks as tasks
+        receipt = {"kind": "grabowski_chronik_knowledge_publication", "schema_version": 1,
+                   "event_id": "sha256:" + "a" * 64, "record_sha256": "b" * 64,
+                   "status": "capture_outcome_unknown", "queued": False,
+                   "ledger_verified": False, "outcome_unknown": True, "historical_only": True}
+        with (
+            mock.patch.object(tasks.operator, "_require_operator_mutation"),
+            mock.patch.object(tasks.chronik, "publish_knowledge", return_value=receipt),
+            mock.patch.object(tasks.base, "_append_audit") as append,
+        ):
+            emitted = tasks.grabowski_chronik_knowledge_publish(
+                record_key="test:uncertain", ts="2026-11-29T10:00:00Z",
+                subject={"repo": "heimgewebe/grabowski"}, knowledge_type="observation",
+                epistemic_status="observed", statement="A bounded test record.",
+                evidence_refs=["test:publication"],
+            )
+        audit = append.call_args.args[0]
+        self.assertNotIn("record_sha256", audit)
+        self.assertEqual(audit["knowledge_record_sha256"], emitted["record_sha256"])
+        self.assertEqual(audit["receipt_sha256"], emitted["receipt_sha256"])
+        self.assertEqual(chronik.knowledge_uncertainty_identity(audit),
+                         (emitted["event_id"], emitted["record_sha256"]))
+
+    def test_publication_optional_hashes_are_not_projection_schema_errors(self):
+        import grabowski_audit_query as audit_query
+
+        for payload, ledger in ((None, None), ("a" * 64, None),
+                                ("a" * 64, "b" * 64)):
+            with self.subTest(payload=payload, ledger=ledger):
+                record = {
+                    "operation": "chronik-knowledge-publication",
+                    "knowledge_record_sha256": payload,
+                    "knowledge_ledger_sha256": ledger,
+                }
+                projected, omitted = audit_query._project_record(record)
+                self.assertEqual(omitted, [])
+                for field, value in (
+                    ("knowledge_record_sha256", payload),
+                    ("knowledge_ledger_sha256", ledger),
+                ):
+                    if value is None:
+                        self.assertNotIn(field, projected)
+                    else:
+                        self.assertEqual(projected[field], value)
+
+        for value in ("invalid", 0, False):
+            with self.subTest(malformed=value):
+                _, omitted = audit_query._project_record({
+                    "operation": "chronik-knowledge-publication",
+                    "knowledge_record_sha256": value,
+                })
+                self.assertEqual(omitted, ["knowledge_record_sha256"])
+        _, omitted = audit_query._project_record({
+            "operation": "other", "knowledge_record_sha256": None,
+        })
+        self.assertEqual(omitted, ["knowledge_record_sha256"])
 
     def test_mutation_gate_precedes_publication(self):
         import grabowski_tasks as tasks

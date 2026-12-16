@@ -13,6 +13,11 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+try:
+    from typing_extensions import TypedDict
+except ModuleNotFoundError:  # dependency-free source tests
+    from typing import TypedDict
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
@@ -1554,6 +1559,199 @@ def coding_memory_configuration() -> dict[str, Any]:
     }
 
 
+class ChronikKnowledgeSubject(TypedDict, total=False):
+    """Transport projection of Chronik subject fields, not its semantic validator."""
+
+    __pydantic_config__ = {"extra": "forbid", "strict": True}
+
+    repo: str
+    host: str
+    service: str
+    component: str
+    pr_number: int
+    task_id: str
+
+
+def _knowledge_subject_error(subject: Any) -> str | None:
+    if not isinstance(subject, dict) or not subject:
+        return "subject_required"
+    if set(subject) - ChronikKnowledgeSubject.__annotations__.keys():
+        return "subject_fields"
+    for field, value in subject.items():
+        if field == "pr_number":
+            if type(value) is not int or value < 1:
+                return "subject_pr_number"
+        elif not isinstance(value, str):
+            return "subject_reference_type"
+    return None
+
+
+def _knowledge_cli_payload(execution: Any, allowed_codes: set[int]) -> dict[str, Any] | None:
+    if (
+        not isinstance(execution, dict)
+        or type(execution.get("returncode")) is not int
+        or execution["returncode"] not in allowed_codes
+        or execution.get("timed_out") is True
+        or execution.get("stdout_truncated") is True
+    ):
+        return None
+    stdout = execution.get("stdout")
+    if not isinstance(stdout, str) or len(stdout.encode("utf-8")) > 1024 * 1024:
+        return None
+    try:
+        value = json.loads(stdout)
+    except (ValueError, TypeError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+# Exact diagnostics emitted by the canonical validator before its outbox write.
+# Storage, transport and unrecognized failures must retain uncertain semantics.
+_KNOWLEDGE_VALIDATION_DIAGNOSTICS = {
+    "subject needs a bounded target": "subject_fields",
+    "pr_number must be positive integer": "subject_pr_number",
+    "invalid subject component": "subject_component",
+    "invalid subject reference": "subject_reference",
+    "invalid evidence reference": "evidence_reference",
+    "each knowledge entry needs 1-8 distinct evidence refs": "evidence_references",
+    "record_key must be a stable opaque reference": "record_key",
+    "ts must be ISO-8601": "timestamp",
+    "ts must be timezone-aware": "timestamp",
+    "statement must be a nonempty bounded string": "statement",
+    "statement must be a single minimized sentence": "statement",
+    "invalid knowledge relations": "relations",
+    "invalid knowledge relation": "relations",
+    "duplicate knowledge relation": "relations",
+    "unsupported knowledge type": "knowledge_type",
+    "unsupported epistemic status": "epistemic_status",
+    "knowledge event exceeds size budget": "record_size",
+}
+for _subject_field in ChronikKnowledgeSubject.__annotations__:
+    for _suffix in (
+        "must be a nonempty bounded string", "contains a NUL character",
+        "contains forbidden raw or credential-like data",
+    ):
+        _KNOWLEDGE_VALIDATION_DIAGNOSTICS[f"subject.{_subject_field} {_suffix}"] = "subject_reference"
+
+
+def _knowledge_capture_validation_error(execution: Any) -> str | None:
+    if (
+        not isinstance(execution, dict)
+        or type(execution.get("returncode")) is not int
+        or execution["returncode"] != 2
+        or execution.get("timed_out") is True
+        or execution.get("stdout_truncated") is True
+        or execution.get("stderr_truncated") is True
+        or execution.get("stdout", "") != ""
+    ):
+        return None
+    stderr = execution.get("stderr")
+    if not isinstance(stderr, str):
+        return None
+    prefix = "chronik-knowledge: ValueError: "
+    if not stderr.startswith(prefix) or not stderr.endswith("\n"):
+        return None
+    return _KNOWLEDGE_VALIDATION_DIAGNOSTICS.get(stderr[len(prefix):-1])
+
+
+def knowledge_publication_readback(
+    event_id: str, record_sha256: str, *, configuration: dict[str, Any],
+    read_executor,
+) -> dict[str, Any]:
+    """One exact native Chronik ledger lookup; never capture or import here."""
+    result = {
+        "status": "unavailable", "event_id": event_id,
+        "knowledge_record_sha256": record_sha256, "ledger_sha256": None,
+    }
+    if (
+        not isinstance(event_id, str)
+        or not event_id.startswith("sha256:")
+        or not _valid_sha256(event_id[7:])
+        or not _valid_sha256(record_sha256)
+        or not configuration.get("available")
+    ):
+        return result
+    try:
+        repo = Path(configuration["repository"])
+        python = Path(configuration["python"])
+        data_dir = Path(configuration["data_dir"])
+        cli = repo / "tools" / "knowledge_ledger.py"
+        if (
+            not repo.is_absolute() or not repo.is_dir()
+            or not python.is_absolute() or not python.is_file()
+            or not cli.is_file() or cli.is_symlink()
+            or not data_dir.is_absolute()
+        ):
+            return result
+        execution = read_executor(
+            [str(python), str(cli), "--data-dir", str(data_dir),
+             "get", "--event-id", event_id], repo,
+        )
+        value = _knowledge_cli_payload(execution, {0, 3})
+        if value is None:
+            return result
+        snapshot = value.get("ledger_snapshot")
+        if (
+            value.get("event_id") != event_id
+            or value.get("historical_only") is not True
+            or not isinstance(snapshot, dict)
+            or snapshot.get("domain") != "knowledge.ledger"
+            or snapshot.get("integrity_valid") is not True
+            or not _valid_sha256(snapshot.get("sha256"))
+        ):
+            return result
+        if (
+            execution["returncode"] == 3 and value.get("found") is False
+            and value.get("event") is None
+        ):
+            return {**result, "status": "absent", "ledger_sha256": snapshot["sha256"]}
+        event = value.get("event")
+        if (
+            execution["returncode"] != 0 or value.get("found") is not True
+            or not isinstance(event, dict) or event.get("event_id") != event_id
+        ):
+            return result
+        observed = _sha256_bytes(_canonical_bytes(event))
+        return {
+            **result, "status": "verified" if observed == record_sha256 else "conflict",
+            "ledger_sha256": snapshot["sha256"],
+        }
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError, UnicodeError):
+        return result
+
+
+def knowledge_uncertainty_identity(record: dict[str, Any]) -> tuple[str, str] | None:
+    """Authenticate the original native capture-unknown receipt from new audit fields.
+
+    Old chain hashes are never interpreted as publication payload hashes.
+    """
+    event_id = record.get("event_id")
+    payload_sha = record.get("knowledge_record_sha256")
+    receipt_sha = record.get("receipt_sha256")
+    if (
+        record.get("operation") != "chronik-knowledge-publication"
+        or record.get("status") != "capture_outcome_unknown"
+        or record.get("outcome_unknown") is not True
+        or record.get("queued") is not False
+        or record.get("ledger_verified") is not False
+        or not isinstance(event_id, str)
+        or not event_id.startswith("sha256:")
+        or not _valid_sha256(event_id[7:])
+        or not _valid_sha256(payload_sha)
+        or not _valid_sha256(receipt_sha)
+    ):
+        return None
+    unsigned = {
+        "kind": "grabowski_chronik_knowledge_publication", "schema_version": 1,
+        "ledger_verified": False, "queued": False, "outcome_unknown": True,
+        "historical_only": True, "event_id": event_id,
+        "record_sha256": payload_sha, "status": "capture_outcome_unknown",
+    }
+    if _sha256_bytes(_canonical_bytes(unsigned)) != receipt_sha:
+        return None
+    return event_id, payload_sha
+
+
 def publish_knowledge(
     record: dict[str, Any], *, configuration: dict[str, Any],
     outbox_root: Path, capture_executor, read_executor,
@@ -1586,6 +1784,9 @@ def publish_knowledge(
         return finish("invalid_record_shape")
     if not isinstance(record["record_key"], str):
         return finish("invalid_record_shape")
+    subject_error = _knowledge_subject_error(record["subject"])
+    if subject_error is not None:
+        return finish("invalid_subject", validation_error=subject_error)
     source = {"system": "heimgewebe/grabowski", "component": "operator-knowledge"}
     try:
         event_id = "sha256:" + _sha256_bytes(
@@ -1616,57 +1817,12 @@ def publish_knowledge(
     ):
         return finish("chronik_runtime_unavailable")
 
-    def payload(execution: Any, allowed_codes: set[int]) -> dict[str, Any] | None:
-        if (
-            not isinstance(execution, dict)
-            or type(execution.get("returncode")) is not int
-            or execution["returncode"] not in allowed_codes
-            or execution.get("timed_out") is True
-            or execution.get("stdout_truncated") is True
-        ):
-            return None
-        stdout = execution.get("stdout")
-        if not isinstance(stdout, str) or len(stdout.encode("utf-8")) > 1024 * 1024:
-            return None
-        try:
-            value = json.loads(stdout)
-        except (ValueError, TypeError):
-            return None
-        return value if isinstance(value, dict) else None
-
     def lookup() -> tuple[str, str | None]:
-        try:
-            execution = read_executor(
-                [str(python), str(cli), "--data-dir", str(data_dir),
-                 "get", "--event-id", event_id], repo,
-            )
-        except (OSError, RuntimeError, ValueError):
-            return "unavailable", None
-        value = payload(execution, {0, 3})
-        if value is None:
-            return "unavailable", None
-        snapshot = value.get("ledger_snapshot")
-        if (
-            value.get("event_id") != event_id
-            or value.get("historical_only") is not True
-            or not isinstance(snapshot, dict)
-            or snapshot.get("domain") != "knowledge.ledger"
-            or snapshot.get("integrity_valid") is not True
-            or not _valid_sha256(snapshot.get("sha256"))
-        ):
-            return "unavailable", None
-        if (
-            execution["returncode"] == 3 and value.get("found") is False
-            and value.get("event") is None
-        ):
-            return "absent", snapshot["sha256"]
-        if execution["returncode"] != 0 or value.get("found") is not True:
-            return "unavailable", None
-        try:
-            matches = _canonical_bytes(value.get("event")) == raw
-        except (TypeError, ValueError, UnicodeError):
-            return "unavailable", None
-        return ("verified" if matches else "conflict"), snapshot["sha256"]
+        observation = knowledge_publication_readback(
+            event_id, result["record_sha256"], configuration=configuration,
+            read_executor=read_executor,
+        )
+        return observation["status"], observation["ledger_sha256"]
 
     # Do not recreate an outbox entry if the canonical ledger already knows
     # this identity. In particular, never enqueue a known conflicting payload.
@@ -1687,7 +1843,7 @@ def publish_knowledge(
             )
     except (OSError, RuntimeError, ValueError):
         return finish("capture_outcome_unknown", outcome_unknown=True)
-    captured = payload(execution, {0})
+    captured = _knowledge_cli_payload(execution, {0})
     expected_path = outbox_root / "knowledge" / (event_id[7:] + ".json")
     if (
         captured is None or captured.get("event_id") != event_id
@@ -1701,6 +1857,9 @@ def publish_knowledge(
                 and execution.get("timed_out") is not True
                 and stderr == "chronik-knowledge: ValueError: existing identity has different payload\n"):
             return finish("identity_conflict")
+        validation_error = _knowledge_capture_validation_error(execution)
+        if validation_error is not None:
+            return finish("invalid_record", validation_error=validation_error)
         # No raw stderr or record content crosses the receipt boundary.
         # A nonzero exit is not proof that no outbox effect occurred.
         after, digest = lookup()
