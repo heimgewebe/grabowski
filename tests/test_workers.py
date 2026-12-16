@@ -9314,7 +9314,9 @@ customElements.define('demo-button',class extends HTMLElement{constructor(){supe
 function count(id){let p=document.createElement('p');p.role='heading';p.innerText='Effect '+id;document.body.appendChild(p)}
 </script>
 <form>
-<label>Visibility <select required><option>Public</option><option>Private</option></select></label>
+<label>Visibility <select required><option>Public</option><option>Private</option>
+<option disabled>Restricted</option><optgroup disabled><option>Group restricted</option></optgroup>
+<option value="a">Shared</option><option value="b">Shared</option></select></label>
 <label>Title <input required></label>
 <label>Notes <textarea></textarea></label>
 <label>Day <input type=date required></label>
@@ -9552,6 +9554,12 @@ document.querySelector('select').addEventListener('change',()=>{
                 self.assertFalse(call("set_native_value", "radio", "Duplicate",
                                       expected_state=duplicate, expected_element=duplicate["elements"][0],
                                       text_value="true")["ok"])
+                # Reject disabled, ambiguous and missing choices before any event.
+                for unavailable in ("Restricted", "Group restricted", "Shared", "Removed"):
+                    with self.subTest(unavailable=unavailable):
+                        operation("set_native_value", "combobox", "Visibility", unavailable, False)
+                        operation("verify_native_value", "combobox", "Visibility", "Public")
+                operation("verify_native_value", "textbox", "Select changes", "0")
                 fields = [
                     ("combobox", "Visibility", "Private"),
                     ("textbox", "Title", "Example"),
