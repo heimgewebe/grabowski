@@ -1732,7 +1732,12 @@ globalThis.fetch = async () => ({
             workers, "_browser_cdp_target_health", return_value={"state": "ready"}
         ):
             first = workers.browser_start(operator_profile="test-app", args=args)
-            second = workers.browser_start(operator_profile="test-app", args=args)
+            with patch.object(workers, "_browser_cdp_target_health", side_effect=[
+                {"state": "starting"}, {"state": "ready"}, {"state": "ready"},
+            ]):
+                second = workers.browser_start(operator_profile="test-app", args=args)
+            self.assertGreater(second["remaining_seconds"], 0)
+            self.assertLessEqual(second["remaining_seconds"], first["remaining_seconds"])
             self.assertFalse(first["reused"])
             self.assertTrue(second["reused"])
             self.assertEqual(first["worker"]["worker_id"], second["worker"]["worker_id"])
@@ -8816,7 +8821,13 @@ class FixtureWebSocket {
       if(c.params.targetId!=='tab-1'||c.params.flatten!==true)throw Error('wrong target');
       r={sessionId:'selected'};
     }
-    else if(c.method==='Target.getTargetInfo') r={targetInfo:info()};
+    else if(c.method==='Target.getTargetInfo') {
+      r={targetInfo:info()};
+      if (fs.existsSync(root+'/transition')) {
+        fs.unlinkSync(root+'/transition');
+        r.targetInfo.url='about:blank';
+      }
+    }
     else {
       if(c.sessionId!=='selected') throw Error('page session not pinned');
       if(c.method==='Page.getFrameTree')r={frameTree:{frame:{id:'main',loaderId:'loader'}}};
@@ -8959,6 +8970,9 @@ globalThis.WebSocket=FixtureWebSocket;
                         self.assertTrue(answer["ok"], answer)
                         self.assertEqual(answer["state"]["origin"], "https://example.test")
                         observed_state = answer["state"]
+                        (root / "transition").touch()
+                        self.assertEqual(exchange({"op": "attachment_status"}), {"ready": True})
+                        self.assertFalse((root / "transition").exists())
                         blocked_navigation = exchange({**common, "op": "navigate", "expected_state": answer["state"],
                                                        "navigation_target": "https://elsewhere.test/"})
                         self.assertFalse(blocked_navigation["ok"], blocked_navigation)
@@ -9081,6 +9095,22 @@ class NativeFormChromiumTests(unittest.TestCase):
             root = Path(directory)
             (root / "index.html").write_text("""<!doctype html><meta charset=utf-8>
 <title>Native form fixture</title>
+<button type=button style="position:fixed;left:120px;top:170px;z-index:30"
+ onclick="document.getElementById('gesture-zone').hidden=false;document.getElementById('pad').hidden=false;this.remove()">Show gestures</button>
+<form id=gesture-zone hidden style="position:fixed;left:0;top:0;z-index:20">
+ <div role=button tabindex=0 aria-label="Detail control" onclick="count('Detail')"
+  style="position:fixed;left:0;top:0;width:40px;height:40px"><svg aria-hidden=true width=40 height=40>
+  <path d="M0 0H40V40H0Z"></path></svg></div>
+ <button type=submit aria-label="Unsafe action" style="position:fixed;left:45px;top:0;width:45px;height:40px">
+  <svg width=30 height=30><rect width=30 height=30 /></svg></button>
+ <button type=button aria-label="Local key" onclick="count('Key')"
+  style="position:fixed;left:100px;top:0;width:45px;height:40px">Key</button>
+ <a href="https://elsewhere.test/" style="position:fixed;left:150px;top:0;width:45px;height:40px">Other</a>
+ <button type=button onclick="document.getElementById('pad').remove();this.form.remove()" style="position:fixed;left:210px;top:0">Hide gestures</button>
+</form>
+<canvas id=pad hidden width=120 height=50 style="position:fixed;left:0;top:50px;z-index:19;cursor:pointer"
+ ondblclick="count('Double')" onwheel="event.preventDefault();count('Wheel')"
+ onmousemove="if(event.buttons===1&&event.offsetX>=65)count('Drag')"></canvas>
 <button type=button style="position:fixed;left:0;top:0;width:95px;z-index:2"
  onclick="count('Point');this.remove()">Point test</button>
 <label><textarea aria-label="Extended memo" style="position:fixed;right:5px;top:5px;z-index:2"></textarea></label>
@@ -9247,6 +9277,39 @@ document.querySelector('select').addEventListener('change',()=>{
                 self.assertTrue(target("mouse_click", "textbox", "Extended memo")["ok"])
                 self.assertTrue(target("key_press", "textbox", "Extended memo", text_value="End")["ok"])
                 self.assertFalse(target("key_press", "textbox", "Extended memo", text_value="Enter")["ok"])
+                self.assertTrue(target("key_press", "textbox", "Extended memo", text_value="Control+a")["ok"])
+                self.assertTrue(target("key_press", "textbox", "Extended memo", text_value="Delete")["ok"])
+                self.assertEqual(target("read_value", "textbox", "Extended memo")["detail"], {"value": ""})
+                shown = target("click_button", "button", "Show gestures")
+                self.assertTrue(shown["ok"], shown)
+
+                def point_action(op, x, y, **more):
+                    sel = {**visual, "x": str(x), "y": str(y)}
+                    live = call("read_state", "", "", observation_filter=sel)["state"]
+                    return call(op, "", "", observation_filter=sel, expected_state=live,
+                                expected_element=live["elements"][0], **more)
+
+                def effects(name):
+                    return len(call("read_state", "heading", "Effect " + name)["state"]["elements"])
+
+                self.assertTrue(point_action("mouse_click", 20, 20)["ok"])
+                self.assertEqual(effects("Detail"), 1)
+                self.assertEqual(point_action("mouse_click", 65, 20)["result_code"], "unsafe-control")
+                self.assertEqual(point_action("mouse_click", 167, 14)["result_code"], "unsafe-control")
+                self.assertTrue(target("mouse_click", "button", "Local key")["ok"])
+                self.assertEqual(effects("Key"), 1)
+                self.assertTrue(target("key_press", "button", "Local key", text_value="Enter")["ok"])
+                self.assertEqual(effects("Key"), 2)
+                self.assertTrue(target("key_press", "button", "Local key", text_value="Space")["ok"])
+                self.assertEqual(effects("Key"), 3)
+                self.assertTrue(point_action("mouse_double_click", 15, 73)["ok"])
+                self.assertEqual(effects("Double"), 1)
+                self.assertTrue(point_action("mouse_wheel", 15, 73, text_value="100")["ok"])
+                self.assertEqual(effects("Wheel"), 1)
+                self.assertFalse(point_action("mouse_drag", 15, 73, text_value="135,0")["ok"])
+                self.assertTrue(point_action("mouse_drag", 15, 73, text_value="50,0")["ok"])
+                self.assertEqual(effects("Drag"), 1)
+                self.assertTrue(target("click_button", "button", "Hide gestures")["ok"])
                 self.assertTrue(target("click_button", "button", "Show sample")["ok"])
                 nearby = call("read_state", "", "", observation_filter=visual)["state"]
                 args = dict(observation_filter=visual, expected_state=nearby,

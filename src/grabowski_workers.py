@@ -625,7 +625,7 @@ PERSONAL_ATTACHMENT_OPERATIONS = frozenset({
     "read_state", "navigate", "activate", "scroll_into_view", "click_button",
     "click_treeitem", "click_gridcell", "hover_button", "fill_text", "press_enter",
     "set_native_value", "verify_native_value",
-    "read_value", "inspect_view", "mouse_move", "mouse_click", "key_press",
+    "read_value", "inspect_view", "mouse_move", "mouse_click", "mouse_double_click", "mouse_drag", "mouse_wheel", "key_press",
 })
 PERSONAL_ATTACHMENT_FILES = (
     worker_process.PERSONAL_ATTACHMENT_BINDING,
@@ -3446,7 +3446,9 @@ BROWSER_MAULWURFX_E2E_PROMPT_SHA256 = hashlib.sha256(
 ).hexdigest()
 
 BROWSER_TARGET_READS = frozenset({"read_value", "inspect_view"})
-BROWSER_TARGET_ACTIONS = BROWSER_TARGET_READS | {"mouse_move", "mouse_click", "key_press"}
+BROWSER_TARGET_ACTIONS = BROWSER_TARGET_READS | {
+    "mouse_move", "mouse_click", "mouse_double_click", "mouse_drag", "mouse_wheel", "key_press",
+}
 BROWSER_ACTION_CATALOG: dict[str, dict[str, Any]] = {
     "read_value": {"effect_class": "read", "requires_element": True,
                   "required_adapter_family": "cdp"},
@@ -3456,6 +3458,12 @@ BROWSER_ACTION_CATALOG: dict[str, dict[str, Any]] = {
                   "required_adapter_family": "cdp"},
     "mouse_click": {"effect_class": "network_navigation", "requires_element": True,
                   "required_adapter_family": "cdp"},
+    "mouse_double_click": {"effect_class": "network_navigation", "requires_element": True,
+                           "required_adapter_family": "cdp"},
+    "mouse_drag": {"effect_class": "form_field_mutation", "requires_element": True,
+                   "requires_text_value": True, "required_adapter_family": "cdp"},
+    "mouse_wheel": {"effect_class": "local_ui", "requires_element": True,
+                    "requires_text_value": True, "required_adapter_family": "cdp"},
     "key_press": {"effect_class": "form_field_mutation", "requires_element": True,
                   "requires_text_value": True,
                   "required_adapter_family": "cdp"},
@@ -3563,6 +3571,7 @@ BROWSER_SEMANTIC_RESULT_CODES = {
     "protocol",
     "target-discovery",
     "element-contract",
+    "unsafe-control", "unbound-pointer", "focus-required",
     "navigation-error",
     "navigation-uncorrelated",
     "stale-snapshot",
@@ -3577,6 +3586,7 @@ BROWSER_SEMANTIC_OUTCOME_CODES = {
     "effect_not_implemented",
     "target_unavailable",
     "element_contract",
+    "unsafe_control", "unbound_pointer", "focus_required",
     "fresh_worker_required",
     "navigation_failed",
     "observation_failed",
@@ -3592,6 +3602,9 @@ _BROWSER_NODE_RESULT_TO_OUTCOME = {
     "protocol": "protocol",
     "unsupported-op": "protocol",
     "element-contract": "element_contract",
+    "unsafe-control": "unsafe_control",
+    "unbound-pointer": "unbound_pointer",
+    "focus-required": "focus_required",
     "navigation-error": "navigation_failed",
     "navigation-uncorrelated": "outcome_unknown",
     "stale-snapshot": "stale_snapshot",
@@ -5146,7 +5159,16 @@ async function visualElement(identity, selection) {
     const proof=await call('Runtime.callFunctionOn',{objectId,returnByValue:true,
       functionDeclaration:function(){
         const r=this.getBoundingClientRect();
-        return [r.x,r.y,r.width,r.height,scrollX,scrollY,this.localName,
+        const chain=[];
+        for (let p=this;p && p!==document.body;p=p.parentElement) {
+          if (chain.length>=96) throw new Error('depth');
+          chain.push([p.localName,p.id,p.getAttribute('role'),p.getAttribute('aria-label'),
+            p.getAttribute('aria-disabled'),p.getAttribute('type'),p.getAttribute('onclick'),
+            p instanceof HTMLAnchorElement ? p.href : null,
+            p.matches('button,a,[role=button],[role=link],[tabindex],[onclick]') ?
+              (p.innerText||p.textContent||'').slice(0,2048) : null]);
+        }
+        return [r.x,r.y,r.width,r.height,scrollX,scrollY,this.localName,chain,
           this.getAttribute('role'),this.getAttribute('aria-label'),
           this.getAttribute('type'),this.getAttribute('aria-disabled'),
           (this.textContent||'').slice(0,2048)];
@@ -5177,11 +5199,12 @@ async function checkAccessibleTargets(image, selected) {
 }
 
 // This function is serialized into the selected document's isolated world.
-function inspectBoundTarget(origin, point, mode, accessibleName, sensitivePattern) {
+function inspectBoundTarget(origin, point, mode, accessibleName, sensitivePattern, argument) {
   const sensitiveName=new RegExp(sensitivePattern,'i');
   const el = this;
   if (window!==window.top || location.origin!==origin || !el.isConnected ||
-      el.ownerDocument!==document || !(el instanceof HTMLElement) ||
+      el.ownerDocument!==document || !(el instanceof Element) ||
+      (mode==='read_value' && !(el instanceof HTMLElement)) ||
       !el.getClientRects().length || !el.checkVisibility({opacityProperty:true,visibilityProperty:true}))
     return null;
   function sensitiveLabel(node) {
@@ -5202,7 +5225,9 @@ function inspectBoundTarget(origin, point, mode, accessibleName, sensitivePatter
     /\b(username|current-password|new-password|one-time-code|webauthn|cc-[\w-]+)\b/i.test(node.autocomplete||'') ||
     sensitiveLabel(node) ||
     getComputedStyle(node).webkitTextSecurity!=='none' && !!getComputedStyle(node).webkitTextSecurity;
-  if (secret(el) || el.closest('[inert],[hidden],[aria-hidden=true]')) return null;
+  if (secret(el) || el.closest('[inert],[hidden]') ||
+      (el.closest('[aria-hidden=true]') && !(point && el instanceof SVGElement &&
+        el.closest('button,[role=button],[role=link],a,[tabindex]')))) return null;
   const r = el.getBoundingClientRect();
   const x = point ? point.x : (Math.max(0,r.left)+Math.min(innerWidth,r.right))/2;
   const y = point ? point.y : (Math.max(0,r.top)+Math.min(innerHeight,r.bottom))/2;
@@ -5255,24 +5280,68 @@ function inspectBoundTarget(origin, point, mode, accessibleName, sensitivePatter
     }
     return {left,top,width,height,pageX:scrollX+left,pageY:scrollY+top};
   }
+  // Bind the actual hit, including an SVG path nested inside a control.
+  // Never synthesize a click on a different node underneath the pointer.
   const label=hit.closest('label');
   const button=hit.closest('button');
-  if ((label && label.control!==hit) || (button?.form && button.type!=='button')) return null;
-  if (hit.closest('a,area,iframe,object,embed,[inert],[aria-disabled=true],:disabled,[formaction]') ||
-      secret(hit) || el.getRootNode()!==document) return null;
-  const control = hit.closest('button,input,textarea,select,[role],[tabindex],[contenteditable]');
-  if (control && (secret(control) || control.matches('select,[contenteditable]') ||
-      (control instanceof HTMLButtonElement && control.type!=='button' && control.form) ||
-      (control instanceof HTMLInputElement && !/^(text|search|url|tel|email|number|button)$/.test(control.type))))
-    return null;
-  if (mode==='key_press') {
-    if (document.activeElement!==el || !el.matches('input,textarea,[role=listbox],[role=tree],[role=combobox],[role=menu]'))
-      return null;
+  const link=hit.closest('a,area');
+  const input=hit.closest('input');
+  const widget=hit.closest('button,input,textarea,select,a,[role=button],[role=link],'+
+    '[role=tab],[role=treeitem],[role=menuitem],[role=gridcell],[role=option],'+
+    '[role=checkbox],[role=radio],[role=switch],[role=slider],[onclick],[tabindex],[contenteditable]');
+  if (hit.closest('iframe,object,embed,[inert],[hidden],[aria-disabled=true],:disabled,[formaction]') ||
+      el.getRootNode()!==document || hit.getRootNode()!==document) return null;
+  if ((label && label.control!==hit) || (button?.form && button.type!=='button') ||
+      hit.closest('select,[contenteditable]') ||
+      (input && !/^(text|search|url|tel|email|number|button|checkbox|radio|range)$/.test(input.type)))
+    return {blocked:'unsafe-control'};
+  if (link) {
+    // A changed destination must invalidate the caller's visual proof.
+    if (!point || !(link instanceof HTMLAnchorElement) || !link.hasAttribute('href') ||
+        link.matches('[download],[ping]') || Array.from(document.getElementsByTagName('base')).some(n=>n.hasAttribute('target')) ||
+        (link.target && link.target.toLowerCase()!=='_self')) return {blocked:'unsafe-control'};
+    const url=new URL(link.href);
+    if (!/^https?:$/.test(url.protocol) || url.origin!==origin || url.username || url.password)
+      return {blocked:'unsafe-control'};
   }
-  if (mode==='mouse_click' && !control && !hit.closest('[onclick],li') && getComputedStyle(hit).cursor!=='pointer')
-    return null;
-  if (mode==='mouse_click' && hit.closest('form') &&
-      !control?.matches('button[type=button],input,textarea')) return null;
+  for (let n=hit;n && n!==document.body;n=n.parentElement) {
+    if (secret(n)) return {blocked:'unsafe-control'};
+    if (n.matches('button,a,input,[role=button],[role=link],[onclick],[tabindex]')) {
+      const caption=[n.getAttribute('aria-label'),n.getAttribute('title'),n.textContent,
+        n instanceof HTMLInputElement && n.type==='button' ? n.value : ''].join(' ');
+      if (/absenden|abgeben|übermitteln|zahlungspflichtig|bestellung aufgeben|submit|send now|place order/i.test(caption))
+        return {blocked:'unsafe-control'};
+    }
+  }
+  if (mode==='key_press') {
+    if (document.activeElement!==el) return {blocked:'focus-required'};
+    const activation=argument==='Enter' || argument==='Space';
+    const editable=el.matches('textarea,input[type=text],input:not([type]),input[type=search],input[type=url],input[type=tel],input[type=email]');
+    if (activation && !el.matches('button[type=button],input[type=button],[role=button],[role=tab],[role=treeitem],[role=menuitem],[role=option]'))
+      return {blocked:'unsafe-control'};
+    if (activation && (editable || el.matches('input:not([type=button])') || link ||
+        (el.form && el.type!=='button'))) return {blocked:'unsafe-control'};
+    if ((argument==='Control+a' || argument==='Delete' || argument==='Backspace') &&
+        (!editable || el.readOnly)) return {blocked:'unsafe-control'};
+    return {x,y};
+  }
+  const pointer=getComputedStyle(hit).cursor==='pointer';
+  if (mode==='mouse_click' || mode==='mouse_double_click') {
+    if (!widget && !pointer && !hit.closest('li')) return {blocked:'unbound-pointer'};
+    if (mode==='mouse_double_click' && (link || input || button || label ||
+        hit.closest('form,[role=button],[role=link]'))) return {blocked:'unsafe-control'};
+  }
+  if (mode==='mouse_drag') {
+    const [dx,dy]=argument.split(',').map(Number);
+    const zone=hit.closest('canvas,input[type=range],[role=slider],[role=listbox],[role=grid],[role=tree]');
+    if (!zone || link || button || label || (input && input.type!=='range')) return {blocked:'unsafe-control'};
+    for (let step=1;step<=8;step++) {
+      const dest=document.elementFromPoint(x+dx*step/8,y+dy*step/8);
+      if (!dest || !zone.contains(dest) || secret(dest) ||
+          dest.closest('a,button,iframe,object,embed,label,input:not([type=range]),[inert],:disabled,[aria-disabled=true]'))
+        return {blocked:'unsafe-control'};
+    }
+  }
   return {x,y};
 }
 
@@ -5312,8 +5381,9 @@ async function boundInteraction() {
     if (request.op==='inspect_view') await requireInspectablePage();
     const result=await call('Runtime.callFunctionOn',{objectId,
       functionDeclaration:inspectBoundTarget.toString(),returnByValue:true,
-      arguments:[before.origin,point,request.op,expected.name,sensitiveName.source].map(value=>({value}))});
+      arguments:[before.origin,point,request.op,expected.name,sensitiveName.source,request.text_value||''].map(value=>({value}))});
     if (!result.result?.value || result.exceptionDetails) throw new Error('element-contract');
+    if (result.result.value.blocked) throw new Error(result.result.value.blocked);
     if (request.op==='inspect_view' || request.op==='read_value')
       await checkAccessibleTargets(request.op==='inspect_view',
         Number(expected.backend_node_id));
@@ -5330,21 +5400,50 @@ async function boundInteraction() {
     } else if (request.op==='read_value') {
       detail=first;
     } else if (request.op==='key_press') {
-      const key=request.text_value;
+      const [prefix,last]=request.text_value.split('+');
+      const key=last || prefix;
       const codes={ArrowUp:38,ArrowDown:40,ArrowLeft:37,ArrowRight:39,Home:36,End:35,
-        PageUp:33,PageDown:34,Escape:27,Tab:9};
-      if (!Object.hasOwn(codes,key)) throw new Error('element-contract');
-      const event={key,code:key,windowsVirtualKeyCode:codes[key],nativeVirtualKeyCode:codes[key]};
-      await call('Input.dispatchKeyEvent',{type:'rawKeyDown',...event});
+        PageUp:33,PageDown:34,Escape:27,Tab:9,Enter:13,Space:32,Backspace:8,Delete:46,a:65};
+      if (!Object.hasOwn(codes,key) || (last && prefix!=='Shift' && prefix!=='Control'))
+        throw new Error('element-contract');
+      const event={key:key==='Space'?' ':key,code:key==='a'?'KeyA':key,
+        modifiers:last ? (prefix==='Shift'?8:2) : 0,
+        windowsVirtualKeyCode:codes[key],nativeVirtualKeyCode:codes[key]};
+      if (key==='Space' || key==='Enter')
+        await call('Input.dispatchKeyEvent',{type:'keyDown',text:key==='Space'?' ':'\r',...event});
+      else
+        await call('Input.dispatchKeyEvent',{type:'rawKeyDown',...event});
       await call('Input.dispatchKeyEvent',{type:'keyUp',...event});
     } else {
-      await call('Input.dispatchMouseEvent',{type:'mouseMoved',...first,button:'none',buttons:0});
-      if (request.op==='mouse_click') {
-        if (!sameState(before,await readState())) throw new Error('stale-snapshot');
-        if (JSON.stringify(first)!==JSON.stringify(await inspect())) throw new Error('stale-snapshot');
-        const event={...first,button:'left',clickCount:1};
-        await call('Input.dispatchMouseEvent',{type:'mousePressed',buttons:1,...event});
-        await call('Input.dispatchMouseEvent',{type:'mouseReleased',buttons:0,...event});
+      const move=async pos=>call('Input.dispatchMouseEvent',{type:'mouseMoved',...pos,button:'none',buttons:0});
+      await move(first);
+      const recheck=async()=>{
+        if (!sameState(before,await readState()) || JSON.stringify(first)!==JSON.stringify(await inspect()))
+          throw new Error('stale-snapshot');
+      };
+      if (request.op==='mouse_wheel') {
+        await recheck();
+        await call('Input.dispatchMouseEvent',{type:'mouseWheel',...first,deltaX:0,deltaY:Number(request.text_value)});
+      } else if (request.op!=='mouse_move') {
+        for (let count=1;count<=(request.op==='mouse_double_click'?2:1);count++) {
+          await recheck();
+          let pos=first;
+          const event={button:'left',clickCount:count};
+          await call('Input.dispatchMouseEvent',{type:'mousePressed',buttons:1,...event,...pos});
+          try {
+            if (request.op==='mouse_drag') {
+              const [dx,dy]=request.text_value.split(',').map(Number);
+              for (let step=1;step<=8;step++) {
+                await inspect();
+                const next={x:first.x+dx*step/8,y:first.y+dy*step/8};
+                await call('Input.dispatchMouseEvent',{type:'mouseMoved',...next,button:'left',buttons:1});
+                pos=next;
+              }
+            }
+          } finally {
+            await call('Input.dispatchMouseEvent',{type:'mouseReleased',buttons:0,...event,...pos});
+          }
+        }
       }
     }
     const state=await readState();
@@ -5355,8 +5454,8 @@ async function boundInteraction() {
   } finally { try { await call('Runtime.releaseObject',{objectId}); } catch {} }
 }
 
-async function readState() {
-  const identity = await readNavigationIdentity();
+async function readState(boundary=null) {
+  const identity = boundary || await readNavigationIdentity();
   const stateResponse = await call('Runtime.evaluate', {
     expression: `({
       origin: location.origin,
@@ -5564,9 +5663,33 @@ try {
   await call('Accessibility.enable');
 
   if (request.op === 'read_state') {
-    const state = await readState();
+    // One bounded retry within the original document. Never follow a
+    // changed history entry, frame or loader, even on the same origin.
+    const boundary=await readNavigationIdentity();
+    const observeStable=async()=>{
+      const snapshot=await readState(boundary);
+      if (request.observation_filter?.expected_origin) {
+        const end=await readNavigationIdentity();
+        if (end.loader_id!==snapshot.loader_id || end.main_frame_id!==snapshot.main_frame_id ||
+            end.navigation_entry_id!==snapshot.navigation_entry_id)
+          throw new Error('stale-snapshot');
+      }
+      return snapshot;
+    };
+    let state;
+    try { state=await observeStable(); }
+    catch (error) {
+      if (!request.observation_filter?.expected_origin ||
+          !['protocol','text-root-unavailable','text-layout-unavailable'].includes(error.message))
+        throw error;
+      await new Promise(resolve=>setTimeout(resolve,100));
+      const fresh=await readNavigationIdentity();
+      if (fresh.loader_id!==boundary.loader_id || fresh.main_frame_id!==boundary.main_frame_id ||
+          fresh.navigation_entry_id!==boundary.navigation_entry_id) throw new Error('stale-snapshot');
+      state=await observeStable();
+    }
     emit({schema_version: 1, ok: true, result_code: 'ok', state}, 0);
-  } else if (["read_value","inspect_view","mouse_move","mouse_click","key_press"].includes(request.op)) {
+  } else if (["read_value","inspect_view","mouse_move","mouse_click","mouse_double_click","mouse_drag","mouse_wheel","key_press"].includes(request.op)) {
     emit(await boundInteraction(),0);
   } else if (request.op === 'navigate') {
     const before = await readState();
@@ -6252,7 +6375,7 @@ try {
     throw new Error('unsupported-op');
   }
 } catch (error) {
-  const code = ['transport', 'protocol', 'target-discovery', 'element-contract', 'navigation-error', 'navigation-uncorrelated', 'stale-snapshot', 'text-snapshot-unavailable', 'text-root-unavailable', 'text-layout-unavailable'].includes(error.message)
+  const code = ['transport', 'protocol', 'target-discovery', 'element-contract', 'unsafe-control', 'unbound-pointer', 'focus-required', 'navigation-error', 'navigation-uncorrelated', 'stale-snapshot', 'text-snapshot-unavailable', 'text-root-unavailable', 'text-layout-unavailable'].includes(error.message)
     ? error.message : 'protocol';
   emit({schema_version: 1, ok: false, result_code: code, state: null}, 1);
 } finally { if (attached) attached.setEventHandler(null); }
@@ -7386,9 +7509,20 @@ def _browser_intent(
         )
     if action_kind == "key_press" and text_value not in (
         "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End",
-        "PageUp", "PageDown", "Escape", "Tab",
+        "PageUp", "PageDown", "Escape", "Tab", "Shift+Tab", "Space", "Enter", "Control+a",
+        "Backspace", "Delete", "Shift+ArrowLeft", "Shift+ArrowRight", "Shift+Home", "Shift+End",
     ):
         raise ValueError("unsupported target key")
+    if action_kind == "mouse_wheel" and (
+        not isinstance(text_value, str) or not re.fullmatch(r"-?[1-9][0-9]{0,3}", text_value)
+        or abs(int(text_value)) > 1200
+    ):
+        raise ValueError("wheel delta must be nonzero and within 1200 CSS pixels")
+    if action_kind == "mouse_drag" and (
+        not isinstance(text_value, str) or not re.fullmatch(r"-?[0-9]{1,3},-?[0-9]{1,3}", text_value)
+        or not any(map(int, text_value.split(",")))
+    ):
+        raise ValueError("drag requires a nonzero bounded dx,dy pair")
     if spec.get("requires_text_value") is True:
         if (
             not isinstance(text_value, str) or (not text_value and action_kind not in BROWSER_NATIVE_FORM_ACTIONS)
@@ -7908,7 +8042,11 @@ def _browser_semantic_catalog() -> dict[str, Any]:
                 **({"semantic_target_resolvable": True, "requires_exact_origin_role_name": True}
                    if action_kind in BROWSER_NATIVE_FORM_ACTIONS | BROWSER_EXACT_POINTER_ACTIONS else {}),
                 **({"target_modes": ["exact", "visual"],
-                    "returns_target_detail": action_kind in BROWSER_TARGET_READS}
+                    "returns_target_detail": action_kind in BROWSER_TARGET_READS,
+                    **({"text_value_format": "signed vertical delta, 1..1200 CSS pixels"}
+                       if action_kind == "mouse_wheel" else {}),
+                    **({"text_value_format": "relative dx,dy within one surface"}
+                       if action_kind == "mouse_drag" else {})}
                    if action_kind in BROWSER_TARGET_ACTIONS else {}),
                 **({"requires_exact_origin_role_name": True,
                     "artifact_lifetime": "until_worker_stop",
@@ -8621,17 +8759,29 @@ def _managed_browser_ensure(
             )
             if (
                 public["state"] != "running"
-                or public.get("control_plane", {}).get("outcome", {}).get("control_state") != "ready"
                 or actual_argv != expected_argv
                 or record["runtime_seconds"] != runtime
-                or _browser_cdp_target_health(record, require_single=True)["state"] != "ready"
             ):
+                raise RuntimeError("managed browser worker is not ready or launch identity differs")
+            # Reuse the live owner across a short target transition. Never
+            # allocate another profile or port when the endpoint is busy.
+            for attempt in range(3):
+                if (public.get("control_plane", {}).get("outcome", {}).get("control_state") == "ready"
+                        and _browser_cdp_target_health(record, require_single=True)["state"] == "ready"):
+                    break
+                if attempt < 2:
+                    time.sleep(0.1)
+                    public = worker_status(worker_id, expected_kind="browser")
+                    if public["state"] != "running":
+                        raise RuntimeError("managed browser worker is not ready")
+            else:
                 raise RuntimeError("managed browser worker is not ready or launch identity differs")
             for key in (profile_key, f"port:{port}"):
                 current = resources.inspect_resource(key, read_only=True)
                 if current is None or current.get("owner_id") != owner:
                     raise RuntimeError("managed browser worker lease changed")
-            return {"worker": public, "launcher": public["launcher"], "reused": True}
+            return {"worker": public, "launcher": public["launcher"], "reused": True,
+                    "remaining_seconds": max(0, record["created_at_unix"] + runtime - _now())}
 
     # A missing/expired lease is not proof that its former process stopped.
     # Check only active records of this exact profile, never a bounded global list.
@@ -8667,7 +8817,7 @@ def _managed_browser_ensure(
         binary=binary, adapter=adapter, port=port, extra=extra,
         persistent_profile=str(profile), managed_operator_profile=True, runtime=runtime,
     )
-    return {**result, "reused": False}
+    return {**result, "reused": False, "remaining_seconds": runtime}
 
 
 def browser_start(
