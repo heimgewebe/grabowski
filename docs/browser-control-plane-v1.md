@@ -803,3 +803,16 @@ oder erfolgreiche Kontoanmeldung. Produktive Abnahme erfordert zusätzlich
 die vom Eigentümer persönlich eingerichtete und freigegebene echte Sitzung,
 eine begrenzte semantische Aktion mit frischer Beobachtung und die
 nachgewiesene Trennung ohne Beendigung des Browsers.
+
+### Partial button-name observations
+
+A strict name scan can fail when another control has no verifiable label.
+For a non-contextual button observation only, the gateway can then verify
+positive matches in a fresh bounded role scan within the remaining timeout.
+It checks the requested origin again, excludes unrelated labels and refuses
+a saturated list. A missing match with uncertain labels yields
+`name_incomplete`, never evidence of absence. A positive result carrying
+`name_coverage.read_only` proves neither uniqueness nor actionability.
+Its handles are cryptographically separate from actionable snapshots.
+Actions still require a fresh strict observation. Origin-bound heading
+queries are also supported for identifying the current page.

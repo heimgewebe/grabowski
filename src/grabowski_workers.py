@@ -3587,6 +3587,7 @@ BROWSER_SEMANTIC_RESULT_CODES = {
     "navigation-uncorrelated",
     "stale-snapshot",
     "unsupported-op",
+    "name-incomplete",
     "text-snapshot-unavailable",
     "text-root-unavailable",
     "text-layout-unavailable",
@@ -3603,6 +3604,7 @@ BROWSER_SEMANTIC_OUTCOME_CODES = {
     "observation_failed",
     "outcome_unknown",
     "protocol",
+    "name_incomplete",
     "text_snapshot_unavailable",
     "text_root_unavailable",
     "text_layout_unavailable",
@@ -3619,6 +3621,7 @@ _BROWSER_NODE_RESULT_TO_OUTCOME = {
     "navigation-error": "navigation_failed",
     "navigation-uncorrelated": "outcome_unknown",
     "stale-snapshot": "stale_snapshot",
+    "name-incomplete": "name_incomplete",
     "text-snapshot-unavailable": "text_snapshot_unavailable",
     "text-root-unavailable": "text_root_unavailable",
     "text-layout-unavailable": "text_layout_unavailable",
@@ -5075,7 +5078,7 @@ async function readElements(identity) {
       );
       if (selection.name_contains) {
         // Failed inspection cannot certify that this candidate does not match.
-        if (!naming.ok) throw new Error('protocol');
+        if (!naming.ok) throw new Error('name-incomplete');
         if (selection.context_scope_role ? (naming.name.length >= 160 || naming.name !== selection.name_contains) :
             !naming.name.toLowerCase().includes(selection.name_contains.toLowerCase())) continue;
       }
@@ -6436,7 +6439,7 @@ try {
     throw new Error('unsupported-op');
   }
 } catch (error) {
-  const code = ['transport', 'protocol', 'target-discovery', 'element-contract', 'unsafe-control', 'unbound-pointer', 'focus-required', 'navigation-error', 'navigation-uncorrelated', 'stale-snapshot', 'text-snapshot-unavailable', 'text-root-unavailable', 'text-layout-unavailable'].includes(error.message)
+  const code = ['transport', 'protocol', 'target-discovery', 'element-contract', 'unsafe-control', 'unbound-pointer', 'focus-required', 'navigation-error', 'navigation-uncorrelated', 'stale-snapshot', 'name-incomplete', 'text-snapshot-unavailable', 'text-root-unavailable', 'text-layout-unavailable'].includes(error.message)
     ? error.message : 'protocol';
   emit({schema_version: 1, ok: false, result_code: code, state: null}, 1);
 } finally { if (attached) attached.setEventHandler(null); }
@@ -6750,7 +6753,7 @@ def _normalize_browser_observation_filter(
     if "expected_origin" in value and result.get("role") != "text":
         if result.get("role") not in {"textbox", "checkbox", "radio", "combobox", "listbox",
                                        "slider", "spinbutton", "date", "datetime", "time", "month", "week",
-                                       "button", "link", "menuitem", "gridcell", "treeitem", "option", "tab", "switch"} or "name_contains" not in value:
+                                       "button", "link", "menuitem", "gridcell", "treeitem", "option", "tab", "switch", "heading"} or "name_contains" not in value:
             raise ValueError("origin-bound observation requires a supported role and name")
     if result.get("role") == "text" or "expected_origin" in value:
         origin = _validate_browser_navigation_target(value.get("expected_origin"))
@@ -7746,7 +7749,40 @@ def browser_semantic_observe(
         record, timeout_seconds=timeout_seconds,
         **({"observation_filter": selection} if selection else {}),
     )
-    state = adapter.observe_state()
+    started = time.monotonic()
+    try:
+        state = adapter.observe_state()
+    except _BrowserSemanticError as exc:
+        # A failed label lookup on one sibling aborts the strict name scan.
+        # Only a fresh, complete role scan can still prove positive labels.
+        # Never reuse its handles for actions or infer absence / uniqueness.
+        remaining = int(timeout_seconds - (time.monotonic() - started))
+        if (exc.result_code != "name-incomplete" or not selection
+                or selection.get("role") != "button" or not selection.get("name_contains")
+                or "context_scope_role" in selection or remaining < 5):
+            raise
+        scan = _browser_semantic_adapter(
+            record, timeout_seconds=remaining, observation_filter={"role": "button"},
+        ).observe_state()
+        if selection.get("expected_origin", scan["origin"]) != scan["origin"]:
+            raise
+        rows = scan["elements"]
+        unnamed = sum(not row["name"] for row in rows)
+        if not unnamed or len(rows) >= BROWSER_MAX_ELEMENTS:
+            raise
+        needle = selection["name_contains"].lower()
+        matches = [row for row in rows if needle in row["name"].lower()]
+        if not matches:
+            raise
+        # Domain-separate the read-only snapshot even if every label becomes
+        # available between observation and a subsequent action.
+        view_key = hmac.digest(handle_key, b"partial-button-observation-v1", "sha256")
+        state = {**scan, "observation_filter": selection, "elements": matches}
+        observation = _browser_observation(identifier, state, view_key)
+        observation["name_coverage"] = {
+            "inspected": len(rows), "unnamed": unnamed, "read_only": True,
+        }
+        return observation
     return _browser_observation(identifier, state, handle_key)
 
 
@@ -8063,6 +8099,7 @@ def _browser_public_observation(
         "snapshot_id": observation["snapshot_id"],
         "observed_at_unix": observation["observed_at_unix"],
         "ready_state": observation["ready_state"],
+        **({"name_coverage": observation["name_coverage"]} if "name_coverage" in observation else {}),
         **({"text_coverage": observation["text_coverage"]}
            if "text_coverage" in observation else {}),
         **({"text_frame_coverage": observation["text_frame_coverage"]}
@@ -8440,7 +8477,7 @@ def browser_semantic_gateway(
         fresh = browser_semantic_observe(
             identifier, timeout_seconds=timeout_seconds, observation_filter=selection,
         )
-        if (len(fresh["elements"]) != 1
+        if ("name_coverage" in fresh or len(fresh["elements"]) != 1
                 or fresh["elements"][0]["name"] != selection["name_contains"]
                 or fresh["origin"] != selection["expected_origin"]):
             raise ValueError("native form field or pointer target is absent, ambiguous or not an exact match")
