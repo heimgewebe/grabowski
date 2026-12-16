@@ -45,9 +45,14 @@ NATIVE_DAY2_PROMOTE_OPERATION = "native-nix-day2-promote"
 NATIVE_APP_RELEASE_OPERATION = "native-nix-app-release"
 NATIVE_CHRONIK_RELEASE_OPERATION = "native-chronik-outbox-release"
 MUSE_ENROLLMENT_OPERATION = "muse-operator-enroll"
+MUSE_READ_WRITE_ENROLLMENT_OPERATION = "muse-operator-enroll-read-write"
 MUSE_REVOCATION_OPERATION = "muse-operator-revoke"
 _MUSE_CONFIRMATIONS = {MUSE_ENROLLMENT_OPERATION: "enroll-muse-read-only",
+                       MUSE_READ_WRITE_ENROLLMENT_OPERATION: "enroll-muse-read-write",
                        MUSE_REVOCATION_OPERATION: "revoke-muse"}
+# Only purpose-built operations, never raw filesystem, terminal or secret access.
+_MUSE_OPERATOR_READ_TOOLS = ("grabowski_friction_summary", "grabowski_status")
+_MUSE_OPERATOR_WRITE_TOOLS = ("grabowski_friction_record",)
 _MUSE_PRINCIPAL = "muse-operator"
 _MUSE_UNITS = ("grabowski-transport-ingress-muse-operator.service",
                "grabowski-external-connector-muse-operator.service")
@@ -1732,11 +1737,16 @@ def _muse_lifecycle_plan(operation: str, parameters: dict[str, str] | None) -> d
     expected = {"confirmation": _MUSE_CONFIRMATIONS[operation]}
     if parameters is not None and parameters != expected:
         raise ValueError("Muse operation requires its exact fixed confirmation")
-    enroll = operation == MUSE_ENROLLMENT_OPERATION
+    read_write = operation == MUSE_READ_WRITE_ENROLLMENT_OPERATION
+    enroll = read_write or operation == MUSE_ENROLLMENT_OPERATION
+    description = {
+        MUSE_ENROLLMENT_OPERATION: "Enroll Muse with an enforced status-only policy.",
+        MUSE_READ_WRITE_ENROLLMENT_OPERATION: "Enroll Muse with a fixed, enforced operator allowlist.",
+        MUSE_REVOCATION_OPERATION: "Revoke only the separate Muse principal's credentials.",
+    }
     return {
         "name": operation,
-        "description": ("Enroll only the separate Muse principal with an enforced status-only policy."
-                        if enroll else "Revoke only the separate Muse principal's credentials."),
+        "description": description[operation],
         "parameter_names": ["confirmation"],
         "confirmation": expected["confirmation"],
         "effect": "fixed_principal_credential_lifecycle",
@@ -1752,6 +1762,8 @@ def _muse_lifecycle_plan(operation: str, parameters: dict[str, str] | None) -> d
 
 def _require_muse_owner_admission(operation: str, parameters: dict[str, str],
                                   ctx: base.Context | None) -> None:
+    if ctx is None:
+        raise PermissionError("Muse lifecycle requires authenticated primary owner")
     authorization = base._transport_authorize_connector_tool(
         ctx, "grabowski_operation_run", {"operation": operation, "parameters": parameters})
     if (not isinstance(authorization, dict)
@@ -1859,16 +1871,22 @@ class _MuseEnrollmentRollbackError(RuntimeError):
     """Some owned entries could not safely be rolled back."""
 
 
-def _muse_enroll(paths: tuple[Path, Path, Path]) -> dict[str, Any]:
+def _muse_enroll(paths: tuple[Path, Path, Path], *, read_write: bool) -> dict[str, Any]:
     internal, external, policy = paths
     if any(_muse_private_identity(path) is not None for path in paths):
         raise RuntimeError("Muse credential state exists; no implicit replacement or retry")
     if not base._transport_connector_identity_required():
         raise PermissionError("Muse enrollment requires enforced transport identity")
     manager = getattr(base.mcp, "_tool_manager", None)
-    if (manager is None or base._transport_tool_read_only_hint(
-            manager.get_tool("grabowski_status")) is not True):
-        raise RuntimeError("Muse bootstrap status tool is not explicitly read-only")
+    read_tools = _MUSE_OPERATOR_READ_TOOLS if read_write else ("grabowski_status",)
+    write_tools = _MUSE_OPERATOR_WRITE_TOOLS if read_write else ()
+    registered = base._transport_registered_tool_names()
+    for expected, names in ((True, read_tools), (False, write_tools)):
+        for name in names:
+            if (manager is None or name not in registered
+                    or base._transport_tool_read_only_hint(manager.get_tool(name)) is not expected):
+                raise RuntimeError(f"Muse tool registration or effect mismatch: {name}")
+    allowed_tools = sorted((*read_tools, *write_tools))
     _require_muse_native_units()
     enrolled = {token for _, token in base._transport_enrolled_connector_capabilities()}
     internal_value = secrets.token_urlsafe(48)
@@ -1876,8 +1894,8 @@ def _muse_enroll(paths: tuple[Path, Path, Path]) -> dict[str, Any]:
     if internal_value == external_value or {internal_value, external_value} & enrolled:
         raise RuntimeError("Muse credential independence check failed")
     document = {"schema_version": 2, "connector_id": _MUSE_PRINCIPAL,
-                "mode": "allowlist", "read_only_only": True,
-                "allowed_tools": ["grabowski_status"], "gateway_tools": []}
+                "mode": "allowlist", "read_only_only": not read_write,
+                "allowed_tools": allowed_tools, "gateway_tools": []}
     created: list[tuple[Path, tuple[int, int]]] = []
     try:
         # The internal authority becomes visible last, after policy and
@@ -1912,8 +1930,8 @@ def _muse_enroll(paths: tuple[Path, Path, Path]) -> dict[str, Any]:
                 "Muse enrollment rollback incomplete: " + ", ".join(incomplete)
                 + "; reconcile before retry") from failure
         raise
-    return {"credentials_provisioned": True, "read_only_only": True,
-            "allowed_tools": ["grabowski_status"], "service_activation_performed": False}
+    return {"credentials_provisioned": True, "read_only_only": not read_write,
+            "allowed_tools": allowed_tools, "service_activation_performed": False}
 
 
 def _muse_revoke(paths: tuple[Path, Path, Path]) -> dict[str, Any]:
@@ -1959,8 +1977,9 @@ def _run_muse_lifecycle(operation: str, parameters: dict[str, str] | None,
         base._append_audit({"operation": operation, "principal": _MUSE_PRINCIPAL,
                             "phase": "admitted", "timestamp_unix": int(time.time())})
         try:
-            outcome = (_muse_enroll(paths) if operation == MUSE_ENROLLMENT_OPERATION
-                       else _muse_revoke(paths))
+            outcome = (_muse_revoke(paths) if operation == MUSE_REVOCATION_OPERATION
+                       else _muse_enroll(
+                           paths, read_write=operation == MUSE_READ_WRITE_ENROLLMENT_OPERATION))
         except Exception as failure:
             audit = {"operation": operation, "principal": _MUSE_PRINCIPAL,
                      "phase": "failed", "timestamp_unix": int(time.time())}

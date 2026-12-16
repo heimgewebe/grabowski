@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import os
 from pathlib import Path
 import stat
@@ -264,3 +266,154 @@ def tool_allowed(policy: dict[str, Any], tool_name: str) -> bool:
     if not isinstance(allowed, list):
         raise ConnectorPolicyError("connector tool allowlist is invalid")
     return name in allowed
+
+
+def _nabu_registration(p: dict[str, Any]) -> bool:
+    obj = p.get("objective")
+    criteria = p.get("acceptance")
+    if (set(p) != {"obligation_id", "objective", "acceptance"}
+            or not isinstance(obj, str) or not 12 <= len(obj) <= 600
+            or not isinstance(criteria, list) or len(criteria) != 1
+            or not isinstance(criteria[0], dict)):
+        return False
+    desc = criteria[0].get("description")
+    if (not isinstance(desc, str) or not 12 <= len(desc) <= 500
+            or criteria != [{"id": "result", "description": desc}]
+            or obj.strip() != obj or desc.strip() != desc):
+        return False
+    digest = hashlib.sha256((obj + "\n" + desc).encode()).hexdigest()
+    return p["obligation_id"] == "goo-nabu-" + digest[:20]
+
+
+# The client can finish only its bounded status query. Check the immutable
+# original request here; never let a caller self-classify arbitrary work.
+_STATUS_OBJECTIVE_WORDS = frozenset("""
+pruefe ueberpruefe kontrolliere checke ermittle bitte jetzt einmal nur den des die der
+seinen seinem aktuellen lokalen status gesundheitsstatus zustand erreichbarkeit von
+grabowski operators operator und wie viele anzahl registrierten registriert
+mcp werkzeuge tools bereitstehen sind berichte ob er ohne systemaenderungen vorzunehmen
+""".split())
+_STATUS_ACCEPTANCE_WORDS = frozenset("""
+fertig wenn status und toolanzahl werkzeuganzahl healthy wert belegt sind
+stehen fest erfolg erfolgreich die der registrierten mcp werkzeuge
+tools anzahl ist belegbar beweise nachgewiesen berichtet
+""".split())
+
+
+def _status_words(value: str) -> set[str] | None:
+    if not isinstance(value, str) or not value or len(value) > 260:
+        return None
+    value = value.casefold().translate(str.maketrans({
+        "ä": "ae", "ö": "oe", "ü": "ue", "ß": "ss",
+    }))
+    if re.fullmatch(r"[a-z0-9 ,.!?\-]+", value) is None:
+        return None
+    return set(re.findall(r"[a-z0-9]+", value))
+
+
+def _bounded_operator_status_request(objective: str, acceptance: str) -> bool:
+    """Never guess authority to run non-status work from spoken text."""
+    o, a = _status_words(objective), _status_words(acceptance)
+    return bool(
+        o and a and len(acceptance) <= 180
+        and o <= _STATUS_OBJECTIVE_WORDS and a <= _STATUS_ACCEPTANCE_WORDS
+        and o & {"pruefe", "ueberpruefe", "kontrolliere", "checke", "ermittle"}
+        and o & {"status", "gesundheitsstatus", "zustand", "erreichbarkeit"}
+        and o & {"werkzeuge", "tools"}
+        and a & {"healthy", "status"}
+        and a & {"werkzeuganzahl", "toolanzahl", "werkzeuge", "tools"}
+        # A measured Healthy value may be false. Never auto-complete a
+        # predicate that requires the operator to BE healthy.
+        and ("healthy" not in a or ("wert" in a and "ist" not in a))
+        and ("belegt" in a or {"stehen", "fest"} <= a)
+    )
+
+
+
+def _nabu_status_close(p: dict[str, Any], status_reader: Any) -> bool:
+    from grabowski_operator_obligation import (
+        _read_private_json, _record_path, _validate_open_record,
+    )
+    oid = p.get("obligation_id")
+    if not isinstance(oid, str) or not re.fullmatch(r"goo-nabu-[a-f0-9]{20}", oid):
+        return False
+    record, _ = _read_private_json(_record_path(oid, "open.json"))
+    _validate_open_record(record, expected_id=oid)
+    original = {key: record[key] for key in ("obligation_id", "objective", "acceptance")}
+    if not _nabu_registration(original) or not _bounded_operator_status_request(
+        original["objective"], original["acceptance"][0]["description"]
+    ):
+        return False
+    status = status_reader()
+    observed = {"healthy": status["healthy"],
+                "registered_tools": status["tool_contract"]["registered_tool_count"]}
+    digest = hashlib.sha256(json.dumps(observed, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return (p == {
+        "obligation_id": oid, "outcome": "completed",
+        "closure_classification": {"convergence_required": False, "reason": "process_only"},
+        "evidence": [{"acceptance_id": "result", "status": "passed", "source": "runtime",
+                      "reference": "grabowski_status:minimal", "sha256": digest}],
+    } and p["closure_classification"]["convergence_required"] is False)
+
+
+def _nabu_browser(a: dict[str, Any]) -> bool:
+    argv = a.get("argv")
+    prefix = ["/run/current-system/sw/bin/kstart", "--desktopfile", "nabu-chatgpt",
+              "--", "/home/alex/.nix-profile/bin/google-chrome", "--profile-directory=Default"]
+    if (not isinstance(argv, list) or argv[:-1] != prefix
+            or a != {"argv": argv, "host": "heim-pc", "runtime_seconds": 60,
+                     "resource_keys": [], "resume_policy": "never"}):
+        return False
+    url = argv[-1]
+    return isinstance(url, str) and (
+        url in ("https://chatgpt.com/", "https://chatgpt.com/?mode=voice")
+        or re.fullmatch(
+            r"https://chatgpt\.com/\?prompt=(?:[A-Za-z0-9._~-]|%[A-F0-9]{2})+"
+            r"(?:&nabu_ts=[0-9]{10}&nabu_nonce=[0-9a-f]{24}&nabu_sig=[0-9a-f]{64})?", url
+        ) is not None and len(url) <= 4800 + len("https://chatgpt.com/?prompt=")
+    )
+
+
+def nabu_allowed(name: str, arguments: Any, status_reader: Any, *, nested: bool = False) -> bool:
+    """Check both the carrier and its exact domain target. Never recurse twice."""
+    if not isinstance(arguments, dict):
+        return False
+    a = {k: v for k, v in arguments.items() if k not in ("reason", "user_intent")}
+    if name == "grabowski_status":
+        return a == {"view": "minimal"}
+    if name == "grabowski_task_list":
+        return a == {"view": "minimal", "limit": 5}
+    if name == "grabowski_task_status":
+        return set(a) == {"task_id"} and isinstance(a["task_id"], str) and bool(
+            re.fullmatch(r"[a-zA-Z0-9-]{8,64}", a["task_id"]))
+    if name == "grabowski_task_start":
+        return _nabu_browser(a)
+    if name != "grip_run" or set(a) != {"name", "parameters", "allow_mutation"}:
+        return False
+    grip, p, write = a["name"], a["parameters"], a["allow_mutation"]
+    if not isinstance(p, dict) or type(write) is not bool:
+        return False
+    if grip == "operator-obligation-status":
+        oid = p.get("obligation_id")
+        return (not write and set(p) == {"obligation_id"} and isinstance(oid, str)
+                and bool(re.fullmatch(r"goo-[a-z0-9][a-z0-9-]{7,79}", oid)))
+    if grip == "operator-obligation-open":
+        return write and _nabu_registration(p)
+    if grip == "operator-obligation-close":
+        return write and _nabu_status_close(p, status_reader)
+    if nested or grip != "transport-roundtrip":
+        return False
+    keys = {"action", "target_tool_name", "target_arguments"}
+    if p.get("action") == "execute":
+        keys.add("challenge_receipt_sha256")
+        receipt = p.get("challenge_receipt_sha256")
+        if not isinstance(receipt, str) or not re.fullmatch(r"[a-f0-9]{64}", receipt):
+            return False
+    elif p.get("action") != "begin":
+        return False
+    target, args = p.get("target_tool_name"), p.get("target_arguments")
+    if set(p) != keys or not nabu_allowed(target, args, status_reader, nested=True):
+        return False
+    return write is (target == "grabowski_task_start" or (
+        target == "grip_run" and args.get("allow_mutation") is True
+    ))

@@ -1569,6 +1569,26 @@ def _claude_subscription_route_authenticated(auth: dict[str, Any]) -> bool:
     return False
 
 
+def _review_inventory(provider: Any) -> dict[str, Any]:
+    """Never advertise expired reused inventory as a current model observation."""
+    inventory = provider.get("review_model_inventory") if isinstance(provider, dict) else None
+    if not isinstance(inventory, dict):
+        return {"status": "unverified"}
+    # A legacy, pre-cache probe is a full observation bounded by the existing
+    # one-hour catalog freshness. New timed inventories have their own age.
+    if inventory.get("status") == "observed" and any(
+        field in inventory for field in (
+            "inventory_observed_at", "inventory_reused", "account_binding_sha256",
+        )
+    ):
+        from grabowski_codex_preflight import reusable_model_inventory
+
+        if not reusable_model_inventory(inventory, inventory.get("account_binding_sha256")):
+            return {"status": "unavailable", "reason": "model_inventory_stale_or_unbound",
+                    "models": {}, "unconfigured_models": []}
+    return inventory
+
+
 def _route_available(
     route: dict[str, Any],
     catalog: dict[str, Any],
@@ -1587,7 +1607,7 @@ def _route_available(
     ):
         return False, "Codex model is absent"
     if harness == "codex" and route.get("requires_live_model_inventory") is True:
-        inventory = providers.get("codex", {}).get("review_model_inventory")
+        inventory = _review_inventory(providers.get("codex"))
         if (
             not isinstance(inventory, dict)
             or inventory.get("status") != "observed"
@@ -1603,7 +1623,7 @@ def _route_available(
         ):
             return False, "Codex model or effort is absent from authenticated inventory"
     if harness == "codex" and route.get("review_only") is True:
-        inventory = providers.get("codex", {}).get("review_model_inventory")
+        inventory = _review_inventory(providers.get("codex"))
         if isinstance(inventory, dict) and inventory.get("status") == "unavailable":
             if inventory.get("reason") in {
                 "chatgpt_auth_unavailable", "provider_auth_mismatch",
@@ -1679,13 +1699,13 @@ def _route_available(
         if expected is not None and expected not in local_names:
             return False, "local model is absent"
     if harness == "codex" and route.get("review_only") is True:
-        inventory = providers.get("codex", {}).get("review_model_inventory")
+        inventory = _review_inventory(providers.get("codex"))
         if not isinstance(inventory, dict) or inventory.get("status") != "observed":
             return True, "configured Codex reviewer fallback; exact pre-inference preflight required"
         return True, "exact reviewer model and effort observed in authenticated Codex inventory"
     if harness == "claude":
         if route.get("review_only") is True and route.get("paid_only") is not True:
-            inventory = providers.get("claude", {}).get("review_model_inventory")
+            inventory = _review_inventory(providers.get("claude"))
             if isinstance(inventory, dict) and inventory.get("status") == "observed":
                 aliases = inventory.get("aliases", {})
                 pending = inventory.get("qualification_required", [])
@@ -2763,11 +2783,11 @@ def _catalog_route_health(
         providers = state["catalog"]["providers"]
         if route["harness"] == "claude":
             # The picker is not a model turn or entitlement proof.
-            inventory = providers.get("claude", {}).get("review_model_inventory", {})
+            inventory = _review_inventory(providers.get("claude"))
             if inventory.get("subscription_entitlement_verified") is not True:
                 pending.append("Claude exact execution entitlement unverified")
         if route["harness"] == "codex" and route.get("review_only") is True:
-            inventory = providers.get("codex", {}).get("review_model_inventory", {})
+            inventory = _review_inventory(providers.get("codex"))
             if (inventory.get("status") != "observed"
                     or inventory.get("remote_usage_authenticated") is not True):
                 pending.append("exact Codex reviewer pre-inference preflight required")
@@ -2926,9 +2946,7 @@ def grabowski_coding_agent_catalog(include_disabled: bool = False) -> dict[str, 
         ),
         "state_error_type": state_error_type,
         "review_model_inventory": {
-            provider: state.get("catalog", {}).get("providers", {}).get(provider, {}).get(
-                "review_model_inventory", {"status": "unverified"}
-            )
+            provider: _review_inventory(state.get("catalog", {}).get("providers", {}).get(provider))
             for provider in ("codex", "claude")
         } if _state_catalog_fresh(state) else {
             provider: {"status": "stale"} for provider in ("codex", "claude")

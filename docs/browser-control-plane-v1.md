@@ -1,5 +1,64 @@
 # Browser Control Plane v1
 
+## Gezielte Beobachtung und Bedienung
+
+Bei `grabowski_browser_worker_semantic` bindet `expected_origin` die Auswahl
+an den geöffneten Tab. Für ein benanntes Ziel dienen `role` und der exakte
+Name in `name_contains`. Für ein unbeschriftetes Ziel liefert
+`{"role":"visual","expected_origin":"https://example.org","x":"320","y":"200"}`
+den Treffer in CSS-Pixeln relativ zum sichtbaren Fenster. Die Koordinaten
+sind Dezimalstrings. Ein verdecktes oder ersetztes Ziel neu beobachten.
+
+1. Mit `observe` Snapshot und Element ermitteln.
+2. Mit `act` denselben Filter und beide IDs verwenden. `inspect_view` liefert
+   in `target_detail` den JPEG-Ausschnitt als Base64 sowie Lage und Größe
+   in CSS-Pixeln. Der Ausschnitt ist höchstens 640 × 400 Pixel groß.
+   Bei erkannten, potenziell sichtbaren Zugangsfeldern im Dokument oder
+   eingebetteten Dokumenten im Ausschnitt wird kein Bild ausgegeben.
+   Bilder und Werte vertraulich behandeln.
+3. `read_value` liefert den vollständigen Wert eines Formularfelds, bei
+   Auswahlfeldern alle ausgewählten Optionen. Für eindeutige benannte Felder
+   kann der Server die IDs selbst ermitteln. Die Ausgabe ist auf 48000 Bytes
+   begrenzt. Zu große Antworten scheitern ohne abgeschnittenen Erfolgswert.
+4. `mouse_move` und `mouse_click` adressieren den Treffer. Für `key_press`
+   muss das Element den Fokus besitzen. `text_value` nimmt Pfeiltasten
+   (etwa `ArrowDown`), Home, End, PageUp, PageDown, Escape oder Tab an.
+   Shift+Tab, Shift+ArrowLeft, Shift+ArrowRight, Shift+Home und Shift+End
+   bewegen den Fokus oder erweitern die Auswahl. Control+a, Backspace und
+   Delete gelten für bearbeitbare Textfelder. Enter und Space aktivieren
+   ausgewiesene Bedienelemente. Texteingabe erfolgt über die Feldaktionen.
+   Nach der Bedienung die fachliche Wirkung separat prüfen. Bei unklarem
+   Ausgang keine Wiederholung ohne neuen Befund.
+
+Ein visueller Punkt kann auf dem SVG eines Bedienelements liegen. Vor dem
+Klick prüft der Worker auch die umgebenden Elemente. Ein einfacher Link im
+selben Tab erfordert ein visuelles Ziel mit gebundener Adresse derselben
+Origin. Bei unklarer Wirkung zuerst den neuen Zustand lesen. Die Ablehnungen
+`focus_required`, `unbound_pointer` und `unsafe_control` unterscheiden fehlenden
+Fokus, fehlende Bedienhinweise und blockierte Bedienelemente. Anwendungslogik
+hinter einem JavaScript-Ereignis lässt sich aus HTML allein nicht beweisen.
+Vor Aktivierung fachliche Wirkung und Auftrag prüfen.
+
+- `mouse_double_click` prüft das Ziel vor beiden Klicks und ist außerhalb
+  von Formularen für Flächen ohne Link oder Schaltfläche vorgesehen.
+- `mouse_wheel` nutzt `text_value` für die vertikale Bewegung in CSS-Pixeln,
+  beispielsweise `320` oder `-200`. Der Betrag darf höchstens 1200 sein.
+- `mouse_drag` erwartet einen relativen Versatz wie `50,0`. Der Pfad muss in
+  derselben Zeichenfläche, Liste, Baumansicht, Tabelle oder demselben
+  Schieberegler bleiben. Die linke Maustaste wird auch bei Abbruch freigegeben,
+  solange der Transport funktioniert.
+
+Eine an die Origin gebundene Beobachtung prüft die Dokumentidentität nach
+dem Lesen und darf einen vorübergehenden Lesefehler einmal auffangen.
+Eine leere Adresse desselben persönlichen Tabs wird kurz abgewartet. Eine
+fremde Origin, ein geschlossener Tab oder ein Widerruf beenden den Zugang.
+Bedienaktionen werden nie automatisch wiederholt.
+
+Eine wiederverwendete persönliche Verbindung behält ihre ursprüngliche
+Laufzeit. `remaining_seconds` gibt die verbleibende Zeit zum Abrufzeitpunkt
+an. Ein übergroßes Leseergebnis beendet die Verbindung nicht. Bei ungeklärtem
+Schreibausgang bleiben die bisherigen Schutzmaßnahmen wirksam.
+
 ## Zweck
 
 Die Browser-Control-Plane hält die dauerhafte Browserautorität in Grabowski und trennt sie von einem einzelnen Browser, Transportprotokoll oder Vendor-MCP. Sie ergänzt den bestehenden Browser-Worker-Lifecycle, ersetzt ihn aber nicht.
@@ -179,7 +238,12 @@ Beispiel für eine isolierte Web-App:
 {"operator_profile":"example-app","args":["--app=https://example.com/"]}
 ```
 
-Der Start liefert zusätzlich `reused`. Ein vorhandener Worker wird nur
+Der Start liefert zusätzlich `reused` und `remaining_seconds`. Der Aufrufer
+verwendet denselben Profilnamen und dieselben Startparameter für die
+Wiederaufnahme. Eine kurzzeitig fehlende Zielseite wird beim Wiederverwenden
+begrenzt nachgeprüft. Ein neuer Worker benötigt neue Snapshot- und Element-IDs.
+Eine persönliche Anmeldung wird niemals in das verwaltete Profil kopiert.
+Ein vorhandener Worker wird nur
 wiederverwendet, wenn Startargumente, Runtime, Browseridentität, Profil und
 Port-Leases exakt übereinstimmen und ein eindeutiges CDP-Seitenziel erreichbar
 ist. Andernfalls wird ein nicht passender aktiver Worker nicht automatisch
@@ -656,6 +720,19 @@ gestartet sein; Referenz: [Chrome DevTools MCP – AutoConnect](https://github.c
    der native Browser-WebSocket wird nur einmal aufgebaut. Erst nach
    bestätigtem Chrome-Protokollhandshake und eindeutiger Zielsession ist der
    Connector `ready`. Bis dahin bleibt jede semantische Aktion gesperrt.
+   Der private, authentifizierte Status ist bereits während des Aufbaus
+   verfügbar. `pending-handshake` bedeutet, dass der WebSocket noch nicht
+   geöffnet ist. Das sagt nichts über eine Ablehnung oder einen sichtbaren
+   Dialog aus. Danach unterscheiden `pending-verify-upgrade`, `pending-version`,
+   `pending-discovery`, `pending-attach` und `pending-target` die erneute
+   Identitätsprüfung, Protokollantwort, Zielsuche, Anbindung und Rückprüfung.
+   Die Freigabe gehört zur ursprünglichen Verbindung. Ein erneuter Start
+   für dieselbe Origin verwendet den laufenden Worker mit seiner Restlaufzeit.
+   Die Wartezeit endet mit Transportabbruch, Verifierverlust, Stop oder
+   Ablauf der ursprünglichen Unit. Die Protokollfrist für die Versionsantwort
+   beginnt erst nach dem Upgrade. Ein Dialog für eine beendete Verbindung
+   kann keinen späteren Worker freigeben. Vor einem neuen Anschluss den
+   terminalen Status und die Freigabe von Profil und Port prüfen.
 5. Die vorhandenen snapshotgebundenen Beobachtungen und semantischen Aktionen
    arbeiten über dieselbe private Verbindung, an exakt einem Tab und einer
    Origin. Tabwechsel, Origin-Drift, Ablehnung, Widerruf, Timeout und

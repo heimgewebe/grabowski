@@ -55,6 +55,8 @@ _SCALAR_RECORD_FIELDS = (
     "retention_effect_retried",
     "launcher_returncode",
     "launcher_outcome_unknown",
+    "knowledge_record_sha256",
+    "knowledge_ledger_sha256",
     "recovery_required",
     "recovery_checked_at_unix",
     "resource_lease_expires_at_unix",
@@ -68,7 +70,10 @@ _STRING_LIST_RECORD_FIELDS = (
     "resource_keys",
     "requested_resource_keys",
 )
-_SHA256_RECORD_FIELDS = frozenset({"plan_sha256", "receipt_sha256", "intent_record_sha256"})
+_SHA256_RECORD_FIELDS = frozenset({
+    "plan_sha256", "receipt_sha256", "intent_record_sha256",
+    "knowledge_record_sha256", "knowledge_ledger_sha256",
+})
 _BOOLEAN_RECORD_FIELDS = frozenset({"completed", "retention_effect_retried"})
 _EXACT_FILTER_FIELDS = {
     "operation",
@@ -85,6 +90,8 @@ _EXACT_FILTER_FIELDS = {
     "plan_sha256",
     "receipt_sha256",
     "intent_record_sha256",
+    "event_id",
+    "knowledge_record_sha256",
 }
 _TRACE_SCALAR_FIELDS = (
     "task_id",
@@ -329,6 +336,14 @@ def _project_record(record: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
             continue
         value = record[key]
         if key in _SHA256_RECORD_FIELDS:
+            # Publication receipts legitimately lack a payload or ledger digest
+            # before capture or committed readback. Null is not malformed evidence.
+            if (
+                value is None
+                and record.get("operation") == "chronik-knowledge-publication"
+                and key in {"knowledge_record_sha256", "knowledge_ledger_sha256"}
+            ):
+                continue
             if (
                 isinstance(value, str)
                 and len(value) == 64
@@ -360,6 +375,20 @@ def _project_record(record: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
             projected[key] = value
         else:
             omitted.append(key)
+    if record.get("operation") == "chronik-knowledge-publication":
+        event_id = record.get("event_id")
+        if (isinstance(event_id, str) and event_id.startswith("sha256:")
+                and len(event_id) == 71
+                and all(char in "0123456789abcdef" for char in event_id[7:])):
+            projected["event_id"] = event_id
+        for key in ("queued", "ledger_verified", "outcome_unknown"):
+            if type(record.get(key)) is bool:
+                projected[key] = record[key]
+        for key in ("status", "validation_error"):
+            value = record.get(key)
+            if (isinstance(value, str) and 0 < len(value) <= 64
+                    and all(char in "abcdefghijklmnopqrstuvwxyz0123456789_" for char in value)):
+                projected[key] = value
     for key in _STRING_LIST_RECORD_FIELDS:
         if key not in record:
             continue
@@ -1466,7 +1495,9 @@ def trace_audit(
 
 
 def _has_failure_signal(record: dict[str, Any]) -> bool:
-    if record.get("launcher_outcome_unknown") is True or record.get("recovery_required") is True:
+    if any(record.get(key) is True for key in (
+        "outcome_unknown", "launcher_outcome_unknown", "recovery_required",
+    )):
         return True
     for key in ("returncode", "launcher_returncode"):
         value = record.get(key)

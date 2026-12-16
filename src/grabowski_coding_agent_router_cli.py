@@ -27,6 +27,7 @@ import grabowski_coding_agent_router as router
 from grabowski_codex_preflight import (
     CodexPreflightDenied,
     observe_codex_model_inventory,
+    reusable_model_inventory,
 )
 
 MAX_COMMAND_OUTPUT_BYTES = 256 * 1024
@@ -380,7 +381,10 @@ def _claude_auth_metadata(
             claude_headless_settings_path, prepare_external_agent_command,
             minimal_sandbox_argv, runtime_sandbox_argv,
         )
-        if claude_headless_settings_path() is None:
+        if claude_headless_settings_path() is None and not (
+            os.environ.get("GRABOWSKI_CLAUDE_AUTH_ROOT")
+            or os.environ.get("GRABOWSKI_CLAUDE_ROOT_CONFIG")
+        ):
             return _run_harness_metadata(harnesses, "claude", arguments, catalog)
         executable = harnesses.get("claude", {}).get("binary")
         if not isinstance(executable, str) or not Path(executable).is_absolute():
@@ -902,30 +906,49 @@ def _opencode_free_model_verified(models: list[str]) -> bool:
     )
 
 
-def _codex_review_inventory(catalog: dict[str, Any], *, available: bool) -> dict[str, Any]:
+def _codex_review_inventory(
+    catalog: dict[str, Any], *, available: bool,
+    cached_inventory: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     configured = set(_configured_models(catalog, "codex"))
     if not available:
         return {"status": "unavailable", "reason": "binary_unavailable",
                 "models": {}, "unconfigured_models": []}
+    denial = None
     try:
-        observation = observe_codex_model_inventory()
+        observation = (
+            observe_codex_model_inventory(cached_inventory=cached_inventory)
+            if cached_inventory is not None else observe_codex_model_inventory()
+        )
     except CodexPreflightDenied as exc:
-        return {"status": "unavailable", "reason": exc.code, "phase": exc.phase,
+        denial = {"status": "unavailable", "reason": exc.code, "phase": exc.phase,
                 "rpc_error_code": exc.rpc_error_code,
                 "rpc_error_kind": exc.rpc_error_kind,
                 **({"quota_diagnostic": exc.quota_diagnostic}
                    if exc.quota_diagnostic is not None else {}),
                 "models": {}, "unconfigured_models": []}
+        observation = exc.inventory_observation
+        if observation is None or exc.code != "remote_quota_exhausted":
+            return denial
     models = observation["models"]
-    return {
+    inventory = {
         "status": "observed",
         "source": "authenticated-codex-app-server",
         "models": models,
         "unconfigured_models": sorted(set(models) - configured),
         "configured_models_absent": sorted(configured - set(models)),
+        **{key: observation[key] for key in (
+            "account_binding_sha256", "inventory_observed_at",
+            "inventory_reused", "spark_model_verified",
+        ) if key in observation},
         "remote_usage_authenticated": True,
         "no_thread_request_sent": True,
     }
+    if denial is not None:
+        # Preserve independently authenticated discovery without granting the
+        # main-quota reviewer route or changing its failure classification.
+        return {**denial, "authenticated_model_inventory": inventory}
+    return inventory
 
 
 # The official Claude Agent SDK obtains model picker metadata from its
@@ -935,6 +958,97 @@ def _codex_review_inventory(catalog: dict[str, Any], *, available: bool) -> dict
 _CLAUDE_PICKER_REQUEST_ID = "grabowski-review-model-inventory"
 _CLAUDE_PICKER_FAMILIES = ("opus", "sonnet")
 _CLAUDE_PICKER_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+
+
+def _claude_review_binding(executable: str | None) -> str | None:
+    """Bind the selected native review auth material by file identity, not bytes.
+
+    The native sandbox already verifies the auth source and private permissions.
+    A replacement, rotation, or profile change invalidates this local identity.
+    """
+    if not isinstance(executable, str) or not Path(executable).is_absolute():
+        return None
+    try:
+        from grabowski_agent_sandbox import (
+            claude_headless_settings_path, prepare_external_agent_command,
+        )
+        headless = claude_headless_settings_path()
+        prepared = prepare_external_agent_command(
+            ["claude", "auth", "status"], claude_executable=executable,
+        )
+        identities = []
+        for source, target in prepared.extra_read_only:
+            # Dedicated settings contain only the native subscription token.
+            # In the standard profile, project state and general settings
+            # are not the account credential and may change every session.
+            if target.name != ("settings.json" if headless is not None else ".credentials.json"):
+                continue
+            metadata = source.lstat()
+            if (
+                not stat.S_ISREG(metadata.st_mode)
+                or metadata.st_uid != os.getuid()
+                or stat.S_IMODE(metadata.st_mode) & 0o077
+            ):
+                return None
+            identities.append([
+                str(target), metadata.st_dev, metadata.st_ino,
+                metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns,
+            ])
+        if not identities:
+            return None
+        return hashlib.sha256(
+            b"grabowski-claude-review-profile-v1\0"
+            + json.dumps([prepared.profile, sorted(identities)],
+                         separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+    except Exception:
+        return None
+
+
+def _claude_inventory_for_catalog(
+    catalog: dict[str, Any], models: dict[str, list[str]],
+) -> dict[str, Any]:
+    configured: dict[str, set[str]] = {}
+    for route in catalog["routes"]:
+        if (
+            route.get("harness") == "claude"
+            and route.get("enabled") is True
+            and route.get("review_only") is True
+            and route.get("paid_only") is not True
+        ):
+            model_arg = router._configured_model_arg(route)
+            if isinstance(model_arg, str):
+                configured.setdefault(model_arg, set()).add(route["effort"])
+    return {
+        "unconfigured_models": sorted(set(models) - set(configured)),
+        "qualification_required": sorted(
+            model for model, efforts in models.items()
+            if "high" not in configured.get(model, set()) or "high" not in efforts
+        ),
+    }
+
+
+def _claude_reusable_inventory(value: Any, binding: str) -> bool:
+    if not reusable_model_inventory(value, binding):
+        return False
+    aliases = value.get("aliases")
+    models = value["models"]
+    version = value.get("cli_version")
+    return (
+        value.get("source") == "claude-cli-initialize-model-picker"
+        and isinstance(version, str)
+        and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) is not None
+        and isinstance(aliases, dict)
+        and set(aliases) == set(_CLAUDE_PICKER_FAMILIES)
+        and all(isinstance(model, str)
+                and re.fullmatch(r"claude-" + family + r"-[0-9]+(?:-[0-9]+)*", model)
+                is not None for family, model in aliases.items())
+        and set(models) == set(aliases.values())
+        and all(set(efforts) <= _CLAUDE_PICKER_EFFORTS for efforts in models.values())
+        and value.get("model_execution_verified") is False
+        and value.get("subscription_entitlement_verified") is False
+        and value.get("no_model_request_sent") is True
+    )
 
 
 def _claude_picker_projection(stdout: str, catalog: dict[str, Any]) -> dict[str, Any]:
@@ -963,17 +1077,6 @@ def _claude_picker_projection(stdout: str, catalog: dict[str, Any]) -> dict[str,
         or len(version) > 32
     ):
         raise ValueError("invalid model picker metadata")
-    configured: dict[str, set[str]] = {}
-    for route in catalog["routes"]:
-        if (
-            route.get("harness") == "claude"
-            and route.get("enabled") is True
-            and route.get("review_only") is True
-            and route.get("paid_only") is not True
-        ):
-            model_arg = router._configured_model_arg(route)
-            if isinstance(model_arg, str):
-                configured.setdefault(model_arg, set()).add(route["effort"])
     aliases: dict[str, str] = {}
     models: dict[str, list[str]] = {}
     for row in rows:
@@ -1001,16 +1104,13 @@ def _claude_picker_projection(stdout: str, catalog: dict[str, Any]) -> dict[str,
         raise ValueError("incomplete subscription family picker")
     # Picker visibility is not provider entitlement or proof of execution.
     # Never promote an alias dynamically, and never infer Fable eligibility.
-    pending = sorted(model for model, efforts in models.items()
-                     if "high" not in configured.get(model, set()) or "high" not in efforts)
     return {
         "status": "observed",
         "source": "claude-cli-initialize-model-picker",
         "cli_version": version,
         "aliases": aliases,
         "models": models,
-        "unconfigured_models": sorted(set(models) - set(configured)),
-        "qualification_required": pending,
+        **_claude_inventory_for_catalog(catalog, models),
         "model_execution_verified": False,
         "subscription_entitlement_verified": False,
         "no_model_request_sent": True,
@@ -1020,6 +1120,9 @@ def _claude_picker_projection(stdout: str, catalog: dict[str, Any]) -> dict[str,
 def _claude_review_inventory(
     catalog: dict[str, Any], *, available: bool, auth: dict[str, Any],
     executable: str | None = None,
+    routine: bool = False,
+    account_binding: str | None = None,
+    cached_inventory: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     def unavailable(reason: str) -> dict[str, Any]:
         return {"status": "unavailable", "reason": reason, "models": {},
@@ -1032,6 +1135,24 @@ def _claude_review_inventory(
         return unavailable("subscription_auth_unavailable")
     if not isinstance(executable, str) or not Path(executable).is_absolute():
         return unavailable("binary_unavailable")
+    if routine and account_binding is not None:
+        if _claude_reusable_inventory(cached_inventory, account_binding):
+            # Auth was freshly checked against this same native profile.
+            # Do not relabel an old model enumeration as a fresh one.
+            return {
+                "status": "observed",
+                "source": "claude-cli-initialize-model-picker",
+                "cli_version": cached_inventory["cli_version"],
+                "aliases": cached_inventory["aliases"],
+                "models": cached_inventory["models"],
+                **_claude_inventory_for_catalog(catalog, cached_inventory["models"]),
+                "account_binding_sha256": account_binding,
+                "inventory_observed_at": cached_inventory["inventory_observed_at"],
+                "inventory_reused": True,
+                "model_execution_verified": False,
+                "subscription_entitlement_verified": False,
+                "no_model_request_sent": True,
+            }
     try:
         from grabowski_agent_sandbox import (
             prepare_external_agent_command, minimal_sandbox_argv, runtime_sandbox_argv,
@@ -1069,14 +1190,44 @@ def _claude_review_inventory(
             reason = "initialize_failed"
         return unavailable(reason)
     try:
-        return _claude_picker_projection(str(result.get("stdout", "")), catalog)
+        projection = _claude_picker_projection(str(result.get("stdout", "")), catalog)
+        if routine:
+            # Missing or changed identity must prevent reuse, not destroy a
+            # fresh metadata-only picker observation. Entitlement stays false.
+            if account_binding is not None and _claude_review_binding(executable) == account_binding:
+                projection.update(
+                    account_binding_sha256=account_binding,
+                    inventory_observed_at=_iso_now(timespec="microseconds"),
+                    inventory_reused=False,
+                )
+            else:
+                projection["inventory_reuse_status"] = "fresh_unbound_not_reusable"
+        return projection
     except (ValueError, TypeError):
         return unavailable("invalid_initialize_response")
 
 
-def _probe(catalog: dict[str, Any]) -> dict[str, Any]:
+def _previous_review_inventory(
+    previous_probe: dict[str, Any] | None, provider: str,
+) -> dict[str, Any] | None:
+    if not isinstance(previous_probe, dict):
+        return None
+    providers = previous_probe.get("providers")
+    entry = providers.get(provider) if isinstance(providers, dict) else None
+    inventory = entry.get("review_model_inventory") if isinstance(entry, dict) else None
+    if (provider == "codex" and isinstance(inventory, dict)
+            and inventory.get("status") == "unavailable"
+            and inventory.get("reason") == "remote_quota_exhausted"):
+        inventory = inventory.get("authenticated_model_inventory")
+    return inventory if isinstance(inventory, dict) else None
+
+
+def _probe(
+    catalog: dict[str, Any], *, previous_probe: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     harnesses = _binary_versions(catalog)
     providers: dict[str, Any] = {}
+    routine = previous_probe is not None
 
     codex_available = harnesses.get("codex", {}).get("available") is True
     providers["codex"] = {
@@ -1087,9 +1238,12 @@ def _probe(catalog: dict[str, Any]) -> dict[str, Any]:
         "models_source": "configured-only",
         "review_model_inventory": _codex_review_inventory(
             catalog, available=codex_available,
+            cached_inventory=_previous_review_inventory(previous_probe, "codex"),
         ),
     }
 
+    claude_executable = harnesses.get("claude", {}).get("binary")
+    claude_binding_before = _claude_review_binding(claude_executable) if routine else None
     claude_status = _claude_auth_metadata(harnesses, catalog, ["auth", "status"])
     claude_auth: dict[str, Any] = {}
     if claude_status.get("ok") is True or claude_status.get("returncode") == 1:
@@ -1102,19 +1256,27 @@ def _probe(catalog: dict[str, Any]) -> dict[str, Any]:
         if isinstance(value, dict) and isinstance(value.get("loggedIn"), bool):
             if claude_status.get("ok") is True or value["loggedIn"] is False:
                 claude_auth = _claude_auth_summary(value)
+    claude_lifetime = _claude_native_signin_status(
+        harnesses, catalog, claude_status, claude_auth
+    )
+    claude_binding_after = _claude_review_binding(claude_executable) if routine else None
+    claude_binding = (
+        claude_binding_before if claude_binding_before == claude_binding_after else None
+    )
     providers["claude"] = {
         "available": harnesses.get("claude", {}).get("available") is True,
         "auth": claude_auth,
-        "signin_lifetime": _claude_native_signin_status(
-            harnesses, catalog, claude_status, claude_auth
-        ),
+        "signin_lifetime": claude_lifetime,
         "models": _configured_models(catalog, "claude"),
         "models_source": "configured-only",
         "review_model_inventory": _claude_review_inventory(
             catalog,
             available=harnesses.get("claude", {}).get("available") is True,
             auth=claude_auth,
-            executable=harnesses.get("claude", {}).get("binary"),
+            executable=claude_executable,
+            routine=routine,
+            account_binding=claude_binding,
+            cached_inventory=_previous_review_inventory(previous_probe, "claude"),
         ),
     }
 
@@ -1883,7 +2045,8 @@ def main(argv: list[str] | None = None) -> int:
                 # collection as well as persistence using the existing state lock;
                 # neither start nor finish order alone can order overlapping reads.
                 with _exclusive_state_write_lock(router._state_path()):
-                    output = _probe(catalog)
+                    previous = router._load_state().get("catalog", {})
+                    output = _probe(catalog, previous_probe=previous if isinstance(previous, dict) else {})
                     if not _write_probe_locked(output, validation):
                         raise CodingAgentRouterCliError("probe observation was not newer than stored state")
         elif arguments.command == "codex-review-inventory":

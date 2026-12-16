@@ -421,6 +421,13 @@ class AgentBootstrapTests(unittest.TestCase):
         }
         capsule = module.agent_bootstrap()
         self.assertEqual(capsule["reuse_before_build"], policy)
+        practice = capsule["diagnostic_practice"]
+        self.assertIn("regression", practice["when"])
+        self.assertIn("resolved_locator.diagnosticToolkit", practice["host_fallback"])
+        self.assertEqual(capsule["countercheck"]["diagnostics"], {
+            "tool": policy["host_capability_tool"], "intent": "host.diagnostics",
+        })
+        self.assertFalse(capsule["automatic_live_routing_enabled"])
         self.assertTrue(
             capsule["call_rules"][
                 "reuse_existing_capability_before_new_infrastructure"

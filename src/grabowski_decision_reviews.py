@@ -2691,7 +2691,158 @@ def _validated_review_role_evidence(
             result is None
             and _proven_claude_unattributed_failure_before_review(receipt, provenance)
         ),
+        "no_review_document_produced": (
+            result is None and _no_review_document_produced(receipt)
+        ),
     }
+
+
+# A failed attempt is only retryable when its complete provider output holds
+# no trace of a review verdict at all. Any review document under the contract
+# needs a "verdict" key, so its mere presence (after normalization) keeps the
+# attempt fail-closed. This is deliberately a presence test, not a parser:
+# it cannot be defeated by escapes, whitespace, duplicate keys or nesting.
+_VERDICT_TOKENS = ("verdict", "rejectthisrevision", "needschange")
+_UNICODE_ESCAPE_RE = re.compile(r"\\u([0-9a-fA-F]{4})")
+_MAX_STREAM_DEPTH = 64
+
+
+def _normalized(text: str) -> str:
+    for _ in range(4):
+        decoded = _UNICODE_ESCAPE_RE.sub(lambda m: chr(int(m.group(1), 16)), text)
+        decoded = decoded.replace("\\", "")
+        if decoded == text:
+            break
+        text = decoded
+    return re.sub(r"[^0-9a-z]", "", text.casefold())
+
+
+class _DuplicateMember(Exception):
+    pass
+
+
+def _unique_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise _DuplicateMember(key)
+        result[key] = value
+    return result
+
+
+def _event_text_groups(tail: str) -> list[str] | None:
+    """Concatenate string values per (event type, full key path) in order.
+
+    Split fragments of one text (e.g. top-level Grok text.data) are rejoined
+    without contamination by other event types or by nested fields that
+    share a leaf name. Iterative, depth-bounded traversal; None when the
+    output is nested beyond the bound, has duplicate members, has a
+    JSON-shaped line that does not decode, or mixes JSON events with
+    undecodable lines.
+    """
+    groups: dict[tuple[str, tuple[str, ...]], list[str]] = {}
+    decoded_lines = 0
+    undecodable_lines = 0
+    for line in tail.splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line, object_pairs_hook=_unique_members)
+        except _DuplicateMember:
+            # A duplicate member silently drops content on decode; the
+            # extractor rejects such streams, so never call them retryable.
+            return None
+        except (ValueError, RecursionError):
+            if line.lstrip().startswith(("{", "[")):
+                # A JSON-shaped line that does not decode is an
+                # unreconstructable event, even when no line decodes: it may
+                # hold a fragment of a verdict split across events.
+                return None
+            undecodable_lines += 1
+            continue
+        decoded_lines += 1
+        event_type = event.get("type") if isinstance(event, dict) else None
+        label = event_type if isinstance(event_type, str) else ""
+        stack: list[tuple[Any, tuple[str, ...], int]] = [(event, (), 0)]
+        while stack:
+            value, path, depth = stack.pop()
+            if depth > _MAX_STREAM_DEPTH:
+                return None
+            if isinstance(value, str):
+                groups.setdefault((label, path), []).append(value)
+            elif isinstance(value, dict):
+                stack.extend(
+                    (item, (*path, str(name)), depth + 1)
+                    for name, item in reversed(list(value.items()))
+                )
+            elif isinstance(value, list):
+                stack.extend((item, (*path, "[]"), depth + 1) for item in reversed(value))
+    if decoded_lines and undecodable_lines:
+        # A JSON stream with a malformed line cannot be reconstructed: the
+        # skipped line may hold a fragment of a verdict. Plain-text output
+        # (no JSON line at all) is still scanned raw.
+        return None
+    return ["".join(values) for values in groups.values()]
+
+
+def _complete_output_mentions_verdict(receipt: dict[str, Any]) -> bool | None:
+    """True when the complete provider output contains any verdict token.
+
+    None when the receipt does not hold the complete output (bounded tail
+    truncated) or the output is nested beyond the bound: that is substantial
+    or unusual provider output, not a pure infrastructure failure.
+    """
+    texts: list[str] = []
+    for tail_key, bytes_key in (("stdout_tail", "stdout_bytes"), ("stderr_tail", "stderr_bytes")):
+        tail = receipt.get(tail_key)
+        size = receipt.get(bytes_key)
+        if tail is None and size in (None, 0):
+            continue
+        if (
+            not isinstance(tail, str)
+            or type(size) is not int
+            or len(tail.encode("utf-8")) != size
+        ):
+            return None
+        groups = _event_text_groups(tail)
+        if groups is None:
+            return None
+        texts.append(tail)
+        texts.extend(groups)
+    error = receipt.get("error")
+    if error is not None:
+        if not isinstance(error, str):
+            return None
+        texts.append(error)
+    return any(
+        token in _normalized(text) for text in texts for token in _VERDICT_TOKENS
+    )
+
+
+def _no_review_document_produced(receipt: dict[str, Any]) -> bool:
+    """True when the trusted role wrapper extracted no review document at all.
+
+    The structural fields are written by grabowski_agent_role, not by the
+    model: a provider error before any review document yields INVALID, no
+    findings, review_document_bytes == 0 and no document digest. Writer-binding
+    or postflight violations, truncated output and output that mentions a
+    verdict trace anywhere are excluded and remain invalid_result.
+    """
+    if (
+        receipt.get("verdict") != "INVALID"
+        or receipt.get("findings") != []
+        or receipt.get("failure_classification") not in {
+            "invalid_review_output", "review_execution_failure",
+            "environment_toolchain_failure",
+        }
+        or receipt.get("postflight_error_type") is not None
+        or type(receipt.get("review_document_bytes")) is not int
+        or receipt["review_document_bytes"] != 0
+        or receipt.get("review_document_sha256") is not None
+        or "review_refutation" in receipt
+    ):
+        return False
+    return _complete_output_mentions_verdict(receipt) is False
 
 
 def _finding_digests(findings: Any) -> list[str] | None:
@@ -3917,6 +4068,18 @@ def _reconcile_once(
                         attempt["pre_result_unattributed_failure_verified"] = (
                             role_evidence.get("pre_result_unattributed_failure_verified") is True
                         )
+                    elif (
+                        role_evidence is not None
+                        and role_evidence.get("no_review_document_produced") is True
+                        and attempt["terminal_status"] in _PRE_RESULT_INFRASTRUCTURE_STATUSES
+                    ):
+                        # The reviewer never produced a review document (provider
+                        # quota/auth/transport error, unknown envelope shape).
+                        # That is an infrastructure failure, not a review decision:
+                        # retryable and superseded by a later PASS in the same slot,
+                        # instead of a permanent block for every unknown envelope.
+                        attempt["classification"] = "infrastructure_error"
+                        attempt["_no_review_document"] = True
                     else:
                         attempt["classification"] = "invalid_result"
                         errors.append(f"decision_review_result_invalid:{directory.name}:InvalidReviewDocument")
@@ -3980,9 +4143,11 @@ def _reconcile_once(
                 or infrastructure_attempt.get("pre_result_cli_failure_verified") is True
                 or infrastructure_attempt.get("pre_result_auth_failure_verified") is True
                 or infrastructure_attempt.get("pre_result_unattributed_failure_verified") is True
+                or infrastructure_attempt.get("_no_review_document") is True
             ):
-                # Only authenticated pre-semantic failures can be superseded
-                # by a later independent PASS from the same provider family.
+                # Pre-semantic failures (recognized envelopes or no review
+                # document at all) can be superseded by a later independent
+                # PASS from the same provider family.
                 family = infrastructure_attempt.get("review_provider_family")
                 eligible_passes = [
                     item for item in global_independent_passes
@@ -4002,6 +4167,7 @@ def _reconcile_once(
                 or item.get("pre_result_cli_failure_verified") is True
                 or item.get("pre_result_auth_failure_verified") is True
                 or item.get("pre_result_unattributed_failure_verified") is True
+                or item.get("_no_review_document") is True
                 for item in infrastructure
             )
         )

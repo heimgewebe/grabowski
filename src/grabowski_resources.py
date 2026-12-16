@@ -6141,6 +6141,63 @@ def user_systemd_uncertainty_status(
     return active[0]
 
 
+def _user_systemd_uncertainty_overlap(
+    fence: dict[str, Any],
+    *,
+    requested: set[str],
+    requested_exact_paths: list[str],
+    requested_scope: dict[str, Any] | None,
+) -> str | None:
+    """Return the same conflict key for discovery and atomic acquisition."""
+    overlap = sorted(requested.intersection(fence["resource_keys"]))
+    if overlap:
+        return overlap[0]
+    fence_paths = [
+        key.removeprefix("path:")
+        for key in fence["resource_keys"]
+        if key.startswith("path:")
+    ]
+    if fence["action"] in USER_SYSTEMD_UNIT_FILE_ACTIONS:
+        for requested_path in requested_exact_paths:
+            for fence_path in fence_paths:
+                if _path_scope_contains(fence_path, requested_path):
+                    return f"path:{fence_path}"
+    if requested_scope is not None:
+        for scope_path in requested_scope["paths"]:
+            for fence_path in fence_paths:
+                if _path_scope_contains(scope_path, fence_path):
+                    return f"path:{fence_path}"
+    return None
+
+
+def user_systemd_uncertainties_for_acquisition(
+    resource_keys: Iterable[str],
+    *,
+    owner_id: str,
+    metadata: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Observe exactly the fences that would conflict with the proposed scope.
+
+    This is advisory only. Acquisition repeats the same predicate under its
+    writer transaction, including fences created after this observation.
+    """
+    keys = normalize_resource_keys(resource_keys)
+    owner = _owner(owner_id)
+    requested = set(keys)
+    exact_paths = [key.removeprefix("path:") for key in keys if key.startswith("path:")]
+    scope = _hierarchical_path_scope(keys, metadata, owner_id=owner)
+    with closing(_database()) as connection, connection:
+        return [
+            fence
+            for _, fence in _user_systemd_uncertainties_from_connection(connection)
+            if fence["cleared_at_unix"] is None
+            and _user_systemd_uncertainty_overlap(
+                fence, requested=requested, requested_exact_paths=exact_paths,
+                requested_scope=scope,
+            ) is not None
+        ]
+
+
 def _check_user_systemd_uncertainty_conflicts(
     connection: sqlite3.Connection,
     *,
@@ -6180,37 +6237,15 @@ def _check_user_systemd_uncertainty_conflicts(
         if stop_recovery_allowed:
             allowed_stop_recovery_seen = True
             continue
-        overlap = sorted(requested.intersection(fence["resource_keys"]))
-        if overlap:
+        overlap = _user_systemd_uncertainty_overlap(
+            fence, requested=requested,
+            requested_exact_paths=requested_exact_paths,
+            requested_scope=requested_scope,
+        )
+        if overlap is not None:
             raise ResourceUncertaintyConflict(
-                overlap[0], fence["fence_id"], fence["unit"], fence["phase"]
+                overlap, fence["fence_id"], fence["unit"], fence["phase"]
             )
-        fence_paths = [
-            key.removeprefix("path:")
-            for key in fence["resource_keys"]
-            if key.startswith("path:")
-        ]
-        if fence["action"] in USER_SYSTEMD_UNIT_FILE_ACTIONS:
-            for requested_path in requested_exact_paths:
-                for fence_path in fence_paths:
-                    if _path_scope_contains(fence_path, requested_path):
-                        raise ResourceUncertaintyConflict(
-                            f"path:{fence_path}",
-                            fence["fence_id"],
-                            fence["unit"],
-                            fence["phase"],
-                        )
-        if requested_scope is None or not requested_scope["paths"]:
-            continue
-        for scope_path in requested_scope["paths"]:
-            for fence_path in fence_paths:
-                if _path_scope_contains(scope_path, fence_path):
-                    raise ResourceUncertaintyConflict(
-                        f"path:{fence_path}",
-                        fence["fence_id"],
-                        fence["unit"],
-                        fence["phase"],
-                    )
     return allowed_stop_recovery_seen
 
 
@@ -6416,6 +6451,7 @@ def clear_user_systemd_uncertainty_fence(
     *,
     outcome: str,
     evidence_sha256: str,
+    expected_reconciliation_fence: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if not isinstance(fence_id, str) or re.fullmatch(r"[0-9a-f]{32}", fence_id) is None:
         raise ValueError("user-systemd uncertainty fence id is invalid")
@@ -6423,11 +6459,23 @@ def clear_user_systemd_uncertainty_fence(
         raise ValueError("user-systemd uncertainty clearance outcome is invalid")
     if not isinstance(evidence_sha256, str) or SHA256_RE.fullmatch(evidence_sha256) is None:
         raise ValueError("user-systemd uncertainty evidence digest is invalid")
+    if expected_reconciliation_fence is not None:
+        expected_reconciliation_fence = _validate_user_systemd_uncertainty_fence(
+            expected_reconciliation_fence
+        )
+        if (
+            outcome != "terminal_readback"
+            or expected_reconciliation_fence["fence_id"] != fence_id
+            or expected_reconciliation_fence["cleared_at_unix"] is not None
+        ):
+            raise ValueError("invalid unowned terminal reconciliation binding")
     with closing(_database()) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
         try:
             found = _user_systemd_uncertainty_by_id(connection, fence_id)
             if found is None:
+                if expected_reconciliation_fence is not None:
+                    raise RuntimeError("user-systemd reconciliation fence changed")
                 historical = _user_systemd_uncertainty_history_by_id(
                     connection, fence_id
                 )
@@ -6436,6 +6484,21 @@ def clear_user_systemd_uncertainty_fence(
                 connection.commit()
                 return historical
             metadata_key, fence = found
+            if expected_reconciliation_fence is not None:
+                if fence != expected_reconciliation_fence:
+                    raise RuntimeError("user-systemd reconciliation fence changed")
+                keys = fence["resource_keys"]
+                placeholders = ",".join("?" for _ in keys)
+                rows = connection.execute(
+                    f"SELECT expires_at_unix FROM leases WHERE resource_key IN ({placeholders})",
+                    keys,
+                ).fetchall()
+                now = _now()
+                if any(
+                    _is_live_lease(expires_at_unix=row["expires_at_unix"], now_unix=now)
+                    for row in rows
+                ):
+                    raise RuntimeError("user-systemd reconciliation acquired live authority")
             if fence["cleared_at_unix"] is None:
                 now = _now()
                 updated = {
@@ -6484,6 +6547,43 @@ def clear_user_systemd_uncertainty_fence(
             raise
     return updated
 
+def _check_active_scope_parent(connection, owner, keys, parent, metadata, purpose):
+    """Fence the complete live file generation inside the acquisition transaction."""
+    added, prior_digest, snapshots = parent
+    if (
+        added not in keys or len(keys) < 2 or not all(k.startswith("path:") for k in keys)
+        or not SHA256_RE.fullmatch(prior_digest)
+        or not SHA256_RE.fullmatch(metadata.get("claim_intent_sha256", ""))
+        or metadata["claim_intent_sha256"] == prior_digest
+        or owner != "bureau-run:" + metadata.get("run_id", "")
+        or not metadata.get("task_id") or metadata.get("pickup_group") != "other"
+        or purpose != f"Bureau coordinated pickup {metadata['run_id']} group other"
+    ):
+        raise ValueError("invalid active scope successor")
+    expected = _normalize_mutation_lease_snapshots(
+        snapshots, expected_owner_id=owner, resource_keys=sorted(set(keys) - {added})
+    )
+    rows = connection.execute(
+        "SELECT * FROM leases WHERE owner_id=? ORDER BY resource_key", (owner,)
+    ).fetchall()
+    now = _now()
+    if (
+        [_release_lease_snapshot(r) for r in rows] != expected
+        or connection.execute("SELECT 1 FROM leases WHERE resource_key=?", (added,)).fetchone()
+        or any(r["expires_at_unix"] <= now for r in rows)
+    ):
+        raise RuntimeError("active scope lease generation changed")
+    old = dict(metadata, claim_intent_sha256=prior_digest)
+    old.pop(SERVER_LEASE_GENERATION_NONCE_KEY)
+    for row in rows:
+        observed = _row_metadata(row)
+        # Normal pickup has no nonce. A recovered parent's nonce is already
+        # bound by the exact snapshot and the metadata integrity check below.
+        observed.pop(SERVER_LEASE_GENERATION_NONCE_KEY, None)
+        if observed != old or row["purpose"] != purpose:
+            raise RuntimeError("active scope parent metadata changed")
+
+
 def acquire_resources(
     owner_id: str,
     resource_keys: Iterable[str],
@@ -6498,8 +6598,19 @@ def acquire_resources(
     _work_lane_no_renew_preserved: bool = False,
     _commit_precondition: Any | None = None,
     _user_systemd_stop_recovery_fence_id: str | None = None,
+    _bureau_scope_generation: bool = False,
+    _active_scope_journal: Any | None = None,
+    _active_scope_parent: tuple[str, str, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     owner = _owner(owner_id)
+    if _active_scope_parent is not None and (
+        not _bureau_scope_generation or not callable(_active_scope_journal)
+    ):
+        raise ValueError("active scope requires guarded generation")
+    if _bureau_scope_generation and (
+        BUREAU_RUN_OWNER_RE.fullmatch(owner) is None or not callable(_commit_precondition)
+    ):
+        raise ValueError("scope generation requires a guarded Bureau run")
     task_owner_match = re.fullmatch(r"task:([0-9a-f]{24})", owner)
     keys = normalize_resource_keys(resource_keys)
     if any(key.startswith("gate:github-merge:") for key in keys):
@@ -6813,6 +6924,11 @@ def acquire_resources(
             persisted_metadata = dict(sanitized_metadata)
             if nonconflict_exception is not None:
                 persisted_metadata["nonconflict_exception"] = nonconflict_exception
+            if _bureau_scope_generation:
+                # A released group may be reacquired by the same run in the
+                # same second. Keep a single fresh server nonce per group.
+                # Live reentry below preserves the stored metadata and hash.
+                persisted_metadata[SERVER_LEASE_GENERATION_NONCE_KEY] = os.urandom(16).hex()
             metadata_json, metadata_sha256 = _metadata(persisted_metadata)
             requested_identity_metadata = _lease_identity_metadata(
                 persisted_metadata,
@@ -6820,6 +6936,10 @@ def acquire_resources(
             )
             if _commit_precondition is not None:
                 _commit_precondition()
+            if _active_scope_parent is not None:
+                _check_active_scope_parent(
+                    connection, owner, keys, _active_scope_parent, persisted_metadata, lease_purpose
+                )
             for key in keys:
                 row = existing.get(key)
                 live_same_owner = (
@@ -6872,7 +6992,7 @@ def acquire_resources(
                     )
                     if (
                         row["purpose"] != lease_purpose
-                        or observed_identity_metadata != requested_identity_metadata
+                        or (_active_scope_parent is None and observed_identity_metadata != requested_identity_metadata)
                     ):
                         raise RuntimeError(
                             "Live same-owner lease identity changed; release and "
@@ -6895,9 +7015,12 @@ def acquire_resources(
                     )
                     reclaimed_from_owner = row["reclaimed_from_owner"]
                     stored_purpose = str(row["purpose"])
-                    stored_metadata_json = str(row["metadata_json"])
-                    stored_metadata_sha256 = observed_metadata_sha256
-                    preserved.append(key)
+                    if _active_scope_parent is None:
+                        stored_metadata_json = str(row["metadata_json"])
+                        stored_metadata_sha256 = observed_metadata_sha256
+                        preserved.append(key)
+                    else:
+                        updated = now
                 else:
                     acquired = now
                     updated = now
@@ -6954,23 +7077,28 @@ def acquire_resources(
                 "ORDER BY resource_key",
                 keys,
             ).fetchall()
+            result = {
+                "owner_id": owner,
+                "acquired_at_unix": now,
+                "requested_expires_at_unix": expires,
+                "expires_at_unix": min(int(row["expires_at_unix"]) for row in rows),
+                "leases": [_public(row) for row in rows],
+                "reclaimed": reclaimed,
+                "preserved": preserved,
+                "bureau_contract": bureau_contract,
+                "nonconflict_exception": nonconflict_exception,
+                "merge_guard_nonconflicts": merge_guard_nonconflicts,
+                "work_admission": admission_evidence,
+            }
+            if _active_scope_parent is not None:
+                # A prepared journal record proves no effect until the exact
+                # generation is independently visible after SQLite commits.
+                _active_scope_journal(result)
             connection.commit()
         except Exception:
             connection.rollback()
             raise
-    return {
-        "owner_id": owner,
-        "acquired_at_unix": now,
-        "requested_expires_at_unix": expires,
-        "expires_at_unix": min(int(row["expires_at_unix"]) for row in rows),
-        "leases": [_public(row) for row in rows],
-        "reclaimed": reclaimed,
-        "preserved": preserved,
-        "bureau_contract": bureau_contract,
-        "nonconflict_exception": nonconflict_exception,
-        "merge_guard_nonconflicts": merge_guard_nonconflicts,
-        "work_admission": admission_evidence,
-    }
+    return result
 
 
 def _overlay_live_same_owner_branch_attempt(
@@ -8165,6 +8293,8 @@ def rebind_same_owner_resources(
     if _commit_precondition is not None and not callable(_commit_precondition):
         raise ValueError("_commit_precondition must be callable")
     normalized_metadata = dict(metadata)
+    if SERVER_LEASE_GENERATION_NONCE_KEY in normalized_metadata:
+        raise ValueError("metadata lease generation nonce is server-owned")
     if "lease_mode" in normalized_metadata:
         raise ValueError("metadata.lease_mode is not an authority surface")
     if "work_admission" in normalized_metadata:
@@ -8238,6 +8368,25 @@ def rebind_same_owner_resources(
                     )
                 observed_rows[key] = row
                 observed_metadata_by_key[key] = observed_metadata
+
+            # A same-owner repair extends the original generation. Never
+            # invent a nonce, take one from the caller or join two groups.
+            nonce_key = SERVER_LEASE_GENERATION_NONCE_KEY
+            if BUREAU_RUN_OWNER_RE.fullmatch(owner) and any(
+                nonce_key in row for row in observed_metadata_by_key.values()
+            ):
+                nonce = observed_metadata_by_key[keys[0]].get(nonce_key)
+                if (
+                    not isinstance(nonce, str) or not re.fullmatch(r"[a-f0-9]{32}", nonce)
+                    or any(
+                        observed_metadata_by_key[key].get(nonce_key) != nonce
+                        or observed_rows[key]["metadata_sha256"] != original_by_key[key]["metadata_sha256"]
+                        for key in keys
+                    )
+                ):
+                    raise RuntimeError("Journaled Bureau lease generation differs")
+                persisted_metadata = {**persisted_metadata, nonce_key: nonce}
+                metadata_json, metadata_sha256 = _metadata(persisted_metadata)
 
             if any(
                 item["metadata_sha256"] != metadata_sha256 for item in original

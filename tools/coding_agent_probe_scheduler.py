@@ -106,6 +106,7 @@ MAX_CODEX_ROLLOUT_BYTES = 16 * 1024 * 1024
 MAX_CODEX_ROLLOUT_TAIL_BYTES = 256 * 1024
 MAX_CODEX_ROLLOUT_SCAN_BYTES = 32 * 1024 * 1024
 MAX_CODEX_QUOTA_AGE_SECONDS = 36 * 60 * 60
+MODEL_INVENTORY_MAX_AGE_SECONDS = 12 * 60 * 60
 
 
 class ProbeSchedulerError(RuntimeError):
@@ -612,14 +613,57 @@ def _provider_limit_observation(
     return {**core, "observation_sha256": value_sha256(core)}
 
 
+def _bound_spark_visibility(
+    inventory: Any, rate_limit_result: dict[str, Any], stamp: str,
+) -> bool | None:
+    """Only reuse the same authenticated account's recent exact inventory."""
+    account_id = rate_limit_result.get("accountId")
+    if (isinstance(inventory, dict) and inventory.get("status") == "unavailable"
+            and inventory.get("reason") == "remote_quota_exhausted"):
+        inventory = inventory.get("authenticated_model_inventory")
+    if (
+        not isinstance(inventory, dict)
+        or inventory.get("status") != "observed"
+        or inventory.get("source") != "authenticated-codex-app-server"
+        or inventory.get("remote_usage_authenticated") is not True
+        or not isinstance(account_id, str)
+        or not account_id
+        or inventory.get("account_binding_sha256") != hashlib.sha256(
+            b"grabowski-codex-inventory-account-v1\0" + account_id.encode("utf-8")
+        ).hexdigest()
+    ):
+        return None
+    observed = parse_time(inventory.get("inventory_observed_at"))
+    current = parse_time(stamp)
+    if observed is None or current is None:
+        return None
+    age = (current - observed).total_seconds()
+    if not 0 <= age < MODEL_INVENTORY_MAX_AGE_SECONDS:
+        return None
+    models = inventory.get("models")
+    if not isinstance(models, dict):
+        return None
+    if CODEX_SPARK_MODEL not in models:
+        return False
+    efforts = models[CODEX_SPARK_MODEL]
+    if (
+        inventory.get("spark_model_verified") is True
+        and isinstance(efforts, list)
+        and "low" in efforts
+    ):
+        return True
+    return None
+
+
 def parse_codex_app_server_observations(
-    model_result: dict[str, Any],
+    model_result: dict[str, Any] | None,
     rate_limit_result: dict[str, Any],
     *,
     observed_at: str | None = None,
+    cached_inventory: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    stamp = observed_at or iso_now()
-    models = model_result.get("data")
+    stamp = observed_at or datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    models = model_result.get("data") if model_result is not None else []
     if not isinstance(models, list):
         raise ProbeSchedulerError("Codex model list is invalid")
     spark = [
@@ -671,6 +715,38 @@ def parse_codex_app_server_observations(
         value=main_value,
         observed_at=stamp,
     )
+    if model_result is None:
+        # The routine scheduler no longer enumerates another account's models.
+        # A valid main usage response is independent of Spark visibility.
+        visibility = _bound_spark_visibility(cached_inventory, rate_limit_result, stamp)
+        if visibility is not True:
+            reason = (
+                "spark_model_not_listed" if visibility is False and spark_value is None
+                else "spark_model_inventory_unbound_or_mismatched"
+            )
+            return {
+                CODEX_QUOTA_POOL: main,
+                CODEX_SPARK_QUOTA_POOL: _unknown_codex_direct_observation(
+                    CODEX_SPARK_QUOTA_POOL, reason
+                ),
+            }
+        try:
+            if not isinstance(spark_value, dict):
+                raise ProbeSchedulerError("Codex visible Spark model has no rate limit")
+            spark_observation = _provider_limit_observation(
+                pool=CODEX_SPARK_QUOTA_POOL,
+                limit_id=CODEX_SPARK_LIMIT_ID,
+                value=spark_value,
+                observed_at=stamp,
+                expected_limit_name=CODEX_SPARK_LIMIT_NAME,
+            )
+            if main["plan_type"] != spark_observation["plan_type"]:
+                raise ProbeSchedulerError("Codex main and Spark plan types differ")
+        except ProbeSchedulerError:
+            spark_observation = _unknown_codex_direct_observation(
+                CODEX_SPARK_QUOTA_POOL, "spark_model_quota_mismatch"
+            )
+        return {CODEX_QUOTA_POOL: main, CODEX_SPARK_QUOTA_POOL: spark_observation}
     if not spark:
         if spark_value is not None:
             raise ProbeSchedulerError(
@@ -1196,6 +1272,7 @@ def collect_codex_app_server_observations(
     timeout_seconds: float,
     state_directory: Path,
     source_codex_home: Path,
+    cached_inventory: dict[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     unknown = {
         CODEX_QUOTA_POOL: _unknown_codex_direct_observation(
@@ -1275,14 +1352,8 @@ def collect_codex_app_server_observations(
             total_bytes=total_bytes,
         )
         send({"method": "initialized"})
-        send(
-            {
-                "id": 2,
-                "method": "model/list",
-                "params": {"limit": 100, "cursor": None, "includeHidden": True},
-            }
-        )
-        model_result = _codex_app_server_read_response(
+        send({"id": 2, "method": "account/rateLimits/read", "params": None})
+        rate_result = _codex_app_server_read_response(
             process,
             selector,
             buffer,
@@ -1290,16 +1361,9 @@ def collect_codex_app_server_observations(
             deadline=deadline,
             total_bytes=total_bytes,
         )
-        send({"id": 3, "method": "account/rateLimits/read", "params": None})
-        rate_result = _codex_app_server_read_response(
-            process,
-            selector,
-            buffer,
-            response_id=3,
-            deadline=deadline,
-            total_bytes=total_bytes,
+        return parse_codex_app_server_observations(
+            None, rate_result, cached_inventory=cached_inventory,
         )
-        return parse_codex_app_server_observations(model_result, rate_result)
     except (BrokenPipeError, OSError, ProbeSchedulerError):
         return unknown
     finally:
@@ -1747,6 +1811,7 @@ def main(argv: list[str] | None = None) -> int:
                         ),
                         state_directory=arguments.state.parent,
                         source_codex_home=Path.home() / ".codex",
+                        cached_inventory=codex_provider.get("review_model_inventory"),
                     )
                 else:
                     direct_observations = {

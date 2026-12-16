@@ -363,6 +363,15 @@ def read_bound_review_input_artifact(
             os.close(root_descriptor)
 
 
+VALIDATION_INDEX_CHECK = "all-tracked-visible-before-and-after-v1"
+
+
+def require_visible_validation_index(repo: Path) -> None:
+    entries = git(repo, "ls-files", "-v", "-z")
+    if any(not entry.startswith(b"H ") for entry in entries.split(b"\0") if entry):
+        raise RuntimeError("local validation checkout has hidden index entries")
+
+
 def current_binding(repo: Path, base: str) -> tuple[str, str, bool]:
     head = git_text(repo, "rev-parse", "HEAD").lower()
     committed = committed_diff(repo, base, head)
@@ -1930,6 +1939,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("review input root, path, and SHA-256 must be supplied together")
     if args.role != "review" and review_artifact_declared:
         parser.error("review input artifact is only valid for the review role")
+    check_index = args.role == "tests" and command[:2] == ["make", "validate"]
+    if check_index:
+        require_visible_validation_index(repo)
     before_head, before_diff, before_dirty = current_binding(repo, args.expected_base_head)
     if (
         before_head != args.expected_head
@@ -2001,6 +2013,8 @@ def main(argv: list[str] | None = None) -> int:
     postflight_error_type: str | None = None
     try:
         after_head, after_diff, after_dirty = current_binding(repo, args.expected_base_head)
+        if check_index:
+            require_visible_validation_index(repo)
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
         after_head, after_diff, after_dirty = None, None, None
         postflight_error_type = type(exc).__name__
@@ -2032,6 +2046,8 @@ def main(argv: list[str] | None = None) -> int:
         "review_prompt_sha256": hashlib.sha256(review_stdin).hexdigest() if review_stdin is not None else None,
         "sandbox": SANDBOX_LABEL,
     }
+    if check_index and postflight_error_type is None:
+        payload["index_visibility"] = VALIDATION_INDEX_CHECK
     if completed.output_limit_exceeded:
         payload["returncode"] = 124
         payload["error"] = "role stdout or stderr exceeded the bounded capture limit"

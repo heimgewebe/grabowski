@@ -1732,7 +1732,12 @@ globalThis.fetch = async () => ({
             workers, "_browser_cdp_target_health", return_value={"state": "ready"}
         ):
             first = workers.browser_start(operator_profile="test-app", args=args)
-            second = workers.browser_start(operator_profile="test-app", args=args)
+            with patch.object(workers, "_browser_cdp_target_health", side_effect=[
+                {"state": "starting"}, {"state": "ready"}, {"state": "ready"},
+            ]):
+                second = workers.browser_start(operator_profile="test-app", args=args)
+            self.assertGreater(second["remaining_seconds"], 0)
+            self.assertLessEqual(second["remaining_seconds"], first["remaining_seconds"])
             self.assertFalse(first["reused"])
             self.assertTrue(second["reused"])
             self.assertEqual(first["worker"]["worker_id"], second["worker"]["worker_id"])
@@ -5678,6 +5683,11 @@ globalThis.fetch = async () => ({
         self.assertEqual(payload["state"]["text_coverage"], {
             "inspected": 7, "unverified": 0, "truncated": False
         })
+        self.assertEqual(payload["state"]["text_frame_coverage"], {
+            "captured_documents": 2, "scanned_documents": 1,
+            "omitted_same_origin": 1, "omitted_other_origin": 0,
+            "omitted_unknown_origin": 0,
+        })
         for scenario in ("read-visible-text-ax-unavailable", "read-visible-text-child-unavailable"):
             with self.subTest(scenario=scenario):
                 execution, payload = self._run_browser_semantic_node(scenario, observation_filter=selection)
@@ -5822,6 +5832,37 @@ globalThis.fetch = async () => ({
                 workers._bounded_browser_state({**raw, "text_coverage": malformed})
         with self.assertRaises(workers._BrowserSemanticError):
             workers._bounded_browser_state({**raw, "observation_filter": None})
+
+    def test_visible_text_frame_coverage_public_contract(self) -> None:
+        selection = {"role": "text", "expected_origin": "https://before.invalid"}
+        coverage = {
+            "captured_documents": 4, "scanned_documents": 1,
+            "omitted_same_origin": 1, "omitted_other_origin": 1,
+            "omitted_unknown_origin": 1,
+        }
+        raw = {
+            "origin": "https://before.invalid", "ready_state": "complete",
+            "title": "Synthetic", "main_frame_id": "main-frame", "loader_id": "loader",
+            "navigation_entry_id": "1", "elements": [], "observation_filter": selection,
+            "text_coverage": {"inspected": 1, "unverified": 0, "truncated": False},
+            "text_frame_coverage": coverage,
+        }
+        state = workers._bounded_browser_state(raw)
+        observation = workers._browser_observation("a" * 20, state, b"k" * 32)
+        public = workers._browser_public_observation(observation)
+        self.assertEqual(public["text_frame_coverage"], coverage)
+        self.assertNotIn("https://before.invalid", repr(public))
+        for malformed in (None, {}, {**coverage, "scanned_documents": 2},
+                          {**coverage, "omitted_same_origin": True},
+                          {**coverage, "captured_documents": 33},
+                          {**coverage, "omitted_unknown_origin": 0},
+                          {**coverage, "origin": "https://private.invalid"}):
+            with self.subTest(coverage=malformed), self.assertRaises(workers._BrowserSemanticError):
+                workers._bounded_browser_state({**raw, "text_frame_coverage": malformed})
+        with self.assertRaises(workers._BrowserSemanticError):
+            workers._bounded_browser_state({
+                **raw, "observation_filter": None, "text_coverage": None,
+            })
 
     def test_visible_text_scope_cannot_authorize_actions(self) -> None:
         selection = {"role": "text", "expected_origin": "https://before.invalid"}
@@ -7992,9 +8033,40 @@ globalThis.fetch = async () => ({
             self.assertNotIn(value, json.dumps(outcome))
             self.assertNotIn(value, json.dumps([call.args[0] for call in audit.call_args_list]))
 
+    def test_browser_target_value_is_complete_and_absent_from_audit(self) -> None:
+        worker = self._running_browser(port=9766)
+        selection = {"role": "textbox", "name_contains": "Memo",
+                     "expected_origin": "https://example.invalid"}
+        before = self._semantic_state_payload(
+            origin=selection["expected_origin"], elements=[{
+                "backend_node_id": "201", "role": "textbox", "name": "Memo",
+            }],
+        )
+        before["state"]["observation_filter"] = selection
+        detail = {"value": "A  B\n" * 200}
+        with patch.object(workers.operator, "_require_operator_capability"), patch.object(
+            workers.operator, "_require_operator_mutation"
+        ) as mutate, patch.object(
+            workers, "_observe", return_value=self._running_observation()
+        ), patch.object(
+            workers, "_run_node_browser_semantic", side_effect=[before, before, dict(before, detail=detail)]
+        ), patch.object(workers.base, "_append_audit_with_digest", return_value="a" * 64) as audit:
+            outcome = workers.grabowski_browser_worker_semantic(
+                worker["worker_id"], "act", action_kind="read_value", observation_filter=selection)
+        self.assertTrue(outcome["ok"], outcome)
+        self.assertEqual(outcome.pop("target_detail"), detail)
+        self.assertEqual(outcome["effect_state"], "not_applicable")
+        mutate.assert_not_called()
+        self.assertNotIn("A  B", repr(outcome))
+        self.assertNotIn("A  B", repr(audit.call_args_list))
+        with self.assertRaises(ValueError):
+            workers._normalize_browser_observation_filter(
+                {"role": "visual", "expected_origin": selection["expected_origin"], "x": "-1", "y": "2"})
+
     def test_exact_pointer_gateway_resolves_and_revalidates_target(self) -> None:
         for index, (action, role, effect) in enumerate((
             ("click_gridcell", "gridcell", "network_navigation"),
+            ("click_treeitem", "treeitem", "network_navigation"),
             ("hover_button", "button", "local_ui"),
         )):
             with self.subTest(action=action):
@@ -8176,8 +8248,9 @@ globalThis.fetch = async () => ({
                 workers.worker_process, "personal_chrome_identity", return_value=identity
             ), patch.object(workers.shutil, "which", return_value=str(self.binary)), patch.object(
                 workers.operator, "_run", return_value=result()
-            ) as run:
+            ) as run, patch.object(workers, "_start_personal_identity_verifier") as verifier:
                 public = workers.browser_start(attach_origin="https://example.test", runtime_seconds=60)["worker"]
+                verifier.assert_called_once()
                 record = workers._row(public["worker_id"])
                 config = json.loads(Path(record["config_path"]).read_text())
                 self.assertEqual(config["kind"], "browser-attachment")
@@ -8227,8 +8300,19 @@ globalThis.fetch = async () => ({
         executable = self.binary.resolve()
         (proc / "exe").symlink_to(executable)
         base_argv = [os.fsencode(executable), os.fsencode("--user-data-dir=" + str(profile))]
-        (proc / "cmdline").write_bytes(b"\0".join(base_argv) + b"\0")
-        (proc / "stat").write_text("123 (chrome) S " + " ".join(["0"] * 18 + ["42"]) + "\n")
+
+        def write_argv(args, *, start=None):
+            raw = b"\0".join(args) + b"\0"
+            (proc / "cmdline").write_bytes(raw)
+            page = os.sysconf("SC_PAGE_SIZE")
+            start = page if start is None else start
+            end = start + len(raw)
+            fields = ["0"] * 49
+            fields[0], fields[19] = "S", "42"
+            fields[45:49] = list(map(str, (start, end, end, end + page)))
+            (proc / "stat").write_text("123 (chrome) " + " ".join(fields) + "\n")
+
+        write_argv(base_argv)
         port = 9239
         tcp = proc_root / "net/tcp"
         header = "sl local_address rem_address st tx_queue rx_queue tr tm->when retrnsmt uid timeout inode\n"
@@ -8259,12 +8343,162 @@ globalThis.fetch = async () => ({
             with self.assertRaises(PermissionError):
                 wp._personal_listener_inode(proc, port)
             for forbidden in (b"--remote-debugging-port=9239", b"--enable-automation", b"--headless"):
-                (proc / "cmdline").write_bytes(b"\0".join(base_argv + [forbidden]) + b"\0")
-                with self.assertRaises(PermissionError):
+                write_argv(base_argv + [forbidden])
+                with self.assertRaisesRegex(PermissionError, "automation/debugging overrides"):
                     wp._personal_chrome_process(profile, executable)
-            (proc / "cmdline").write_bytes(b"\0".join(base_argv + [b"--type=renderer"]) + b"\0")
+            # A mixed rewritten title with an untouched argv tail must never
+            # be treated as trustworthy original argv.
+            write_argv([base_argv[0] + b" --remote-debugging-port=9239", base_argv[1]])
+            with self.assertRaisesRegex(PermissionError, "ambiguous.*argv"):
+                wp._personal_chrome_process(profile, executable)
+            write_argv([base_argv[0], b"", base_argv[1]])
+            with self.assertRaisesRegex(PermissionError, "ambiguous.*argv"):
+                wp._personal_chrome_process(profile, executable)
+            write_argv(base_argv, start=2 * os.sysconf("SC_PAGE_SIZE") - 8)
+            with self.assertRaisesRegex(PermissionError, "ambiguous.*argv"):
+                wp._personal_chrome_process(profile, executable)
+            write_argv(base_argv + [b"--type=renderer"])
             with self.assertRaises(RuntimeError):
                 wp._personal_chrome_process(profile, executable)
+
+    def test_personal_attachment_flattened_linux_title_requires_native_singleton(self) -> None:
+        # A real Chrome on Linux may expose a single space-rendered title
+        # rather than its original NUL argv. Do not recover argv by splitting
+        # spaces: verify the independent native singleton ownership as well.
+        wp = workers.worker_process
+        proc_root = self.root / "proc-title-fixture"
+        proc = proc_root / "123"
+        (proc / "fd").mkdir(parents=True)
+        (proc / "net").mkdir()
+        profile = self.root / "personal-title-profile"
+        profile.mkdir(mode=0o700)
+        executable = self.binary.resolve()
+        (proc / "exe").symlink_to(executable)
+        wanted = os.fsencode("--user-data-dir=" + str(profile))
+        title = os.fsencode(executable) + b" --simulate-outdated-no-au=Tue, 31 Dec 2099 23:59:59 GMT " + wanted
+        cmdline = proc / "cmdline"
+        cmdline.write_bytes(title + b"\0")
+        fields = ["0"] * 49
+        fields[0], fields[19] = "S", "42"
+        fields[45:49] = ["10000", "10300", "10300", "18000"]
+
+        def write_stat():
+            (proc / "stat").write_text("123 (chrome) " + " ".join(fields) + "\n")
+
+        write_stat()
+        real_path = Path
+
+        def proc_path(value):
+            return proc_root if str(value) == "/proc" else real_path(value)
+
+        with tempfile.TemporaryDirectory(prefix="pa-socket-", dir="/tmp") as raw_dir:
+            # The caller's /tmp need not expose the Chrome singleton:
+            # reproduce a separate browser mount view with a real socket.
+            browser_root = Path(raw_dir) / "root"
+            endpoint = Path("/tmp") / "native-singleton-fixture" / "SingletonSocket"
+            socket_view = browser_root / endpoint.relative_to("/")
+            socket_view.parent.mkdir(parents=True, mode=0o700)
+            profile_view = browser_root / profile.relative_to("/")
+            profile_view.parent.mkdir(parents=True, exist_ok=True)
+            profile_view.symlink_to(profile, target_is_directory=True)
+            (proc / "root").symlink_to(browser_root, target_is_directory=True)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                listener.bind(str(socket_view))
+                listener.listen(1)
+                lock = profile / "SingletonLock"
+                lock.symlink_to(os.uname().nodename + "-123")
+                (profile / "SingletonSocket").symlink_to(endpoint)
+                (profile / "SingletonCookie").symlink_to("fixture-singleton-nonce")
+                nonce = socket_view.parent / "SingletonCookie"
+                nonce.symlink_to("fixture-singleton-nonce")
+                table = proc / "net/unix"
+                header = "Num RefCount Protocol Flags Type St Inode Path\n"
+                row = f"0000: 00000002 00000000 00010000 0001 01 98765 {endpoint}\n"
+                table.write_text(header + row)
+                fd = proc / "fd/7"
+                fd.symlink_to("socket:[98765]")
+
+                with patch.object(wp, "Path", side_effect=proc_path):
+                    self.assertEqual(wp._personal_chrome_process(profile, executable), (proc, "42"))
+                    for suffix in (
+                        b" --user-data-dir=/other", b" -user-data-dir=/other",
+                        b" --remote-debugging-port=9239", b" -remote-debugging-pipe",
+                        b" --remote-allow-origins=*", b" --headless",
+                        b" --enable-automation", b" --no-sandbox", b" --",
+                    ):
+                        with self.subTest(suffix=suffix):
+                            cmdline.write_bytes(title + suffix + b"\0")
+                            with self.assertRaises(PermissionError):
+                                wp._personal_chrome_process(profile, executable)
+                    for invalid in (
+                        title.replace(wanted, wanted + b"-other"),
+                        title + b" --type=renderer",
+                        title.replace(wanted, b"--other=" + wanted),
+                    ):
+                        cmdline.write_bytes(invalid + b"\0")
+                        with self.assertRaises(RuntimeError):
+                            wp._personal_chrome_process(profile, executable)
+                    cmdline.write_bytes(title + b"\0")
+                    fields[48] = str(10000 + len(title) + 2)
+                    fields[46:48] = ["10010", "10010"]
+                    write_stat()
+                    with self.assertRaisesRegex(PermissionError, "truncated"):
+                        wp._personal_chrome_process(profile, executable)
+                    fields[45:49] = ["10000", "10300", "10300", "18000"]
+                    write_stat()
+                    page = os.sysconf("SC_PAGE_SIZE")
+                    raw_title = title + b"\0"
+                    start = 2 * page - len(raw_title)
+                    fields[45:49] = list(map(str, (start, start + 10, start + 10, start + 2 * page)))
+                    write_stat()
+                    with self.assertRaisesRegex(PermissionError, "truncated"):
+                        wp._personal_chrome_process(profile, executable)
+                    fields[45:49] = ["10000", "10300", "10300", "18000"]
+                    write_stat()
+                    # Unrelated non-UTF-8 kernel socket paths do not change
+                    # the exact native singleton path or its ownership.
+                    table.write_bytes((header + row).encode() +
+                                      b"0001: 00000002 00000000 00010000 0001 01 98766 /tmp/other-\xff\n")
+                    self.assertEqual(wp._personal_chrome_process(profile, executable), (proc, "42"))
+                    for contents in (header, header + row + row,
+                                     header + row.replace("00010000", "00000000")):
+                        table.write_text(contents)
+                        with self.assertRaisesRegex(PermissionError, "unique native listener"):
+                            wp._personal_chrome_process(profile, executable)
+                    table.write_text(header + row)
+                    fd.unlink()
+                    fd.symlink_to("socket:[98766]")
+                    with self.assertRaisesRegex(PermissionError, "another process"):
+                        wp._personal_chrome_process(profile, executable)
+                    fd.unlink()
+                    fd.symlink_to("socket:[98765]")
+                    lock.unlink()
+                    lock.symlink_to(os.uname().nodename + "-124")
+                    with self.assertRaisesRegex(PermissionError, "process differs"):
+                        wp._personal_chrome_process(profile, executable)
+                    lock.unlink()
+                    lock.symlink_to(os.uname().nodename + "-123")
+                    nonce.unlink()
+                    nonce.symlink_to("different-fixture-nonce")
+                    with self.assertRaisesRegex(PermissionError, "binding differs"):
+                        wp._personal_chrome_process(profile, executable)
+                    nonce.unlink()
+                    nonce.symlink_to("fixture-singleton-nonce")
+                    socket_view.parent.chmod(0o755)
+                    try:
+                        with self.assertRaisesRegex(PermissionError, "private and user-owned"):
+                            wp._personal_chrome_process(profile, executable)
+                    finally:
+                        socket_view.parent.chmod(0o700)
+                    profile_view.unlink()
+                    other_profile = self.root / "other-title-profile"
+                    other_profile.mkdir(mode=0o700)
+                    profile_view.symlink_to(other_profile, target_is_directory=True)
+                    with self.assertRaisesRegex(PermissionError, "profile mount identity"):
+                        wp._personal_chrome_process(profile, executable)
+                    profile_view.unlink()
+                    profile_view.symlink_to(profile, target_is_directory=True)
+                    self.assertEqual(wp._personal_chrome_process(profile, executable), (proc, "42"))
 
     def test_personal_attachment_canonical_launcher_resolves_alias(self) -> None:
         alias = self.root / "chrome-alias"
@@ -8281,31 +8515,267 @@ globalThis.fetch = async () => ({
         binding = directory / wp.PERSONAL_ATTACHMENT_BINDING
         argv = [str(self.binary), str(script), "--personal-attach", str(binding)]
         config = {"argv": argv, "environment": {"HOME": str(home)}}
-        with patch.object(wp.pwd, "getpwuid", return_value=types.SimpleNamespace(pw_dir=str(home))), patch.object(
-            wp, "read_personal_attachment_binding", return_value={}
+        peer, channel = socket.socketpair()
+        with peer, channel, patch.object(wp.pwd, "getpwuid", return_value=types.SimpleNamespace(pw_dir=str(home))), patch.object(
+            wp, "_read_personal_attachment_binding_file", return_value=({"identity": {}}, b"binding")
         ) as validate, patch.object(wp, "_read_owner_file", return_value=b"connector") as read, patch.object(
-            wp.os, "execvpe"
-        ) as execute:
+            wp, "_connect_personal_verifier", return_value=channel
+        ) as connect, patch.object(wp.os, "set_inheritable") as inherit, patch.object(wp.os, "execvpe") as execute:
+            descriptor = channel.fileno()
             self.assertEqual(wp._browser_attachment(config), 127)
             validate.assert_called_once_with(binding, home)
             read.assert_called_once_with(script, 512 * 1024, private=True)
+            connect.assert_called_once_with(binding, {"identity": {}}, b"binding")
+            inherit.assert_called_once_with(descriptor, True)
             self.assertEqual(execute.call_args.args[:2], (argv[0], argv))
+            self.assertEqual(execute.call_args.args[2][wp.PERSONAL_VERIFIER_FD_ENV], str(descriptor))
             execute.reset_mock()
-            validate.side_effect = PermissionError("stale binding")
+            connect.side_effect = PermissionError("stale binding")
             with self.assertRaises(PermissionError):
                 wp._browser_attachment(config)
             execute.assert_not_called()
+
+    def test_personal_verifier_reads_live_leases_without_wal_mutation(self) -> None:
+        record = {"worker_id": "a" * 20, "port": 9239,
+                  "profile_path": str(self.root / "personal-chrome")}
+        owner = "worker:" + record["worker_id"]
+        keys = ["port:9239", "browser-profile:" + record["profile_path"]]
+        workers.resources.acquire_resources(owner, keys, purpose="personal verifier", ttl_seconds=60)
+        # Keep a real WAL open. The verifier must see committed revocation
+        # without requiring mutation admission or a full audit on each read.
+        db = sqlite3.connect(self.resource_db)
+        self.addCleanup(db.close)
+        self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        db.execute("PRAGMA wal_autocheckpoint=0")
+        db.execute("BEGIN")
+        db.execute("SELECT COUNT(*) FROM leases").fetchone()
+        with patch.object(workers.resources.operator, "_require_operator_mutation",
+                          side_effect=AssertionError("unexpected WAL mutation admission")):
+            workers._personal_attachment_leases(record)
+        workers.resources.release_resources(owner, [keys[1]])
+        workers.resources.acquire_resources("foreign-owner", [keys[1]], purpose="replacement", ttl_seconds=60)
+        with patch.object(workers.resources.operator, "_require_operator_mutation",
+                          side_effect=AssertionError("unexpected WAL mutation admission")):
+            with self.assertRaises(PermissionError):
+                workers._personal_attachment_leases(record)
+
+    def test_personal_identity_verifier_exact_peer_binding_and_revocation(self) -> None:
+        # Use the actual kernel Unix peer credentials and real socket framing.
+        # Only the native Chrome observation is substituted here; its full
+        # executable/profile/listener checks have separate regression coverage.
+        wp = workers.worker_process
+        import time
+
+        with tempfile.TemporaryDirectory(prefix="pa-verify-", dir="/tmp") as raw_dir:
+            directory = Path(raw_dir)
+            endpoint = directory / wp.PERSONAL_VERIFIER_SOCKET
+            binding_path = directory / wp.PERSONAL_ATTACHMENT_BINDING
+            peer_identity = wp.personal_verifier_identity()
+            cgroup = Path("/proc/self/cgroup").read_text().splitlines()
+            components = [name for row in cgroup for name in row.rsplit(":", 1)[-1].split("/") if name]
+            if not components:
+                self.skipTest("native cgroup component unavailable in test runner")
+            with patch.object(workers.operator, "HOME", self.root):
+                profile = wp.personal_chrome_profile(self.root)
+                record = {"kind": "browser", "worker_id": "a" * 20,
+                          "unit": components[-1], "port": 9239,
+                          "profile_path": str(profile), "runtime_seconds": 10,
+                          "config_path": str(directory / "worker.json")}
+                identity = {"profile": str(profile)}
+                binding = {"schema_version": 2, "identity": identity,
+                           "origin": "https://example.test", "verifier": peer_identity}
+                raw = (workers._canonical_json(binding) + "\n").encode()
+                digest = hashlib.sha256(raw).hexdigest()
+                binding_path.write_bytes(raw)
+                binding_path.chmod(0o600)
+                with patch.object(workers, "_personal_attachment_binding", return_value=binding) as native, patch.object(
+                    workers.resources, "inspect_resource", return_value={"owner_id": "worker:" + "a" * 20}
+                ) as lease, patch.object(wp, "_personal_visible_identity"):
+                    workers._start_personal_identity_verifier(record, binding)
+                    self.assertEqual(stat.S_IMODE(endpoint.lstat().st_mode), 0o600)
+                    # Exercise actual framing and repeated verification on
+                    # the admitted connection. Separate-process negative
+                    # peer authentication is covered by the next test.
+                    with wp._connect_personal_verifier(binding_path, binding, raw) as conn:
+                        self.assertEqual(native.call_count, 1)
+                        wp._personal_verifier_line(conn, digest)
+                        self.assertEqual(native.call_count, 2)
+                        lease.return_value = {"owner_id": "another-owner"}
+                        with self.assertRaises((OSError, PermissionError)):
+                            wp._personal_verifier_line(conn, digest)
+                    self.assertEqual(native.call_count, 2)
+                # Wrong digest is not a request for arbitrary observation.
+                endpoint.unlink()
+                with patch.object(workers, "_personal_attachment_binding", return_value=binding) as native, patch.object(
+                    workers.resources, "inspect_resource", return_value={"owner_id": "worker:" + "a" * 20}
+                ):
+                    workers._start_personal_identity_verifier(record, binding)
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                        conn.settimeout(4)
+                        conn.connect(str(endpoint))
+                        with self.assertRaises((OSError, PermissionError)):
+                            wp._personal_verifier_line(conn, "0" * 64)
+                    native.assert_not_called()
+
+    def test_personal_identity_verifier_rejects_foreign_peers(self) -> None:
+        # Distinct native processes, actual SO_PEERCRED and cgroup
+        # observations. A copied binding or same-UID socket is insufficient.
+        import select
+        import threading
+        import time
+
+        wp = workers.worker_process
+        with tempfile.TemporaryDirectory(prefix="pa-peer-", dir="/tmp") as raw_dir:
+            directory = Path(raw_dir)
+            endpoint = directory / wp.PERSONAL_VERIFIER_SOCKET
+            binding_path = directory / wp.PERSONAL_ATTACHMENT_BINDING
+            peer = wp.personal_verifier_identity()
+            binding = {"schema_version": 2, "identity": {
+                "profile": str(wp.personal_chrome_profile(self.root)),
+            }, "origin": "https://example.test", "verifier": peer}
+            raw = (workers._canonical_json(binding) + "\n").encode()
+            binding_path.write_bytes(raw)
+            binding_path.chmod(0o600)
+            digest = hashlib.sha256(raw).hexdigest()
+
+            # An actual same-UID child outside the declared unit submits a
+            # syntactically valid request for precisely the bound digest.
+            # The host must refuse it before native identity/lease checks.
+            record = {"kind": "browser", "worker_id": "a" * 20,
+                      "unit": "grabowski-unrelated-verifier-test.service",
+                      "port": 9239, "profile_path": binding["identity"]["profile"],
+                      "runtime_seconds": 10, "config_path": str(directory / "worker.json")}
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+                server.bind(str(endpoint))
+                endpoint.chmod(0o600)
+                server.listen(1)
+                with patch.object(workers, "_personal_attachment_binding") as native, patch.object(
+                    workers, "_personal_attachment_leases"
+                ) as leases:
+                    thread = threading.Thread(target=workers._serve_personal_identity,
+                        args=(server, endpoint, endpoint.lstat(), record, binding, time.monotonic() + 8),
+                        daemon=True)
+                    thread.start()
+                    try:
+                        child = subprocess.run([sys.executable, "-I", "-B", "-c", """
+import os, socket, sys
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+    conn.settimeout(4)
+    conn.connect(sys.argv[1])
+    try:
+        conn.sendall(("verify " + sys.argv[2] + " " + "1" * 32 + "\\n").encode())
+        data = conn.recv(128)
+    except (BrokenPipeError, ConnectionResetError):
+        data = b""
+    print("connected-and-refused" if not data else "unexpected-proof")
+""", str(endpoint), digest], capture_output=True, text=True, timeout=6, check=True)
+                        self.assertEqual(child.stdout.strip(), "connected-and-refused")
+                        native.assert_not_called()
+                        leases.assert_not_called()
+                    finally:
+                        endpoint.unlink(missing_ok=True)
+                        thread.join(timeout=3)
+                        self.assertFalse(thread.is_alive())
+
+            # The worker must also reject the reverse impersonation. The
+            # listener is created by a different native process, not by a
+            # mocked SO_PEERCRED implementation.
+            child = subprocess.Popen([sys.executable, "-I", "-B", "-c", """
+import os, socket, sys
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+    server.bind(sys.argv[1])
+    os.chmod(sys.argv[1], 0o600)
+    server.listen(1)
+    server.settimeout(8)
+    print("ready", flush=True)
+    for _ in range(4):
+        conn, _ = server.accept()
+        with conn:
+            conn.settimeout(5)
+            data = conn.recv(128)
+            print("no-challenge" if not data else "unexpected-challenge", flush=True)
+""", str(endpoint)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            try:
+                self.assertTrue(select.select([child.stdout], [], [], 5)[0],
+                                "foreign verifier did not publish readiness")
+                self.assertEqual(child.stdout.readline().strip(), "ready")
+                actual = wp.personal_verifier_identity(child.pid)
+                # Refusal must happen before any challenge is transmitted.
+                # A valid same-UID peer with a wrong bound PID, start time,
+                # boot identity, or cgroup is independently insufficient.
+                wrong = (peer, {**actual, "start_time": "0"},
+                         {**actual, "boot_id": "stale-boot"},
+                         {**actual, "cgroup_sha256": "0" * 64})
+                endpoint.chmod(0o660)
+                with self.assertRaisesRegex(PermissionError, "socket identity"):
+                    wp._connect_personal_verifier(binding_path, {**binding, "verifier": actual}, raw)
+                endpoint.chmod(0o600)
+                for verifier in wrong:
+                    with self.subTest(verifier_field_mismatch=verifier):
+                        with self.assertRaisesRegex(PermissionError, "peer identity"):
+                            wp._connect_personal_verifier(binding_path, {**binding, "verifier": verifier}, raw)
+                stdout, stderr = child.communicate(timeout=6)
+                self.assertEqual(child.returncode, 0, stderr)
+                self.assertEqual(stdout.splitlines(), ["no-challenge"] * 4)
+            finally:
+                if child.poll() is None:
+                    child.terminate()
+                    child.communicate(timeout=5)
+                endpoint.unlink(missing_ok=True)
+
+            # A stale verifier binding after a host restart must not be
+            # accepted merely because the browser/profile is unchanged.
+            binding_path.write_text(workers._canonical_json({
+                **binding, "verifier": {**peer, "start_time": "0"},
+            }) + "\n")
+            with patch.object(wp, "personal_chrome_identity") as native:
+                with self.assertRaisesRegex(RuntimeError, "verifier binding is stale"):
+                    wp.read_personal_attachment_binding(binding_path, self.root)
+                native.assert_not_called()
+
+    def test_personal_attachment_pending_reuse_and_terminal_reconciliation(self) -> None:
+        origin = "https://example.test"
+        record = {"kind": "browser", "worker_id": "a" * 20, "port": 9239,
+                  "profile_path": str(workers.worker_process.personal_chrome_profile(workers.operator.HOME)),
+                  "created_at_unix": 50, "runtime_seconds": 200}
+        pending = {"state": "running", "launcher": {},
+                   "control_plane": {"outcome": {"control_state": "pending-handshake"}}}
+        with patch.object(workers.resources, "inspect_resource", return_value={"owner_id": "worker:" + "a" * 20}), \
+                patch.object(workers, "_row", return_value=record), \
+                patch.object(workers, "worker_status", return_value=pending) as status, \
+                patch.object(workers, "_personal_attachment_binding", return_value={"origin": origin}) as binding, \
+                patch.object(workers, "_now", return_value=120), patch.object(workers, "_start") as start:
+            result = workers._start_personal_attachment(origin, 3600)
+            self.assertTrue(result["reused"])
+            self.assertEqual(result["remaining_seconds"], 130)
+            self.assertEqual(result["worker"], pending)
+            with self.assertRaisesRegex(ValueError, "different origin"):
+                workers._start_personal_attachment("https://elsewhere.test", 3600)
+            status.return_value = {"state": "failed"}
+            binding.reset_mock()
+            with self.assertRaisesRegex(RuntimeError, "terminal status"):
+                workers._start_personal_attachment(origin, 3600)
+            binding.assert_not_called()
+            start.assert_not_called()
 
     def test_personal_attachment_transport_consent_and_revocation_fixture(self) -> None:
         # Exercise the actual persistent Node transport with controlled CDP
         # messages. This is a protocol regression, not live Chrome consent.
         import hmac
+        import threading
         import time
 
         node = shutil.which("node")
         if node is None:
             self.skipTest("Node.js is required for attachment transport regression")
-        for scenario in ("denied", "origin-drift", "interrupted-client", "command-timeout"):
+        terminal_reasons = {
+            "origin-drift": "target-identity",
+            "interrupted-client": "client-transport",
+            "command-timeout": "cdp-timeout",
+            "websocket-close": "browser-transport",
+        }
+        for scenario in ("denied", "pending", "pending-revoke", "origin-drift", "interrupted-client", "command-timeout",
+                         "response-limit", "websocket-close", "verifier-loss", "verifier-client-abort"):
             denied = scenario == "denied"
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory(prefix="pa-", dir="/tmp") as raw_dir:
                 root = Path(raw_dir)
@@ -8353,15 +8823,18 @@ class FixtureWebSocket {
   static OPEN = 1;
   constructor(url) {
     if (url !== 'ws://127.0.0.1:9239/devtools/browser/12345678-1234-1234-1234-123456789abc') throw Error('endpoint');
-    fs.writeFileSync(root+'/consent-requested','1');
+    fs.writeFileSync(root+'/consent-requested','1',{flag:'wx'});
     this.listeners = new Map(); this.readyState=0;
-    setTimeout(() => {
+    const replyToUpgrade = () => {
+      if(process.env.PA_SCENARIO.startsWith('pending') && !fs.existsSync(root+'/approve'))
+        return setTimeout(replyToUpgrade, 10);
       if(process.env.PA_DENIED==='1') {
         fs.writeFileSync(root+'/consent-denied','1');
         this.readyState=3;this.emit('close',{});
       }
       else {this.readyState=1;this.emit('open',{});}
-    }, 30);
+    };
+    setTimeout(replyToUpgrade, 30);
   }
   addEventListener(name, fn) {let list=this.listeners.get(name)||[];list.push(fn);this.listeners.set(name,list);}
   emit(name,event){for(const fn of this.listeners.get(name)||[])fn(event);}
@@ -8376,16 +8849,23 @@ class FixtureWebSocket {
       if(c.params.targetId!=='tab-1'||c.params.flatten!==true)throw Error('wrong target');
       r={sessionId:'selected'};
     }
-    else if(c.method==='Target.getTargetInfo') r={targetInfo:info()};
+    else if(c.method==='Target.getTargetInfo') {
+      r={targetInfo:info()};
+      if (fs.existsSync(root+'/transition')) {
+        fs.unlinkSync(root+'/transition');
+        r.targetInfo.url='about:blank';
+      }
+    }
     else {
       if(c.sessionId!=='selected') throw Error('page session not pinned');
       if(c.method==='Page.getFrameTree')r={frameTree:{frame:{id:'main',loaderId:'loader'}}};
       else if(c.method==='Page.getNavigationHistory')r={currentIndex:0,entries:[{id:1}]};
-      else if(c.method==='Runtime.evaluate')r={result:{value:{origin:'https://example.test',ready_state:'complete',title:'Fixture'}}};
+      else if(c.method==='Runtime.evaluate')r={result:{value:{origin:'https://example.test',ready_state:'complete',title:fs.existsSync(root+'/large-response')?'x'.repeat(65536):'Fixture'}}};
       else if(c.method==='Accessibility.getFullAXTree')r={nodes:[]};
       else if(c.method==='Page.navigate') {
         if(c.params.url!=='https://example.test/next')throw Error('wrong navigation');
         if (['interrupted-client','command-timeout'].includes(process.env.PA_SCENARIO)) return;
+        if(process.env.PA_SCENARIO==='websocket-close'){queueMicrotask(()=>this.close());return;}
         fs.writeFileSync(root+'/revoke','1');
         r={frameId:'main',loaderId:'next-loader'};
       }
@@ -8398,12 +8878,43 @@ class FixtureWebSocket {
 }
 globalThis.WebSocket=FixtureWebSocket;
 """)
+                # The actual Node connector requires a previously authenticated
+                # connected descriptor. This fixture supplies only the proof
+                # protocol peer, never a production verifier or browser.
+                verifier_host, verifier_child = socket.socketpair()
+                proof_count = []
+                delay_next_proof = threading.Event()
+                proof_pending = threading.Event()
+                release_proof = threading.Event()
                 process = subprocess.Popen(
                     [node, "--import", str(preload), str(script), "--personal-attach", str(binding)],
                     env={**os.environ, "PA_FIXTURE_ROOT": str(root), "PA_DENIED": "1" if denied else "0",
-                         "PA_SCENARIO": scenario},
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         "PA_SCENARIO": scenario,
+                         workers.worker_process.PERSONAL_VERIFIER_FD_ENV: str(verifier_child.fileno())},
+                    pass_fds=(verifier_child.fileno(),), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 )
+                verifier_child.close()
+
+                def proof_peer():
+                    try:
+                        with verifier_host.makefile("rb") as stream:
+                            while True:
+                                request = stream.readline(129)
+                                match = workers.worker_process._PERSONAL_VERIFIER_REQUEST.fullmatch(request)
+                                if not match or match[1] != hashlib.sha256(binding.read_bytes()).hexdigest().encode():
+                                    return
+                                proof_count.append(match[2])
+                                if delay_next_proof.is_set():
+                                    delay_next_proof.clear()
+                                    proof_pending.set()
+                                    if not release_proof.wait(5):
+                                        return
+                                verifier_host.sendall(b"verified " + match[2] + b"\n")
+                    except OSError:
+                        pass
+
+                proof_thread = threading.Thread(target=proof_peer, daemon=True)
+                proof_thread.start()
                 endpoint = root / ".personal-attach.sock"
 
                 def exchange(request, timeout=4):
@@ -8424,22 +8935,49 @@ globalThis.WebSocket=FixtureWebSocket;
                     identity.update(pid=process.pid, executable=os.readlink(proc / "exe"),
                                     start_time=(proc / "stat").read_text().rsplit(")", 1)[1].split()[19])
                     pending_binding = root / ".personal-attach.pending"
-                    pending_binding.write_text(json.dumps({"schema_version": 1, "identity": identity, "origin": "https://example.test"}))
+                    pending_binding.write_text(json.dumps({"schema_version": 2, "identity": identity,
+                        "origin": "https://example.test", "verifier": {"fixture": True}}))
                     pending_binding.chmod(0o600)
                     os.replace(pending_binding, binding)
                     deadline = time.monotonic() + 25
-                    # Wait for the actual ready socket, not an arbitrary sleep.
-                    # Report the bounded startup phase on failure, so an exit
-                    # is distinguishable from a slow CI runner.
-                    while process.poll() is None and time.monotonic() < deadline:
+                    # The socket is available for authenticated progress before
+                    # any page action. Only a verified target is ready.
+                    phases = set()
+                    progress = None
+                    while not denied and process.poll() is None and time.monotonic() < deadline:
                         if endpoint.exists() and stat.S_IMODE(endpoint.stat().st_mode) == 0o600:
-                            break
-                        time.sleep(0.01)
+                            progress = exchange({"op": "attachment_status"})
+                            if progress == {"ready": True}:
+                                break
+                            self.assertIs(progress["ready"], False)
+                            phases.add(progress["phase"])
+                            if scenario.startswith("pending") and progress["phase"] == "handshake":
+                                if not (root / "consent-requested").exists():
+                                    time.sleep(0.01)
+                                    continue
+                                blocked = exchange({"schema_version": 1, "port": 9239, "timeout_ms": 5000,
+                                                    "op": "navigate", "navigation_target": "https://example.test/next"})
+                                self.assertFalse(blocked["ok"])
+                                self.assertFalse((root / "commands").exists())
+                                if scenario == "pending-revoke":
+                                    verifier_host.shutdown(socket.SHUT_RDWR)
+                                    self.assertEqual(process.wait(timeout=5), 1)
+                                    self.assertFalse((root / "commands").exists())
+                                    break
+                                (root / "approve").touch()
+                        time.sleep(0.1)
+                    if scenario.startswith("pending"):
+                        self.assertIn("handshake", phases)
+                    if scenario == "pending-revoke":
+                        continue
+                    if not denied and process.poll() is None:
+                        self.assertEqual(progress, {"ready": True})
+                    if scenario == "origin-drift":
+                        self.assertIn("version", phases)
                     if denied:
                         self.assertEqual(process.wait(timeout=5), 1)
                         self.assertTrue((root / "consent-requested").is_file(), "fixture did not reach consent")
                         self.assertTrue((root / "consent-denied").is_file(), "fixture did not exercise denial")
-                        self.assertFalse(endpoint.exists())
                         self.assertFalse((root / "commands").exists())
                     else:
                         if not endpoint.exists() or process.poll() is not None:
@@ -8486,17 +9024,72 @@ globalThis.WebSocket=FixtureWebSocket;
                         self.assertTrue(answer["ok"], answer)
                         self.assertEqual(answer["state"]["origin"], "https://example.test")
                         observed_state = answer["state"]
+                        (root / "transition").touch()
+                        self.assertEqual(exchange({"op": "attachment_status"}), {"ready": True})
+                        self.assertFalse((root / "transition").exists())
                         blocked_navigation = exchange({**common, "op": "navigate", "expected_state": answer["state"],
                                                        "navigation_target": "https://elsewhere.test/"})
                         self.assertFalse(blocked_navigation["ok"], blocked_navigation)
                         self.assertEqual(blocked_navigation["result_code"], "element-contract")
                         answer = exchange({**common, "op": "download_audio"})
                         self.assertFalse(answer["ok"], answer)
+                        if scenario == "response-limit":
+                            # Inject an oversized provider response into the actual
+                            # semantic/framing path; not a claim about live page size.
+                            (root / "large-response").write_text("1")
+                            self.assertEqual(exchange({**common, "op": "read_state"}), {
+                                "schema_version": 1, "ok": False, "result_code": "protocol", "state": None})
+                            (root / "large-response").unlink()
+                            self.assertEqual(exchange({"op": "attachment_status"}), {"ready": True})
+                            self.assertEqual(exchange({**common, "op": "read_state"})["state"], observed_state)
+                            self.assertIsNone(process.poll())
+                            commands = (root / "commands").read_text().splitlines()
+                            self.assertNotIn("Page.navigate", commands)
+                            self.assertNotIn("Browser.close", commands)
+                            self.assertEqual((profile / "DevToolsActivePort").read_bytes(), locator)
+                            continue
+                        if scenario == "pending":
+                            commands = (root / "commands").read_text().splitlines()
+                            self.assertEqual(commands.count("Browser.getVersion"), 1)
+                            self.assertEqual(commands.count("Target.attachToTarget"), 1)
+                            self.assertNotIn("Page.navigate", commands)
+                            continue
+                        if scenario == "verifier-loss":
+                            # EOF fences even an otherwise idle connected
+                            # connector without dispatching a browser effect.
+                            verifier_host.shutdown(socket.SHUT_RDWR)
+                            self.assertEqual(process.wait(timeout=5), 1)
+                            self.assertGreater(len(proof_count), 3)
+                            commands = (root / "commands").read_text().splitlines()
+                            self.assertNotIn("Page.navigate", commands)
+                            self.assertNotIn("Browser.close", commands)
+                            self.assertEqual((profile / "DevToolsActivePort").read_bytes(), locator)
+                            continue
                         # An origin drift during a dispatched same-origin
                         # navigation must terminate the connector without
                         # claiming success or retrying the command.
                         navigation = {**common, "op": "navigate", "expected_state": observed_state,
                                       "navigation_target": "https://example.test/next"}
+                        if scenario == "verifier-client-abort":
+                            data = json.dumps(navigation, separators=(",", ":"), sort_keys=True)
+                            mac = hmac.new(key, b"personal-attachment-v1:" + data.encode(), hashlib.sha256).hexdigest()
+                            delay_next_proof.set()
+                            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                                conn.settimeout(4)
+                                conn.connect(str(endpoint))
+                                conn.sendall((json.dumps({"request": data, "mac": mac}) + "\n").encode())
+                                self.assertTrue(proof_pending.wait(4), "request did not await native verification")
+                                # Wait for the server to observe EOF before
+                                # supplying the postponed verification.
+                                conn.shutdown(socket.SHUT_WR)
+                                self.assertEqual(conn.recv(1), b"")
+                            release_proof.set()
+                            self.assertEqual(exchange({"op": "attachment_status"}), {"ready": True})
+                            commands = (root / "commands").read_text().splitlines()
+                            self.assertNotIn("Page.navigate", commands)
+                            self.assertNotIn("Browser.close", commands)
+                            self.assertEqual((profile / "DevToolsActivePort").read_bytes(), locator)
+                            continue
                         if scenario == "interrupted-client":
                             data = json.dumps(navigation, separators=(",", ":"), sort_keys=True)
                             mac = hmac.new(key, b"personal-attachment-v1:" + data.encode(), hashlib.sha256).hexdigest()
@@ -8533,7 +9126,16 @@ globalThis.WebSocket=FixtureWebSocket;
                 finally:
                     if process.poll() is None:
                         process.terminate()
-                    process.communicate(timeout=5)
+                    _, diagnostic = process.communicate(timeout=5)
+                    release_proof.set()
+                    verifier_host.close()
+                    proof_thread.join(timeout=5)
+                    if denied:
+                        self.assertEqual(diagnostic.decode().strip(),
+                                         "Personal Chrome connector failed: handshake/browser-transport")
+                    if scenario in terminal_reasons and process.returncode == 1:
+                        self.assertEqual(diagnostic.decode().strip(),
+                            "Personal Chrome connector failed: connected/" + terminal_reasons[scenario])
 
 
 
@@ -8555,7 +9157,61 @@ class NativeFormChromiumTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "index.html").write_text("""<!doctype html><meta charset=utf-8>
-<title>Native form fixture</title><form>
+<title>Native form fixture</title>
+<button type=button style="position:fixed;left:120px;top:170px;z-index:30"
+ onclick="document.getElementById('gesture-zone').hidden=false;document.getElementById('pad').hidden=false;this.remove()">Show gestures</button>
+<form id=gesture-zone hidden style="position:fixed;left:0;top:0;z-index:20">
+ <div role=button tabindex=0 aria-label="Detail control" onclick="count('Detail')"
+  style="position:fixed;left:0;top:0;width:40px;height:40px"><svg aria-hidden=true width=40 height=40>
+  <path d="M0 0H40V40H0Z"></path></svg></div>
+ <button type=submit aria-label="Unsafe action" style="position:fixed;left:45px;top:0;width:45px;height:40px">
+  <svg width=30 height=30><rect width=30 height=30 /></svg></button>
+ <button type=button aria-label="Local key" onclick="count('Key')"
+  style="position:fixed;left:100px;top:0;width:45px;height:40px">Key</button>
+ <a href="https://elsewhere.test/" style="position:fixed;left:150px;top:0;width:45px;height:40px">Other</a>
+ <button type=button onclick="document.getElementById('pad').remove();this.form.remove()" style="position:fixed;left:210px;top:0">Hide gestures</button>
+</form>
+<canvas id=pad hidden width=120 height=50 style="position:fixed;left:0;top:50px;z-index:19;cursor:pointer"
+ ondblclick="count('Double')" onwheel="event.preventDefault();count('Wheel')"
+ onmousemove="if(event.buttons===1&&event.offsetX>=65)count('Drag')"></canvas>
+<button type=button style="position:fixed;left:0;top:0;width:95px;z-index:2"
+ onclick="count('Point');this.remove()">Point test</button>
+<label><textarea aria-label="Extended memo" style="position:fixed;right:5px;top:5px;z-index:2"></textarea></label>
+<button type=button onclick="for(const el of document.querySelectorAll('.privacy-example'))el.remove();this.remove()">Clear examples</button>
+<span class=privacy-example id=indirect style="position:absolute;top:2110px">API token</span>
+<input class=privacy-example aria-labelledby=indirect value=fixture-only style="position:absolute;top:2100px">
+<button type=button aria-label="Seal widget" onclick="document.getElementById('host').attachShadow({mode:'closed'}).innerHTML='<input autocomplete=one-time-code>';this.remove()">Seal widget</button>
+<div id=host></div>
+<button type=button onclick="const field=document.getElementById('custom-field');field.hidden=!field.hidden;
+ this.textContent=field.hidden?'Show sample':'Hide sample'">Show sample</button>
+<div id=custom-field role=textbox aria-label="Secret token display" hidden
+ style="position:fixed;left:120px;top:80px">fixture-only</div>
+<button type=button onclick="const field=document.getElementById('sample-display');field.hidden=!field.hidden;
+ this.textContent=field.hidden?'Show internals':'Hide internals'">Show internals</button>
+<button type=button onclick="const field=document.getElementById('outside');field.hidden=!field.hidden;
+ this.textContent=field.hidden?'Show overflow':'Hide overflow'">Show overflow</button>
+<div id=outside role=textbox aria-label="API token" hidden
+ style="position:absolute;left:680px;top:100px;width:10px;text-indent:-200px">fixture-only</div>
+<sample-display id=sample-display hidden style="position:fixed;left:120px;top:80px">fixture-only</sample-display>
+<script>
+customElements.define('sample-display',class extends HTMLElement {
+  constructor(){super(); const ax=this.attachInternals();ax.role='textbox';ax.ariaLabel='API key'}
+});
+</script>
+<script>document.querySelector('textarea').value='a  b'.repeat(100)</script>
+<style>demo-button,demo-radio{display:block;width:130px;height:25px}</style>
+<div role=tree><div role=treeitem tabindex=0 aria-selected=false onclick="count('Tree');this.setAttribute('aria-selected','true')">Tree</div>
+<div role=treeitem aria-selected=false aria-disabled=true onclick="count('Blocked')">Blocked</div></div>
+<demo-button aria-pressed=false aria-label="Implicit" onclick="count('Implicit');this.setAttribute('aria-pressed','true')">Implicit</demo-button>
+<demo-button aria-disabled=true aria-label="Forbidden" onclick="count('Forbidden')">Forbidden</demo-button>
+<form><demo-button aria-label="FormOnly" onclick="count('FormOnly')">FormOnly</demo-button></form>
+<div role=radiogroup><demo-radio role=radio aria-checked=false onclick="count('Delayed');setTimeout(()=>this.setAttribute('aria-checked','true'),160)">Delayed</demo-radio></div>
+<div role=radiogroup><demo-radio role=radio aria-checked=false onclick="count('Gone');this.replaceWith(this.cloneNode(true))">Gone</demo-radio></div>
+<script>
+customElements.define('demo-button',class extends HTMLElement{constructor(){super();this.attachInternals().role='button'}});
+function count(id){let p=document.createElement('p');p.role='heading';p.innerText='Effect '+id;document.body.appendChild(p)}
+</script>
+<form>
 <label>Visibility <select required><option>Public</option><option>Private</option></select></label>
 <label>Title <input required></label>
 <label>Notes <textarea></textarea></label>
@@ -8567,7 +9223,7 @@ class NativeFormChromiumTests(unittest.TestCase):
 <label>Second <input type=radio name=choice></label>
 <label>Locked <input disabled></label>
 <label>Readonly <input readonly></label>
-<label>Password <input type=password></label>
+<label class=privacy-example style="position:absolute;top:2000px">Password <input type=password></label>
 <label>Duplicate <input></label><label>Duplicate <input></label>
 <label>Changing <input onchange="this.replaceWith(this.cloneNode())"></label>
 <label>Moved field <input oninput="this.setAttribute('form','alternate')" onchange="document.getElementById('drift-events').value++"></label>
@@ -8585,7 +9241,16 @@ class NativeFormChromiumTests(unittest.TestCase):
 document.querySelector('select').addEventListener('change',()=>{
  document.querySelectorAll('input')[document.querySelectorAll('input').length-1].value++;
 });
-</script></form><form id=alternate></form>""", encoding="utf-8")
+</script></form><form id=alternate></form>
+<div role=radiogroup>
+<x-choice role=radio tabindex=0 aria-checked=true>Earlier</x-choice>
+<x-choice role=radio tabindex=0 aria-checked=false onclick="this.previousElementSibling.setAttribute('aria-checked','false');this.setAttribute('aria-checked','true');this.dataset.clicked=this.dataset.clicked?'twice':'once';if(this.dataset.clicked==='twice')this.remove()">Later</x-choice>
+<x-choice role=radio tabindex=0 aria-checked=false disabled>Unavailable</x-choice>
+<x-choice role=radio tabindex=0 aria-checked=false>Unresponsive</x-choice>
+<x-choice role=radio tabindex=0 aria-checked=false onclick="this.replaceWith(this.cloneNode(true))">Replaced</x-choice>
+<x-choice role=radio aria-checked=false>Duplicate</x-choice>
+<x-choice role=radio aria-checked=false>Duplicate</x-choice>
+</div>""", encoding="utf-8")
             handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=directory)
             server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
             thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -8642,6 +9307,134 @@ document.querySelector('select').addEventListener('change',()=>{
                     self.assertLess(time.monotonic(), ready_deadline, ready)
                     time.sleep(.1)
 
+                # Read full field contents without copying them to the snapshot.
+                def target(op, role, name, **more):
+                    observed = call("read_state", role, name)
+                    self.assertTrue(observed["ok"], observed)
+                    state = observed["state"]
+                    self.assertEqual(len(state["elements"]), 1, state)
+                    return call(op, role, name, expected_state=state,
+                                expected_element=state["elements"][0], **more)
+
+                self.assertEqual(target("read_value", "textbox", "Extended memo")["detail"],
+                                 {"value": "a  b" * 100})
+                self.assertFalse(target("read_value", "textbox", "Password")["ok"])
+                private = target("read_value", "textbox", "API token")
+                self.assertFalse(private["ok"])
+                self.assertNotIn("fixture-only", json.dumps(private))
+                self.assertEqual(target("read_value", "combobox", "Visibility")["detail"],
+                                 {"selected": [{"label": "Public", "value": "Public"}]})
+                operation("set_native_value", "textbox", "Password", "dummy", False)
+                self.assertTrue(target("click_button", "button", "Clear examples")["ok"])
+                self.assertTrue(target("mouse_move", "button", "Point test")["ok"])
+                visual = {"role": "visual", "expected_origin": origin, "x": "26", "y": "12"}
+                point = call("read_state", "", "", observation_filter=visual)["state"]
+                args = dict(observation_filter=visual, expected_state=point,
+                            expected_element=point["elements"][0])
+                view = call("inspect_view", "", "", **args)
+                self.assertTrue(view["ok"], view)
+                self.assertTrue(view["detail"]["jpeg"].startswith("/9j/"))
+                self.assertTrue(call("mouse_click", "", "", **args)["ok"])
+                self.assertEqual(len(call("read_state", "heading", "Effect Point")["state"]["elements"]), 1)
+                self.assertFalse(call("mouse_click", "", "", **args)["ok"])
+                self.assertTrue(target("mouse_click", "textbox", "Extended memo")["ok"])
+                self.assertTrue(target("key_press", "textbox", "Extended memo", text_value="End")["ok"])
+                self.assertFalse(target("key_press", "textbox", "Extended memo", text_value="Enter")["ok"])
+                self.assertTrue(target("key_press", "textbox", "Extended memo", text_value="Control+a")["ok"])
+                self.assertTrue(target("key_press", "textbox", "Extended memo", text_value="Delete")["ok"])
+                self.assertEqual(target("read_value", "textbox", "Extended memo")["detail"], {"value": ""})
+                shown = target("click_button", "button", "Show gestures")
+                self.assertTrue(shown["ok"], shown)
+
+                def point_action(op, x, y, **more):
+                    sel = {**visual, "x": str(x), "y": str(y)}
+                    live = call("read_state", "", "", observation_filter=sel)["state"]
+                    return call(op, "", "", observation_filter=sel, expected_state=live,
+                                expected_element=live["elements"][0], **more)
+
+                def effects(name):
+                    return len(call("read_state", "heading", "Effect " + name)["state"]["elements"])
+
+                self.assertTrue(point_action("mouse_click", 20, 20)["ok"])
+                self.assertEqual(effects("Detail"), 1)
+                self.assertEqual(point_action("mouse_click", 65, 20)["result_code"], "unsafe-control")
+                self.assertEqual(point_action("mouse_click", 167, 14)["result_code"], "unsafe-control")
+                self.assertTrue(target("mouse_click", "button", "Local key")["ok"])
+                self.assertEqual(effects("Key"), 1)
+                self.assertTrue(target("key_press", "button", "Local key", text_value="Enter")["ok"])
+                self.assertEqual(effects("Key"), 2)
+                self.assertTrue(target("key_press", "button", "Local key", text_value="Space")["ok"])
+                self.assertEqual(effects("Key"), 3)
+                self.assertTrue(point_action("mouse_double_click", 15, 73)["ok"])
+                self.assertEqual(effects("Double"), 1)
+                self.assertTrue(point_action("mouse_wheel", 15, 73, text_value="100")["ok"])
+                self.assertEqual(effects("Wheel"), 1)
+                self.assertFalse(point_action("mouse_drag", 15, 73, text_value="135,0")["ok"])
+                self.assertTrue(point_action("mouse_drag", 15, 73, text_value="50,0")["ok"])
+                self.assertEqual(effects("Drag"), 1)
+                self.assertTrue(target("click_button", "button", "Hide gestures")["ok"])
+                self.assertTrue(target("click_button", "button", "Show sample")["ok"])
+                nearby = call("read_state", "", "", observation_filter=visual)["state"]
+                args = dict(observation_filter=visual, expected_state=nearby,
+                            expected_element=nearby["elements"][0])
+                blocked = call("inspect_view", "", "", **args)
+                self.assertEqual(blocked["result_code"], "element-contract")
+                self.assertNotIn("detail", blocked)
+                self.assertTrue(target("click_button", "button", "Hide sample")["ok"])
+                self.assertTrue(call("inspect_view", "", "", **args)["ok"])
+                self.assertTrue(target("click_button", "button", "Show internals")["ok"])
+                def nearby_crop():
+                    current = call("read_state", "", "", observation_filter=visual)["state"]
+                    return call("inspect_view", "", "", observation_filter=visual, expected_state=current,
+                                expected_element=current["elements"][0])
+                masked = nearby_crop()
+                self.assertEqual(masked["result_code"], "element-contract")
+                self.assertNotIn("detail", masked)
+                self.assertTrue(target("click_button", "button", "Hide internals")["ok"])
+                self.assertTrue(nearby_crop()["ok"])
+                self.assertTrue(target("click_button", "button", "Show overflow")["ok"])
+                overflow = nearby_crop()
+                self.assertEqual(overflow["result_code"], "element-contract")
+                self.assertNotIn("detail", overflow)
+                self.assertTrue(target("click_button", "button", "Hide overflow")["ok"])
+                self.assertTrue(nearby_crop()["ok"])
+                self.assertTrue(target("click_button", "button", "Seal widget")["ok"])
+                protected = target("inspect_view", "textbox", "Extended memo")
+                self.assertFalse(protected["ok"])
+                self.assertEqual(protected["result_code"], "element-contract")
+                self.assertNotIn("detail", protected)
+
+                for role, name, op, expected, clicks in (
+                    ("treeitem", "Tree", "click_treeitem", True, 1),
+                    ("treeitem", "Blocked", "click_treeitem", False, 0),
+                    ("button", "Implicit", "click_button", True, 1),
+                    ("button", "Forbidden", "click_button", False, 0),
+                    ("button", "FormOnly", "click_button", False, 0),
+                    ("radio", "Delayed", "set_native_value", True, 1),
+                    ("radio", "Gone", "set_native_value", False, 1),
+                ):
+                    with self.subTest(widget=name):
+                        state = call("read_state", role, name)["state"]
+                        self.assertEqual(len(state["elements"]), 1)
+                        extra = {"text_value": "true"} if role == "radio" else {}
+                        result = call(op, role, name, expected_state=state,
+                                      expected_element=state["elements"][0], **extra)
+                        self.assertEqual(result["ok"], expected, result)
+                        effects = call("read_state", "heading", "Effect " + name)
+                        self.assertEqual(len(effects["state"]["elements"]), clicks)
+                operation("verify_native_value", "radio", "Delayed", "true")
+                operation("verify_native_value", "radio", "Later", "false")
+                operation("set_native_value", "radio", "Later", "true")
+                operation("set_native_value", "radio", "Later", "true")
+                operation("verify_native_value", "radio", "Later", "true")
+                operation("verify_native_value", "radio", "Earlier", "false")
+                for name in ("Unavailable", "Unresponsive", "Replaced"):
+                    operation("set_native_value", "radio", name, "true", False)
+                duplicate = call("read_state", "radio", "Duplicate")["state"]
+                self.assertEqual(len(duplicate["elements"]), 2)
+                self.assertFalse(call("set_native_value", "radio", "Duplicate",
+                                      expected_state=duplicate, expected_element=duplicate["elements"][0],
+                                      text_value="true")["ok"])
                 fields = [
                     ("combobox", "Visibility", "Private"),
                     ("textbox", "Title", "Example"),
@@ -8663,7 +9456,6 @@ document.querySelector('select').addEventListener('change',()=>{
                 operation("set_native_value", "spinbutton", "Count", "99", False)
                 operation("set_native_value", "textbox", "Locked", "x", False)
                 operation("set_native_value", "textbox", "Readonly", "x", False)
-                operation("set_native_value", "textbox", "Password", "dummy", False)
                 operation("set_native_value", "textbox", "Changing", "x", False)
                 operation("set_native_value", "textbox", "Moved field", "x", False)
                 operation("set_native_value", "textbox", "Changed type", "x", False)

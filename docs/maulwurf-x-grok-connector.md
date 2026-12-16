@@ -192,10 +192,10 @@ Ohne diese Option bleibt die Read-only-Anforderung bestehen; für Maulwurf X
 ändert sich nichts.
 
 Der Operator-Modus verlangt eine private, erzwungene Schema-2-Policy mit
-`mode=allowlist` und leerer Liste `gateway_tools`. Für die erste lesende
-Muse-Abnahme akzeptiert er ausschließlich `read_only_only=true` mit der
-exakten Allowlist `["grabowski_status"]`. Die spätere ausdrücklich
-autorisierte Operator-Allowlist verwendet `read_only_only=false`; die
+`mode=allowlist` und leerer Liste `gateway_tools`. Die ältere Status-only-
+Einrichtung bleibt verfügbar (`read_only_only=true`, nur `grabowski_status`),
+ist aber keine Voraussetzung. Die ausdrücklich autorisierte Operator-Allowlist
+kann direkt mit `read_only_only=false` eingerichtet werden; die
 Gateway-Projektion ist erst nach dem regulären nativen Dienstreload aktuell.
 Die kanonische Runtime prüft die tatsächliche Principal-Policy bei jedem Call.
 Er übernimmt ausschließlich ausdrücklich freigegebene reguläre Tools.
@@ -216,17 +216,22 @@ bereitgestellt; keine geratenen Muse-Callback-URLs.
 
 Vor produktiver Freigabe muss der persönliche Muse-Client (nicht Muse Code)
 seinen tatsächlichen Remote-MCP- und Auth-Vertrag nachweisen. Nur der reguläre
-lokale Enrollment-Pfad darf getrennte Credentials provisionieren. Zuerst lesende
-reale Client-Abnahme, danach explizite Operator-Allowlist und reguläre
-Arbeitsoperation mit Principal-Audit. Getrennten Widerruf sowie unveränderte
+lokale Enrollment-Pfad darf getrennte Credentials provisionieren. Reale Lese-
+und Schreibabnahme erfolgen nach dem Operator-Enrollment, einschließlich
+Principal-Audit. Getrennten Widerruf sowie unveränderte
 Eigentümer-Recovery nachweisen. Keine öffentliche Operator-Freigabe allein
 aufgrund erfolgreicher lokaler Tests.
 
 ### Lokaler, fester Credential-Lifecycle für Muse
 
-Die beiden typisierten Namen in der vorhandenen Operations-Oberfläche sind
-`muse-operator-enroll` (Confirmation `enroll-muse-read-only`) und
-`muse-operator-revoke` (Confirmation `revoke-muse`). Nur der tatsächlich
+Die typisierten Namen in der vorhandenen Operations-Oberfläche sind
+`muse-operator-enroll-read-write` (Confirmation `enroll-muse-read-write`),
+`muse-operator-enroll` (Altmodus, Confirmation `enroll-muse-read-only`) und
+`muse-operator-revoke` (Confirmation `revoke-muse`). Der Schreibmodus erlaubt
+Status lesen sowie Friction lesen und erfassen. Weitere reguläre Operator-
+Werkzeuge brauchen eine eigene Freigabe mit geprüfter Argumentgrenze;
+Dateisystem-, Terminal-, Secret- und allgemeine Bureau-Registry-Schnittstellen
+werden nicht geerbt. Nur der tatsächlich
 authentisierte, enrollte Primary-Owner mit erzwungener Policy, aktivem
 Mutation-/Secret-/Datei-Capability-Vertrag und intakter Auditkette kann sie
 ausführen. Keine vom Aufrufer wählbaren Pfade, Principals, Secretwerte oder

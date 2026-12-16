@@ -17,6 +17,7 @@ import sqlite3
 import stat
 import sys
 import struct
+import threading
 import grabowski_worker_process as worker_process
 import time
 import uuid
@@ -622,13 +623,15 @@ def _browser_adapter_launch_argv(
 
 PERSONAL_ATTACHMENT_OPERATIONS = frozenset({
     "read_state", "navigate", "activate", "scroll_into_view", "click_button",
-    "click_gridcell", "hover_button", "fill_text", "press_enter",
+    "click_treeitem", "click_gridcell", "hover_button", "fill_text", "press_enter",
     "set_native_value", "verify_native_value",
+    "read_value", "inspect_view", "mouse_move", "mouse_click", "mouse_double_click", "mouse_drag", "mouse_wheel", "key_press",
 })
 PERSONAL_ATTACHMENT_FILES = (
     worker_process.PERSONAL_ATTACHMENT_BINDING,
     worker_process.PERSONAL_ATTACHMENT_SCRIPT,
     worker_process.PERSONAL_ATTACHMENT_SOCKET,
+    worker_process.PERSONAL_VERIFIER_SOCKET,
 )
 
 
@@ -657,6 +660,126 @@ def _personal_attachment_binding(record: dict[str, Any]) -> dict[str, Any]:
     return binding
 
 
+def _personal_attachment_leases(record: dict[str, Any]) -> None:
+    for resource in (f"port:{record['port']}", f"browser-profile:{record['profile_path']}"):
+        # The native verifier has a five-second deadline. A live WAL reader
+        # can require mutation admission and audit replay. Use a fresh private
+        # snapshot and fail closed on ownership loss or inventory drift.
+        lease = resources.inspect_resource(resource, read_only=True, private_snapshot=True)
+        if lease is None or lease.get("owner_id") != f"worker:{record['worker_id']}":
+            raise PermissionError("personal connector lease is no longer owned")
+
+
+def _personal_attachment_peer(record: dict[str, Any], conn: socket.socket) -> int:
+    pid, uid, _gid = struct.unpack("3i", conn.getsockopt(
+        socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+    if uid != os.geteuid() or pid <= 0:
+        raise PermissionError("personal connector peer owner differs")
+    cgroups = Path(f"/proc/{pid}/cgroup").read_text().splitlines()
+    if not any(record["unit"] in line.rsplit(":", 1)[-1].split("/") for line in cgroups):
+        raise PermissionError("personal connector peer is not its native worker unit")
+    return pid
+
+
+def _serve_personal_identity(
+    server: socket.socket, endpoint: Path, endpoint_metadata: os.stat_result,
+    record: dict[str, Any], expected: dict[str, Any], deadline: float,
+) -> None:
+    """One bounded read-only verification channel in the existing host runtime.
+
+    Only the exact native worker unit can connect. No caller path, process,
+    command or locator is accepted or returned. Closing either peer or losing
+    the immutable attachment binding terminates the channel, never Chrome.
+    """
+    digest = hashlib.sha256((_canonical_json(expected) + "\n").encode("utf-8")).hexdigest()
+    try:
+        with server:
+            server.settimeout(0.5)
+            conn = None
+            while time.monotonic() < deadline:
+                if not os.path.samestat(endpoint.lstat(), endpoint_metadata):
+                    return
+                try:
+                    candidate, _ = server.accept()
+                except TimeoutError:
+                    continue
+                try:
+                    pid = _personal_attachment_peer(record, candidate)
+                    peer = worker_process.personal_verifier_identity(pid)
+                except (OSError, RuntimeError, ValueError, KeyError):
+                    candidate.close()
+                    continue
+                conn = candidate
+                break
+            if conn is None:
+                return
+            # One authenticated connected FD for the entire connector lifetime.
+            # Do not silently reconnect after lost verification authority.
+            server.close()
+            with conn:
+                conn.settimeout(0.5)
+                wire = bytearray()
+                while time.monotonic() < deadline:
+                    if not os.path.samestat(endpoint.lstat(), endpoint_metadata):
+                        return
+                    try:
+                        chunk = conn.recv(worker_process._PERSONAL_VERIFIER_MAX_LINE - len(wire))
+                    except TimeoutError:
+                        continue
+                    if not chunk:
+                        return
+                    wire.extend(chunk)
+                    if b"\n" not in wire:
+                        if len(wire) >= worker_process._PERSONAL_VERIFIER_MAX_LINE:
+                            return
+                        continue
+                    match = worker_process._PERSONAL_VERIFIER_REQUEST.fullmatch(wire)
+                    if not match or match[1] != digest.encode("ascii"):
+                        return
+                    if (_personal_attachment_peer(record, conn) != pid
+                            or worker_process.personal_verifier_identity(pid) != peer):
+                        return
+                    _personal_attachment_leases(record)
+                    if _personal_attachment_binding(record) != expected:
+                        return
+                    if time.monotonic() >= deadline:
+                        return
+                    conn.sendall(b"verified " + match[2] + b"\n")
+                    wire.clear()
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+        # The worker treats EOF as a terminal failure. Do not log private
+        # identity fields or create a recovery/authorization fallback.
+        return
+
+
+def _start_personal_identity_verifier(record: dict[str, Any], binding: dict[str, Any]) -> None:
+    directory = Path(record["config_path"]).parent
+    worker_process._owner_directory(directory)
+    if not _is_personal_attachment(record) or binding.get("verifier") != worker_process.personal_verifier_identity():
+        raise PermissionError("personal verifier launch binding differs")
+    endpoint = directory / worker_process.PERSONAL_VERIFIER_SOCKET
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        # The instance directory is private 0700 before bind; publish a
+        # private socket before listen without changing process-global umask.
+        server.bind(str(endpoint))
+        os.chmod(endpoint, 0o600)
+        metadata = endpoint.lstat()
+        if (not stat.S_ISSOCK(metadata.st_mode) or metadata.st_uid != os.getuid()
+                or stat.S_IMODE(metadata.st_mode) != 0o600):
+            raise PermissionError("personal verifier socket identity differs")
+        server.listen(1)
+        deadline = time.monotonic() + int(record["runtime_seconds"])
+        threading.Thread(
+            target=_serve_personal_identity,
+            args=(server, endpoint, metadata, dict(record), binding, deadline),
+            name="personal-chrome-native-verifier", daemon=True,
+        ).start()
+    except BaseException:
+        server.close()
+        raise
+
+
 def _personal_attachment_request(record: dict[str, Any], request: dict[str, Any], *, timeout_seconds: int) -> dict[str, Any]:
     _personal_attachment_binding(record)
     if request.get("op") not in PERSONAL_ATTACHMENT_OPERATIONS | {"attachment_status"}:
@@ -667,10 +790,7 @@ def _personal_attachment_request(record: dict[str, Any], request: dict[str, Any]
     if (not stat.S_ISSOCK(metadata.st_mode) or metadata.st_uid != os.geteuid()
             or metadata.st_mode & 0o077):
         raise PermissionError("personal connector socket metadata is unsafe")
-    for resource in (f"port:{record['port']}", f"browser-profile:{record['profile_path']}"):
-        lease = resources.inspect_resource(resource, read_only=True)
-        if lease is None or lease.get("owner_id") != f"worker:{record['worker_id']}":
-            raise PermissionError("personal connector lease is no longer owned")
+    _personal_attachment_leases(record)
     data = _canonical_json(request)
     mac = hmac.new(_browser_semantic_handle_key(record), b"personal-attachment-v1:" + data.encode("utf-8"), hashlib.sha256).hexdigest()
     wire = (_canonical_json({"request": data, "mac": mac}) + "\n").encode("utf-8")
@@ -679,12 +799,7 @@ def _personal_attachment_request(record: dict[str, Any], request: dict[str, Any]
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(timeout_seconds)
         conn.connect(str(endpoint))
-        pid, uid, _gid = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
-        if uid != os.geteuid() or pid <= 0:
-            raise PermissionError("personal connector peer owner differs")
-        cgroups = Path(f"/proc/{pid}/cgroup").read_text().splitlines()
-        if not any(record["unit"] in line.rsplit(":", 1)[-1].split("/") for line in cgroups):
-            raise PermissionError("personal connector peer is not its native worker unit")
+        _personal_attachment_peer(record, conn)
         conn.sendall(wire)
         received = bytearray()
         deadline = time.monotonic() + timeout_seconds
@@ -710,9 +825,16 @@ def _personal_attachment_health(record: dict[str, Any]) -> dict[str, Any]:
         _personal_attachment_binding(record)
         endpoint = Path(record["config_path"]).parent / worker_process.PERSONAL_ATTACHMENT_SOCKET
         if not endpoint.exists():
-            return {"state": "awaiting-user-consent-or-target"}
+            return {"state": "starting-connector"}
         result = _personal_attachment_request(record, {"op": "attachment_status"}, timeout_seconds=2)
-        return {"state": "ready" if result.get("ready") is True else "target_unavailable"}
+        if result.get("ready") is True:
+            return {"state": "ready"}
+        phase = result.get("phase")
+        if result.get("ready") is False and phase in (
+            "socket", "handshake", "verify-upgrade", "version", "discovery", "attach", "target"
+        ):
+            return {"state": "pending-" + phase}
+        return {"state": "target_unavailable"}
     except (OSError, RuntimeError, ValueError, KeyError, TypeError):
         return {"state": "target_unavailable"}
 
@@ -731,13 +853,19 @@ def _start_personal_attachment(origin: str, runtime_seconds: int) -> dict[str, A
         record = _row(owner.removeprefix("worker:"))
         if not _is_personal_attachment(record):
             raise PermissionError("existing profile lease does not identify a personal connector")
-        binding = _personal_attachment_binding(record)
-        if binding.get("origin") != origin or record["runtime_seconds"] != runtime_seconds:
-            raise ValueError("existing connector has different binding; detach first")
+        # A dead verifier may already have removed the private binding.
+        # Reconcile the original unit and release only its own leases before
+        # considering reuse. This call must never re-prompt on a stale lease.
         public = worker_status(record["worker_id"], expected_kind="browser")
         if public["state"] == "running":
-            return {"worker": public, "launcher": public["launcher"], "reused": True}
-        raise RuntimeError("existing connector must be reconciled before new attachment")
+            binding = _personal_attachment_binding(record)
+            if binding.get("origin") != origin:
+                raise ValueError("existing connector has different origin; detach first")
+            _personal_attachment_leases(record)
+            # The existing lease owns the deadline. Reuse never extends it.
+            return {"worker": public, "launcher": public["launcher"], "reused": True,
+                    "remaining_seconds": max(0, record["created_at_unix"] + record["runtime_seconds"] - _now())}
+        raise RuntimeError("previous connector is not running; check terminal status before requesting new consent")
     connection = _read_database()
     if connection is not None:
         try:
@@ -766,7 +894,8 @@ def _start_personal_attachment(origin: str, runtime_seconds: int) -> dict[str, A
                   port=identity["port"], display_number=None,
                   lease_keys=[f"port:{identity['port']}", f"browser-profile:{profile}"],
                   ephemeral_paths=[], runtime_seconds=runtime_seconds, writable_paths=[WORKER_STATE],
-                  attachment_binding={"schema_version": 1, "identity": identity, "origin": origin})
+                  attachment_binding={"schema_version": 2, "identity": identity, "origin": origin,
+                                      "verifier": worker_process.personal_verifier_identity()})
 
 
 
@@ -1477,7 +1606,8 @@ def _cleanup_browser_private_artifacts(record: dict[str, Any]) -> dict[str, Any]
             path = directory / name
             try:
                 metadata = path.lstat()
-                expected_type = stat.S_ISSOCK if name == worker_process.PERSONAL_ATTACHMENT_SOCKET else stat.S_ISREG
+                expected_type = (stat.S_ISSOCK if name in (worker_process.PERSONAL_ATTACHMENT_SOCKET,
+                                 worker_process.PERSONAL_VERIFIER_SOCKET) else stat.S_ISREG)
                 if not expected_type(metadata.st_mode) or metadata.st_uid != os.geteuid():
                     raise PermissionError("personal connector artifact identity differs")
                 path.unlink()
@@ -2136,6 +2266,8 @@ def _start(
                 ttl_seconds=min(resources.MAX_TTL_SECONDS, runtime_seconds + 300),
                 metadata={"worker_id": worker_id, "kind": kind},
             )
+            if attachment_binding is not None:
+                _start_personal_identity_verifier(record, attachment_binding)
             _insert(record)
             launcher = operator._run(
                 _launch_argv(record, writable_paths),
@@ -3324,7 +3456,28 @@ BROWSER_MAULWURFX_E2E_PROMPT_SHA256 = hashlib.sha256(
     BROWSER_MAULWURFX_E2E_PROMPT.encode("utf-8")
 ).hexdigest()
 
+BROWSER_TARGET_READS = frozenset({"read_value", "inspect_view"})
+BROWSER_TARGET_ACTIONS = BROWSER_TARGET_READS | {
+    "mouse_move", "mouse_click", "mouse_double_click", "mouse_drag", "mouse_wheel", "key_press",
+}
 BROWSER_ACTION_CATALOG: dict[str, dict[str, Any]] = {
+    "read_value": {"effect_class": "read", "requires_element": True,
+                  "required_adapter_family": "cdp"},
+    "inspect_view": {"effect_class": "read", "requires_element": True,
+                  "required_adapter_family": "cdp"},
+    "mouse_move": {"effect_class": "local_ui", "requires_element": True,
+                  "required_adapter_family": "cdp"},
+    "mouse_click": {"effect_class": "network_navigation", "requires_element": True,
+                  "required_adapter_family": "cdp"},
+    "mouse_double_click": {"effect_class": "network_navigation", "requires_element": True,
+                           "required_adapter_family": "cdp"},
+    "mouse_drag": {"effect_class": "form_field_mutation", "requires_element": True,
+                   "requires_text_value": True, "required_adapter_family": "cdp"},
+    "mouse_wheel": {"effect_class": "local_ui", "requires_element": True,
+                    "requires_text_value": True, "required_adapter_family": "cdp"},
+    "key_press": {"effect_class": "form_field_mutation", "requires_element": True,
+                  "requires_text_value": True,
+                  "required_adapter_family": "cdp"},
     "read_state": {"effect_class": "read", "requires_element": False},
     "navigate": {
         "effect_class": "network_navigation",
@@ -3336,6 +3489,12 @@ BROWSER_ACTION_CATALOG: dict[str, dict[str, Any]] = {
         "effect_class": "network_navigation",
         "requires_element": True,
         "required_element_role": "button",
+        "required_adapter_family": "cdp",
+    },
+    "click_treeitem": {
+        "effect_class": "network_navigation",
+        "requires_element": True,
+        "required_element_role": "treeitem",
         "required_adapter_family": "cdp",
     },
     "click_gridcell": {
@@ -3415,7 +3574,7 @@ BROWSER_OBSERVATION_ROLES = frozenset({
     "option", "slider", "spinbutton", "switch", "tab", "menuitem", "treeitem",
     "heading", "date", "datetime", "time", "month", "week", "gridcell",
 })
-BROWSER_EXACT_POINTER_ACTIONS = frozenset({"click_gridcell", "hover_button"})
+BROWSER_EXACT_POINTER_ACTIONS = frozenset({"click_gridcell", "click_treeitem", "hover_button"})
 BROWSER_NATIVE_FORM_ACTIONS = frozenset({"set_native_value", "verify_native_value"})
 BROWSER_SEMANTIC_RESULT_CODES = {
     "ok",
@@ -3423,6 +3582,7 @@ BROWSER_SEMANTIC_RESULT_CODES = {
     "protocol",
     "target-discovery",
     "element-contract",
+    "unsafe-control", "unbound-pointer", "focus-required",
     "navigation-error",
     "navigation-uncorrelated",
     "stale-snapshot",
@@ -3437,6 +3597,7 @@ BROWSER_SEMANTIC_OUTCOME_CODES = {
     "effect_not_implemented",
     "target_unavailable",
     "element_contract",
+    "unsafe_control", "unbound_pointer", "focus_required",
     "fresh_worker_required",
     "navigation_failed",
     "observation_failed",
@@ -3452,6 +3613,9 @@ _BROWSER_NODE_RESULT_TO_OUTCOME = {
     "protocol": "protocol",
     "unsupported-op": "protocol",
     "element-contract": "element_contract",
+    "unsafe-control": "unsafe_control",
+    "unbound-pointer": "unbound_pointer",
+    "focus-required": "focus_required",
     "navigation-error": "navigation_failed",
     "navigation-uncorrelated": "outcome_unknown",
     "stale-snapshot": "stale_snapshot",
@@ -3461,7 +3625,7 @@ _BROWSER_NODE_RESULT_TO_OUTCOME = {
 }
 BROWSER_SEMANTIC_NODE_SOURCE = r"""
 import fs from 'node:fs';
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, timingSafeEqual, randomBytes } from 'node:crypto';
 import net from 'node:net';
 import path from 'node:path';
 
@@ -4756,7 +4920,30 @@ async function readTextElements(identity, selection) {
     elements.push({backend_node_id: String(backendNodeId), role: 'text',
       name: naming.name, navigation_target_sha256: null});
   }
-  return {elements, text_coverage: {inspected, unverified, truncated}};
+  // Classify only document records already present in this snapshot. Do not
+  // traverse child content or expose any URL, identifier, or name.
+  const text_frame_coverage = {
+    captured_documents: documents.length,
+    scanned_documents: 1,
+    omitted_same_origin: 0,
+    omitted_other_origin: 0,
+    omitted_unknown_origin: 0,
+  };
+  for (const child of documents) {
+    if (child === document) continue;
+    const url = child && semanticSnapshotString(strings, child.documentURL, 4096);
+    let origin = null;
+    try {
+      if (url) {
+        const parsed = new URL(url);
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') origin = parsed.origin;
+      }
+    } catch { /* Missing/invalid origin conveys no same-origin evidence. */ }
+    if (origin === null) text_frame_coverage.omitted_unknown_origin += 1;
+    else if (origin === selection.expected_origin) text_frame_coverage.omitted_same_origin += 1;
+    else text_frame_coverage.omitted_other_origin += 1;
+  }
+  return {elements, text_coverage: {inspected, unverified, truncated}, text_frame_coverage};
 }
 
 // Context is a bounded semantic group plus one exact, independently proven
@@ -4917,7 +5104,7 @@ async function readElements(identity) {
     // They affect private snapshot identity but are not returned as raw state to callers.
     const interactionState = role === 'button'
       ? await readButtonInteractionState(node.backendDOMNodeId, node.properties) : {};
-    if (role === 'gridcell') {
+    if (role === 'gridcell' || role === 'treeitem') {
       const selected = (node.properties || []).find(property => property.name === 'selected')?.value?.value;
       if (typeof selected === 'boolean') interactionState.selected = selected;
     }
@@ -4957,8 +5144,329 @@ async function readNavigationIdentity() {
   };
 }
 
-async function readState() {
-  const identity = await readNavigationIdentity();
+// A visual selection is a CSS viewport point, never a free-standing input
+// command. Resolve it in an isolated world on each snapshot and before use.
+async function targetWorld(identity) {
+  const {executionContextId} = await call('Page.createIsolatedWorld', {
+    frameId:identity.main_frame_id, worldName:'grabowski-target'
+  });
+  if (!Number.isInteger(executionContextId)) throw new Error('protocol');
+  return executionContextId;
+}
+
+async function visualElement(identity, selection) {
+  const contextId = await targetWorld(identity);
+  const x = Number(selection.x), y = Number(selection.y);
+  if (![x,y].every(n=>Number.isSafeInteger(n) && n>=0 && n<=32767))
+    throw new Error('element-contract');
+  const response = await call('Runtime.evaluate', {
+    expression:'document.elementFromPoint('+x+','+y+')', contextId
+  });
+  const objectId = response.result?.objectId;
+  if (!objectId) return [];
+  try {
+    const {node} = await call('DOM.describeNode',{objectId,depth:0});
+    if (node?.nodeType!==1 || !Number.isSafeInteger(node.backendNodeId)) return [];
+    const proof=await call('Runtime.callFunctionOn',{objectId,returnByValue:true,
+      functionDeclaration:function(){
+        const r=this.getBoundingClientRect();
+        const chain=[];
+        for (let p=this;p && p!==document.body;p=p.parentElement) {
+          if (chain.length>=96) throw new Error('depth');
+          chain.push([p.localName,p.id,p.getAttribute('role'),p.getAttribute('aria-label'),
+            p.getAttribute('aria-disabled'),p.getAttribute('type'),p.getAttribute('onclick'),
+            p instanceof HTMLAnchorElement ? p.href : null,
+            p.matches('button,a,[role=button],[role=link],[tabindex],[onclick]') ?
+              (p.innerText||p.textContent||'').slice(0,2048) : null]);
+        }
+        return [r.x,r.y,r.width,r.height,scrollX,scrollY,this.localName,chain,
+          this.getAttribute('role'),this.getAttribute('aria-label'),
+          this.getAttribute('type'),this.getAttribute('aria-disabled'),
+          (this.textContent||'').slice(0,2048)];
+      }.toString()});
+    if (!Array.isArray(proof.result?.value)) throw new Error('stale-snapshot');
+    // Keep visual fingerprints private. Only the worker MAC leaves the gateway.
+    const visual_binding=createHash('sha256').update(JSON.stringify(proof.result.value)).digest('hex');
+    return [{backend_node_id:String(node.backendNodeId),role:'visual',name:'',visual_binding,
+             navigation_target_sha256:null}];
+  } finally { await call('Runtime.releaseObject',{objectId}); }
+}
+
+const sensitiveName = /password|passwort|passcode|secret|token|otp|api[\s_-]*key|einmalcode|(?:^|[\s_-])pin\b/i;
+
+// ElementInternals can supply names without reflected DOM attributes.
+// Bounds are not a proof of pixel isolation: overflow, shadows and transforms
+// may paint even an offscreen widget into the crop. Never return pixels
+// with a known sensitive AX source anywhere in the document.
+async function checkAccessibleTargets(image, selected) {
+  const {nodes}=await call('Accessibility.getFullAXTree');
+  if (!Array.isArray(nodes) || !nodes.length || nodes.length>80000)
+    throw new Error('protocol');
+  for (const node of nodes) {
+    if (!image && node.backendDOMNodeId!==selected) continue;
+    if (sensitiveName.test(node.name?.value||'') ||
+        sensitiveName.test(node.description?.value||'')) throw new Error('element-contract');
+  }
+}
+
+// This function is serialized into the selected document's isolated world.
+function inspectBoundTarget(origin, point, mode, accessibleName, sensitivePattern, argument) {
+  const sensitiveName=new RegExp(sensitivePattern,'i');
+  const el = this;
+  if (window!==window.top || location.origin!==origin || !el.isConnected ||
+      el.ownerDocument!==document || !(el instanceof Element) ||
+      (mode==='read_value' && !(el instanceof HTMLElement)) ||
+      !el.getClientRects().length || !el.checkVisibility({opacityProperty:true,visibilityProperty:true}))
+    return null;
+  function sensitiveLabel(node) {
+    const labels = [node.id,node.getAttribute('name'),node.getAttribute('aria-label'),
+      node.getAttribute('placeholder'),node.title, node === el ? accessibleName : '',
+      ...Array.from(node.labels||[],l=>l.textContent)];
+    const refs = (node.getAttribute('aria-labelledby')||'').trim();
+    if (refs) {
+      for (const id of refs.split(/\s+/)) {
+        const label = node.getRootNode().getElementById?.(id);
+        if (!label || label.hasAttribute('aria-labelledby')) return true;
+        labels.push(label.textContent,label.getAttribute('aria-label'),label.title);
+      }
+    }
+    return sensitiveName.test(labels.join(' '));
+  }
+  const secret = node => node.matches('input[type=password],input[type=hidden],input[type=file]') ||
+    /\b(username|current-password|new-password|one-time-code|webauthn|cc-[\w-]+)\b/i.test(node.autocomplete||'') ||
+    sensitiveLabel(node) ||
+    getComputedStyle(node).webkitTextSecurity!=='none' && !!getComputedStyle(node).webkitTextSecurity;
+  if (secret(el) || el.closest('[inert],[hidden]') ||
+      (el.closest('[aria-hidden=true]') && !(point && el instanceof SVGElement &&
+        el.closest('button,[role=button],[role=link],a,[tabindex]')))) return null;
+  const r = el.getBoundingClientRect();
+  const x = point ? point.x : (Math.max(0,r.left)+Math.min(innerWidth,r.right))/2;
+  const y = point ? point.y : (Math.max(0,r.top)+Math.min(innerHeight,r.bottom))/2;
+  if (point && document.elementFromPoint(x,y)!==el) return null;
+  if (mode==='read_value') {
+    if (el.getRootNode()!==document || el.closest('[contenteditable]') && !el.isContentEditable) return null;
+    if (el instanceof HTMLSelectElement)
+      return {selected:Array.from(el.selectedOptions,o=>({value:o.value,label:o.label}))};
+    if (el instanceof HTMLInputElement && ['checkbox','radio'].includes(el.type))
+      return {checked:el.checked,indeterminate:el.indeterminate,value:el.value};
+    if (el instanceof HTMLTextAreaElement || (el instanceof HTMLInputElement &&
+        /^(text|search|email|tel|url|number|range|date|datetime-local|time|month|week|color)$/.test(el.type)))
+      return {value:el.value};
+    const role = el.getAttribute('role');
+    if (['checkbox','switch','radio'].includes(role) && /^(true|false|mixed)$/.test(el.getAttribute('aria-checked')))
+      return {checked:el.getAttribute('aria-checked')};
+    if (['slider','spinbutton'].includes(role) && el.hasAttribute('aria-valuenow'))
+      return {value:el.getAttribute('aria-valuenow')};
+    if (el.isContentEditable && !el.querySelector('*')) return {value:el.textContent};
+    return null;
+  }
+  const hit = document.elementFromPoint(x,y);
+  if (!hit || (point ? hit!==el : !el.contains(hit))) return null;
+  if (mode==='inspect_view') {
+    // Limit pixel access to this origin. Do not include foreign frames,
+    // credential widgets or opaque embedded surfaces in the crop.
+    const left=Math.max(0,Math.floor(x)-320), top=Math.max(0,Math.floor(y)-200);
+    const width=Math.min(640,innerWidth-left), height=Math.min(400,innerHeight-top);
+    if (width<=0 || height<=0 || visualViewport.scale!==1) return null;
+    const roots=[document];
+    let count=0;
+    for (const root of roots) for (const n of root.querySelectorAll('*')) {
+      if (++count>30000) return null;
+      if (n.shadowRoot) roots.push(n.shadowRoot);
+      // Any element can label a private value, including custom widgets
+      // and display:contents wrappers. Do not prefilter by tag or role.
+      if (secret(n)) {
+        // Only display:none prevents even positioned or overflowing children
+        // from painting. A zero-sized box or visibility:hidden cannot prove it.
+        let parent=n;
+        while (parent && getComputedStyle(parent).display!=='none')
+          parent=parent.parentElement || parent.getRootNode().host;
+        if (!parent) return null;
+      }
+      if (!n.matches('iframe,frame,object,embed')) continue;
+      if (getComputedStyle(n).display==='contents') return null;
+      const b=n.getBoundingClientRect();
+      if (b.width && b.height && b.right>left && b.bottom>top && b.left<left+width &&
+          b.top<top+height) return null;
+    }
+    return {left,top,width,height,pageX:scrollX+left,pageY:scrollY+top};
+  }
+  // Bind the actual hit, including an SVG path nested inside a control.
+  // Never synthesize a click on a different node underneath the pointer.
+  const label=hit.closest('label');
+  const button=hit.closest('button');
+  const link=hit.closest('a,area');
+  const input=hit.closest('input');
+  const widget=hit.closest('button,input,textarea,select,a,[role=button],[role=link],'+
+    '[role=tab],[role=treeitem],[role=menuitem],[role=gridcell],[role=option],'+
+    '[role=checkbox],[role=radio],[role=switch],[role=slider],[onclick],[tabindex],[contenteditable]');
+  if (hit.closest('iframe,object,embed,[inert],[hidden],[aria-disabled=true],:disabled,[formaction]') ||
+      el.getRootNode()!==document || hit.getRootNode()!==document) return null;
+  if ((label && label.control!==hit) || (button?.form && button.type!=='button') ||
+      hit.closest('select,[contenteditable]') ||
+      (input && !/^(text|search|url|tel|email|number|button|checkbox|radio|range)$/.test(input.type)))
+    return {blocked:'unsafe-control'};
+  if (link) {
+    // A changed destination must invalidate the caller's visual proof.
+    if (!point || !(link instanceof HTMLAnchorElement) || !link.hasAttribute('href') ||
+        link.matches('[download],[ping]') || Array.from(document.getElementsByTagName('base')).some(n=>n.hasAttribute('target')) ||
+        (link.target && link.target.toLowerCase()!=='_self')) return {blocked:'unsafe-control'};
+    const url=new URL(link.href);
+    if (!/^https?:$/.test(url.protocol) || url.origin!==origin || url.username || url.password)
+      return {blocked:'unsafe-control'};
+  }
+  for (let n=hit;n && n!==document.body;n=n.parentElement) {
+    if (secret(n)) return {blocked:'unsafe-control'};
+    if (n.matches('button,a,input,[role=button],[role=link],[onclick],[tabindex]')) {
+      const caption=[n.getAttribute('aria-label'),n.getAttribute('title'),n.textContent,
+        n instanceof HTMLInputElement && n.type==='button' ? n.value : ''].join(' ');
+      if (/absenden|abgeben|übermitteln|zahlungspflichtig|bestellung aufgeben|submit|send now|place order/i.test(caption))
+        return {blocked:'unsafe-control'};
+    }
+  }
+  if (mode==='key_press') {
+    if (document.activeElement!==el) return {blocked:'focus-required'};
+    const activation=argument==='Enter' || argument==='Space';
+    const editable=el.matches('textarea,input[type=text],input:not([type]),input[type=search],input[type=url],input[type=tel],input[type=email]');
+    if (activation && !el.matches('button[type=button],input[type=button],[role=button],[role=tab],[role=treeitem],[role=menuitem],[role=option]'))
+      return {blocked:'unsafe-control'};
+    if (activation && (editable || el.matches('input:not([type=button])') || link ||
+        (el.form && el.type!=='button'))) return {blocked:'unsafe-control'};
+    if ((argument==='Control+a' || argument==='Delete' || argument==='Backspace') &&
+        (!editable || el.readOnly)) return {blocked:'unsafe-control'};
+    return {x,y};
+  }
+  const pointer=getComputedStyle(hit).cursor==='pointer';
+  if (mode==='mouse_click' || mode==='mouse_double_click') {
+    if (!widget && !pointer && !hit.closest('li')) return {blocked:'unbound-pointer'};
+    if (mode==='mouse_double_click' && (link || input || button || label ||
+        hit.closest('form,[role=button],[role=link]'))) return {blocked:'unsafe-control'};
+  }
+  if (mode==='mouse_drag') {
+    const [dx,dy]=argument.split(',').map(Number);
+    const zone=hit.closest('canvas,input[type=range],[role=slider],[role=listbox],[role=grid],[role=tree]');
+    if (!zone || link || button || label || (input && input.type!=='range')) return {blocked:'unsafe-control'};
+    for (let step=1;step<=8;step++) {
+      const dest=document.elementFromPoint(x+dx*step/8,y+dy*step/8);
+      if (!dest || !zone.contains(dest) || secret(dest) ||
+          dest.closest('a,button,iframe,object,embed,label,input:not([type=range]),[inert],:disabled,[aria-disabled=true]'))
+        return {blocked:'unsafe-control'};
+    }
+  }
+  return {x,y};
+}
+
+// DOM traversal from the page cannot see closed author roots. CDP can.
+async function requireInspectablePage() {
+  const {root}=await call('DOM.getDocument',{depth:-1,pierce:true});
+  if (!root || root.nodeType!==9) throw new Error('protocol');
+  const pending=[root];
+  let count=0;
+  while (pending.length) {
+    const node=pending.pop();
+    if (++count>80000 || node.shadowRootType==='closed') throw new Error('element-contract');
+    if (node.shadowRootType==='user-agent') continue;
+    if (node.childNodeCount && node.children?.length!==node.childNodeCount)
+      throw new Error('protocol');
+    for (const child of node.children||[]) pending.push(child);
+    for (const shadow of node.shadowRoots||[]) pending.push(shadow);
+    if (node.contentDocument) pending.push(node.contentDocument);
+  }
+}
+
+async function boundInteraction() {
+  const before=await readState(), sel=request.observation_filter;
+  if (!sameState(before,request.expected_state)) throw new Error('stale-snapshot');
+  const expected=before.elements.find(e=>e.backend_node_id===request.expected_element?.backend_node_id);
+  if (!expected || !sel || sel.expected_origin!==before.origin ||
+      expected.role!==sel.role || (sel.name_contains && sel.name_contains!==expected.name))
+    throw new Error('element-contract');
+  const visual=sel.role==='visual';
+  const point=visual ? {x:Number(sel.x),y:Number(sel.y)} : null;
+  const ctx=await targetWorld(before);
+  const objectId=visual ? (await call('DOM.resolveNode',{
+    backendNodeId:Number(expected.backend_node_id),executionContextId:ctx
+  })).object?.objectId : await verifyElementImmediately(expected,ctx);
+  if (!objectId) throw new Error('stale-snapshot');
+  const inspect=async()=>{
+    if (request.op==='inspect_view') await requireInspectablePage();
+    const result=await call('Runtime.callFunctionOn',{objectId,
+      functionDeclaration:inspectBoundTarget.toString(),returnByValue:true,
+      arguments:[before.origin,point,request.op,expected.name,sensitiveName.source,request.text_value||''].map(value=>({value}))});
+    if (!result.result?.value || result.exceptionDetails) throw new Error('element-contract');
+    if (result.result.value.blocked) throw new Error(result.result.value.blocked);
+    if (request.op==='inspect_view' || request.op==='read_value')
+      await checkAccessibleTargets(request.op==='inspect_view',
+        Number(expected.backend_node_id));
+    return result.result.value;
+  };
+  try {
+    const first=await inspect();
+    let detail;
+    if (request.op==='inspect_view') {
+      const {pageX:x,pageY:y,width,height,left,top}=first;
+      const shot=await call('Page.captureScreenshot',{format:'jpeg',quality:65,
+        captureBeyondViewport:false,clip:{x,y,width,height,scale:1}});
+      detail={left,top,width,height,jpeg:shot.data};
+    } else if (request.op==='read_value') {
+      detail=first;
+    } else if (request.op==='key_press') {
+      const [prefix,last]=request.text_value.split('+');
+      const key=last || prefix;
+      const codes={ArrowUp:38,ArrowDown:40,ArrowLeft:37,ArrowRight:39,Home:36,End:35,
+        PageUp:33,PageDown:34,Escape:27,Tab:9,Enter:13,Space:32,Backspace:8,Delete:46,a:65};
+      if (!Object.hasOwn(codes,key) || (last && prefix!=='Shift' && prefix!=='Control'))
+        throw new Error('element-contract');
+      const event={key:key==='Space'?' ':key,code:key==='a'?'KeyA':key,
+        modifiers:last ? (prefix==='Shift'?8:2) : 0,
+        windowsVirtualKeyCode:codes[key],nativeVirtualKeyCode:codes[key]};
+      if (key==='Space' || key==='Enter')
+        await call('Input.dispatchKeyEvent',{type:'keyDown',text:key==='Space'?' ':'\r',...event});
+      else
+        await call('Input.dispatchKeyEvent',{type:'rawKeyDown',...event});
+      await call('Input.dispatchKeyEvent',{type:'keyUp',...event});
+    } else {
+      const move=async pos=>call('Input.dispatchMouseEvent',{type:'mouseMoved',...pos,button:'none',buttons:0});
+      await move(first);
+      const recheck=async()=>{
+        if (!sameState(before,await readState()) || JSON.stringify(first)!==JSON.stringify(await inspect()))
+          throw new Error('stale-snapshot');
+      };
+      if (request.op==='mouse_wheel') {
+        await recheck();
+        await call('Input.dispatchMouseEvent',{type:'mouseWheel',...first,deltaX:0,deltaY:Number(request.text_value)});
+      } else if (request.op!=='mouse_move') {
+        for (let count=1;count<=(request.op==='mouse_double_click'?2:1);count++) {
+          await recheck();
+          let pos=first;
+          const event={button:'left',clickCount:count};
+          await call('Input.dispatchMouseEvent',{type:'mousePressed',buttons:1,...event,...pos});
+          try {
+            if (request.op==='mouse_drag') {
+              const [dx,dy]=request.text_value.split(',').map(Number);
+              for (let step=1;step<=8;step++) {
+                await inspect();
+                const next={x:first.x+dx*step/8,y:first.y+dy*step/8};
+                await call('Input.dispatchMouseEvent',{type:'mouseMoved',...next,button:'left',buttons:1});
+                pos=next;
+              }
+            }
+          } finally {
+            await call('Input.dispatchMouseEvent',{type:'mouseReleased',buttons:0,...event,...pos});
+          }
+        }
+      }
+    }
+    const state=await readState();
+    if (detail && (!sameState(state,before) || JSON.stringify(first)!==JSON.stringify(await inspect())))
+      throw new Error('stale-snapshot');
+    if (detail && Buffer.byteLength(JSON.stringify(detail))>48000) throw new Error('protocol');
+    return {schema_version:1,ok:true,result_code:'ok',state,...(detail ? {detail} : {})};
+  } finally { try { await call('Runtime.releaseObject',{objectId}); } catch {} }
+}
+
+async function readState(boundary=null) {
+  const identity = boundary || await readNavigationIdentity();
   const stateResponse = await call('Runtime.evaluate', {
     expression: `({
       origin: location.origin,
@@ -4975,10 +5483,13 @@ async function readState() {
   const textOnly = request.observation_filter && request.observation_filter.role === 'text';
   if (request.observation_filter && request.observation_filter.expected_origin &&
       state.origin !== request.observation_filter.expected_origin) throw new Error('protocol');
-  const observation = textOnly
+  const visual = request.observation_filter?.role === 'visual';
+  const observation = visual
+    ? {elements: await visualElement(identity, request.observation_filter)}
+    : textOnly
     ? await readTextElements(identity, request.observation_filter)
     : {elements: await readElements(identity)};
-  if ((attached || textOnly || (request.observation_filter && request.observation_filter.context_scope_role)) && JSON.stringify(identity) !== JSON.stringify(await readNavigationIdentity())) {
+  if ((attached || visual || textOnly || (request.observation_filter && request.observation_filter.context_scope_role)) && JSON.stringify(identity) !== JSON.stringify(await readNavigationIdentity())) {
     throw new Error('protocol');
   }
   return {
@@ -5001,6 +5512,7 @@ function sameElements(left, right) {
       element.backend_node_id === expected.backend_node_id &&
       element.role === expected.role &&
       element.name === expected.name &&
+      element.visual_binding === expected.visual_binding &&
       JSON.stringify(element.context_binding || null) === JSON.stringify(expected.context_binding || null) &&
       element.navigation_target_sha256 === expected.navigation_target_sha256 &&
       JSON.stringify(element.interaction_state || null) ===
@@ -5162,8 +5674,34 @@ try {
   await call('Accessibility.enable');
 
   if (request.op === 'read_state') {
-    const state = await readState();
+    // One bounded retry within the original document. Never follow a
+    // changed history entry, frame or loader, even on the same origin.
+    const boundary=await readNavigationIdentity();
+    const observeStable=async()=>{
+      const snapshot=await readState(boundary);
+      if (request.observation_filter?.expected_origin) {
+        const end=await readNavigationIdentity();
+        if (end.loader_id!==snapshot.loader_id || end.main_frame_id!==snapshot.main_frame_id ||
+            end.navigation_entry_id!==snapshot.navigation_entry_id)
+          throw new Error('stale-snapshot');
+      }
+      return snapshot;
+    };
+    let state;
+    try { state=await observeStable(); }
+    catch (error) {
+      if (!request.observation_filter?.expected_origin ||
+          !['protocol','text-root-unavailable','text-layout-unavailable'].includes(error.message))
+        throw error;
+      await new Promise(resolve=>setTimeout(resolve,100));
+      const fresh=await readNavigationIdentity();
+      if (fresh.loader_id!==boundary.loader_id || fresh.main_frame_id!==boundary.main_frame_id ||
+          fresh.navigation_entry_id!==boundary.navigation_entry_id) throw new Error('stale-snapshot');
+      state=await observeStable();
+    }
     emit({schema_version: 1, ok: true, result_code: 'ok', state}, 0);
+  } else if (["read_value","inspect_view","mouse_move","mouse_click","mouse_double_click","mouse_drag","mouse_wheel","key_press"].includes(request.op)) {
+    emit(await boundInteraction(),0);
   } else if (request.op === 'navigate') {
     const before = await readState();
     if (!sameState(before, request.expected_state)) throw new Error('stale-snapshot');
@@ -5294,17 +5832,18 @@ try {
         audioDownload.begins !== 1) throw new Error('protocol');
     emit({schema_version: 1, ok: true, result_code: 'ok', state,
       audio_download: {guid: audioDownload.guid, bytes: audioDownload.completed, disarmed: true}}, 0);
-  } else if (['click_gridcell','hover_button'].includes(request.op)) {
+  } else if (['click_gridcell','click_treeitem','hover_button'].includes(request.op)) {
     const before = await readState();
     if (!sameState(before, request.expected_state)) throw new Error('stale-snapshot');
     const filter = request.observation_filter || {};
     const expected = request.expected_element;
     const gridcell = request.op === 'click_gridcell';
-    const role = gridcell ? 'gridcell' : 'button';
+    const treeitem = request.op === 'click_treeitem';
+    const role = treeitem ? 'treeitem' : gridcell ? 'gridcell' : 'button';
     if (!filter.expected_origin || before.origin !== filter.expected_origin ||
         filter.role !== role || !expected || expected.role !== role ||
         !filter.name_contains || expected.name.length >= 160 || expected.name !== filter.name_contains ||
-        (gridcell && filter.context_scope_role) || !sameElements(before.elements, [expected])) {
+        ((gridcell || treeitem) && filter.context_scope_role) || !sameElements(before.elements, [expected])) {
       throw new Error('element-contract');
     }
     const world = await call('Page.createIsolatedWorld', {
@@ -5337,6 +5876,14 @@ try {
       const r = el.getBoundingClientRect(), x = r.left + r.width/2, y = r.top + r.height/2;
       if (!r.width || !r.height || x < 0 || y < 0 || x >= innerWidth || y >= innerHeight ||
           !el.contains(document.elementFromPoint(x,y))) return null;
+      if (action === 'click_treeitem') {
+        if (el.getAttribute('role') !== 'treeitem' || !el.closest('[role=tree]') ||
+            el.closest('form,a,button,input,label,select,textarea,summary,[disabled],[readonly],[contenteditable],[aria-readonly=true]') ||
+            el.hasAttribute('href') || el.isContentEditable ||
+            el.getAttribute('aria-selected') !== 'false') return null;
+        HTMLElement.prototype.click.call(el);
+        return {clicked:true};
+      }
       if (action === 'click_gridcell') {
         if (el.getAttribute('role') !== 'gridcell' || !el.closest('[role=grid],[role=treegrid]')) return null;
         // A label's native default action can forward a click to an
@@ -5363,16 +5910,21 @@ try {
         if (response.exceptionDetails) throw new Error('protocol');
         return response.result?.value;
       };
-      if (gridcell) {
-        const clicked = await invoke('click_gridcell');
+      if (gridcell || treeitem) {
+        if (treeitem && expected.interaction_state?.selected !== false) throw new Error('element-contract');
+        const clicked = await invoke(request.op);
         if (!clicked || clicked.clicked !== true) throw new Error('element-contract');
         const deadline = Date.now() + Math.min(request.timeout_ms,6000);
         while (Date.now() <= deadline) {
           const state = await readState();
           if (state.origin !== before.origin || state.main_frame_id !== before.main_frame_id ||
               state.loader_id !== before.loader_id) throw new Error('navigation-uncorrelated');
-          const dismissed = state.elements.length === 0 &&
+          const dismissed = gridcell && state.elements.length === 0 &&
             (await invoke('verify_dismissed'))?.dismissed === true;
+          if (treeitem && (state.navigation_entry_id !== before.navigation_entry_id ||
+              state.elements.length !== 1 || state.elements[0].backend_node_id !== expected.backend_node_id ||
+              state.elements[0].name !== expected.name || state.elements[0].role !== role))
+            throw new Error('navigation-uncorrelated');
           if (dismissed || (state.elements.length === 1 &&
               state.elements[0].backend_node_id === expected.backend_node_id &&
               state.elements[0].name === expected.name && state.elements[0].role === role &&
@@ -5420,8 +5972,69 @@ try {
     if (contextual && (request.op !== 'click_button' || before.elements.length !== 1 ||
         expectedElement.name !== request.observation_filter.name_contains ||
         !sameElements(before.elements,[expectedElement]))) throw new Error('element-contract');
-    const objectId = await verifyElementImmediately(expectedElement);
+    // ElementInternals can supply the AX button role without a role attribute.
+    // Scope the extra path to exact, top-level, non-form custom elements.
+    const buttonNode = request.op === 'click_button' && request.observation_filter?.expected_origin
+      ? (await call('DOM.describeNode',{backendNodeId:Number(expectedElement.backend_node_id),depth:0})).node
+      : null;
+    const custom = buttonNode?.localName?.includes('-') &&
+      !buttonNode.attributes?.some((key,i) => i % 2 === 0 && key === 'role');
+    let worldId;
+    if (custom) {
+      const filter = request.observation_filter || {};
+      if (!filter.expected_origin || filter.expected_origin !== before.origin ||
+          filter.role !== 'button' || !filter.name_contains || expectedElement.name.length >= 160 ||
+          filter.name_contains !== expectedElement.name || !sameElements(before.elements,[expectedElement]))
+        throw new Error('element-contract');
+      const world = await call('Page.createIsolatedWorld', {
+        frameId:before.main_frame_id,worldName:'grabowski-exact-pointer'
+      });
+      worldId = world.executionContextId;
+      if (!Number.isInteger(worldId)) throw new Error('protocol');
+      if (!sameState(before,await readState())) throw new Error('stale-snapshot');
+    }
+    const objectId = await verifyElementImmediately(expectedElement,worldId);
     try {
+      if (custom) {
+        function activateCustom(origin) {
+          const el = this;
+          if (!(el instanceof HTMLElement) || !el.localName.includes('-') ||
+              !el.isConnected || el.getRootNode() !== document || window !== window.top ||
+              location.origin !== origin || el.hasAttribute('href') || el.isContentEditable ||
+              el.hasAttribute('role') ||
+              el.matches(':disabled') || el.closest('form,a,button,input,label,select,textarea,summary,[form],[disabled],[readonly],[hidden],[inert],[contenteditable],[aria-hidden=true],[aria-disabled=true],[aria-readonly=true]') ||
+              getComputedStyle(el).visibility !== 'visible' ||
+              !el.checkVisibility({opacityProperty:true,visibilityProperty:true})) return false;
+          const r = el.getBoundingClientRect();
+          if (!r.width || !r.height ||
+              !el.contains(document.elementFromPoint(r.left+r.width/2,r.top+r.height/2))) return false;
+          HTMLElement.prototype.click.call(el);
+          return true;
+        }
+        const effect = await call('Runtime.callFunctionOn', {
+          objectId,functionDeclaration:activateCustom.toString(),
+          arguments:[{value:before.origin}],returnByValue:true,awaitPromise:false
+        });
+        if (effect.exceptionDetails) throw new Error('protocol');
+        if (effect.result?.value !== true) throw new Error('element-contract');
+
+        const deadline = Date.now() + Math.min(request.timeout_ms, 2000);
+        let state = await readState();
+        while (sameState(before,state) && Date.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve,50));
+          state = await readState();
+        }
+        const after = state.elements[0];
+        if (state.origin !== before.origin || state.main_frame_id !== before.main_frame_id ||
+            state.loader_id !== before.loader_id || state.navigation_entry_id !== before.navigation_entry_id ||
+            state.elements.length !== 1 || after.backend_node_id !== expectedElement.backend_node_id ||
+            after.role !== 'button' || after.name !== expectedElement.name ||
+            !['pressed','expanded'].some(key => typeof after.interaction_state?.[key] === 'boolean' &&
+              after.interaction_state[key] !== expectedElement.interaction_state?.[key]))
+          throw new Error('navigation-uncorrelated');
+        emit({schema_version:1,ok:true,result_code:'ok',state},0);
+        return attachedResult;
+      }
       const ready = await call('Runtime.callFunctionOn', {
         objectId,
         functionDeclaration: "function (action) {if (!this || !this.isConnected) return false; const tag=String(this.localName||'').toLowerCase(); const type=String(this.getAttribute('type')||'').toLowerCase(); if (this.disabled || this.closest('[inert]')) return false; if (action==='click_button') return tag==='button'||(tag==='input'&&['button','submit','reset'].includes(type))||this.getAttribute('role')==='button'; const editable=tag==='textarea'||(tag==='input'&&['','text','search','email','url','tel'].includes(type)); if(!editable||this.readOnly) return false; this.focus(); const root=this.getRootNode(); const active=(root && 'activeElement' in root) ? root.activeElement : document.activeElement; if (active!==this) return false; if(action==='fill_text') this.select(); return true;}",
@@ -5496,7 +6109,7 @@ try {
     });
     if (!Number.isInteger(world.executionContextId)) throw new Error('protocol');
     const objectId = await verifyElementImmediately(expected, world.executionContextId);
-    async function nativeFormOperation(desired, mutate, origin) {
+    async function nativeFormOperation(desired, mutate, origin, role) {
       const el = this;
       const reject = () => ({status:'rejected',verify:()=>false});
       const unknown = () => ({status:'unknown',verify:()=>false});
@@ -5543,6 +6156,39 @@ try {
         return !!current && current.length === labels.length &&
           current.every((label,i)=>label.node === labels[i].node && label.text === labels[i].text);
       };
+      if (role === 'radio' && el.getAttribute('role') === 'radio' &&
+          el instanceof HTMLElement && (tag.includes('-') || ['div','span'].includes(tag))) {
+        const group = el.closest('[role="radiogroup"]');
+        if (!group || !['true','false'].includes(desired) || (mutate && desired !== 'true'))
+          return reject();
+        const members = () => Array.from(group.querySelectorAll('[role="radio"]'))
+          .filter(item => item.closest('[role="radiogroup"]') === group);
+        const peers = members();
+        const checked = item => item.getAttribute('aria-checked');
+        const valid = () => {
+          if (!stable() || el.closest('[role="radiogroup"]') !== group ||
+              el.closest('a,button,label,summary,[disabled],[readonly],[contenteditable]') ||
+              el.hasAttribute('href') || el.isContentEditable) return false;
+          const current = members();
+          return current.length === peers.length && peers.includes(el) &&
+            peers.every((item,i) => item === current[i] && ['true','false'].includes(checked(item))) &&
+            peers.filter(item => checked(item) === 'true').length <= 1;
+        };
+        if (!valid()) return reject();
+        const verify = () => valid() && checked(el) === desired;
+        const success = {status:'equal',verify,ariaRadio:true};
+        if (verify()) return success;
+        if (!mutate) return reject();
+        HTMLElement.prototype.click.call(el);
+        // Frameworks may publish the checked state on a later render.
+        // Wait only on the original peer set. Never re-dispatch the click.
+        for (let attempt = 0; attempt < 20; attempt++) {
+          await new Promise(resolve => setTimeout(resolve, 25));
+          if (!valid()) return unknown();
+          if (verify()) return success;
+        }
+        return unknown();
+      }
       let equal, set;
       if (tag === 'select' && el instanceof HTMLSelectElement && !el.multiple) {
         const normalize = value => String(value).trim().replace(/\s+/g,' ');
@@ -5607,7 +6253,7 @@ try {
     try {
       const result = await call('Runtime.callFunctionOn', {
         objectId,functionDeclaration:nativeFormOperation.toString(),
-        arguments:[{value:request.text_value},{value:request.op === 'set_native_value'},{value:before.origin}],
+        arguments:[{value:request.text_value},{value:request.op === 'set_native_value'},{value:before.origin},{value:expected.role}],
         returnByValue:false,awaitPromise:true,
       });
       if (result.exceptionDetails || !result.result || typeof result.result.objectId !== 'string')
@@ -5616,6 +6262,19 @@ try {
       const status = await outcomeRead('function(){return this.status;}');
       if (status === 'rejected' || status === 'different') throw new Error('element-contract');
       if (status !== 'equal') throw new Error('protocol');
+      if (expected.role === 'radio' && await outcomeRead('function(){return this.ariaRadio === true;}')) {
+        const backendNodeId = Number(expected.backend_node_id);
+        for (let attempt = 0; ; attempt++) {
+          const tree = await call('Accessibility.getPartialAXTree',{backendNodeId,fetchRelatives:false});
+          const ax = tree.nodes.find(n => n.backendDOMNodeId === backendNodeId && !n.ignored);
+          if (!ax || semanticRole(ax) !== 'radio') throw new Error('protocol');
+          const value = ax.properties?.find(p => p.name === 'checked')?.value?.value;
+          if (String(value) === request.text_value) break;
+          if (attempt >= 8 || await outcomeRead('function(){return this.verify();}') !== true)
+            throw new Error('protocol');
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+      }
       const state = await readState();
       if (state.origin !== before.origin || state.main_frame_id !== before.main_frame_id ||
           state.loader_id !== before.loader_id || state.navigation_entry_id !== before.navigation_entry_id ||
@@ -5727,7 +6386,7 @@ try {
     throw new Error('unsupported-op');
   }
 } catch (error) {
-  const code = ['transport', 'protocol', 'target-discovery', 'element-contract', 'navigation-error', 'navigation-uncorrelated', 'stale-snapshot', 'text-snapshot-unavailable', 'text-root-unavailable', 'text-layout-unavailable'].includes(error.message)
+  const code = ['transport', 'protocol', 'target-discovery', 'element-contract', 'unsafe-control', 'unbound-pointer', 'focus-required', 'navigation-error', 'navigation-uncorrelated', 'stale-snapshot', 'text-snapshot-unavailable', 'text-root-unavailable', 'text-layout-unavailable'].includes(error.message)
     ? error.message : 'protocol';
   emit({schema_version: 1, ok: false, result_code: code, state: null}, 1);
 } finally { if (attached) attached.setEventHandler(null); }
@@ -5944,7 +6603,7 @@ def _bounded_browser_elements(raw: Any) -> list[dict[str, Any]]:
             r"[0-9a-f]{64}", navigation_target_sha256
         ) is None:
             navigation_target_sha256 = None
-        # Only fixed button and gridcell scalar state enters the private
+        # Only fixed button, treeitem and gridcell scalar state enters the private
         # snapshot identity; no arbitrary page content is accepted.
         raw_interaction = entry.get("interaction_state")
         interaction_state: dict[str, bool | str] = {}
@@ -5953,8 +6612,11 @@ def _bounded_browser_elements(raw: Any) -> list[dict[str, Any]]:
                 value = raw_interaction.get(key)
                 if type(value) is bool or (key == "pressed" and value == "mixed"):
                     interaction_state[key] = value
-        elif role == "gridcell" and isinstance(raw_interaction, dict) and type(raw_interaction.get("selected")) is bool:
+        elif role in {"gridcell", "treeitem"} and isinstance(raw_interaction, dict) and type(raw_interaction.get("selected")) is bool:
             interaction_state["selected"] = raw_interaction["selected"]
+        visual = entry.get("visual_binding")
+        if role == "visual" and (not isinstance(visual, str) or not re.fullmatch(r"[a-f0-9]{64}", visual)):
+            raise _BrowserSemanticError("protocol")
         context_binding = entry.get("context_binding")
         if "context_binding" in entry and (
             not isinstance(context_binding, dict)
@@ -5974,6 +6636,7 @@ def _bounded_browser_elements(raw: Any) -> list[dict[str, Any]]:
                 ),
                 "navigation_target_sha256": navigation_target_sha256,
                 **({"interaction_state": interaction_state} if interaction_state else {}),
+                **({"visual_binding": visual} if role == "visual" else {}),
                 **({"context_binding": context_binding} if context_binding is not None else {}),
             }
         )
@@ -6008,6 +6671,14 @@ def _normalize_browser_observation_filter(
     """Select bounded public labels or explicit origin-bound rendered text."""
     if value is None:
         return None
+    if isinstance(value, dict) and value.get("role") == "visual":
+        if set(value) != {"role", "expected_origin", "x", "y"} or any(
+            not isinstance(value[k], str) or not re.fullmatch(r"0|[1-9][0-9]{0,4}", value[k])
+            or int(value[k]) > 32767 for k in ("x", "y")
+        ):
+            raise ValueError("visual observation requires an exact origin and CSS viewport point")
+        _normalize_browser_observation_filter({"role": "text", "expected_origin": value["expected_origin"]})
+        return dict(value)
     if not isinstance(value, dict) or not value or set(value) - (BROWSER_EXACT_FILTER_KEYS | BROWSER_CONTEXT_FILTER_KEYS):
         raise ValueError("observation_filter requires role and/or name_contains")
     result: dict[str, str] = {}
@@ -6019,7 +6690,7 @@ def _normalize_browser_observation_filter(
     if "expected_origin" in value and result.get("role") != "text":
         if result.get("role") not in {"textbox", "checkbox", "radio", "combobox", "listbox",
                                        "slider", "spinbutton", "date", "datetime", "time", "month", "week",
-                                       "button", "menuitem", "gridcell"} or "name_contains" not in value:
+                                       "button", "menuitem", "gridcell", "treeitem", "option", "tab", "switch"} or "name_contains" not in value:
             raise ValueError("origin-bound observation requires a supported role and name")
     if result.get("role") == "text" or "expected_origin" in value:
         origin = _validate_browser_navigation_target(value.get("expected_origin"))
@@ -6071,6 +6742,24 @@ def _bounded_browser_state(raw: dict[str, Any]) -> dict[str, Any]:
             raise _BrowserSemanticError("protocol")
     elif coverage is not None:
         raise _BrowserSemanticError("protocol")
+    frame_coverage = raw.get("text_frame_coverage")
+    if "text_frame_coverage" in raw:
+        frame_keys = {
+            "captured_documents", "scanned_documents", "omitted_same_origin",
+            "omitted_other_origin", "omitted_unknown_origin",
+        }
+        if (
+            coverage is None
+            or not isinstance(frame_coverage, dict)
+            or set(frame_coverage) != frame_keys
+            or any(type(value) is not int or not 0 <= value <= 32
+                   for value in frame_coverage.values())
+            or frame_coverage["scanned_documents"] != 1
+            or frame_coverage["captured_documents"] != 1 + sum(
+                frame_coverage[key] for key in frame_keys if key.startswith("omitted_")
+            )
+        ):
+            raise _BrowserSemanticError("protocol")
     elements = _bounded_browser_elements(raw.get("elements"))
     contextual = bool(selection and "context_scope_role" in selection)
     if (contextual and (not isinstance(raw.get("elements"), list) or len(elements) != len(raw["elements"]))
@@ -6086,6 +6775,7 @@ def _bounded_browser_state(raw: dict[str, Any]) -> dict[str, Any]:
         "elements": elements,
         **({"observation_filter": selection} if selection is not None else {}),
         **({"text_coverage": coverage} if coverage is not None else {}),
+        **({"text_frame_coverage": frame_coverage} if frame_coverage is not None else {}),
     }
 
 
@@ -6257,6 +6947,19 @@ class CDPAdapter:
         raise NotImplementedError
 
 
+def _valid_field_detail(detail: dict[str, Any]) -> bool:
+    if set(detail) == {"value"}:
+        return isinstance(detail["value"], str)
+    if set(detail) == {"checked"}:
+        return detail["checked"] in ("true", "false", "mixed")
+    if set(detail) == {"checked", "indeterminate", "value"}:
+        return (type(detail["checked"]) is bool and type(detail["indeterminate"]) is bool
+                and isinstance(detail["value"], str))
+    return (set(detail) == {"selected"} and isinstance(detail["selected"], list)
+            and all(isinstance(item, dict) and set(item) == {"value", "label"}
+                    and all(isinstance(v, str) for v in item.values()) for item in detail["selected"]))
+
+
 class ChromeCDPAdapter(CDPAdapter):
     """Chrome-family CDP implementation of the private semantic adapter."""
 
@@ -6326,7 +7029,22 @@ class ChromeCDPAdapter(CDPAdapter):
         )
         if payload["ok"] is not True or not isinstance(payload.get("state"), dict):
             raise _BrowserSemanticError(payload.get("result_code") or "protocol")
-        return self._selected_state(payload["state"])
+        state = self._selected_state(payload["state"])
+        if intent["action_kind"] in BROWSER_TARGET_READS:
+            detail = payload.get("detail")
+            if not isinstance(detail, dict) or len(_canonical_json(detail).encode()) > 49152:
+                raise _BrowserSemanticError("protocol")
+            if intent["action_kind"] == "inspect_view":
+                if (set(detail) != {"jpeg", "left", "top", "width", "height"}
+                        or not isinstance(detail["jpeg"], str)
+                        or not re.fullmatch(r"/9j/[A-Za-z0-9+/]+=*", detail["jpeg"])
+                        or any(type(detail[k]) is not int or not 0 <= detail[k] <= 32768
+                               for k in ("left", "top", "width", "height"))):
+                    raise _BrowserSemanticError("protocol")
+            elif not _valid_field_detail(detail):
+                raise _BrowserSemanticError("protocol")
+            state["target_detail"] = detail
+        return state
 
     def download_audio(
         self, *, expected_state: dict[str, Any], expected_element: dict[str, Any]
@@ -6658,6 +7376,8 @@ def _browser_snapshot_id(
         **({"observation_filter": state["observation_filter"]}
            if "observation_filter" in state else {}),
         **({"text_coverage": state["text_coverage"]} if "text_coverage" in state else {}),
+        **({"text_frame_coverage": state["text_frame_coverage"]}
+           if "text_frame_coverage" in state else {}),
     }
     return _browser_mac(BROWSER_SNAPSHOT_ID_PREFIX, handle_key, payload)
 
@@ -6753,6 +7473,8 @@ def _browser_observation(
         "ready_state": state["ready_state"],
         "title": state["title"],
         **({"text_coverage": state["text_coverage"]} if "text_coverage" in state else {}),
+        **({"text_frame_coverage": state["text_frame_coverage"]}
+           if "text_frame_coverage" in state else {}),
         "elements": [
             {
                 "element_id": _browser_element_id(
@@ -6796,6 +7518,22 @@ def _browser_intent(
         raise ValueError(
             f"browser action {action_kind!r} does not accept a navigation_target"
         )
+    if action_kind == "key_press" and text_value not in (
+        "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End",
+        "PageUp", "PageDown", "Escape", "Tab", "Shift+Tab", "Space", "Enter", "Control+a",
+        "Backspace", "Delete", "Shift+ArrowLeft", "Shift+ArrowRight", "Shift+Home", "Shift+End",
+    ):
+        raise ValueError("unsupported target key")
+    if action_kind == "mouse_wheel" and (
+        not isinstance(text_value, str) or not re.fullmatch(r"-?[1-9][0-9]{0,3}", text_value)
+        or abs(int(text_value)) > 1200
+    ):
+        raise ValueError("wheel delta must be nonzero and within 1200 CSS pixels")
+    if action_kind == "mouse_drag" and (
+        not isinstance(text_value, str) or not re.fullmatch(r"-?[0-9]{1,3},-?[0-9]{1,3}", text_value)
+        or not any(map(int, text_value.split(",")))
+    ):
+        raise ValueError("drag requires a nonzero bounded dx,dy pair")
     if spec.get("requires_text_value") is True:
         if (
             not isinstance(text_value, str) or (not text_value and action_kind not in BROWSER_NATIVE_FORM_ACTIONS)
@@ -6913,6 +7651,9 @@ def _browser_semantic_preflight(identifier: str) -> dict[str, Any]:
         raise RuntimeError("personal Chrome connection is not approved and ready")
     if not isinstance(record.get("port"), int):
         raise RuntimeError("browser worker has no CDP port")
+    if _is_personal_attachment(record):
+        _personal_attachment_leases(record)
+        return record
     port_lease = resources.inspect_resource(f"port:{record['port']}", read_only=True)
     if port_lease is None or port_lease.get("owner_id") != f"worker:{identifier}":
         raise RuntimeError("browser worker no longer owns its CDP port")
@@ -6982,6 +7723,13 @@ def browser_semantic_act(
     selection = _normalize_browser_observation_filter(observation_filter)
     if selection and selection.get("role") == "text":
         raise ValueError("text observation is read-only and cannot authorize actions")
+    if selection and selection.get("role") == "visual":
+        if action_kind not in BROWSER_TARGET_ACTIONS:
+            raise ValueError("visual target cannot authorize this action")
+    elif action_kind in BROWSER_TARGET_ACTIONS:
+        if not selection or set(selection) != BROWSER_EXACT_FILTER_KEYS:
+            raise ValueError("target requires exact origin, role and name or a visual point")
+        _require_exact_browser_control_name(selection)
     contextual = bool(selection and "context_scope_role" in selection)
     if contextual and action_kind not in {"click_button", "download_audio", "hover_button"}:
         raise ValueError("context-bound actions are limited to button activation, hover and audio download")
@@ -7021,6 +7769,8 @@ def browser_semantic_act(
         required_keys = BROWSER_EXACT_FILTER_KEYS | (BROWSER_CONTEXT_FILTER_KEYS if contextual else frozenset())
         if not selection or set(selection) != required_keys:
             raise ValueError("action requires exact origin, role and name")
+        if selection["role"] == "treeitem" and action_kind != "click_treeitem":
+            raise ValueError("treeitem requires exact tree activation")
         if ((action_kind in {"download_audio", "click_button", "hover_button"}) != (selection["role"] in {"button", "menuitem"})):
             raise ValueError("action role does not match the origin-bound operation")
         if (len(pre_observation["elements"]) != 1
@@ -7031,6 +7781,12 @@ def browser_semantic_act(
                 effect_state="not_started", pre_observation=pre_observation,
                 post_observation=None,
             )
+    if action_kind in BROWSER_TARGET_ACTIONS and selection and selection["role"] != "visual":
+        if (len(fresh_state["elements"]) != 1
+                or fresh_state["elements"][0]["name"] != selection["name_contains"]):
+            return _browser_outcome(action, ok=False, result_code="element_contract",
+                                    effect_state="not_started", pre_observation=pre_observation,
+                                    post_observation=None)
     expected_element: dict[str, Any] | None = None
     if intent["element_id"] is not None:
         expected_element = _browser_element_for_id(
@@ -7211,7 +7967,7 @@ def browser_semantic_act(
                 ok=False,
                 result_code=_browser_outcome_code_from_node(exc.result_code),
                 effect_state=(
-                    "not_applicable" if action_kind == "verify_native_value"
+                    "not_applicable" if action_kind in BROWSER_TARGET_READS | {"verify_native_value"}
                     else "not_started" if action_kind in BROWSER_EXACT_POINTER_ACTIONS
                     and exc.result_code in {"element-contract", "stale-snapshot"}
                     else "unknown"
@@ -7219,8 +7975,8 @@ def browser_semantic_act(
                 pre_observation=pre_observation,
                 post_observation=None,
             )
-        effect_state = "not_applicable" if action_kind == "verify_native_value" else "observed"
-    return _browser_outcome(
+        effect_state = "not_applicable" if action_kind in BROWSER_TARGET_READS | {"verify_native_value"} else "observed"
+    outcome = _browser_outcome(
         action,
         ok=True,
         result_code="ok",
@@ -7228,6 +7984,9 @@ def browser_semantic_act(
         pre_observation=pre_observation,
         post_observation=_browser_observation(identifier, post_state, handle_key),
     )
+    if action_kind in BROWSER_TARGET_READS:
+        outcome["target_detail"] = post_state["target_detail"]
+    return outcome
 
 
 def _browser_public_observation(
@@ -7244,6 +8003,8 @@ def _browser_public_observation(
         "ready_state": observation["ready_state"],
         **({"text_coverage": observation["text_coverage"]}
            if "text_coverage" in observation else {}),
+        **({"text_frame_coverage": observation["text_frame_coverage"]}
+           if "text_frame_coverage" in observation else {}),
         "elements": [
             {
                 "element_id": element["element_id"],
@@ -7269,6 +8030,12 @@ def _browser_semantic_catalog() -> dict[str, Any]:
     return {
         "schema_version": 1,
         "operations": list(BROWSER_SEMANTIC_GATEWAY_OPERATIONS),
+        "target_selection": {
+            "visual": {"required": ["expected_origin", "role", "x", "y"],
+                       "role": "visual", "coordinates": "decimal CSS viewport strings"},
+            "exact": {"required": sorted(BROWSER_EXACT_FILTER_KEYS)},
+            "read_result": "target_detail", "image_format": "jpeg_base64",
+        },
         "context_selection": {"scope_roles": sorted(BROWSER_CONTEXT_SCOPE_ROLES),
                               "actions": ["click_button", "download_audio", "hover_button"],
                               "requires_exact_visible_text": True},
@@ -7285,6 +8052,13 @@ def _browser_semantic_catalog() -> dict[str, Any]:
                 "requires_text_value": spec.get("requires_text_value", False),
                 **({"semantic_target_resolvable": True, "requires_exact_origin_role_name": True}
                    if action_kind in BROWSER_NATIVE_FORM_ACTIONS | BROWSER_EXACT_POINTER_ACTIONS else {}),
+                **({"target_modes": ["exact", "visual"],
+                    "returns_target_detail": action_kind in BROWSER_TARGET_READS,
+                    **({"text_value_format": "signed vertical delta, 1..1200 CSS pixels"}
+                       if action_kind == "mouse_wheel" else {}),
+                    **({"text_value_format": "relative dx,dy within one surface"}
+                       if action_kind == "mouse_drag" else {})}
+                   if action_kind in BROWSER_TARGET_ACTIONS else {}),
                 **({"requires_exact_origin_role_name": True,
                     "artifact_lifetime": "until_worker_stop",
                     "max_artifact_bytes": BROWSER_AUDIO_DOWNLOAD_MAX_BYTES,
@@ -7574,6 +8348,13 @@ def browser_semantic_gateway(
 
     if selection and selection.get("role") == "text":
         raise ValueError("text observation is read-only and cannot authorize actions")
+    if selection and selection.get("role") == "visual":
+        if action_kind not in BROWSER_TARGET_ACTIONS:
+            raise ValueError("visual target cannot authorize this action")
+    elif action_kind in BROWSER_TARGET_ACTIONS:
+        if not selection or set(selection) != BROWSER_EXACT_FILTER_KEYS:
+            raise ValueError("target requires exact origin, role and name or a visual point")
+        _require_exact_browser_control_name(selection)
     contextual = bool(selection and "context_scope_role" in selection)
     if contextual and action_kind not in {"click_button", "download_audio", "hover_button"}:
         raise ValueError("context-bound actions are limited to button activation, hover and audio download")
@@ -7585,9 +8366,11 @@ def browser_semantic_gateway(
             not selection or set(selection) != BROWSER_EXACT_FILTER_KEYS | (BROWSER_CONTEXT_FILTER_KEYS if contextual else frozenset())
             or selection["role"] not in {"button", "menuitem"}):
         raise ValueError("audio download requires an exact origin-bound button or menuitem")
-    if action_kind in BROWSER_NATIVE_FORM_ACTIONS and selection and selection.get("role") in {"button", "menuitem", "gridcell"}:
+    if action_kind in BROWSER_NATIVE_FORM_ACTIONS and selection and selection.get("role") in {"button", "menuitem", "gridcell", "treeitem"}:
         raise ValueError("native form action requires a field role")
-    if action_kind in BROWSER_NATIVE_FORM_ACTIONS | BROWSER_EXACT_POINTER_ACTIONS and snapshot_id is None and element_id is None:
+    if ((action_kind in BROWSER_NATIVE_FORM_ACTIONS | BROWSER_EXACT_POINTER_ACTIONS
+         or (action_kind == "read_value" and selection and selection["role"] != "visual"))
+            and snapshot_id is None and element_id is None):
         if action_kind in BROWSER_NATIVE_FORM_ACTIONS and (not selection or set(selection) != BROWSER_EXACT_FILTER_KEYS):
             raise ValueError("native form action requires exact origin, role and field name")
         fresh = browser_semantic_observe(
@@ -7778,6 +8561,8 @@ def browser_semantic_gateway(
             observation=outcome["observation"],
             target_hmac_sha256=outcome["target_hmac_sha256"],
         )
+        if action_kind in BROWSER_TARGET_READS and outcome["ok"] is True:
+            result["target_detail"] = outcome["target_detail"]
         if action_kind == "download_audio" and outcome["ok"] is True:
             result["artifact"] = outcome["artifact"]
     release_action = True
@@ -7985,17 +8770,29 @@ def _managed_browser_ensure(
             )
             if (
                 public["state"] != "running"
-                or public.get("control_plane", {}).get("outcome", {}).get("control_state") != "ready"
                 or actual_argv != expected_argv
                 or record["runtime_seconds"] != runtime
-                or _browser_cdp_target_health(record, require_single=True)["state"] != "ready"
             ):
+                raise RuntimeError("managed browser worker is not ready or launch identity differs")
+            # Reuse the live owner across a short target transition. Never
+            # allocate another profile or port when the endpoint is busy.
+            for attempt in range(3):
+                if (public.get("control_plane", {}).get("outcome", {}).get("control_state") == "ready"
+                        and _browser_cdp_target_health(record, require_single=True)["state"] == "ready"):
+                    break
+                if attempt < 2:
+                    time.sleep(0.1)
+                    public = worker_status(worker_id, expected_kind="browser")
+                    if public["state"] != "running":
+                        raise RuntimeError("managed browser worker is not ready")
+            else:
                 raise RuntimeError("managed browser worker is not ready or launch identity differs")
             for key in (profile_key, f"port:{port}"):
                 current = resources.inspect_resource(key, read_only=True)
                 if current is None or current.get("owner_id") != owner:
                     raise RuntimeError("managed browser worker lease changed")
-            return {"worker": public, "launcher": public["launcher"], "reused": True}
+            return {"worker": public, "launcher": public["launcher"], "reused": True,
+                    "remaining_seconds": max(0, record["created_at_unix"] + runtime - _now())}
 
     # A missing/expired lease is not proof that its former process stopped.
     # Check only active records of this exact profile, never a bounded global list.
@@ -8031,7 +8828,7 @@ def _managed_browser_ensure(
         binary=binary, adapter=adapter, port=port, extra=extra,
         persistent_profile=str(profile), managed_operator_profile=True, runtime=runtime,
     )
-    return {**result, "reused": False}
+    return {**result, "reused": False, "remaining_seconds": runtime}
 
 
 def browser_start(

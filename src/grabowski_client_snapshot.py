@@ -6432,7 +6432,25 @@ def refresh_connector_snapshot_if_needed(
 def _runtime_platform_binding(runtime_root: Path) -> tuple[dict[str, Any], list[str]]:
     try:
         root = runtime_root.expanduser().resolve(strict=True)
-        manifest_path = root / "deployment-manifest.json"
+        native_path = root / "nixos-integrity-manifest.json"
+        native = native_path.exists() or native_path.is_symlink()
+        manifest_path = native_path if native else root / "deployment-manifest.json"
+        if native:
+            # Only the running, integrity-checked package can vouch for a native
+            # manifest. Never treat a file supplied by the observer as authority.
+            import grabowski_mcp as runtime
+
+            if manifest_path != runtime.DEPLOYMENT_MANIFEST or native_path.is_symlink():
+                raise ClientSnapshotError("native manifest is not the active runtime")
+            verified = runtime._deployment_metadata()
+            if (
+                verified.get("completion_status") != "complete"
+                or verified.get("manifest_path") != str(manifest_path)
+                or verified.get("entrypoint_contract_identity_valid") is not True
+                or verified.get("agent_instructions_identity_valid") is not True
+                or verified.get("provenance_valid") is not True
+            ):
+                raise ClientSnapshotError("native runtime integrity is incomplete")
         metadata = manifest_path.stat()
         if (
             not stat.S_ISREG(metadata.st_mode)
@@ -6443,7 +6461,17 @@ def _runtime_platform_binding(runtime_root: Path) -> tuple[dict[str, Any], list[
         payload = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise ClientSnapshotError("runtime deployment manifest is unavailable") from exc
-    if not isinstance(payload, dict) or payload.get("completion_status") != "complete":
+    if native:
+        if (
+            not isinstance(payload, dict)
+            or payload.get("kind") != "grabowski-nixos-immutable-runtime-integrity"
+            or payload.get("release_id") != verified.get("release_id")
+            or payload.get("repo_head") != verified.get("repo_head")
+            or payload.get("agent_instructions_sha256") != runtime.AGENT_INSTRUCTIONS_SHA256
+        ):
+            raise ClientSnapshotError("native runtime identity mismatch")
+        payload["agent_instructions"] = {"sha256": runtime.AGENT_INSTRUCTIONS_SHA256}
+    elif not isinstance(payload, dict) or payload.get("completion_status") != "complete":
         raise ClientSnapshotError("runtime deployment manifest is incomplete")
     entrypoint = payload.get("entrypoint_contract")
     instructions = payload.get("agent_instructions")

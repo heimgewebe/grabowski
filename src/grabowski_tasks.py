@@ -4445,7 +4445,7 @@ def _workspace_scope_identity(workspace: str) -> tuple[str, str]:
 
 
 def _whole_repository_scope_manifest(
-    resource_key: str, task_id: str
+    resource_key: str, task_id: str, *, source_read_only: bool = False
 ) -> dict[str, Any]:
     if not resource_key.startswith("repo:"):
         raise ValueError("repository resource must use repo:<absolute-path> syntax")
@@ -4460,7 +4460,8 @@ def _whole_repository_scope_manifest(
             "head": head,
             "branch": branch,
             "worktree": workspace,
-            "effects": ["write"],
+            "effects": ["read"] if source_read_only else ["write"],
+            # Keep full-root conflict coverage even for a native source reader.
             "paths": [workspace],
             "components": [],
             "runtime_resources": [],
@@ -10000,11 +10001,6 @@ def grabowski_task_start(
     )
     lease_owner = _lease_owner(task_id)
     repository_resource = _task_repository_resource(task_resources)
-    repository_scope_manifest = (
-        _whole_repository_scope_manifest(repository_resource, task_id)
-        if repository_resource is not None
-        else None
-    )
     normalized_route_evidence: dict[str, Any] | None = None
     if route_evidence is not None:
         import grabowski_agent_workspace as agent_workspace
@@ -10315,6 +10311,30 @@ def grabowski_task_start(
     attempt = 1
     unit = _task_unit(task_id, attempt)
     now = _now()
+    task_output_managed_from_attempt = (
+        1
+        if target["transport"] == "local" and execution_backend == "systemd-user"
+        else None
+    )
+    # The private native admission, not a caller effect label, attests the
+    # source read. Verify the final launch binding before acquiring leases.
+    if chronik_release_admission is not None and (
+        chronik_release_admission["argv_sha256"] != argv_sha256
+        or chronik_release_admission["resource_keys"] != task_resources
+        or repository_resource != "repo:" + str(chronik_release.REPO)
+        or execution_backend != "systemd-user"
+        or systemd_scope != "user"
+        or task_output_managed_from_attempt != 1
+    ):
+        raise PermissionError("Chronik release native launch binding changed")
+    repository_scope_manifest = (
+        _whole_repository_scope_manifest(
+            repository_resource, task_id,
+            source_read_only=chronik_release_admission is not None,
+        )
+        if repository_resource is not None
+        else None
+    )
     lease_result = None
     lease_metadata = None
     if task_resources:
@@ -10336,11 +10356,6 @@ def grabowski_task_start(
             ),
             metadata=lease_metadata,
         )
-    task_output_managed_from_attempt = (
-        1
-        if target["transport"] == "local" and execution_backend == "systemd-user"
-        else None
-    )
     task_output_remote_home = (
         target.get("task_home")
         if target["transport"] == "ssh" and execution_backend == "systemd-user"
@@ -10355,13 +10370,6 @@ def grabowski_task_start(
     executor_lease_binding_journal: dict[str, Any] | None = None
     executor_lease_binding: dict[str, Any] | None = None
     executor_lease_binding_evidence: dict[str, Any] | None = None
-    if chronik_release_admission is not None and (
-        chronik_release_admission["argv_sha256"] != argv_sha256
-        or chronik_release_admission["resource_keys"] != task_resources
-        or execution_backend != "systemd-user"
-        or task_output_managed_from_attempt != 1
-    ):
-        raise PermissionError("Chronik release native launch binding changed")
     record = {
         "task_id": task_id,
         "host": host,
@@ -15544,7 +15552,7 @@ def _chronik_target_selection(
 def grabowski_chronik_knowledge_publish(
     record_key: Annotated[str, Field(min_length=1, max_length=160)],
     ts: Annotated[str, Field(min_length=1, max_length=40)],
-    subject: dict[str, str | int],
+    subject: chronik.ChronikKnowledgeSubject,
     knowledge_type: Literal[
         "decision", "requirement", "root_cause", "repair", "refutation",
         "open_problem", "operation", "observation",
@@ -15592,7 +15600,9 @@ def grabowski_chronik_knowledge_publish(
         "timestamp_unix": _now(),
         "operation": "chronik-knowledge-publication",
         "event_id": receipt.get("event_id"),
-        "record_sha256": receipt.get("record_sha256"),
+        "knowledge_record_sha256": receipt.get("record_sha256"),
+        "knowledge_ledger_sha256": receipt.get("ledger_sha256"),
+        "validation_error": receipt.get("validation_error"),
         "status": receipt["status"],
         "queued": receipt["queued"],
         "ledger_verified": receipt["ledger_verified"],

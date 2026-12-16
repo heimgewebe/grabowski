@@ -2639,9 +2639,21 @@ class NativeAppReleaseTests(unittest.TestCase):
                          automatic.call_args.kwargs["argv"][-1])
         self.assertEqual(manual.call_args.kwargs["fingerprint"],
                          automatic.call_args.kwargs["fingerprint"])
-        self.assertEqual("", automatic.call_args.kwargs["retry_reason"])
+        self.assertEqual(native._automatic_retry_reason(), automatic.call_args.kwargs["retry_reason"])
+        self.assertEqual("", manual.call_args.kwargs["retry_reason"])
         self.assertTrue(any(p.startswith("automatic ") for p in
                             native.app_release_plan(None)["parameter_names"]))
+
+    def test_automatic_retry_reason_changes_hourly_only(self):
+        from datetime import datetime, timezone
+        a = native._automatic_retry_reason(datetime(2026, 12, 15, 7, 1, tzinfo=timezone.utc))
+        b = native._automatic_retry_reason(datetime(2026, 12, 15, 7, 59, tzinfo=timezone.utc))
+        c = native._automatic_retry_reason(datetime(2026, 12, 15, 8, 0, tzinfo=timezone.utc))
+        self.assertEqual(a, b)
+        self.assertNotEqual(a, c)
+        self.assertIn("2026-12-15T07Z", a)
+        # The reason stays valid for the existing explicit-retry contract.
+        self.assertEqual(a, native._app_retry_reason({"retry_reason": a}))
 
     def test_automatic_app_release_holds_and_rechecks_native_rollback(self):
         hold = {"selected": 2, "forward": [3], "inode": 1, "mtime_ns": 10}
