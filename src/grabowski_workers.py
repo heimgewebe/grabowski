@@ -5091,7 +5091,7 @@ async function readElements(identity) {
       contextBinding = proof.binding;
     }
     let navigationTargetSha256 = null;
-    if (role === 'link') {
+    if (role === 'link' || (role === 'treeitem' && selection?.role === 'treeitem' && selection.expected_origin)) {
       if (baseUrl === null) baseUrl = await readDocumentBaseUrl();
       const binding = await readLinkNavigationBinding(node.backendDOMNodeId, baseUrl);
       navigationTargetSha256 = binding ? binding.sha256 : null;
@@ -5317,7 +5317,8 @@ function inspectBoundTarget(origin, point, mode, accessibleName, sensitivePatter
     // A changed destination must invalidate the caller's visual proof.
     const localWidget=link.getAttribute('role')==='link' && !link.hasAttribute('href') &&
       (point || (el===link && mode==='mouse_click'));
-    if ((!point && !localWidget) || !(link instanceof HTMLAnchorElement) ||
+    const namedAnchor=el===link && mode==='mouse_click' && link.hasAttribute('href');
+    if ((!point && !localWidget && !namedAnchor) || !(link instanceof HTMLAnchorElement) ||
         link.matches('[download],[ping]') || Array.from(document.getElementsByTagName('base')).some(n=>n.hasAttribute('target')) ||
         (link.target && link.target.toLowerCase()!=='_self')) return {blocked:'unsafe-control'};
     if (!localWidget) {
@@ -5365,6 +5366,8 @@ function inspectBoundTarget(origin, point, mode, accessibleName, sensitivePatter
         return {blocked:'unsafe-control'};
     }
   }
+  // This private URL is consumed only by the snapshot digest check.
+  if (!point && link?.hasAttribute('href')) return {x,y,anchorHref:link.href};
   return {x,y};
 }
 
@@ -5407,6 +5410,15 @@ async function boundInteraction() {
       arguments:[before.origin,point,request.op,expected.name,sensitiveName.source,request.text_value||''].map(value=>({value}))});
     if (!result.result?.value || result.exceptionDetails) throw new Error('element-contract');
     if (result.result.value.blocked) throw new Error(result.result.value.blocked);
+    if (!visual && request.op==='mouse_click') {
+      const {anchorHref}=result.result.value;
+      if (anchorHref!==undefined || expected.navigation_target_sha256) {
+        if (!['treeitem','link'].includes(expected.role) || typeof anchorHref!=='string' ||
+            sha256Text(anchorHref)!==expected.navigation_target_sha256)
+          throw new Error('stale-snapshot');
+        delete result.result.value.anchorHref;
+      }
+    }
     if (request.op==='inspect_view' || request.op==='read_value')
       await checkAccessibleTargets(request.op==='inspect_view',
         Number(expected.backend_node_id));
@@ -5893,6 +5905,10 @@ try {
           getComputedStyle(el).visibility !== 'visible' ||
           (typeof el.checkVisibility === 'function' &&
            !el.checkVisibility({opacityProperty:true,visibilityProperty:true}))) return null;
+      if (action === 'verify_expansion') {
+        return {expanded:el.getAttribute('role')==='treeitem' && !!el.closest('[role=tree]') &&
+          el.getAttribute('aria-expanded')==='true'};
+      }
       const r = el.getBoundingClientRect(), x = r.left + r.width/2, y = r.top + r.height/2;
       if (!r.width || !r.height || x < 0 || y < 0 || x >= innerWidth || y >= innerHeight ||
           !el.contains(document.elementFromPoint(x,y))) return null;
@@ -5944,6 +5960,15 @@ try {
               state.loader_id !== before.loader_id) throw new Error('navigation-uncorrelated');
           const dismissed = gridcell && state.elements.length === 0 &&
             (await invoke('verify_dismissed'))?.dismissed === true;
+          // A folder glyph can change the AX name. Only the original live
+          // object can prove expansion when the old filter no longer matches.
+          if (treeitem && expected.interaction_state?.expanded === false &&
+              state.elements.length === 0 && state.navigation_entry_id === before.navigation_entry_id &&
+              (await invoke('verify_expansion'))?.expanded === true &&
+              sameState(state, await readState())) {
+            emit({schema_version:1,ok:true,result_code:'ok',state},0);
+            break;
+          }
           if (treeitem && (state.navigation_entry_id !== before.navigation_entry_id ||
               state.elements.length !== 1 || state.elements[0].backend_node_id !== expected.backend_node_id ||
               state.elements[0].name !== expected.name || state.elements[0].role !== role))

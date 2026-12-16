@@ -53,9 +53,13 @@ sind Dezimalstrings. Ein verdecktes oder ersetztes Ziel neu beobachten.
    kann der Server die IDs selbst ermitteln. Die Ausgabe ist auf 48000 Bytes
    begrenzt. Zu große Antworten scheitern ohne abgeschnittenen Erfolgswert.
 4. `click_treeitem` prüft die Auswahl oder das Aufklappen desselben Knotens.
-   Für lokale Bedienelemente mit `role=link` ohne URL kann ein exakt
-   benanntes Ziel mit `mouse_click` bedient werden. Die Wirkung anschließend
-   am gewünschten Ziel prüfen. `activate` erfordert weiter eine gebundene URL.
+   Ändert sich dabei der Name, muss das ursprüngliche Element weiterhin
+   verbunden sein und die Expansion melden. Die Suche mit dem alten Namen
+   kann dann leer sein. Für den neuen Zustand erneut nach Rolle beobachten.
+   Für Links und verlinkte Baumknoten dient `mouse_click` mit exaktem Namen.
+   Eine Adresse muss zur selben Origin gehören und mit der gebundenen
+   Adresse übereinstimmen. Lokale Elemente mit `role=link` ohne URL bleiben
+   bedienbar. Die Wirkung am Ziel prüfen. `activate` erfordert eine gebundene URL.
 5. `mouse_move` und `mouse_click` adressieren den Treffer. Für `key_press`
    muss das Element den Fokus besitzen. `text_value` nimmt Pfeiltasten
    (etwa `ArrowDown`), Home, End, PageUp, PageDown, Escape oder Tab an.

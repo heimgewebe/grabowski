@@ -9239,6 +9239,11 @@ customElements.define('sample-display',class extends HTMLElement {
 <style>demo-button,demo-radio{display:block;width:130px;height:25px}</style>
 <div role=tree><div role=treeitem tabindex=0 aria-selected=false onclick="count('Tree');this.setAttribute('aria-selected','true')">Tree</div>
 <div role=treeitem tabindex=0 aria-expanded=false onclick="count('Branch');this.setAttribute('aria-expanded','true')">Branch</div>
+<div role=treeitem aria-expanded=false onclick="count('Closed');this.setAttribute('aria-expanded','true');this.textContent='Opened'">Closed</div>
+<div role=treeitem aria-expanded=false onclick="count('Replace');this.textContent='Other';this.setAttribute('aria-expanded','true');this.replaceWith(this.cloneNode(true))">Replace</div>
+<a role=treeitem href="#local" onclick="event.preventDefault();count('Section')">Section</a>
+<a role=treeitem href="https://elsewhere.invalid/" onclick="event.preventDefault();count('Foreign')">Foreign</a>
+<a role=treeitem href="#one" onmouseenter="this.href='#two'" onclick="event.preventDefault();count('Drift')">Drift</a>
 <div role=treeitem aria-selected=true aria-expanded=false onclick="count('Current')">Current</div>
 <div role=treeitem aria-selected=false aria-disabled=true onclick="count('Blocked')">Blocked</div></div>
 <a role=link tabindex=0 onclick="count('Crumb')">Crumb</a>
@@ -9455,6 +9460,11 @@ document.querySelector('select').addEventListener('change',()=>{
                     ("treeitem", "Tree", "click_treeitem", True, 1),
                     ("treeitem", "Blocked", "click_treeitem", False, 0),
                     ("treeitem", "Branch", "click_treeitem", True, 1),
+                    ("treeitem", "Closed", "click_treeitem", True, 1),
+                    ("treeitem", "Replace", "click_treeitem", False, 1),
+                    ("treeitem", "Section", "mouse_click", True, 1),
+                    ("treeitem", "Foreign", "mouse_click", False, 0),
+                    ("treeitem", "Drift", "mouse_click", False, 0),
                     ("treeitem", "Current", "click_treeitem", False, 0),
                     ("link", "Crumb", "mouse_click", True, 1),
                     ("link", "Scripted", "mouse_click", False, 0),
