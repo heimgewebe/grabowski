@@ -1653,7 +1653,7 @@
     },
     {
       "category": "coding-memory",
-      "description": "Search a selected committed Chronik ledger with explicit corpus scope.\n\nDefault agent.ledger: complete run-event search with evidence-bound cursor;\nunlike grabowski_chronik_history, no coarse provider window. Use repo,\nhost, event_id, operation and other event filters as before.\nOptional knowledge.ledger: historical causes, repairs and decisions across\nrepositories, using repo, host, subject_component, keyword or knowledge_type.\nSemantic knowledge.ledger does not support event filters or cursor; query\nit explicitly instead of inferring 'not found' from agent.ledger.\nRequire at least one selector. limit accepts 1..20 (default 10); use cursor\nonly for agent.ledger. since/until require timezone-aware ISO 8601 timestamps\n(for example 2026-11-05T00:00:00+01:00); date-only values are invalid.\nHistorical evidence is never a present-state or successful-deployment claim.",
+      "description": "Search a selected committed Chronik ledger with explicit corpus scope.\n\nDefault agent.ledger: complete run-event search with evidence-bound cursor;\nunlike grabowski_chronik_history, no coarse provider window. Use repo,\nhost, event_id, operation and other event filters as before.\nOptional knowledge.ledger: historical causes, repairs and decisions across\nrepositories, using repo, host, subject_component, keyword or knowledge_type.\nUse event_id alone for one exact knowledge ID. Otherwise since, until,\nepistemic_status and current_only refine knowledge search. Related hints\nare historical leads, separate from literal matches.\nSemantic knowledge.ledger does not support agent-event filters or cursor; query\nit explicitly instead of inferring 'not found' from agent.ledger.\nRequire at least one selector. limit accepts 1..20 (default 10); use cursor\nonly for agent.ledger. since/until require timezone-aware ISO 8601 timestamps\n(for example 2026-11-05T00:00:00+01:00); date-only values are invalid.\nHistorical evidence is never a present-state or successful-deployment claim.",
       "effects": [],
       "id": "grabowski_chronik_full_search",
       "purpose": "Search complete immutable Chronik ledger with evidence-bound snapshot pagination.",
@@ -3971,7 +3971,7 @@
       "src/grabowski_systemkatalog.py": "3740e9245ed599123bec5a96381a102bdd77f800346be71bd956bd02f9bdbc98",
       "src/grabowski_task_attention.py": "a16d4b045bef23bf78ad3df0c4c58d91a304dc9a83b6e757fb1b0f88754ad6f3",
       "src/grabowski_task_reconcile.py": "64dc6195c9d0cb3435d192e4715a0d4d5679b9f1904057308366f4e2f2e9bbea",
-      "src/grabowski_tasks.py": "0a02fa018ab531f7610053ff7f2b47e36cf6d5b0f4d94b5b8f67bb3baf8358ea",
+      "src/grabowski_tasks.py": "328595148899f3f8226589583fc98ac967d836fa243f8afd6051e2b62657b43d",
       "src/grabowski_terminal_convergence.py": "8f172a65b2af1dbca3d5b226a18e82df3ca5229ca5f4ae8b2ab1792506c69195",
       "src/grabowski_text_artifact_reconcile.py": "b302be1dbb101abbf825732bfe41658c13ac64417c2a6034326e57409daa4772",
       "src/grabowski_transport_assertion.py": "20d75d1f94c1d0273108c36eed8c58aa85e55a30b73546c4ac8af8a835fb8c8e",
