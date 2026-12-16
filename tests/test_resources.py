@@ -59,6 +59,45 @@ class ResourceTests(unittest.TestCase):
         self.patch.stop()
         self.temporary.cleanup()
 
+    def test_active_scope_atomic_parent(self):
+        run = "BUR-RUN-20261214T111910Z-1234567890"
+        owner = "bureau-run:" + run
+        keys = ["path:" + str(self.root / name) for name in ("a", "b", "c")]
+        opts = dict(purpose=f"Bureau coordinated pickup {run} group other",
+                    _commit_precondition=lambda: None, _bureau_scope_generation=True)
+        meta = dict(run_id=run, task_id="TEST-SCOPE", pickup_group="other",
+                    pickup_schema_version=1, claim_intent_sha256="a" * 64)
+        old = resources.acquire_resources(owner, keys[:2], metadata=meta, **opts)["leases"]
+        parent = (keys[2], "a" * 64, old)
+        new = dict(meta, claim_intent_sha256="b" * 64)
+
+        journal = []
+        def extend(bound, record=journal.append):
+            return resources.acquire_resources(
+                owner, keys, metadata=new, _active_scope_parent=bound, _active_scope_journal=record, **opts
+            )["leases"]
+
+        with self.assertRaises(RuntimeError):
+            extend((keys[2], "c" * 64, old))
+        with self.assertRaises(RuntimeError):
+            extend((keys[2], "a" * 64, [old[0], dict(old[1], metadata_sha256="d" * 64)]))
+        self.assertEqual(resources.list_resources(owner_id=owner), old)
+        def fail_write(result):
+            raise OSError("journal unavailable")
+
+        with self.assertRaises(OSError):
+            extend(parent, fail_write)
+        self.assertEqual(resources.list_resources(owner_id=owner), old)
+        after = extend(parent)
+        self.assertEqual([item["leases"] for item in journal], [after])
+        self.assertEqual(len(after), 3)
+        for before, current in zip(old, after[:2]):
+            self.assertEqual(current["acquired_at_unix"], before["acquired_at_unix"])
+            self.assertNotEqual(current["metadata_sha256"], before["metadata_sha256"])
+        with self.assertRaises(RuntimeError):
+            extend(parent)
+        self.assertEqual(resources.list_resources(owner_id=owner), after)
+
     def test_bureau_runtime_exact_67_resources_fit_one_atomic_lease(self) -> None:
         keys = ["path:" + str(self.root / ("stage-%03d" % i)) for i in range(67)]
         self.assertEqual(67, len(resources.normalize_resource_keys(keys)))
