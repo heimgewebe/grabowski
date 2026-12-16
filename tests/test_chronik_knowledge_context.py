@@ -116,6 +116,7 @@ class KnowledgeQueryTests(unittest.TestCase):
         for n, statement in enumerate((
             "Audit count for ModuleNotFoundError in Python. Another unrelated import failed",
             "Python job failed with ModuleNotFoundError for yaml",
+            "Python scheiterte mit ModuleNotFoundError im Modul yaml",
         ), 1):
             event = knowledge_event(n)
             event["statement"] = statement
@@ -125,6 +126,8 @@ class KnowledgeQueryTests(unittest.TestCase):
             "available": True, "result_sha256": "a" * 64,
         }, set())
         self.assertEqual(result["hints"][0]["event_id"], knowledge_event(2)["event_id"])
+
+        self.assertEqual(result["hints"][1]["event_id"], knowledge_event(3)["event_id"])
 
     def test_related_outage_preserves_literal_observation(self):
         def execute(argv, cwd):

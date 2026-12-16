@@ -381,7 +381,7 @@ def _related_hints(result: dict[str, Any], literal_ids: set[str]) -> dict[str, A
             )
             score += bool(re.search(r"python|import|no module named", nearby, re.I))
             score += bool(re.search(
-                r"failed|fails|scheiter\\w*|liefert|no module named|traceback", nearby, re.I,
+                r"failed|fails|scheiter\w*|liefert|no module named|traceback", nearby, re.I,
             ))
         start = max(0, anchor.start() - 70)
         ranked.append((score, {
