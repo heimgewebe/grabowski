@@ -1,5 +1,32 @@
 # Browser Control Plane v1
 
+## Playwright im verwalteten Chrome
+
+Der semantische Worker verwendet Playwright Core 1.64.1 für den Transport,
+die Tab-Bindung und die Maus- und Tastaturbedienung im verwalteten Chrome.
+Die Verbindung verwendet `noDefaults`. Die CDP-Sitzung muss genau zum zuvor
+beobachteten einzigen Tab gehören. Bei einem Wechsel oder einer fehlenden
+Abhängigkeit bricht der Worker ab. Es gibt keinen zweiten Klickversuch.
+Bei Buttons und Baumknoten kann die Beobachtung das boolesche Feld
+`expanded` enthalten. Ein fehlendes Feld lässt den Zustand offen.
+
+Auf dem Heim-PC wird das unveränderliche Nix-Paket vor dem Rollout bezogen.
+Der feste Pfad verhindert das Nachladen aus dem Arbeitsverzeichnis. Für
+eine Wiederherstellung aus dem Nix-Cache unter dem Benutzer des Operators
+genügt der folgende Befehl.
+
+```sh
+nix-store --realise /nix/store/b9w6cwvhknb3gr2zpx3k7sgri2s4mwxh-playwright-core-1.64.1 \
+  --add-root "$HOME/.local/share/heimgewebe/playwright/grabowski-core-1.64.1" --indirect
+```
+
+Der echte Browser-Test läuft mit `GRABOWSKI_REAL_BROWSER_TEST=1` und dem
+verwalteten Chrome im Suchpfad. Erst nach Rückkehr zum vorherigen Release
+und Beendigung abhängiger Worker darf dieser eigene GC-Root entfernt werden.
+Der persönliche Chrome behält die einzelne, vom Eigentümer freigegebene
+Tab-Verbindung, da ein browserweiter Anschluss weitere Tabs betreffen kann.
+Der separate geschützte Anmeldedialog bleibt unverändert.
+
 ## Gezielte Beobachtung und Bedienung
 
 Bei `grabowski_browser_worker_semantic` bindet `expected_origin` die Auswahl

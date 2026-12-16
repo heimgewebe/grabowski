@@ -3631,11 +3631,9 @@ import path from 'node:path';
 
 async function runSemantic(request, attached = null) {
 let attachedResult = null;
-let ws = null;
-let nextId = 1;
+let browser, page, session;
 let receiptEmitted = false;
 const EXIT_FLUSH_TIMEOUT_MS = 1000;
-const pending = new Map();
 const sameDocumentNavigations = [];
 let audioDownload = null;
 const downloadGuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -3691,7 +3689,7 @@ function emit(payload, status = 0) {
   const line = JSON.stringify(payload) + '\n';
   process.exitCode = status;
   const finish = () => {
-    try { if (ws) ws.close(); } catch {}
+    // This one-shot process owns only the connection. Never close Chrome.
     process.exit(status);
   };
   const forcedExit = setTimeout(finish, EXIT_FLUSH_TIMEOUT_MS);
@@ -3701,53 +3699,57 @@ function emit(payload, status = 0) {
   });
 }
 
-async function connect(url) {
-  return await new Promise((resolve, reject) => {
-    ws = new WebSocket(url);
-    const timer = setTimeout(() => reject(new Error('transport')), request.timeout_ms);
-    ws.onopen = () => { clearTimeout(timer); resolve(); };
-    ws.onerror = () => { clearTimeout(timer); reject(new Error('transport')); };
-    ws.onmessage = (event) => {
-      let message;
-      try { message = JSON.parse(event.data); } catch { return; }
-      recordAudioDownloadEvent(message);
-      if (message.method === 'Page.navigatedWithinDocument') {
-        const params = message.params || {};
-        if (typeof params.frameId === 'string' && params.frameId) {
-          sameDocumentNavigations.push({frame_id: params.frameId});
-          if (sameDocumentNavigations.length > 16) sameDocumentNavigations.shift();
-        }
-      }
-      if (message.id && pending.has(message.id)) {
-        const entry = pending.get(message.id);
-        pending.delete(message.id);
-        clearTimeout(entry.timer);
-        if (message.error) entry.reject(new Error('protocol'));
-        else entry.resolve(message.result || {});
-      }
-    };
-    ws.onclose = () => {
-      for (const entry of pending.values()) {
-        clearTimeout(entry.timer);
-        entry.reject(new Error('transport'));
-      }
-      pending.clear();
-    };
+// Use Playwright only on an isolated, single-page managed browser. The
+// personal connector owns a consent-bound page session, never a browser-wide
+// connection. Keep its narrow call interface and never retry on another tab.
+async function connect(target) {
+  const endpoint = 'http://127.0.0.1:' + request.port;
+  if (!target.id || target.webSocketDebuggerUrl !==
+      'ws://127.0.0.1:' + request.port + '/devtools/page/' + target.id)
+    throw new Error('target-discovery');
+  const response = await fetch(endpoint + '/json/version', {
+    redirect:'error', signal:AbortSignal.timeout(request.timeout_ms)
   });
+  const url = response.ok && (await response.json()).webSocketDebuggerUrl;
+  const prefix = 'ws://127.0.0.1:' + request.port + '/devtools/browser/';
+  if (typeof url !== 'string' || !url.startsWith(prefix) ||
+      !/^[a-f0-9-]{36}$/i.test(url.slice(prefix.length))) throw new Error('target-discovery');
+  try {
+    const {chromium} = await import('/nix/store/b9w6cwvhknb3gr2zpx3k7sgri2s4mwxh-playwright-core-1.64.1/index.mjs');
+    browser = await chromium.connectOverCDP(url, {noDefaults:true, timeout:request.timeout_ms});
+  } catch { throw new Error('transport'); }
+  const contexts = browser.contexts();
+  if (contexts.length !== 1 || contexts[0].pages().length !== 1)
+    throw new Error('target-discovery');
+  page = contexts[0].pages()[0];
+  session = await contexts[0].newCDPSession(page);
+  const {targetInfo} = await call('Target.getTargetInfo');
+  if (targetInfo?.type !== 'page' || targetInfo.targetId !== target.id || targetInfo.subtype)
+    throw new Error('target-discovery');
+  session.on('Page.navigatedWithinDocument', noteNavigation);
+  for (const method of ['Browser.downloadWillBegin','Browser.downloadProgress'])
+    session.on(method, params => recordAudioDownloadEvent({method,params}));
+}
+
+function noteNavigation(params) {
+  if (typeof params?.frameId !== 'string' || !params.frameId) return;
+  sameDocumentNavigations.push({frame_id: params.frameId});
+  if (sameDocumentNavigations.length > 16) sameDocumentNavigations.shift();
 }
 
 async function call(method, params = {}) {
   if (attached) return attached.call(method, params, request.timeout_ms);
-  if (!ws || ws.readyState !== WebSocket.OPEN) throw new Error('transport');
-  const id = nextId++;
-  return await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      pending.delete(id);
-      reject(new Error('protocol'));
-    }, request.timeout_ms);
-    pending.set(id, {resolve, reject, timer});
-    ws.send(JSON.stringify({id, method, params}));
-  });
+  let timer;
+  try {
+    return await Promise.race([
+      session.send(method, params),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('protocol')), request.timeout_ms);
+      }),
+    ]);
+  } catch {
+    throw new Error(!browser.isConnected() || page.isClosed() ? 'transport' : 'protocol');
+  } finally { clearTimeout(timer); }
 }
 
 function boundedText(value, limit) {
@@ -5411,6 +5413,14 @@ async function boundInteraction() {
     return result.result.value;
   };
   try {
+    // Never let a locator retarget an action. Playwright checks uniqueness
+    // and visibility, then the original bound DOM node must still pass.
+    if (page && !visual && request.op==='mouse_click' &&
+        ['button','link','treeitem','menuitem'].includes(sel.role)) {
+      const match = page.getByRole(sel.role, {name:expected.name,exact:true});
+      if (await match.count() !== 1 || !(await match.isVisible()))
+        throw new Error('element-contract');
+    }
     const first=await inspect();
     let detail;
     if (request.op==='inspect_view') {
@@ -5426,6 +5436,8 @@ async function boundInteraction() {
       }
     } else if (request.op==='read_value') {
       detail=first;
+    } else if (request.op==='key_press' && page) {
+      await page.keyboard.press(request.text_value);
     } else if (request.op==='key_press') {
       const [prefix,last]=request.text_value.split('+');
       const key=last || prefix;
@@ -5442,7 +5454,8 @@ async function boundInteraction() {
         await call('Input.dispatchKeyEvent',{type:'rawKeyDown',...event});
       await call('Input.dispatchKeyEvent',{type:'keyUp',...event});
     } else {
-      const move=async pos=>call('Input.dispatchMouseEvent',{type:'mouseMoved',...pos,button:'none',buttons:0});
+      const move=async pos=>page ? page.mouse.move(pos.x,pos.y) :
+        call('Input.dispatchMouseEvent',{type:'mouseMoved',...pos,button:'none',buttons:0});
       await move(first);
       const recheck=async()=>{
         if (!sameState(before,await readState()) || JSON.stringify(first)!==JSON.stringify(await inspect()))
@@ -5450,25 +5463,29 @@ async function boundInteraction() {
       };
       if (request.op==='mouse_wheel') {
         await recheck();
-        await call('Input.dispatchMouseEvent',{type:'mouseWheel',...first,deltaX:0,deltaY:Number(request.text_value)});
+        if (page) await page.mouse.wheel(0, Number(request.text_value));
+        else await call('Input.dispatchMouseEvent',{type:'mouseWheel',...first,deltaX:0,deltaY:Number(request.text_value)});
       } else if (request.op!=='mouse_move') {
         for (let count=1;count<=(request.op==='mouse_double_click'?2:1);count++) {
           await recheck();
           let pos=first;
           const event={button:'left',clickCount:count};
-          await call('Input.dispatchMouseEvent',{type:'mousePressed',buttons:1,...event,...pos});
+          if (page) await page.mouse.down(event);
+          else await call('Input.dispatchMouseEvent',{type:'mousePressed',buttons:1,...event,...pos});
           try {
             if (request.op==='mouse_drag') {
               const [dx,dy]=request.text_value.split(',').map(Number);
               for (let step=1;step<=8;step++) {
                 await inspect();
                 const next={x:first.x+dx*step/8,y:first.y+dy*step/8};
-                await call('Input.dispatchMouseEvent',{type:'mouseMoved',...next,button:'left',buttons:1});
+                if (page) await page.mouse.move(next.x,next.y);
+                else await call('Input.dispatchMouseEvent',{type:'mouseMoved',...next,button:'left',buttons:1});
                 pos=next;
               }
             }
           } finally {
-            await call('Input.dispatchMouseEvent',{type:'mouseReleased',buttons:0,...event,...pos});
+            if (page) await page.mouse.up(event);
+            else await call('Input.dispatchMouseEvent',{type:'mouseReleased',buttons:0,...event,...pos});
           }
         }
       }
@@ -5659,30 +5676,17 @@ async function performCorrelatedNavigation(before, navigationTarget) {
 try {
   if (attached) {
     attached.setEventHandler((message) => {
-      if (message.method === 'Page.navigatedWithinDocument' && typeof message.params?.frameId === 'string') {
-        sameDocumentNavigations.push({frame_id: message.params.frameId});
-        if (sameDocumentNavigations.length > 16) sameDocumentNavigations.shift();
-      }
+      if (message.method === 'Page.navigatedWithinDocument') noteNavigation(message.params);
     });
   } else {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), request.timeout_ms);
-  const response = await fetch(`http://127.0.0.1:${request.port}/json/list`, {signal: controller.signal});
-  clearTimeout(timer);
-  if (!response.ok) throw new Error('target-discovery');
-  const targets = await response.json();
-  const matches = targets.filter((target) => {
-    if (target.type !== 'page' || typeof target.webSocketDebuggerUrl !== 'string') return false;
-    try {
-      const endpoint = new URL(target.webSocketDebuggerUrl);
-      const loopbackHosts = new Set(['127.0.0.1', 'localhost', '[::1]', '::1']);
-      return endpoint.protocol === 'ws:' && loopbackHosts.has(endpoint.hostname) &&
-        Number(endpoint.port) === request.port;
-    } catch { return false; }
-  });
-  if (matches.length !== 1) throw new Error('target-discovery');
-
-  await connect(matches[0].webSocketDebuggerUrl);
+    const response = await fetch(`http://127.0.0.1:${request.port}/json/list`, {
+      redirect:'error', signal:AbortSignal.timeout(request.timeout_ms)
+    });
+    if (!response.ok) throw new Error('target-discovery');
+    const targets = await response.json();
+    const matches = targets.filter(target => target.type === 'page');
+    if (matches.length !== 1) throw new Error('target-discovery');
+    await connect(matches[0]);
   }
   await call('Runtime.enable');
   await call('Page.enable');
@@ -7513,6 +7517,8 @@ def _browser_observation(
                 ),
                 "role": element["role"],
                 "name": element["name"],
+                **({"expanded": element["interaction_state"]["expanded"]}
+                   if type(element.get("interaction_state", {}).get("expanded")) is bool else {}),
             }
             for element in state["elements"]
         ],
@@ -8041,6 +8047,7 @@ def _browser_public_observation(
                 "element_id": element["element_id"],
                 "role": element["role"],
                 "name": element["name"],
+                **({"expanded": element["expanded"]} if type(element.get("expanded")) is bool else {}),
             }
             for element in observation["elements"]
         ],
