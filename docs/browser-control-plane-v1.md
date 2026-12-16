@@ -13,8 +13,9 @@ sind Dezimalstrings. Ein verdecktes oder ersetztes Ziel neu beobachten.
 2. Mit `act` denselben Filter und beide IDs verwenden. `inspect_view` liefert
    in `target_detail` den JPEG-Ausschnitt als Base64 sowie Lage und Größe
    in CSS-Pixeln. Der Ausschnitt ist höchstens 640 × 400 Pixel groß.
-   Bei erkannten Zugangsfeldern oder eingebetteten Dokumenten im Ausschnitt
-   wird kein Bild ausgegeben. Bilder und Werte vertraulich behandeln.
+   Bei erkannten, potenziell sichtbaren Zugangsfeldern im Dokument oder
+   eingebetteten Dokumenten im Ausschnitt wird kein Bild ausgegeben.
+   Bilder und Werte vertraulich behandeln.
 3. `read_value` liefert den vollständigen Wert eines Formularfelds, bei
    Auswahlfeldern alle ausgewählten Optionen. Für eindeutige benannte Felder
    kann der Server die IDs selbst ermitteln. Die Ausgabe ist auf 48000 Bytes
@@ -22,9 +23,36 @@ sind Dezimalstrings. Ein verdecktes oder ersetztes Ziel neu beobachten.
 4. `mouse_move` und `mouse_click` adressieren den Treffer. Für `key_press`
    muss das Element den Fokus besitzen. `text_value` nimmt Pfeiltasten
    (etwa `ArrowDown`), Home, End, PageUp, PageDown, Escape oder Tab an.
-   Texteingabe und Formularänderungen laufen über die bestehenden Aktionen.
+   Shift+Tab, Shift+ArrowLeft, Shift+ArrowRight, Shift+Home und Shift+End
+   bewegen den Fokus oder erweitern die Auswahl. Control+a, Backspace und
+   Delete gelten für bearbeitbare Textfelder. Enter und Space aktivieren
+   ausgewiesene Bedienelemente. Texteingabe erfolgt über die Feldaktionen.
    Nach der Bedienung die fachliche Wirkung separat prüfen. Bei unklarem
    Ausgang keine Wiederholung ohne neuen Befund.
+
+Ein visueller Punkt kann auf dem SVG eines Bedienelements liegen. Vor dem
+Klick prüft der Worker auch die umgebenden Elemente. Ein einfacher Link im
+selben Tab erfordert ein visuelles Ziel mit gebundener Adresse derselben
+Origin. Bei unklarer Wirkung zuerst den neuen Zustand lesen. Die Ablehnungen
+`focus_required`, `unbound_pointer` und `unsafe_control` unterscheiden fehlenden
+Fokus, fehlende Bedienhinweise und blockierte Bedienelemente. Anwendungslogik
+hinter einem JavaScript-Ereignis lässt sich aus HTML allein nicht beweisen.
+Vor Aktivierung fachliche Wirkung und Auftrag prüfen.
+
+- `mouse_double_click` prüft das Ziel vor beiden Klicks und ist außerhalb
+  von Formularen für Flächen ohne Link oder Schaltfläche vorgesehen.
+- `mouse_wheel` nutzt `text_value` für die vertikale Bewegung in CSS-Pixeln,
+  beispielsweise `320` oder `-200`. Der Betrag darf höchstens 1200 sein.
+- `mouse_drag` erwartet einen relativen Versatz wie `50,0`. Der Pfad muss in
+  derselben Zeichenfläche, Liste, Baumansicht, Tabelle oder demselben
+  Schieberegler bleiben. Die linke Maustaste wird auch bei Abbruch freigegeben,
+  solange der Transport funktioniert.
+
+Eine an die Origin gebundene Beobachtung prüft die Dokumentidentität nach
+dem Lesen und darf einen vorübergehenden Lesefehler einmal auffangen.
+Eine leere Adresse desselben persönlichen Tabs wird kurz abgewartet. Eine
+fremde Origin, ein geschlossener Tab oder ein Widerruf beenden den Zugang.
+Bedienaktionen werden nie automatisch wiederholt.
 
 Eine wiederverwendete persönliche Verbindung behält ihre ursprüngliche
 Laufzeit. `remaining_seconds` gibt die verbleibende Zeit zum Abrufzeitpunkt
@@ -210,7 +238,12 @@ Beispiel für eine isolierte Web-App:
 {"operator_profile":"example-app","args":["--app=https://example.com/"]}
 ```
 
-Der Start liefert zusätzlich `reused`. Ein vorhandener Worker wird nur
+Der Start liefert zusätzlich `reused` und `remaining_seconds`. Der Aufrufer
+verwendet denselben Profilnamen und dieselben Startparameter für die
+Wiederaufnahme. Eine kurzzeitig fehlende Zielseite wird beim Wiederverwenden
+begrenzt nachgeprüft. Ein neuer Worker benötigt neue Snapshot- und Element-IDs.
+Eine persönliche Anmeldung wird niemals in das verwaltete Profil kopiert.
+Ein vorhandener Worker wird nur
 wiederverwendet, wenn Startargumente, Runtime, Browseridentität, Profil und
 Port-Leases exakt übereinstimmen und ein eindeutiges CDP-Seitenziel erreichbar
 ist. Andernfalls wird ein nicht passender aktiver Worker nicht automatisch

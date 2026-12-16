@@ -573,7 +573,8 @@ const attachedOperations = new Set([
   'read_state', 'navigate', 'activate', 'scroll_into_view', 'click_button',
   'click_treeitem', 'click_gridcell', 'hover_button', 'fill_text', 'press_enter',
   'set_native_value', 'verify_native_value',
-  'read_value', 'inspect_view', 'mouse_move', 'mouse_click', 'key_press',
+  'read_value', 'inspect_view', 'mouse_move', 'mouse_click', 'mouse_double_click',
+  'mouse_drag', 'mouse_wheel', 'key_press',
 ]);
 const attachedPageMethods = new Set([
   'Page.getFrameTree', 'Page.createIsolatedWorld', 'Runtime.evaluate',
@@ -820,11 +821,17 @@ async function runPersonalAttachment(bindingPath) {
         !eligible(readback.targetInfo) || (await verifiedPersonalLocator()) !== endpoint)
       throw new Error('attachment-target');
     async function checkTarget() {
-      const current = await command('Target.getTargetInfo', {targetId}, null);
-      if (current.targetInfo?.targetId !== targetId || !eligible(current.targetInfo)) {
-        stop(1, 'target-identity');
-        throw new Error('attachment-target');
+      // During a document handoff Chrome may report an empty URL. Never
+      // dispatch a page method in that interval or adopt a replacement tab.
+      for (let attempt=0;attempt<5;attempt++) {
+        const {targetInfo:info}=await command('Target.getTargetInfo', {targetId}, null);
+        if (!info || info.targetId!==targetId || info.type!=='page' || info.subtype) break;
+        if (eligible(info)) return;
+        if (!['','about:blank'].includes(info.url)) break;
+        if (attempt<4) await new Promise(resolve=>setTimeout(resolve,75));
       }
+      stop(1, 'target-identity');
+      throw new Error('attachment-target');
     }
     const transport = {
       origin: binding.origin,
@@ -858,7 +865,9 @@ async function runPersonalAttachment(bindingPath) {
         clients.delete(client);
         // Interrupted callers may have dispatched an effect. Fence the
         // attachment, without closing Chrome or silently selecting a new tab.
-        if (executing && !responded) stop(1, 'client-transport');
+        // A disconnected observer cannot start an effect. Keep the busy
+        // fence until its in-flight read has actually terminated.
+        if (executing && !responded && !readOnly) stop(1, 'client-transport');
       });
       client.on('error', () => client.destroy());
       function respond(payload) {
@@ -930,7 +939,7 @@ async function runPersonalAttachment(bindingPath) {
           const outcome = await runSemantic(request, transport);
           await checkTarget();
           if (!outcome || (await verifiedPersonalLocator()) !== endpoint) throw new Error('attachment-drift');
-          respond(outcome);
+          if (!client.destroyed) respond(outcome);
         } catch (error) {
           stop(1, error?.message === 'attachment-drift' ? 'identity-drift' :
             error?.message === 'attachment-verifier' ? 'verifier-state' : 'request-failed');
