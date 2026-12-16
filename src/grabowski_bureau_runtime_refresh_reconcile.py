@@ -25,9 +25,15 @@ from grabowski_bureau_runtime_refresh_executor import (
     _bureau_payload_digest,
     reserved_executor_intent,
 )
+from grabowski_client_snapshot import (
+    AUTO_REFRESH_CONNECTOR_TOKEN_PATH,
+    TRANSPORT_INGRESS_AUTH_HEADER,
+    _SIGNED_SNAPSHOT_INGRESS_MCP_URL,
+    _read_transport_connector_capability,
+)
 
 CHECKPOINT = Path("/home/alex/.local/state/grabowski/bureau-refresh-reconcile.json")
-MCP_URL = "http://127.0.0.1:18181/mcp"
+MCP_URL = _SIGNED_SNAPSHOT_INGRESS_MCP_URL
 SHA256 = re.compile(r"[0-9a-f]{64}")
 SHA40 = re.compile(r"[0-9a-f]{40}")
 TASK_ID = re.compile(r"[0-9a-f]{24}")
@@ -575,7 +581,16 @@ async def run() -> dict[str, Any]:
     checkpoint = Checkpoint()
     try:
         with FileLock(str(CHECKPOINT) + ".lock", timeout=0):
-            async with streamablehttp_client(MCP_URL) as (reader, writer, _):
+            # Like the snapshot timer, this fixed native job runs as the
+            # enrolled owner's UID. Read the existing private capability in
+            # process; never copy it to a different principal or fall back to
+            # an unauthenticated connection when it is unavailable.
+            credential = _read_transport_connector_capability(
+                AUTO_REFRESH_CONNECTOR_TOKEN_PATH
+            )
+            async with streamablehttp_client(
+                MCP_URL, headers={TRANSPORT_INGRESS_AUTH_HEADER: credential}
+            ) as (reader, writer, _):
                 async with ClientSession(reader, writer) as session:
                     await session.initialize()
                     return await reconcile(Native(session), checkpoint)

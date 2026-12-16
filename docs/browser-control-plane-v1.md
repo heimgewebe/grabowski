@@ -1,5 +1,36 @@
 # Browser Control Plane v1
 
+## Gezielte Beobachtung und Bedienung
+
+Bei `grabowski_browser_worker_semantic` bindet `expected_origin` die Auswahl
+an den geöffneten Tab. Für ein benanntes Ziel dienen `role` und der exakte
+Name in `name_contains`. Für ein unbeschriftetes Ziel liefert
+`{"role":"visual","expected_origin":"https://example.org","x":"320","y":"200"}`
+den Treffer in CSS-Pixeln relativ zum sichtbaren Fenster. Die Koordinaten
+sind Dezimalstrings. Ein verdecktes oder ersetztes Ziel neu beobachten.
+
+1. Mit `observe` Snapshot und Element ermitteln.
+2. Mit `act` denselben Filter und beide IDs verwenden. `inspect_view` liefert
+   in `target_detail` den JPEG-Ausschnitt als Base64 sowie Lage und Größe
+   in CSS-Pixeln. Der Ausschnitt ist höchstens 640 × 400 Pixel groß.
+   Bei erkannten Zugangsfeldern oder eingebetteten Dokumenten im Ausschnitt
+   wird kein Bild ausgegeben. Bilder und Werte vertraulich behandeln.
+3. `read_value` liefert den vollständigen Wert eines Formularfelds, bei
+   Auswahlfeldern alle ausgewählten Optionen. Für eindeutige benannte Felder
+   kann der Server die IDs selbst ermitteln. Die Ausgabe ist auf 48000 Bytes
+   begrenzt. Zu große Antworten scheitern ohne abgeschnittenen Erfolgswert.
+4. `mouse_move` und `mouse_click` adressieren den Treffer. Für `key_press`
+   muss das Element den Fokus besitzen. `text_value` nimmt Pfeiltasten
+   (etwa `ArrowDown`), Home, End, PageUp, PageDown, Escape oder Tab an.
+   Texteingabe und Formularänderungen laufen über die bestehenden Aktionen.
+   Nach der Bedienung die fachliche Wirkung separat prüfen. Bei unklarem
+   Ausgang keine Wiederholung ohne neuen Befund.
+
+Eine wiederverwendete persönliche Verbindung behält ihre ursprüngliche
+Laufzeit. `remaining_seconds` gibt die verbleibende Zeit zum Abrufzeitpunkt
+an. Ein übergroßes Leseergebnis beendet die Verbindung nicht. Bei ungeklärtem
+Schreibausgang bleiben die bisherigen Schutzmaßnahmen wirksam.
+
 ## Zweck
 
 Die Browser-Control-Plane hält die dauerhafte Browserautorität in Grabowski und trennt sie von einem einzelnen Browser, Transportprotokoll oder Vendor-MCP. Sie ergänzt den bestehenden Browser-Worker-Lifecycle, ersetzt ihn aber nicht.
@@ -629,3 +660,54 @@ und unterstützt diesen Filter nicht. Weder der Kontexttext noch private
 Node-Identitäten werden in die Audit-Ausgabe oder öffentliche Beobachtung
 übernommen. Die Anwendung kann beliebige Custom-Controls implementieren;
 ein eindeutig identifiziertes Menü ist keine allgemeine externe Schreibfreigabe.
+
+
+## Persönlich gestartetes Chrome: zustimmungsgebundener Anschluss (#1966)
+
+Die bestehende Browser-Control-Plane unterstützt als zusätzliche Betriebsart
+`grabowski_browser_worker_start(attach_origin="https://example.test")`.
+Es entsteht keine zweite Browserinstanz und kein weiterer öffentlicher
+CDP-/MCP-Endpunkt. Chrome 144+ muss mit seiner nativen Freigabefunktion
+gestartet sein; Referenz: [Chrome DevTools MCP – AutoConnect](https://github.com/ChromeDevTools/chrome-devtools-mcp/blob/main/docs/advanced-usage.md).
+
+1. Der Eigentümer öffnet seinen vorbereiteten persönlichen Arbeitsbrowser
+   aus der gemeinsamen nativen Chrome-Installation und meldet sich selbst an.
+   Das fest gebundene Datenverzeichnis ist
+   `~/.local/share/grabowski/personal-chrome`, nicht ein Managed-Operator-
+   Profil und nicht das normale Desktopprofil.
+2. Er aktiviert die native Remote-Debugging-Funktion auf
+   `chrome://inspect/#remote-debugging` und öffnet genau einen gewöhnlichen
+   Tab der gewünschten HTTP(S)-Origin. Die Anmeldung und jede Chrome-
+   Verbindungsfreigabe bleiben persönliche Handlungen.
+3. Grabowski startet ausschließlich den Connector. `attach_origin` ist mit
+   allen Browser-Startargumenten einschließlich Profil, Executable, Port und
+   ChromeDriver unvereinbar. Der übliche begrenzte Worker-Zeitrahmen gilt nur
+   für die Verbindung.
+4. Die Prozess-, Profil-, Listener- und Locator-Identitäten werden geprüft;
+   der native Browser-WebSocket wird nur einmal aufgebaut. Erst nach
+   bestätigtem Chrome-Protokollhandshake und eindeutiger Zielsession ist der
+   Connector `ready`. Bis dahin bleibt jede semantische Aktion gesperrt.
+5. Die vorhandenen snapshotgebundenen Beobachtungen und semantischen Aktionen
+   arbeiten über dieselbe private Verbindung, an exakt einem Tab und einer
+   Origin. Tabwechsel, Origin-Drift, Ablehnung, Widerruf, Timeout und
+   Verbindungsfehler werden nicht durch einen automatischen Neuanschluss
+   kompensiert. Keine Raw-CDP-Oberfläche, keine gespeicherten Formularaktionen,
+   kein Audio-Download und keine Kopie von Credentials oder Cookies.
+6. `grabowski_browser_worker_stop` stoppt nur den Connector und gibt dessen
+   Ressourcen nach terminalem Readback frei. Das persönliche Chrome-Profil,
+   der Browserprozess und die Anmeldung bleiben bestehen. Für einen neuen
+   Anschluss ist erneut Chromes reguläre Verbindungsfreigabe erforderlich.
+
+Der Anschluss bleibt an die bestehende hochriskante `browser_worker`-
+Berechtigung und den semantischen Effektvertrag gebunden. Die konkrete
+Betriebsart wird in der Control-Plane als `managed-runtime-connection`
+mit `browser_owned_by_worker=false` ausgewiesen; sie ist keine neue
+allgemeine Autorisierungsklasse. Die Kontrolle über die persönliche
+Sitzung ist ausdrücklich von der nativen Zustimmung und der festen
+Profil-/Tab-Bindung abhängig.
+
+Die kontrollierten Protokollfixtures belegen keine echte Chrome-Freigabe
+oder erfolgreiche Kontoanmeldung. Produktive Abnahme erfordert zusätzlich
+die vom Eigentümer persönlich eingerichtete und freigegebene echte Sitzung,
+eine begrenzte semantische Aktion mit frischer Beobachtung und die
+nachgewiesene Trennung ohne Beendigung des Browsers.

@@ -462,6 +462,15 @@ class ExternalConnectorGatewayTests(unittest.TestCase):
                         )
             install({**initial, "read_only_only": True})
             self.assertTrue(gateway._load_gateway_policy(path, principal)["read_only_only"])
+            bootstrap = {**initial, "read_only_only": True, "allowed_tools": ["grabowski_status"]}
+            install(bootstrap)
+            self.assertEqual(
+                gateway._load_gateway_policy(path, principal, operator_mode=True),
+                {**bootstrap, "enforced": True},
+            )
+            install({**bootstrap, "allowed_tools": ["grabowski_context"]})
+            with self.assertRaises(gateway.GatewayConfigurationError):
+                gateway._load_gateway_policy(path, principal, operator_mode=True)
             install(initial)
             marker.unlink()
             with self.assertRaises(gateway.GatewayConfigurationError):

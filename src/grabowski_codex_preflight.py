@@ -7,6 +7,7 @@ No provider output, account ID, token or raw error is retained.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -24,6 +25,8 @@ MAX_OUTPUT_BYTES = 131072
 MAX_MESSAGES = 64
 MAX_MODEL_PAGES = 5
 PREFLIGHT_SECONDS = 20
+MODEL_INVENTORY_MAX_AGE_SECONDS = 12 * 60 * 60
+MODEL_INVENTORY_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max", "minimal", "none"})
 ALLOWED_NOTIFICATIONS = frozenset({"remoteControl/status/changed", "configWarning"})
 
 
@@ -38,6 +41,7 @@ class CodexPreflightDenied(RuntimeError):
         self.rpc_error_code: int | None = None
         self.rpc_error_kind: str | None = None
         self.quota_diagnostic: dict[str, int] | None = None
+        self.inventory_observation: dict[str, Any] | None = None
         super().__init__(code)
 
 
@@ -314,7 +318,55 @@ class _Rpc:
             self.pending += chunk
 
 
-def _check_protocol(argv: list[str], *, model: str | None, effort: str | None, deadline_seconds: int = PREFLIGHT_SECONDS) -> dict[str, Any]:
+def codex_account_binding(account_id: str) -> str:
+    """Bind sanitized metadata to the authenticated workspace, never its secret."""
+    return hashlib.sha256(
+        b"grabowski-codex-inventory-account-v1\0" + account_id.encode("utf-8")
+    ).hexdigest()
+
+
+def reusable_model_inventory(
+    value: Any, binding: str, *, now: datetime | None = None,
+) -> bool:
+    """Freshness of model metadata is independent of the current auth probe."""
+    if (
+        not isinstance(value, dict)
+        or value.get("status") not in ("observed", "metadata_accepted")
+        or not isinstance(binding, str)
+        or re.fullmatch(r"[0-9a-f]{64}", binding) is None
+        or value.get("account_binding_sha256") != binding
+    ):
+        return False
+    stamp = value.get("inventory_observed_at")
+    if not isinstance(stamp, str):
+        return False
+    try:
+        observed = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        if observed.tzinfo is None:
+            return False
+        age = ((now or datetime.now(timezone.utc)) - observed).total_seconds()
+    except (ValueError, TypeError, OverflowError):
+        return False
+    if not 0 <= age < MODEL_INVENTORY_MAX_AGE_SECONDS:
+        return False
+    models = value.get("models")
+    return (
+        isinstance(models, dict)
+        and len(models) <= MAX_MODEL_PAGES * 100
+        and all(
+            isinstance(name, str)
+            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{1,99}", name) is not None
+            and isinstance(efforts, list)
+            and all(isinstance(item, str) and item in MODEL_INVENTORY_EFFORTS for item in efforts)
+            and len(efforts) == len(set(efforts))
+            for name, efforts in models.items()
+        )
+    )
+
+
+def _check_protocol(argv: list[str], *, model: str | None, effort: str | None,
+                    deadline_seconds: int = PREFLIGHT_SECONDS,
+                    cached_inventory: dict[str, Any] | None = None) -> dict[str, Any]:
     """Only supported non-model metadata RPCs, with bounded owner process lifetime."""
     if (model is None) != (effort is None):
         raise CodexPreflightDenied("invalid_launch")
@@ -328,6 +380,15 @@ def _check_protocol(argv: list[str], *, model: str | None, effort: str | None, d
     except (OSError, ValueError):
         raise CodexPreflightDenied("launch_failed") from None
     phase = "initialize"
+    quota_denial: CodexPreflightDenied | None = None
+
+    def inventory_or_denial(observation: dict[str, Any]) -> dict[str, Any]:
+        if quota_denial is not None:
+            # Metadata discovery is not admission to spend the main quota.
+            quota_denial.inventory_observation = observation
+            raise quota_denial
+        return observation
+
     try:
         rpc = _Rpc(process, time.monotonic() + deadline_seconds)
         init = rpc.call(1, "initialize", {
@@ -364,15 +425,42 @@ def _check_protocol(argv: list[str], *, model: str | None, effort: str | None, d
                 "remote_quota_exhausted" if quota is not None else "remote_usage_denied"
             )
             denial.quota_diagnostic = quota
-            raise denial
-        if allowed is not True or not isinstance(limits.get("rateLimits"), dict):
+            if model is not None or quota is None:
+                raise denial
+            # The account and exhausted main window are authenticated. Only
+            # metadata discovery may continue, for the separate Spark quota.
+            quota_denial = denial
+        elif allowed is not True or not isinstance(limits.get("rateLimits"), dict):
             raise CodexPreflightDenied("remote_usage_unavailable")
+        account_binding = codex_account_binding(routing["chatgptAccountId"])
+        if model is None and reusable_model_inventory(cached_inventory, account_binding):
+            # Usage and workspace identity were freshly authenticated. Only the
+            # model enumeration is reused; the original observation time stays.
+            phase = "finish"
+            rpc.finish()
+            return inventory_or_denial({
+                "kind": "grabowski.codex_model_inventory",
+                "schema_version": 1,
+                "status": "metadata_accepted",
+                "models": cached_inventory["models"],
+                "account_binding_sha256": account_binding,
+                "inventory_observed_at": cached_inventory["inventory_observed_at"],
+                "inventory_reused": True,
+                "spark_model_verified": cached_inventory.get("spark_model_verified") is True,
+                "remote_usage_authenticated": True,
+                "no_thread_request_sent": True,
+            })
         phase = "models"
         cursor = None
         matched = False
         inventory: dict[str, list[str]] = {}
+        spark_model_verified = False
+        spark_rows = 0
         for page in range(MAX_MODEL_PAGES):
-            params: dict[str, Any] = {"includeHidden": False, "limit": 100}
+            # The routine enumeration also detects hidden/duplicate Spark rows
+            # as the former quota scheduler did. No hidden model is admitted;
+            # exact per-execution review preflight retains includeHidden=False.
+            params: dict[str, Any] = {"includeHidden": model is None, "limit": 100}
             if cursor is not None:
                 params["cursor"] = cursor
             listed = rpc.call(4 + page, "model/list", params)
@@ -386,6 +474,8 @@ def _check_protocol(argv: list[str], *, model: str | None, effort: str | None, d
                     # Only exact, visible model identities and recognized effort
                     # values survive the metadata boundary. Aliases are not proof.
                     identifier = row["id"]
+                    if identifier == "gpt-5.3-codex-spark":
+                        spark_rows += 1
                     if row.get("hidden") is not False:
                         continue
                     if identifier != row["model"]:
@@ -402,6 +492,12 @@ def _check_protocol(argv: list[str], *, model: str | None, effort: str | None, d
                         if isinstance(item, dict)
                         and item.get("reasoningEffort") in ("low", "medium", "high", "xhigh", "max", "minimal", "none")
                     })
+                    if identifier == "gpt-5.3-codex-spark":
+                        spark_model_verified = (
+                            row.get("displayName") == "GPT-5.3-Codex-Spark"
+                            and all(isinstance(item, dict) and isinstance(item.get("reasoningEffort"), str) for item in efforts)
+                            and "low" in inventory[identifier]
+                        )
                     continue
                 if row["id"] != model and row["model"] != model:
                     continue
@@ -426,14 +522,18 @@ def _check_protocol(argv: list[str], *, model: str | None, effort: str | None, d
         phase = "finish"
         rpc.finish()
         if model is None:
-            return {
+            return inventory_or_denial({
                 "kind": "grabowski.codex_model_inventory",
                 "schema_version": 1,
                 "status": "metadata_accepted",
                 "models": inventory,
+                "account_binding_sha256": account_binding,
+                "inventory_observed_at": datetime.now(timezone.utc).isoformat(),
+                "inventory_reused": False,
+                "spark_model_verified": spark_rows == 1 and spark_model_verified,
                 "remote_usage_authenticated": True,
                 "no_thread_request_sent": True,
-            }
+            })
         return {
             "kind": "grabowski.codex_preinference_preflight",
             "schema_version": 1,
@@ -452,6 +552,10 @@ def _check_protocol(argv: list[str], *, model: str | None, effort: str | None, d
             ],
         }
     except CodexPreflightDenied as exc:
+        if quota_denial is not None:
+            # Preserve the denial even if subsequent metadata discovery fails.
+            quota_denial.phase = "usage"
+            raise quota_denial from None
         exc.phase = phase
         raise
     finally:
@@ -498,9 +602,11 @@ def require_codex_review_preflight(command: list[str], route: dict[str, Any]) ->
     return _authenticated_codex_metadata(model=model, effort=effort)
 
 
-def observe_codex_model_inventory() -> dict[str, Any]:
-    """Read the exact visible model/effort inventory without a model turn."""
-    return _authenticated_codex_metadata(model=None, effort=None)
+def observe_codex_model_inventory(
+    *, cached_inventory: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Authenticate current usage; reuse only account-bound recent model metadata."""
+    return _authenticated_codex_metadata(model=None, effort=None, cached_inventory=cached_inventory)
 
 
 def _inventory_auth_lock_busy(prepared: Any) -> bool:
@@ -521,7 +627,10 @@ def _inventory_auth_lock_busy(prepared: Any) -> bool:
     return codex_auth_lock_busy(matches[0])
 
 
-def _authenticated_codex_metadata(*, model: str | None, effort: str | None) -> dict[str, Any]:
+def _authenticated_codex_metadata(
+    *, model: str | None, effort: str | None,
+    cached_inventory: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     try:
         from grabowski_agent_sandbox import (
             BWRAP, prepare_external_agent_command, minimal_sandbox_argv,
@@ -567,7 +676,7 @@ def _authenticated_codex_metadata(*, model: str | None, effort: str | None) -> d
                 runtime_sandbox_argv(sandbox_argv, codex_metadata_maintenance=True)
                 if model is None else runtime_sandbox_argv(sandbox_argv)
             )
-            return _check_protocol(argv, model=model, effort=effort)
+            return _check_protocol(argv, model=model, effort=effort, cached_inventory=cached_inventory)
     except CodexPreflightDenied:
         raise
     except Exception:

@@ -8150,92 +8150,112 @@ def _run_branch_publish(
         _check(receipt, "clean_worktree", "fail", "dirty worktree")
         raise GripPreflightError("branch-publish requires a clean worktree unless allow_dirty=true")
     _check(receipt, "clean_worktree", "pass" if not orientation["dirty"] else "warn", "clean" if not orientation["dirty"] else "allow_dirty=true")
-    ref = f"refs/heads/{branch}"
-    push = _git(
-        repo=Path(orientation["root"]),
-        runner=runner,
-        argv=[
-            "-c",
-            f"remote.{remote}.mirror=false",
-            "-c",
-            f"remote.{remote}.receivepack=git-receive-pack",
-            "-c",
-            "push.followTags=false",
-            "-c",
-            "push.pushOption=",
-            "-c",
-            "push.gpgSign=false",
-            "-c",
-            "push.recurseSubmodules=no",
-            "push",
-            "--set-upstream",
-            remote,
-            f"HEAD:refs/heads/{branch}",
-        ],
-    )
-    remote_result = _git(repo=Path(orientation["root"]), runner=runner, argv=["ls-remote", remote, ref])
-    remote_line = str(remote_result.get("stdout", "")).splitlines()[0] if remote_result.get("stdout") else ""
-    remote_head = remote_line.split()[0] if remote_line.split() else ""
-    if remote_head != expected_head:
-        _check(receipt, "remote_head", "fail", f"actual={remote_head} expected={expected_head}")
-        raise GripActionError("remote head did not match expected_head after push")
-    _check(receipt, "remote_head", "pass", remote_head)
-    upstream_result = _git_optional(
-        repo=Path(orientation["root"]),
-        runner=runner,
-        argv=["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-    )
-    upstream = (
-        str(upstream_result.get("stdout", "")).strip()
-        if int(upstream_result.get("returncode", 1)) == 0
-        else ""
-    )
-    expected_upstream = f"{remote}/{branch}"
-    if not upstream:
-        # git push --set-upstream writes branch.* configuration even when the
-        # remote-tracking ref has not been locally fetched yet. The remote SHA
-        # has already been checked against expected_head above, so fall back
-        # only to exact local branch.remote + branch.merge config identities.
-        configured_remote = _git_optional(
+    def publish(*, managed: bool = False, skip_push: bool = False) -> dict[str, Any]:
+        ref = f"refs/heads/{branch}"
+        push = {} if skip_push else _git(
             repo=Path(orientation["root"]),
             runner=runner,
-            argv=["config", "--get-all", f"branch.{branch}.remote"],
+            argv=[
+                "-c",
+                f"remote.{remote}.mirror=false",
+                "-c",
+                f"remote.{remote}.receivepack=git-receive-pack",
+                "-c",
+                "push.followTags=false",
+                "-c",
+                "push.pushOption=",
+                "-c",
+                "push.gpgSign=false",
+                "-c",
+                "push.recurseSubmodules=no",
+                "push",
+                "--set-upstream",
+                remote,
+                f"{expected_head if managed else 'HEAD'}:refs/heads/{branch}",
+            ],
         )
-        configured_merge = _git_optional(
+        remote_result = _git(repo=Path(orientation["root"]), runner=runner, argv=["ls-remote", remote, ref])
+        remote_line = str(remote_result.get("stdout", "")).splitlines()[0] if remote_result.get("stdout") else ""
+        remote_head = remote_line.split()[0] if remote_line.split() else ""
+        if remote_head != expected_head:
+            _check(receipt, "remote_head", "fail", f"actual={remote_head} expected={expected_head}")
+            raise GripActionError("remote head did not match expected_head after push")
+        _check(receipt, "remote_head", "pass", remote_head)
+        if managed:
+            # A raw object refspec binds the actual push to the journaled commit.
+            # Git cannot infer a local branch to track from that refspec. Restore
+            # native upstream configuration only after exact remote/head readback.
+            local_head = _git(Path(orientation["root"]), runner, ["rev-parse", "--verify", "HEAD"])
+            local_branch = _git(Path(orientation["root"]), runner, ["symbolic-ref", "--short", "HEAD"])
+            if (str(local_head.get("stdout", "")).strip() != expected_head
+                    or str(local_branch.get("stdout", "")).strip() != branch):
+                raise GripActionError("managed publication local head changed before upstream configuration")
+            for key, value in ((f"branch.{branch}.remote", remote), (f"branch.{branch}.merge", ref)):
+                configured = _git_optional(Path(orientation["root"]), runner, ["config", "--get-all", key])
+                if (int(configured.get("returncode", 1)) != 0
+                        or str(configured.get("stdout", "")).splitlines() != [value]):
+                    _git(Path(orientation["root"]), runner, ["config", "--local", "--replace-all", key, value])
+        upstream_result = _git_optional(
             repo=Path(orientation["root"]),
             runner=runner,
-            argv=["config", "--get-all", f"branch.{branch}.merge"],
+            argv=["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
         )
-        remote_values = str(configured_remote.get("stdout", "")).splitlines()
-        merge_values = str(configured_merge.get("stdout", "")).splitlines()
-        if (
-            int(configured_remote.get("returncode", 1)) == 0
-            and int(configured_merge.get("returncode", 1)) == 0
-            and remote_values == [remote]
-            and merge_values == [ref]
-        ):
-            upstream = expected_upstream
-    if upstream != expected_upstream:
-        _check(
-            receipt,
-            "upstream",
-            "fail",
-            "upstream_readback_failed"
-            if not upstream
-            else f"actual={upstream} expected={expected_upstream}",
+        upstream = (
+            str(upstream_result.get("stdout", "")).strip()
+            if int(upstream_result.get("returncode", 1)) == 0
+            else ""
         )
-        raise GripActionError("branch-publish did not establish expected upstream")
-    _check(receipt, "upstream", "pass", upstream)
-    return {
-        "branch": branch,
-        "head": expected_head,
-        "remote": remote,
-        "ref": ref,
-        "remote_head": remote_head,
-        "upstream": upstream,
-        "push_stdout": push.get("stdout", ""),
-        "push_stderr": push.get("stderr", ""),
-    }
+        expected_upstream = f"{remote}/{branch}"
+        if not upstream:
+            # git push --set-upstream writes branch.* configuration even when the
+            # remote-tracking ref has not been locally fetched yet. The remote SHA
+            # has already been checked against expected_head above, so fall back
+            # only to exact local branch.remote + branch.merge config identities.
+            configured_remote = _git_optional(
+                repo=Path(orientation["root"]),
+                runner=runner,
+                argv=["config", "--get-all", f"branch.{branch}.remote"],
+            )
+            configured_merge = _git_optional(
+                repo=Path(orientation["root"]),
+                runner=runner,
+                argv=["config", "--get-all", f"branch.{branch}.merge"],
+            )
+            remote_values = str(configured_remote.get("stdout", "")).splitlines()
+            merge_values = str(configured_merge.get("stdout", "")).splitlines()
+            if (
+                int(configured_remote.get("returncode", 1)) == 0
+                and int(configured_merge.get("returncode", 1)) == 0
+                and remote_values == [remote]
+                and merge_values == [ref]
+            ):
+                upstream = expected_upstream
+        if upstream != expected_upstream:
+            _check(
+                receipt,
+                "upstream",
+                "fail",
+                "upstream_readback_failed"
+                if not upstream
+                else f"actual={upstream} expected={expected_upstream}",
+            )
+            raise GripActionError("branch-publish did not establish expected upstream")
+        _check(receipt, "upstream", "pass", upstream)
+        return {
+            "branch": branch,
+            "head": expected_head,
+            "remote": remote,
+            "ref": ref,
+            "remote_head": remote_head,
+            "upstream": upstream,
+            "push_stdout": push.get("stdout", ""),
+            "push_stderr": push.get("stderr", ""),
+        }
+
+    from grabowski_work_acquire import serialize_controller_branch_publication
+    return serialize_controller_branch_publication(
+        Path(orientation["root"]), branch, expected_head, remote, publish,
+    )
 
 
 def _open_pr_from_stdout(value: Any) -> dict[str, Any] | None:
@@ -10022,6 +10042,13 @@ def _agent_execution_build_plan(
     return execution_plan.validate_execution_plan(plan)
 
 
+DIAGNOSTIC_HINT = (
+    "For failures, hangs or regressions, check current evidence before edits. "
+    "For missing Heim-PC data use native reads, then host.diagnostics in the installed "
+    "Operator-Entry (diagnosticToolkit). Stay within scope. Recheck the affected path after a fix."
+)
+
+
 def _agent_execution_source_request(
     parameters: dict[str, Any],
     receipt: Receipt,
@@ -10313,7 +10340,7 @@ def _agent_execution_source_request(
         raise GripPreflightError("canonical scoped writer route binding is incomplete")
     writer_argv = _agent_execution_route_command(
         selected_writer,
-        prompt=objective,
+        prompt=DIAGNOSTIC_HINT + "\n\n" + objective,
         role="writer",
     )
     if verification_policy == "independent_review":

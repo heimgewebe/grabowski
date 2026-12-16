@@ -146,7 +146,12 @@ def command(*argv: str, timeout: int = 20) -> bytes:
 
 
 def git(*argv: str) -> bytes:
-    return command("git", "-C", str(REPO), *argv)
+    # The release reads an already materialized Git source. Status must not
+    # refresh its index, invoke fsmonitor, or lazy-fetch objects.
+    return command(
+        "git", "--no-optional-locks", "--no-lazy-fetch",
+        "-c", "core.fsmonitor=false", "-C", str(REPO), *argv,
+    )
 
 
 def gh(path: str) -> Any:

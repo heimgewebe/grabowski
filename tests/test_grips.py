@@ -8367,7 +8367,7 @@ class GripFoundationTests(unittest.TestCase):
                 "-p",
                 "--safe-mode",
                 "--no-session-persistence",
-                "Implement the bounded source request",
+                grips.DIAGNOSTIC_HINT + "\n\nImplement the bounded source request",
             ]
             workspace = types.SimpleNamespace(
                 _lane_workspace_identity=Mock(return_value=(workspace_id, workspace_id)),
@@ -8471,6 +8471,8 @@ class GripFoundationTests(unittest.TestCase):
         create_kwargs = workspace.grabowski_agent_workspace_create.call_args.kwargs
         self.assertEqual(lane_id, create_kwargs["lane_id"])
         self.assertEqual(lane_receipt, create_kwargs["expected_lane_receipt_sha256"])
+        self.assertIn("host.diagnostics", create_kwargs["writer_argv"][-1])
+        self.assertIn("before edits", create_kwargs["writer_argv"][-1])
         self.assertEqual(writer_command, create_kwargs["writer_argv"])
         continuation.assert_called_once()
 
@@ -14072,6 +14074,33 @@ class CaptainAuthorityPathTests(unittest.TestCase):
             self.assertEqual([], errors)
             self.assertTrue(info["valid"])
             self.assertNotIn("execution_intent", request)
+
+            # The existing Prepare path accepts a task selector, not a caller
+            # PASS, and binds the server-observed local evidence to the intent.
+            task_id = "1" * 24
+            local_request = deepcopy(request)
+            local_request["prepare_pr_settlement"]["local_validation_task_id"] = task_id
+            local_checks = {
+                "status": "green", "required_check_count": 1,
+                "required_check_names": ["local make validate"],
+                "source": merge_guard.REPOSITORY_LOCAL_VALIDATION_CI_SOURCE,
+                "binding_sha256": "2" * 64, "local_validation_task_id": task_id,
+            }
+            empty = {"status": "green", "required_check_count": 0, "required_check_names": []}
+            with patch.object(merge_guard, "required_pr_checks_probe", return_value=empty), \
+                 patch.object(merge_guard, "verify_github_base_update_guard", return_value=({}, {}, [])), \
+                 patch.object(merge_guard, "repository_policy_ci_probe", return_value=local_checks) as probe:
+                local_result = grips.grip_run("captain-settlement-prepare", local_request, profile="captain")
+                self.assertEqual("passed", local_result["receipt"]["status"], local_result["output"])
+                local_ci = local_result["output"]["prepared_parameters"]["ci_evidence"]
+                self.assertEqual(task_id, local_ci["local_validation_task_id"])
+                self.assertEqual(0, local_ci["github_required_check_count"])
+                self.assertEqual(local_checks["source"], local_ci["source"])
+                self.assertEqual(task_id, probe.call_args.kwargs["local_validation_task_id"])
+            # Nonempty real hosted checks must not silently consume a local
+            # selector or relabel them as a local attestation.
+            blocked = grips.grip_run("captain-settlement-prepare", local_request, profile="captain")
+            self.assertEqual("blocked", blocked["receipt"]["status"])
 
             # MCP can decode structural integer fields as exact floats.
             import copy
