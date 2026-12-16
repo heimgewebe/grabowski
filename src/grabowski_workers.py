@@ -825,9 +825,16 @@ def _personal_attachment_health(record: dict[str, Any]) -> dict[str, Any]:
         _personal_attachment_binding(record)
         endpoint = Path(record["config_path"]).parent / worker_process.PERSONAL_ATTACHMENT_SOCKET
         if not endpoint.exists():
-            return {"state": "awaiting-user-consent-or-target"}
+            return {"state": "starting-connector"}
         result = _personal_attachment_request(record, {"op": "attachment_status"}, timeout_seconds=2)
-        return {"state": "ready" if result.get("ready") is True else "target_unavailable"}
+        if result.get("ready") is True:
+            return {"state": "ready"}
+        phase = result.get("phase")
+        if result.get("ready") is False and phase in (
+            "socket", "handshake", "verify-upgrade", "version", "discovery", "attach", "target"
+        ):
+            return {"state": "pending-" + phase}
+        return {"state": "target_unavailable"}
     except (OSError, RuntimeError, ValueError, KeyError, TypeError):
         return {"state": "target_unavailable"}
 
@@ -846,15 +853,19 @@ def _start_personal_attachment(origin: str, runtime_seconds: int) -> dict[str, A
         record = _row(owner.removeprefix("worker:"))
         if not _is_personal_attachment(record):
             raise PermissionError("existing profile lease does not identify a personal connector")
-        binding = _personal_attachment_binding(record)
-        if binding.get("origin") != origin:
-            raise ValueError("existing connector has different origin; detach first")
+        # A dead verifier may already have removed the private binding.
+        # Reconcile the original unit and release only its own leases before
+        # considering reuse. This call must never re-prompt on a stale lease.
         public = worker_status(record["worker_id"], expected_kind="browser")
         if public["state"] == "running":
+            binding = _personal_attachment_binding(record)
+            if binding.get("origin") != origin:
+                raise ValueError("existing connector has different origin; detach first")
+            _personal_attachment_leases(record)
             # The existing lease owns the deadline. Reuse never extends it.
             return {"worker": public, "launcher": public["launcher"], "reused": True,
                     "remaining_seconds": max(0, record["created_at_unix"] + record["runtime_seconds"] - _now())}
-        raise RuntimeError("existing connector must be reconciled before new attachment")
+        raise RuntimeError("previous connector is not running; check terminal status before requesting new consent")
     connection = _read_database()
     if connection is not None:
         try:

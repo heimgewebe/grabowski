@@ -8733,6 +8733,31 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
                     wp.read_personal_attachment_binding(binding_path, self.root)
                 native.assert_not_called()
 
+    def test_personal_attachment_pending_reuse_and_terminal_reconciliation(self) -> None:
+        origin = "https://example.test"
+        record = {"kind": "browser", "worker_id": "a" * 20, "port": 9239,
+                  "profile_path": str(workers.worker_process.personal_chrome_profile(workers.operator.HOME)),
+                  "created_at_unix": 50, "runtime_seconds": 200}
+        pending = {"state": "running", "launcher": {},
+                   "control_plane": {"outcome": {"control_state": "pending-handshake"}}}
+        with patch.object(workers.resources, "inspect_resource", return_value={"owner_id": "worker:" + "a" * 20}), \
+                patch.object(workers, "_row", return_value=record), \
+                patch.object(workers, "worker_status", return_value=pending) as status, \
+                patch.object(workers, "_personal_attachment_binding", return_value={"origin": origin}) as binding, \
+                patch.object(workers, "_now", return_value=120), patch.object(workers, "_start") as start:
+            result = workers._start_personal_attachment(origin, 3600)
+            self.assertTrue(result["reused"])
+            self.assertEqual(result["remaining_seconds"], 130)
+            self.assertEqual(result["worker"], pending)
+            with self.assertRaisesRegex(ValueError, "different origin"):
+                workers._start_personal_attachment("https://elsewhere.test", 3600)
+            status.return_value = {"state": "failed"}
+            binding.reset_mock()
+            with self.assertRaisesRegex(RuntimeError, "terminal status"):
+                workers._start_personal_attachment(origin, 3600)
+            binding.assert_not_called()
+            start.assert_not_called()
+
     def test_personal_attachment_transport_consent_and_revocation_fixture(self) -> None:
         # Exercise the actual persistent Node transport with controlled CDP
         # messages. This is a protocol regression, not live Chrome consent.
@@ -8749,7 +8774,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
             "command-timeout": "cdp-timeout",
             "websocket-close": "browser-transport",
         }
-        for scenario in ("denied", "origin-drift", "interrupted-client", "command-timeout",
+        for scenario in ("denied", "pending", "pending-revoke", "origin-drift", "interrupted-client", "command-timeout",
                          "response-limit", "websocket-close", "verifier-loss", "verifier-client-abort"):
             denied = scenario == "denied"
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory(prefix="pa-", dir="/tmp") as raw_dir:
@@ -8798,15 +8823,18 @@ class FixtureWebSocket {
   static OPEN = 1;
   constructor(url) {
     if (url !== 'ws://127.0.0.1:9239/devtools/browser/12345678-1234-1234-1234-123456789abc') throw Error('endpoint');
-    fs.writeFileSync(root+'/consent-requested','1');
+    fs.writeFileSync(root+'/consent-requested','1',{flag:'wx'});
     this.listeners = new Map(); this.readyState=0;
-    setTimeout(() => {
+    const replyToUpgrade = () => {
+      if(process.env.PA_SCENARIO.startsWith('pending') && !fs.existsSync(root+'/approve'))
+        return setTimeout(replyToUpgrade, 10);
       if(process.env.PA_DENIED==='1') {
         fs.writeFileSync(root+'/consent-denied','1');
         this.readyState=3;this.emit('close',{});
       }
       else {this.readyState=1;this.emit('open',{});}
-    }, 30);
+    };
+    setTimeout(replyToUpgrade, 30);
   }
   addEventListener(name, fn) {let list=this.listeners.get(name)||[];list.push(fn);this.listeners.set(name,list);}
   emit(name,event){for(const fn of this.listeners.get(name)||[])fn(event);}
@@ -8912,18 +8940,44 @@ globalThis.WebSocket=FixtureWebSocket;
                     pending_binding.chmod(0o600)
                     os.replace(pending_binding, binding)
                     deadline = time.monotonic() + 25
-                    # Wait for the actual ready socket, not an arbitrary sleep.
-                    # Report the bounded startup phase on failure, so an exit
-                    # is distinguishable from a slow CI runner.
-                    while process.poll() is None and time.monotonic() < deadline:
+                    # The socket is available for authenticated progress before
+                    # any page action. Only a verified target is ready.
+                    phases = set()
+                    progress = None
+                    while not denied and process.poll() is None and time.monotonic() < deadline:
                         if endpoint.exists() and stat.S_IMODE(endpoint.stat().st_mode) == 0o600:
-                            break
-                        time.sleep(0.01)
+                            progress = exchange({"op": "attachment_status"})
+                            if progress == {"ready": True}:
+                                break
+                            self.assertIs(progress["ready"], False)
+                            phases.add(progress["phase"])
+                            if scenario.startswith("pending") and progress["phase"] == "handshake":
+                                if not (root / "consent-requested").exists():
+                                    time.sleep(0.01)
+                                    continue
+                                blocked = exchange({"schema_version": 1, "port": 9239, "timeout_ms": 5000,
+                                                    "op": "navigate", "navigation_target": "https://example.test/next"})
+                                self.assertFalse(blocked["ok"])
+                                self.assertFalse((root / "commands").exists())
+                                if scenario == "pending-revoke":
+                                    verifier_host.shutdown(socket.SHUT_RDWR)
+                                    self.assertEqual(process.wait(timeout=5), 1)
+                                    self.assertFalse((root / "commands").exists())
+                                    break
+                                (root / "approve").touch()
+                        time.sleep(0.1)
+                    if scenario.startswith("pending"):
+                        self.assertIn("handshake", phases)
+                    if scenario == "pending-revoke":
+                        continue
+                    if not denied and process.poll() is None:
+                        self.assertEqual(progress, {"ready": True})
+                    if scenario == "origin-drift":
+                        self.assertIn("version", phases)
                     if denied:
                         self.assertEqual(process.wait(timeout=5), 1)
                         self.assertTrue((root / "consent-requested").is_file(), "fixture did not reach consent")
                         self.assertTrue((root / "consent-denied").is_file(), "fixture did not exercise denial")
-                        self.assertFalse(endpoint.exists())
                         self.assertFalse((root / "commands").exists())
                     else:
                         if not endpoint.exists() or process.poll() is not None:
@@ -8993,6 +9047,12 @@ globalThis.WebSocket=FixtureWebSocket;
                             self.assertNotIn("Page.navigate", commands)
                             self.assertNotIn("Browser.close", commands)
                             self.assertEqual((profile / "DevToolsActivePort").read_bytes(), locator)
+                            continue
+                        if scenario == "pending":
+                            commands = (root / "commands").read_text().splitlines()
+                            self.assertEqual(commands.count("Browser.getVersion"), 1)
+                            self.assertEqual(commands.count("Target.attachToTarget"), 1)
+                            self.assertNotIn("Page.navigate", commands)
                             continue
                         if scenario == "verifier-loss":
                             # EOF fences even an otherwise idle connected
@@ -9070,6 +9130,9 @@ globalThis.WebSocket=FixtureWebSocket;
                     release_proof.set()
                     verifier_host.close()
                     proof_thread.join(timeout=5)
+                    if denied:
+                        self.assertEqual(diagnostic.decode().strip(),
+                                         "Personal Chrome connector failed: handshake/browser-transport")
                     if scenario in terminal_reasons and process.returncode == 1:
                         self.assertEqual(diagnostic.decode().strip(),
                             "Personal Chrome connector failed: connected/" + terminal_reasons[scenario])
