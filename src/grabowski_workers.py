@@ -662,7 +662,10 @@ def _personal_attachment_binding(record: dict[str, Any]) -> dict[str, Any]:
 
 def _personal_attachment_leases(record: dict[str, Any]) -> None:
     for resource in (f"port:{record['port']}", f"browser-profile:{record['profile_path']}"):
-        lease = resources.inspect_resource(resource, read_only=True)
+        # The native verifier has a five-second deadline. A live WAL reader
+        # can require mutation admission and audit replay. Use a fresh private
+        # snapshot and fail closed on ownership loss or inventory drift.
+        lease = resources.inspect_resource(resource, read_only=True, private_snapshot=True)
         if lease is None or lease.get("owner_id") != f"worker:{record['worker_id']}":
             raise PermissionError("personal connector lease is no longer owned")
 
@@ -7503,6 +7506,9 @@ def _browser_semantic_preflight(identifier: str) -> dict[str, Any]:
         raise RuntimeError("personal Chrome connection is not approved and ready")
     if not isinstance(record.get("port"), int):
         raise RuntimeError("browser worker has no CDP port")
+    if _is_personal_attachment(record):
+        _personal_attachment_leases(record)
+        return record
     port_lease = resources.inspect_resource(f"port:{record['port']}", read_only=True)
     if port_lease is None or port_lease.get("owner_id") != f"worker:{identifier}":
         raise RuntimeError("browser worker no longer owns its CDP port")

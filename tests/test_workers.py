@@ -8530,6 +8530,30 @@ globalThis.fetch = async () => ({
                 wp._browser_attachment(config)
             execute.assert_not_called()
 
+    def test_personal_verifier_reads_live_leases_without_wal_mutation(self) -> None:
+        record = {"worker_id": "a" * 20, "port": 9239,
+                  "profile_path": str(self.root / "personal-chrome")}
+        owner = "worker:" + record["worker_id"]
+        keys = ["port:9239", "browser-profile:" + record["profile_path"]]
+        workers.resources.acquire_resources(owner, keys, purpose="personal verifier", ttl_seconds=60)
+        # Keep a real WAL open. The verifier must see committed revocation
+        # without requiring mutation admission or a full audit on each read.
+        db = sqlite3.connect(self.resource_db)
+        self.addCleanup(db.close)
+        self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+        db.execute("PRAGMA wal_autocheckpoint=0")
+        db.execute("BEGIN")
+        db.execute("SELECT COUNT(*) FROM leases").fetchone()
+        with patch.object(workers.resources.operator, "_require_operator_mutation",
+                          side_effect=AssertionError("unexpected WAL mutation admission")):
+            workers._personal_attachment_leases(record)
+        workers.resources.release_resources(owner, [keys[1]])
+        workers.resources.acquire_resources("foreign-owner", [keys[1]], purpose="replacement", ttl_seconds=60)
+        with patch.object(workers.resources.operator, "_require_operator_mutation",
+                          side_effect=AssertionError("unexpected WAL mutation admission")):
+            with self.assertRaises(PermissionError):
+                workers._personal_attachment_leases(record)
+
     def test_personal_identity_verifier_exact_peer_binding_and_revocation(self) -> None:
         # Use the actual kernel Unix peer credentials and real socket framing.
         # Only the native Chrome observation is substituted here; its full
