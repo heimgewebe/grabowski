@@ -377,6 +377,33 @@ class ReconcileTests(unittest.TestCase):
         self.assertEqual(self.native.status_reads, [])
         self.assertEqual(self.native.releases, [])
 
+    def test_unclear_terminal_reports_typed_cause_without_free_text(self):
+        self.tick()
+        self.native.complete(self.cp)
+        self.native.apply_result.update(
+            status="unclear",
+            effect_started=True,
+            error={
+                "code": "reference-mutation-lock-busy",
+                "message": "reference mutation root is busy: /home/alex/secret path",
+                "details": {"cause": {"code": "scheduler-convergence-unexpected"}},
+            },
+        )
+        outcome = self.tick()
+        self.assertEqual(outcome["status"], "terminal_without_proven_deploy")
+        self.assertEqual(outcome["result_status"], "unclear")
+        self.assertIs(outcome["effect_started"], True)
+        self.assertEqual(outcome["error_code"], "reference-mutation-lock-busy")
+        self.assertEqual(outcome["error_cause_code"], "scheduler-convergence-unexpected")
+        self.assertNotIn("secret", json.dumps(outcome))
+        self.assertFalse(self.native.releases)
+        self.assertIsNotNone(self.cp.load())
+
+    def test_result_cause_rejects_untyped_codes(self):
+        self.assertEqual(rr.result_cause(None), {"result_status": None})
+        cause = rr.result_cause({"status": "Bad Status", "error": {"code": "has space"}})
+        self.assertEqual(cause, {"result_status": "invalid"})
+
     def test_unproven_terminal_never_releases(self):
         self.tick()
         self.native.complete(self.cp)

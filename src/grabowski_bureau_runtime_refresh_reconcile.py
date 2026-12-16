@@ -86,6 +86,36 @@ def native_json(path: Path, field: str) -> dict[str, Any]:
     return value
 
 
+CAUSE_CODE = re.compile(r"[a-z][a-z0-9_-]{0,79}")
+
+
+def result_cause(result: dict[str, Any] | None) -> dict[str, Any]:
+    """Name a native result's outcome by its typed codes for the journal.
+
+    Only enumerated status and error codes leave the result, never free text,
+    so an operator can see why a terminal attempt did not prove a deployment
+    without opening the task output.
+    """
+    if not isinstance(result, dict):
+        return {"result_status": None}
+    cause: dict[str, Any] = {}
+    status = result.get("status")
+    cause["result_status"] = status if isinstance(status, str) and CAUSE_CODE.fullmatch(status) else "invalid"
+    if isinstance(result.get("effect_started"), bool):
+        cause["effect_started"] = result["effect_started"]
+    error = result.get("error")
+    if isinstance(error, dict):
+        code = error.get("code")
+        if isinstance(code, str) and CAUSE_CODE.fullmatch(code):
+            cause["error_code"] = code
+        details = error.get("details")
+        nested = details.get("cause") if isinstance(details, dict) else None
+        nested_code = nested.get("code") if isinstance(nested, dict) else None
+        if isinstance(nested_code, str) and CAUSE_CODE.fullmatch(nested_code):
+            cause["error_cause_code"] = nested_code
+    return cause
+
+
 def report(status: str, *, degraded: bool = False, **evidence: Any) -> dict[str, Any]:
     return {
         "schema_version": 1,
@@ -467,7 +497,8 @@ async def resume(native: Any, checkpoint: Checkpoint, pointer: dict[str, Any]) -
     failed = (routine and result is not None and result.get("status") == "failed"
               and result.get("effect_started") is False)
     if not (deployed or no_effect or failed):
-        return report("terminal_without_proven_deploy", degraded=True, task_id=task_id)
+        return report("terminal_without_proven_deploy", degraded=True, task_id=task_id,
+                      **result_cause(result))
     if any(result.get(key) != intent.get(key) for key in ("target_sha256", "intent_sha256", "main_commit")):
         raise ReconcileError("native result binding mismatch")
     unit = result.get("execution_context_preflight", {}).get("systemd_unit")
