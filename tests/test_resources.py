@@ -60,6 +60,12 @@ class ResourceTests(unittest.TestCase):
         self.temporary.cleanup()
 
     def test_active_scope_atomic_parent(self):
+        self._exercise_scope_parent(recovered=True)
+
+    def test_active_scope_ordinary_pickup_parent(self):
+        self._exercise_scope_parent(recovered=False)
+
+    def _exercise_scope_parent(self, *, recovered):
         run = "BUR-RUN-20261214T111910Z-1234567890"
         owner = "bureau-run:" + run
         keys = ["path:" + str(self.root / name) for name in ("a", "b", "c")]
@@ -67,7 +73,10 @@ class ResourceTests(unittest.TestCase):
                     _commit_precondition=lambda: None, _bureau_scope_generation=True)
         meta = dict(run_id=run, task_id="TEST-SCOPE", pickup_group="other",
                     pickup_schema_version=1, claim_intent_sha256="a" * 64)
-        old = resources.acquire_resources(owner, keys[:2], metadata=meta, **opts)["leases"]
+        parent_options = opts if recovered else {"purpose": opts["purpose"]}
+        old = resources.acquire_resources(
+            owner, keys[:2], metadata=meta, **parent_options
+        )["leases"]
         parent = (keys[2], "a" * 64, old)
         new = dict(meta, claim_intent_sha256="b" * 64)
 

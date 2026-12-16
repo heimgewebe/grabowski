@@ -6577,8 +6577,10 @@ def _check_active_scope_parent(connection, owner, keys, parent, metadata, purpos
     old.pop(SERVER_LEASE_GENERATION_NONCE_KEY)
     for row in rows:
         observed = _row_metadata(row)
-        nonce = observed.pop(SERVER_LEASE_GENERATION_NONCE_KEY, None)
-        if not nonce or observed != old or row["purpose"] != purpose:
+        # Normal pickup has no nonce. A recovered parent's nonce is already
+        # bound by the exact snapshot and the metadata integrity check below.
+        observed.pop(SERVER_LEASE_GENERATION_NONCE_KEY, None)
+        if observed != old or row["purpose"] != purpose:
             raise RuntimeError("active scope parent metadata changed")
 
 
