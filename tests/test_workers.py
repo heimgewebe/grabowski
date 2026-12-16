@@ -6027,6 +6027,20 @@ globalThis.fetch = async () => ({
         self.assertEqual(execution.returncode, 0, execution.stderr)
         self.assertEqual(payload["state"]["elements"], [])
 
+    def test_crop_and_navigation_binding(self):
+        normalize = workers._normalize_browser_observation_filter
+        origin = "https://example.org"
+        link = {"role": "link", "expected_origin": origin, "name_contains": "Back"}
+        self.assertEqual(normalize(link), link)
+        crop = {"role": "visual", "expected_origin": origin, "x": "16", "y": "35",
+                "left": "220", "top": "100"}
+        self.assertEqual(normalize(crop), {"role": "visual", "expected_origin": origin,
+                                           "x": "236", "y": "135"})
+        for invalid in (dict(crop, x="640"), dict(crop, y="400"), dict(crop, left="32767"),
+                        dict(crop, top="-1"), dict(crop, x=1), {k:v for k,v in crop.items() if k != "left"}):
+            with self.assertRaises(ValueError):
+                normalize(invalid)
+
     def test_observation_filter_validation_and_snapshot_scope(self) -> None:
         for bad in ({}, {"selector": "#password"}, {"role": "password"},
                     {"name_contains": ""}, {"name_contains": "x" * 161},
@@ -8774,9 +8788,9 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
             "command-timeout": "cdp-timeout",
             "websocket-close": "browser-transport",
         }
-        for scenario in ("denied", "pending", "pending-revoke", "origin-drift", "interrupted-client", "command-timeout",
+        for scenario in ("denied", "http403", "timeout", "pending", "pending-revoke", "origin-drift", "interrupted-client", "command-timeout",
                          "response-limit", "websocket-close", "verifier-loss", "verifier-client-abort"):
-            denied = scenario == "denied"
+            denied = scenario in {"denied", "http403", "timeout"}
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory(prefix="pa-", dir="/tmp") as raw_dir:
                 root = Path(raw_dir)
                 profile = root / "profile"
@@ -8803,6 +8817,7 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
                 preload = root / "fixture.mjs"
                 preload.write_text("""
 import fs from 'node:fs';
+import * as dc from 'node:diagnostics_channel';
 const root = process.env.PA_FIXTURE_ROOT;
 // Observe the former parent-proc assumption without making it an admission
 // prerequisite. A restricted CI host can still exercise the real protocol.
@@ -8829,6 +8844,13 @@ class FixtureWebSocket {
       if(process.env.PA_SCENARIO.startsWith('pending') && !fs.existsSync(root+'/approve'))
         return setTimeout(replyToUpgrade, 10);
       if(process.env.PA_DENIED==='1') {
+        const request={origin:'http://127.0.0.1:9239',path:new URL(url).pathname,upgrade:'websocket'};
+        const error={code:'UND_ERR_HEADERS_TIMEOUT'};
+        dc.channel('undici:request:error').publish({request:{...request,path:'/other'},error});
+        if(process.env.PA_SCENARIO==='timeout')
+          dc.channel('undici:request:error').publish({request,error});
+        if(process.env.PA_SCENARIO==='http403')
+          dc.channel('undici:request:headers').publish({request,response:{statusCode:403}});
         fs.writeFileSync(root+'/consent-denied','1');
         this.readyState=3;this.emit('close',{});
       }
@@ -9131,8 +9153,10 @@ globalThis.WebSocket=FixtureWebSocket;
                     verifier_host.close()
                     proof_thread.join(timeout=5)
                     if denied:
+                        reason = {"http403": "upgrade-forbidden", "timeout": "upgrade-timeout"}.get(
+                            scenario, "browser-transport")
                         self.assertEqual(diagnostic.decode().strip(),
-                                         "Personal Chrome connector failed: handshake/browser-transport")
+                                         f"Personal Chrome connector failed: handshake/{reason}")
                     if scenario in terminal_reasons and process.returncode == 1:
                         self.assertEqual(diagnostic.decode().strip(),
                             "Personal Chrome connector failed: connected/" + terminal_reasons[scenario])
@@ -9201,7 +9225,11 @@ customElements.define('sample-display',class extends HTMLElement {
 <script>document.querySelector('textarea').value='a  b'.repeat(100)</script>
 <style>demo-button,demo-radio{display:block;width:130px;height:25px}</style>
 <div role=tree><div role=treeitem tabindex=0 aria-selected=false onclick="count('Tree');this.setAttribute('aria-selected','true')">Tree</div>
+<div role=treeitem tabindex=0 aria-expanded=false onclick="count('Branch');this.setAttribute('aria-expanded','true')">Branch</div>
+<div role=treeitem aria-selected=true aria-expanded=false onclick="count('Current')">Current</div>
 <div role=treeitem aria-selected=false aria-disabled=true onclick="count('Blocked')">Blocked</div></div>
+<a role=link tabindex=0 onclick="count('Crumb')">Crumb</a>
+<a role=link href="javascript:void(0)" onclick="count('Scripted')">Scripted</a>
 <demo-button aria-pressed=false aria-label="Implicit" onclick="count('Implicit');this.setAttribute('aria-pressed','true')">Implicit</demo-button>
 <demo-button aria-disabled=true aria-label="Forbidden" onclick="count('Forbidden')">Forbidden</demo-button>
 <form><demo-button aria-label="FormOnly" onclick="count('FormOnly')">FormOnly</demo-button></form>
@@ -9264,6 +9292,7 @@ document.querySelector('select').addEventListener('change',()=>{
             try:
                 browser = subprocess.Popen(
                     [chrome, "--headless", "--no-first-run", "--no-default-browser-check",
+                     "--force-device-scale-factor=1.7", "--window-size=1600,1200",
                      "--disable-background-networking", "--remote-debugging-port=0",
                      "--remote-debugging-address=127.0.0.1", f"--user-data-dir={profile}",
                      origin + "/index.html"],
@@ -9334,6 +9363,11 @@ document.querySelector('select').addEventListener('change',()=>{
                 view = call("inspect_view", "", "", **args)
                 self.assertTrue(view["ok"], view)
                 self.assertTrue(view["detail"]["jpeg"].startswith("/9j/"))
+                import base64
+                jpeg = base64.b64decode(view["detail"]["jpeg"], validate=True)
+                frame = jpeg.index(b"\xff\xc0")
+                self.assertEqual(int.from_bytes(jpeg[frame+5:frame+7], "big"), view["detail"]["height"])
+                self.assertEqual(int.from_bytes(jpeg[frame+7:frame+9], "big"), view["detail"]["width"])
                 self.assertTrue(call("mouse_click", "", "", **args)["ok"])
                 self.assertEqual(len(call("read_state", "heading", "Effect Point")["state"]["elements"]), 1)
                 self.assertFalse(call("mouse_click", "", "", **args)["ok"])
@@ -9407,6 +9441,10 @@ document.querySelector('select').addEventListener('change',()=>{
                 for role, name, op, expected, clicks in (
                     ("treeitem", "Tree", "click_treeitem", True, 1),
                     ("treeitem", "Blocked", "click_treeitem", False, 0),
+                    ("treeitem", "Branch", "click_treeitem", True, 1),
+                    ("treeitem", "Current", "click_treeitem", False, 0),
+                    ("link", "Crumb", "mouse_click", True, 1),
+                    ("link", "Scripted", "mouse_click", False, 0),
                     ("button", "Implicit", "click_button", True, 1),
                     ("button", "Forbidden", "click_button", False, 0),
                     ("button", "FormOnly", "click_button", False, 0),

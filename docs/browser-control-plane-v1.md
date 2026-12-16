@@ -13,6 +13,11 @@ sind Dezimalstrings. Ein verdecktes oder ersetztes Ziel neu beobachten.
 2. Mit `act` denselben Filter und beide IDs verwenden. `inspect_view` liefert
    in `target_detail` den JPEG-Ausschnitt als Base64 sowie Lage und Größe
    in CSS-Pixeln. Der Ausschnitt ist höchstens 640 × 400 Pixel groß.
+   Grabowski gleicht die Geräteskalierung aus. Ein Bildpixel entspricht
+   einem CSS-Pixel. Für einen Punkt im Bild die Pixelposition als `x` und
+   `y` zusammen mit `left` und `top` aus dem Ergebnis als Dezimalstrings
+   angeben. Ohne diese beiden Angaben gilt weiterhin der Fensterursprung.
+   Für jeden neuen Punkt erneut beobachten und die neuen IDs verwenden.
    Bei erkannten, potenziell sichtbaren Zugangsfeldern im Dokument oder
    eingebetteten Dokumenten im Ausschnitt wird kein Bild ausgegeben.
    Bilder und Werte vertraulich behandeln.
@@ -20,7 +25,11 @@ sind Dezimalstrings. Ein verdecktes oder ersetztes Ziel neu beobachten.
    Auswahlfeldern alle ausgewählten Optionen. Für eindeutige benannte Felder
    kann der Server die IDs selbst ermitteln. Die Ausgabe ist auf 48000 Bytes
    begrenzt. Zu große Antworten scheitern ohne abgeschnittenen Erfolgswert.
-4. `mouse_move` und `mouse_click` adressieren den Treffer. Für `key_press`
+4. `click_treeitem` prüft die Auswahl oder das Aufklappen desselben Knotens.
+   Für lokale Bedienelemente mit `role=link` ohne URL kann ein exakt
+   benanntes Ziel mit `mouse_click` bedient werden. Die Wirkung anschließend
+   am gewünschten Ziel prüfen. `activate` erfordert weiter eine gebundene URL.
+5. `mouse_move` und `mouse_click` adressieren den Treffer. Für `key_press`
    muss das Element den Fokus besitzen. `text_value` nimmt Pfeiltasten
    (etwa `ArrowDown`), Home, End, PageUp, PageDown, Escape oder Tab an.
    Shift+Tab, Shift+ArrowLeft, Shift+ArrowRight, Shift+Home und Shift+End
@@ -726,6 +735,12 @@ gestartet sein; Referenz: [Chrome DevTools MCP – AutoConnect](https://github.c
    Dialog aus. Danach unterscheiden `pending-verify-upgrade`, `pending-version`,
    `pending-discovery`, `pending-attach` und `pending-target` die erneute
    Identitätsprüfung, Protokollantwort, Zielsuche, Anbindung und Rückprüfung.
+   In der Handshake-Phase bezeichnet `upgrade-timeout` die abgelaufene
+   Wartezeit auf Antwortheader, `upgrade-forbidden` eine HTTP-403-Antwort,
+   `upgrade-http` andere HTTP-Fehler, `upgrade-refused` einen abgelehnten
+   Verbindungsaufbau und `upgrade-reset` einen Verbindungsreset.
+   Ohne eindeutige Transportdiagnose bleibt es bei `browser-transport`.
+   Keiner dieser Befunde beweist, wer einen Dialog bedient hat.
    Die Freigabe gehört zur ursprünglichen Verbindung. Ein erneuter Start
    für dieselbe Origin verwendet den laufenden Worker mit seiner Restlaufzeit.
    Die Wartezeit endet mit Transportabbruch, Verifierverlust, Stop oder

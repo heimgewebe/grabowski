@@ -657,6 +657,7 @@ async function runPersonalAttachment(bindingPath) {
       const reasons = new Set(['internal','verifier-transport','verifier-protocol',
         'verifier-state','verifier-timeout','cdp-timeout','cdp-protocol',
         'target-detached','browser-transport','target-identity','client-transport',
+        'upgrade-timeout','upgrade-forbidden','upgrade-http','upgrade-refused','upgrade-reset',
         'response-limit','request-timeout','identity-drift','request-failed',
         'server-transport','version-mismatch','cdp-protocol-error']);
       const label = reasons.has(reason) ? reason : 'internal';
@@ -771,12 +772,40 @@ async function runPersonalAttachment(bindingPath) {
     // terminate the wait. No page command or re-dial while awaiting upgrade.
     phase = 'handshake';
     if ((await verifiedPersonalLocator()) !== endpoint) throw new Error('attachment-drift');
-    ws = new WebSocket(endpoint);
-    await new Promise(resolve => {
-      ws.addEventListener('error', () => stop(1, 'browser-transport'));
-      ws.addEventListener('close', () => stop(1, 'browser-transport'));
-      ws.addEventListener('open', resolve, {once:true});
-    });
+    // WebSocket itself reports a generic error. Match only this upgrade,
+    // keeping request data and exceptions out of the terminal journal.
+    const {channel} = await import('node:diagnostics_channel');
+    const errors = channel('undici:request:error'), headers = channel('undici:request:headers');
+    const locator = new URL(endpoint);
+    const matchesUpgrade = r => r?.upgrade === 'websocket' &&
+      r.origin === locator.origin.replace(/^ws:/,'http:') && r.path === locator.pathname + locator.search;
+    let upgradeFailure = 'browser-transport';
+    const onHeaders = ({request:r,response}) => {
+      if (matchesUpgrade(r) && response?.statusCode !== 101)
+        upgradeFailure = response?.statusCode === 403 ? 'upgrade-forbidden' : 'upgrade-http';
+    };
+    const onError = ({request:r,error}) => {
+      if (!matchesUpgrade(r) || upgradeFailure !== 'browser-transport') return;
+      switch (error?.code) {
+        case 'UND_ERR_HEADERS_TIMEOUT': upgradeFailure = 'upgrade-timeout'; break;
+        case 'ECONNREFUSED': upgradeFailure = 'upgrade-refused'; break;
+        case 'ECONNRESET': upgradeFailure = 'upgrade-reset'; break;
+      }
+    };
+    errors.subscribe(onError);
+    headers.subscribe(onHeaders);
+    try {
+      ws = new WebSocket(endpoint);
+      await new Promise(resolve => {
+        ws.addEventListener('error', () => stop(1, upgradeFailure));
+        ws.addEventListener('close', () => stop(1, upgradeFailure));
+        ws.addEventListener('open', resolve, {once:true});
+      });
+    } finally {
+      errors.unsubscribe(onError);
+      headers.unsubscribe(onHeaders);
+      upgradeFailure = 'browser-transport';
+    }
     phase = 'verify-upgrade';
     function command(method, params, pageSession, timeout = 10000) {
       if (stopping || ws.readyState !== WebSocket.OPEN) throw new Error('transport');
