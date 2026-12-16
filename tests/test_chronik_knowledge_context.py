@@ -66,6 +66,82 @@ class KnowledgeQueryTests(unittest.TestCase):
             selectors=selectors or {"repo": "heimgewebe/grabowski"},
             limit=5, configuration=self.config, executor=self.execute)
 
+    def test_related_diagnostics_keep_exact_counts_filters_and_separate_proof(self):
+        for phrase, term in (
+            ("Python Interpreter inkompatibel", "Python-ABI"),
+            ("Missing Python module", "ModuleNotFoundError"),
+            ("Previous Chronik deployment", "release"),
+        ):
+            self.calls.clear()
+            result = self.run_query(keyword=phrase, host="heim-pc")
+            self.assertEqual(len(self.calls), 2)
+            self.assertEqual(result["query"]["keyword"], phrase)
+            self.assertEqual(result["matching_count"], 1)
+            related = result["related_search"]
+            self.assertEqual(related["query"]["keyword"], term)
+            self.assertEqual(related["query"]["host"], "heim-pc")
+            self.assertEqual(self.calls[-1][-1], "4")
+            self.assertNotEqual(result["result_sha256"], related["source_sha256"])
+        self.assertEqual(related["query"]["repo"], "heimgewebe/chronik")
+
+    def test_no_expansion_for_unrelated_phrase_or_incompatible_repo(self):
+        self.assertNotIn("related_search", self.run_query(keyword="semantische Wissenssuche"))
+        self.assertNotIn("related_search", self.run_query(
+            keyword="previous Chronik release", repo="heimgewebe/bureau",
+        ))
+        self.assertEqual(len(self.calls), 2)
+
+    def test_related_hints_are_bounded_and_exclude_literal_duplicates(self):
+        def execute(argv, cwd):
+            if "Python-ABI" not in argv:
+                return self.execute(argv, cwd)
+            rows = []
+            for n in range(1, 6):
+                event = knowledge_event(n)
+                event["statement"] = "Python-ABI mismatch with CPython 3.12"
+                rows.append({"event": event, "superseded_by": []})
+            return {"returncode": 0, "stdout": json.dumps(knowledge_payload(rows))}
+        result = search.knowledge_query(
+            selectors={"keyword": "Python ABI mismatch"}, limit=6,
+            configuration=self.config, executor=execute,
+        )
+        related = result["related_search"]
+        self.assertFalse(related["complete"])
+        self.assertEqual(len(related["hints"]), 3)
+        self.assertNotIn(knowledge_event(1)["event_id"], [i["event_id"] for i in related["hints"]])
+        self.assertNotIn("MUST_NOT_LEAK", json.dumps(related))
+
+    def test_diagnostic_context_outranks_mentions(self):
+        rows = []
+        for n, statement in enumerate((
+            "Audit count for ModuleNotFoundError in Python. Another unrelated import failed",
+            "Python job failed with ModuleNotFoundError for yaml",
+            "Python scheiterte mit ModuleNotFoundError im Modul yaml",
+        ), 1):
+            event = knowledge_event(n)
+            event["statement"] = statement
+            rows.append({"event": event, "superseded_by": []})
+        result = search._related_hints({
+            **knowledge_payload(rows), "query": {"keyword": "ModuleNotFoundError"},
+            "available": True, "result_sha256": "a" * 64,
+        }, set())
+        self.assertEqual(result["hints"][0]["event_id"], knowledge_event(2)["event_id"])
+
+        self.assertEqual(result["hints"][1]["event_id"], knowledge_event(3)["event_id"])
+
+    def test_related_outage_preserves_literal_observation(self):
+        def execute(argv, cwd):
+            if "Python-ABI" in argv:
+                return {"returncode": 1}
+            return self.execute(argv, cwd)
+        result = search.knowledge_query(
+            selectors={"keyword": "Python ABI mismatch"}, limit=3,
+            configuration=self.config, executor=execute,
+        )
+        self.assertTrue(result["available"])
+        self.assertEqual(result["returned"], 1)
+        self.assertFalse(result["related_search"]["available"])
+
     def test_valid_result_is_bound_to_knowledge_snapshot(self):
         result = self.run_query()
         self.assertTrue(result["available"])
@@ -85,6 +161,84 @@ class KnowledgeQueryTests(unittest.TestCase):
             argv[argv.index("--component") + 1], "repoground-postmerge")
         self.assertEqual(
             argv[argv.index("--repo") + 1], "heimgewebe/grabowski")
+
+    def test_current_only_requires_truthful_coverage(self):
+        for hidden in (None, True, -1):
+            self.payload["hidden_superseded"] = hidden
+            self.assertFalse(self.run_query(host="heim-pc", current_only=True)["available"])
+        self.payload["hidden_superseded"] = 0
+        self.payload["events"][0]["superseded_by"] = [knowledge_event(2)["event_id"]]
+        self.assertFalse(self.run_query(host="heim-pc", current_only=True)["available"])
+
+    def test_native_knowledge_filters_are_passed_through(self):
+        self.payload["hidden_superseded"] = 2
+        filters = {
+            "repo": "heimgewebe/grabowski",
+            "epistemic_status": "confirmed",
+            "since": "2026-11-01T00:00:00Z",
+            "until": "2026-12-01T00:00:00Z",
+            "current_only": True,
+        }
+        result = self.run_query(**filters)
+        self.assertTrue(result["available"])
+        self.assertEqual(result["query"], filters)
+        self.assertEqual(result["hidden_superseded"], 2)
+        argv = self.calls[0]
+        for name in ("epistemic_status", "since", "until"):
+            flag = "--" + name.replace("_", "-")
+            self.assertEqual(argv[argv.index(flag) + 1], filters[name])
+        self.assertIn("--current-only", argv)
+        self.assertEqual(argv[argv.index("--current-only") + 1], "--limit")
+
+    def test_current_only_is_a_boolean_switch(self):
+        self.run_query(repo="heimgewebe/grabowski", current_only=False)
+        self.assertNotIn("--current-only", self.calls[0])
+        with self.assertRaisesRegex(ValueError, "boolean"):
+            self.run_query(current_only="false")
+        with self.assertRaisesRegex(ValueError, "at least one"):
+            self.run_query(current_only=False)
+
+    def test_exact_lookup_preserves_native_successors_and_snapshot(self):
+        item = self.payload["events"][0]
+        eid = item["event"]["event_id"]
+        successor = knowledge_event(2)["event_id"]
+        self.payload = {
+            **item, "found": True, "event_id": eid, "historical_only": True,
+            "superseded_by": [successor], "ledger_snapshot": self.payload["ledger_snapshot"],
+        }
+        result = self.run_query(event_id=eid)
+        self.assertEqual(self.calls[0][-3:], ["get", "--event-id", eid])
+        self.assertEqual(result["events"][0]["superseded_by"], [successor])
+        self.assertEqual(result["ledger_snapshot"], self.payload["ledger_snapshot"])
+        for drift in ({"event_id": successor}, {"event": knowledge_event(2)},
+                      {"superseded_by": [eid]}, {"superseded_by": ["invalid"]},
+                      {"historical_only": False}, {"ledger_snapshot": {}}):
+            with self.subTest(drift=drift):
+                original = self.payload
+                self.payload = {**original, **drift}
+                self.assertFalse(self.run_query(event_id=eid)["available"])
+                self.payload = original
+
+    def test_only_bound_absence_is_a_miss(self):
+        eid = knowledge_event(1)["event_id"]
+        self.payload = {
+            "found": False, "event_id": eid, "event": None, "historical_only": True,
+            "superseded_by": [], "ledger_snapshot": self.payload["ledger_snapshot"],
+        }
+        for rc in (3, 0, 1, True):
+            with self.subTest(rc=rc):
+                self.execute = lambda argv, cwd: {"returncode": rc, "stdout": json.dumps(self.payload)}
+                result = self.run_query(event_id=eid)
+                self.assertEqual(result["available"], rc == 3)
+                if rc == 3:
+                    self.assertEqual(result["matching_count"], 0)
+
+    def test_exact_lookup_never_drops_filters(self):
+        for selectors in ({"event_id": "sha256:abc"}, {"current_only": True},
+                          {"event_id": knowledge_event(1)["event_id"], "repo": "a/b"}):
+            with self.assertRaises(ValueError):
+                self.run_query(**selectors)
+        self.assertEqual(self.calls, [])
 
     def test_wrong_domain_or_invalid_integrity_is_a_gap(self):
         self.payload["ledger_snapshot"]["domain"] = "agent.ledger"

@@ -25,7 +25,10 @@ Executor = Callable[[list[str], Path], dict[str, Any]]
 # Only these Chronik CLIs may run in the read-only search sandbox.
 READ_ONLY_CLIS = ("chronik_search.py", "knowledge_ledger.py")
 KNOWLEDGE_LIMIT = 20
-KNOWLEDGE_SELECTORS = ("repo", "host", "keyword", "knowledge_type", "component")
+KNOWLEDGE_SELECTORS = (
+    "repo", "host", "keyword", "knowledge_type", "component",
+    "epistemic_status", "since", "until", "current_only", "event_id",
+)
 
 
 def _sha(value: Any) -> str:
@@ -293,13 +296,143 @@ def _validate_knowledge(payload: Any, limit: int) -> dict[str, Any]:
     return payload
 
 
+def _knowledge_id(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", value) is not None
+
+
+def _knowledge_lookup(data: Any, event_id: str, rc: int) -> dict[str, Any]:
+    """Project the native get result without turning a failed lookup into a miss."""
+    if (not isinstance(data, dict) or data.get("event_id") != event_id
+            or data.get("found") is not (rc == 0)):
+        raise ValueError("unbound knowledge lookup")
+    event = data["event"]
+    newer = data["superseded_by"]
+    if (not isinstance(newer, list) or not all(_knowledge_id(x) for x in newer)
+            or event_id in newer or len(newer) != len(set(newer))):
+        raise ValueError("invalid knowledge successors")
+    if rc == 0:
+        if not isinstance(event, dict) or event.get("event_id") != event_id:
+            raise ValueError("wrong knowledge event")
+    elif event is not None or newer:
+        raise ValueError("inconsistent knowledge miss")
+    items = [{"event": event, "superseded_by": newer}] if rc == 0 else []
+    return {
+        "schema_version": "chronik-knowledge-search.v1",
+        "historical_only": data["historical_only"],
+        "ledger_snapshot": data["ledger_snapshot"],
+        "events": items, "matching_count": len(items),
+        "returned": len(items), "has_more": False,
+    }
+
+
+def _related_query(filters: dict[str, Any]) -> dict[str, Any] | None:
+    """Translate a narrow diagnostic phrase into one native search, preserving filters."""
+    keyword = filters.get("keyword", "")
+    words = set(re.findall(r"[^\W_]+", keyword.casefold()))
+    if len(words) < 2:
+        return None
+    if "python" in words:
+        if words & {"abi", "versionskonflikt", "inkompatibel", "incompatible", "mismatch"}:
+            return {**filters, "keyword": "Python-ABI"}
+        if (words & {"fehlt", "fehlend", "fehlende", "missing"}
+                and words & {"abhängigkeiten", "abhängigkeit", "modul", "module", "dependencies", "dependency"}):
+            return {**filters, "keyword": "ModuleNotFoundError"}
+    if (words & {"release", "deployment", "auslieferung"}
+            and words & {"voriger", "vorheriger", "letzter", "previous", "prior", "rollback"}):
+        scoped = dict(filters)
+        if "chronik" in words:
+            if scoped.get("repo", "heimgewebe/chronik") != "heimgewebe/chronik":
+                return None
+            scoped["repo"] = "heimgewebe/chronik"
+        if scoped.get("repo"):
+            return {**scoped, "keyword": "release"}
+    return None
+
+
+def _related_hints(result: dict[str, Any], literal_ids: set[str]) -> dict[str, Any]:
+    """Rank the bounded native page only. Keep the original result digest for lookup."""
+    if not result.get("available"):
+        return result
+    term = result["query"]["keyword"].casefold()
+    ranked = []
+    for item in result["events"]:
+        event = item["event"]
+        if event["event_id"] in literal_ids or not _knowledge_id(event["event_id"]):
+            continue
+        statement = event["statement"]
+        anchor = re.search(r"(?<!\w)" + re.escape(term) + r"(?!\w)", statement, re.I)
+        if not anchor:
+            continue
+        score = 1
+        if term == "release":
+            if not re.search(
+                r"\b(previous|prior|rollback|replaced|switched|gewechselt|vorherig\w*|vorig\w*|abgelöst)\b",
+                statement, re.I,
+            ):
+                continue
+            score += bool(re.search(r"\b[0-9a-f]{7,40}\b", statement))
+        elif term == "python-abi":
+            score += bool(re.search(r"interpreter|cpython|python[- ]?3\.", statement, re.I))
+        else:
+            # A diagnostic in another sentence is not evidence for this mention.
+            nearby = (
+                statement[max(0, anchor.start() - 85):anchor.start()].rsplit(". ", 1)[-1]
+                + statement[anchor.start():anchor.end() + 100].split(". ", 1)[0]
+            )
+            score += bool(re.search(r"python|import|no module named", nearby, re.I))
+            score += bool(re.search(
+                r"failed|fails|scheiter\w*|liefert|no module named|traceback", nearby, re.I,
+            ))
+        start = max(0, anchor.start() - 70)
+        ranked.append((score, {
+            "event_id": event["event_id"], "epistemic_status": event.get("epistemic_status"),
+            "subject": event["subject"], "superseded_by": item["superseded_by"],
+            "excerpt": statement[start:start + 200],
+        }))
+    ranked.sort(key=lambda pair: pair[0], reverse=True)
+    return {
+        "available": True, "historical_only": True, "query": result["query"],
+        "ledger_snapshot": result["ledger_snapshot"], "source_sha256": result["result_sha256"],
+        "candidate_count": result["matching_count"], "inspected": result["returned"],
+        "hints": [hint for _, hint in ranked[:3]],
+        "complete": False,
+    }
+
+
 def knowledge_query(
+    *, selectors: dict[str, Any], limit: int = 10,
+    configuration: dict[str, Any], executor: Executor,
+) -> dict[str, Any]:
+    """Keep literal results intact. Related hits carry their own snapshot and query."""
+    exact = _knowledge_query(
+        selectors=selectors, limit=limit, configuration=configuration, executor=executor,
+    )
+    if not exact.get("available") or exact["returned"] >= limit:
+        return exact
+    related = _related_query(exact["query"])
+    if not related or related == exact["query"]:
+        return exact
+    alternate = _knowledge_query(
+        selectors=related, limit=limit - exact["returned"],
+        configuration=configuration, executor=executor,
+    )
+    alternate = _related_hints(alternate, {item["event"]["event_id"] for item in exact["events"]})
+    return {
+        **exact, "related_search": alternate,
+        "does_not_establish": [
+            *exact["does_not_establish"], "semantic equivalence or complete recall",
+        ],
+        "result_sha256": _sha({"literal": exact["result_sha256"], "related_search": alternate}),
+    }
+
+
+def _knowledge_query(
     *, selectors: dict[str, Any], limit: int = 10,
     configuration: dict[str, Any], executor: Executor,
 ) -> dict[str, Any]:
     """Read semantic knowledge (causes, repairs, decisions) from knowledge.ledger.
 
-    Uses only selectors that every deployed Chronik knowledge CLI supports.
+    Uses native Chronik knowledge search selectors, without a second index.
     The result is historical evidence, never a current-state claim.
     """
     if not isinstance(selectors, dict) or not set(selectors) <= set(KNOWLEDGE_SELECTORS):
@@ -308,10 +441,19 @@ def knowledge_query(
     for name, value in selectors.items():
         if value is None or value == "":
             continue
+        if name == "current_only":
+            if type(value) is not bool:
+                raise ValueError("current_only must be a boolean")
+            if value:
+                filters[name] = True
+            continue
         if not isinstance(value, str) or len(value) > 200 or "\x00" in value:
             raise ValueError("invalid knowledge selector " + name)
         filters[name] = value
-    if not filters:
+    event_id = filters.get("event_id")
+    if event_id and (len(filters) != 1 or not _knowledge_id(event_id)):
+        raise ValueError("event_id requires one exact knowledge ID and no other filter")
+    if not filters.keys() - {"current_only"}:
         raise ValueError("at least one knowledge selector required")
     if type(limit) is not int or not 1 <= limit <= KNOWLEDGE_LIMIT:
         raise ValueError("limit must be between 1 and 20")
@@ -326,12 +468,21 @@ def knowledge_query(
         or not python.is_absolute() or not python.is_file()
         or not data_dir.is_dir()):
         return _knowledge_failure("chronik_knowledge_runtime_unavailable")
-    argv = [str(python), str(cli), "--data-dir", str(data_dir), "search"]
-    for name, value in filters.items():
-        argv.extend(("--" + name.replace("_", "-"), value))
-    argv.extend(("--limit", str(limit)))
+    argv = [str(python), str(cli), "--data-dir", str(data_dir)]
+    if event_id:
+        argv.extend(("get", "--event-id", event_id))
+    else:
+        argv.append("search")
+        for name, value in filters.items():
+            flag = "--" + name.replace("_", "-")
+            if name == "current_only":
+                argv.append(flag)
+            else:
+                argv.extend((flag, value))
+        argv.extend(("--limit", str(limit)))
     result = executor(argv, repo)
-    if (not isinstance(result, dict) or result.get("returncode") != 0
+    rc = result.get("returncode") if isinstance(result, dict) else None
+    if (type(rc) is not int or not (rc == 0 or (event_id and rc == 3))
         or result.get("timed_out") is True
         or result.get("stdout_truncated") is True):
         return _knowledge_failure("chronik_knowledge_cli_failed")
@@ -339,12 +490,22 @@ def knowledge_query(
         raw = result.get("stdout")
         if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_OUTPUT_BYTES:
             raise ValueError("knowledge output missing or too large")
-        data = _validate_knowledge(json.loads(raw), limit)
+        payload = json.loads(raw)
+        if event_id:
+            payload = _knowledge_lookup(payload, event_id, rc)
+        data = _validate_knowledge(payload, limit)
+        if filters.get("current_only"):
+            hidden = data.get("hidden_superseded")
+            if type(hidden) is not int or hidden < 0:
+                raise ValueError("invalid hidden knowledge count")
+            if any(item["superseded_by"] for item in data["events"]):
+                raise ValueError("superseded event in current knowledge")
     except (ValueError, TypeError, KeyError, json.JSONDecodeError):
         return _knowledge_failure("chronik_knowledge_contract_failed")
     return {
         "kind": "grabowski_chronik_knowledge_search", "schema_version": 1,
         "available": True, "historical_only": True, "query": filters,
+        **({"hidden_superseded": data["hidden_superseded"]} if filters.get("current_only") else {}),
         "returned": data["returned"], "matching_count": data["matching_count"],
         "has_more": data["has_more"], "events": data["events"],
         "ledger_snapshot": data["ledger_snapshot"],

@@ -42,6 +42,8 @@ class ChronikFullSearchToolSchemaTests(unittest.TestCase):
         properties = tool.inputSchema["properties"]
         self.assertEqual(properties["ledger"]["default"], "agent.ledger")
         self.assertEqual(properties["knowledge_type"]["default"], "")
+        self.assertFalse(properties["current_only"]["default"])
+        self.assertEqual(properties["epistemic_status"]["default"], "")
         self.assertIn("agent.ledger", tool.description)
         self.assertIn("knowledge.ledger", tool.description)
         self.assertEqual(properties["limit"]["minimum"], 1)
@@ -85,8 +87,35 @@ class ChronikFullSearchToolSchemaTests(unittest.TestCase):
         self.assertEqual(actual, result)
         read.assert_called_once_with(
             repo="", host="", keyword="libgit2", knowledge_type="",
-            component="", limit=3,
+            component="", limit=3, event_id="", since="", until="",
+            epistemic_status="", current_only=False,
         )
+
+    @unittest.skipUnless(
+        _real_schema_dependencies_available(), "real FastMCP required",
+    )
+    def test_exact_knowledge_and_temporal_filters(self):
+        import grabowski_tasks as tasks
+
+        exact = "sha256:" + "a" * 64
+        filters = dict(keyword="libgit2", since="2026-11-13T00:00:00+01:00",
+                       until="2026-11-20T00:00:00+01:00",
+                       epistemic_status="confirmed", current_only=True)
+        search = tasks.grabowski_chronik_full_search
+        with (
+            mock.patch.object(tasks.operator, "_require_operator_capability"),
+            mock.patch.object(tasks.chronik, "coding_memory_configuration", return_value={}),
+            mock.patch.object(tasks, "_chronik_read_only_executor"),
+        ):
+            with mock.patch.object(tasks.full_search, "knowledge_query") as read:
+                for args in ({"event_id": exact}, filters):
+                    search(ledger="knowledge.ledger", **args)
+                    selectors = read.call_args.kwargs["selectors"]
+                    self.assertEqual({k: v for k, v in selectors.items() if v}, args)
+            with self.assertRaisesRegex(ValueError, "exact knowledge ID"):
+                search(ledger="knowledge.ledger", event_id=exact, keyword="libgit2")
+            with self.assertRaisesRegex(ValueError, "requires ledger"):
+                search(keyword="libgit2", current_only=True)
 
     @unittest.skipUnless(
         _real_schema_dependencies_available(),
@@ -96,11 +125,9 @@ class ChronikFullSearchToolSchemaTests(unittest.TestCase):
         import grabowski_tasks as tasks
 
         forbidden = (
-            ("event_id", "sha256:" + "a" * 64),
             ("cursor", "page-2"),
             ("component", "producer"),
             ("pr_number", 17),
-            ("since", "2026-11-13T00:00:00+01:00"),
             ("operation", "deploy"),
             ("kind", "agent.run.completed"),
             ("task_id", "task-old"),
@@ -169,7 +196,7 @@ class ChronikFullSearchToolSchemaTests(unittest.TestCase):
         read.assert_called_once_with(
             repo="", host="heim-pc", keyword="",
             knowledge_type="root_cause", component="nixos-release",
-            limit=20,
+            limit=20, event_id="", since="", until="", epistemic_status="", current_only=False,
         )
 
 
