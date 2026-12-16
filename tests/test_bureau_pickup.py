@@ -2752,6 +2752,36 @@ class BureauPickupTests(unittest.TestCase):
             "resumed": resumed,
         }
 
+    def test_active_scope_confirmation_is_bound_to_exact_parent(self):
+        prior = {
+            "intent_sha256": "a" * 64, "task_sha256": "b" * 64, "worker_id": "original",
+            "required_resource_keys": ["path:/repo/a"],
+            "operator_approval": {"orphan_scope_amendment": {
+                "same_scope": True, "added_resource_keys": [],
+            }},
+        }
+        link = {
+            "previous_envelope_sha256": "c" * 64, "previous_intent_sha256": "a" * 64,
+            "added_resource_key": "path:/repo/b", "preview_sha256": "d" * 64,
+        }
+
+        def check(**changes):
+            candidate = {**prior, "task_sha256": "e" * 64,
+                         "operator_approval": {"active_scope_amendment": link},
+                         "required_resource_keys": ["path:/repo/a", "path:/repo/b"], **changes}
+            candidate.pop("intent_sha256")
+            candidate["intent_sha256"] = pickup._sha256(candidate)
+            pickup._check_scope_link(prior, candidate, "c" * 64)
+
+        check()
+        with self.assertRaises(pickup.BureauPickupError):
+            check(worker_id="foreign")
+        with self.assertRaises(pickup.BureauPickupError):
+            check(required_resource_keys=["path:/repo/a", "path:/repo/b", "path:/repo/c"])
+        prior["operator_approval"]["orphan_scope_amendment"]["same_scope"] = False
+        with self.assertRaises(pickup.BureauPickupError):
+            check()
+
     def test_expired_same_scope_native_transport_and_lost_reply(self):
         self._exercise_scope_transport(["host:test", "path:/tmp/orphan-scope"], mixed=False)
 

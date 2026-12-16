@@ -6547,6 +6547,43 @@ def clear_user_systemd_uncertainty_fence(
             raise
     return updated
 
+def _check_active_scope_parent(connection, owner, keys, parent, metadata, purpose):
+    """Fence the complete live file generation inside the acquisition transaction."""
+    added, prior_digest, snapshots = parent
+    if (
+        added not in keys or len(keys) < 2 or not all(k.startswith("path:") for k in keys)
+        or not SHA256_RE.fullmatch(prior_digest)
+        or not SHA256_RE.fullmatch(metadata.get("claim_intent_sha256", ""))
+        or metadata["claim_intent_sha256"] == prior_digest
+        or owner != "bureau-run:" + metadata.get("run_id", "")
+        or not metadata.get("task_id") or metadata.get("pickup_group") != "other"
+        or purpose != f"Bureau coordinated pickup {metadata['run_id']} group other"
+    ):
+        raise ValueError("invalid active scope successor")
+    expected = _normalize_mutation_lease_snapshots(
+        snapshots, expected_owner_id=owner, resource_keys=sorted(set(keys) - {added})
+    )
+    rows = connection.execute(
+        "SELECT * FROM leases WHERE owner_id=? ORDER BY resource_key", (owner,)
+    ).fetchall()
+    now = _now()
+    if (
+        [_release_lease_snapshot(r) for r in rows] != expected
+        or connection.execute("SELECT 1 FROM leases WHERE resource_key=?", (added,)).fetchone()
+        or any(r["expires_at_unix"] <= now for r in rows)
+    ):
+        raise RuntimeError("active scope lease generation changed")
+    old = dict(metadata, claim_intent_sha256=prior_digest)
+    old.pop(SERVER_LEASE_GENERATION_NONCE_KEY)
+    for row in rows:
+        observed = _row_metadata(row)
+        # Normal pickup has no nonce. A recovered parent's nonce is already
+        # bound by the exact snapshot and the metadata integrity check below.
+        observed.pop(SERVER_LEASE_GENERATION_NONCE_KEY, None)
+        if observed != old or row["purpose"] != purpose:
+            raise RuntimeError("active scope parent metadata changed")
+
+
 def acquire_resources(
     owner_id: str,
     resource_keys: Iterable[str],
@@ -6562,8 +6599,14 @@ def acquire_resources(
     _commit_precondition: Any | None = None,
     _user_systemd_stop_recovery_fence_id: str | None = None,
     _bureau_scope_generation: bool = False,
+    _active_scope_journal: Any | None = None,
+    _active_scope_parent: tuple[str, str, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     owner = _owner(owner_id)
+    if _active_scope_parent is not None and (
+        not _bureau_scope_generation or not callable(_active_scope_journal)
+    ):
+        raise ValueError("active scope requires guarded generation")
     if _bureau_scope_generation and (
         BUREAU_RUN_OWNER_RE.fullmatch(owner) is None or not callable(_commit_precondition)
     ):
@@ -6893,6 +6936,10 @@ def acquire_resources(
             )
             if _commit_precondition is not None:
                 _commit_precondition()
+            if _active_scope_parent is not None:
+                _check_active_scope_parent(
+                    connection, owner, keys, _active_scope_parent, persisted_metadata, lease_purpose
+                )
             for key in keys:
                 row = existing.get(key)
                 live_same_owner = (
@@ -6945,7 +6992,7 @@ def acquire_resources(
                     )
                     if (
                         row["purpose"] != lease_purpose
-                        or observed_identity_metadata != requested_identity_metadata
+                        or (_active_scope_parent is None and observed_identity_metadata != requested_identity_metadata)
                     ):
                         raise RuntimeError(
                             "Live same-owner lease identity changed; release and "
@@ -6968,9 +7015,12 @@ def acquire_resources(
                     )
                     reclaimed_from_owner = row["reclaimed_from_owner"]
                     stored_purpose = str(row["purpose"])
-                    stored_metadata_json = str(row["metadata_json"])
-                    stored_metadata_sha256 = observed_metadata_sha256
-                    preserved.append(key)
+                    if _active_scope_parent is None:
+                        stored_metadata_json = str(row["metadata_json"])
+                        stored_metadata_sha256 = observed_metadata_sha256
+                        preserved.append(key)
+                    else:
+                        updated = now
                 else:
                     acquired = now
                     updated = now
@@ -7027,23 +7077,28 @@ def acquire_resources(
                 "ORDER BY resource_key",
                 keys,
             ).fetchall()
+            result = {
+                "owner_id": owner,
+                "acquired_at_unix": now,
+                "requested_expires_at_unix": expires,
+                "expires_at_unix": min(int(row["expires_at_unix"]) for row in rows),
+                "leases": [_public(row) for row in rows],
+                "reclaimed": reclaimed,
+                "preserved": preserved,
+                "bureau_contract": bureau_contract,
+                "nonconflict_exception": nonconflict_exception,
+                "merge_guard_nonconflicts": merge_guard_nonconflicts,
+                "work_admission": admission_evidence,
+            }
+            if _active_scope_parent is not None:
+                # A prepared journal record proves no effect until the exact
+                # generation is independently visible after SQLite commits.
+                _active_scope_journal(result)
             connection.commit()
         except Exception:
             connection.rollback()
             raise
-    return {
-        "owner_id": owner,
-        "acquired_at_unix": now,
-        "requested_expires_at_unix": expires,
-        "expires_at_unix": min(int(row["expires_at_unix"]) for row in rows),
-        "leases": [_public(row) for row in rows],
-        "reclaimed": reclaimed,
-        "preserved": preserved,
-        "bureau_contract": bureau_contract,
-        "nonconflict_exception": nonconflict_exception,
-        "merge_guard_nonconflicts": merge_guard_nonconflicts,
-        "work_admission": admission_evidence,
-    }
+    return result
 
 
 def _overlay_live_same_owner_branch_attempt(
