@@ -5908,8 +5908,61 @@ def _guard_unchanged_terminal_retry(
             continue
         if _retained_retry_successor_for_source(str(source["task_id"])) is not None:
             continue
+        if _completed_operation_retry_chain(source):
+            continue
         _guard_direct_terminal_retry_record(source)
     return None
+
+
+def _completed_operation_retry_chain(source: dict[str, Any]) -> bool:
+    """Only retire historical failures with a unique, receipt-bound success.
+
+    Operation retries can precede a named reconciliation. Do not grant a
+    retry, change the latest-task guard or hide any unresolved successor.
+    """
+    if source.get("state") != "failed":
+        return False
+    operation = _persisted_task_operation_identity(source)
+    if operation is None:
+        return False
+    seen: set[str] = set()
+    with _database_connection() as connection:
+        while source["state"] == "failed":
+            task_id = str(source["task_id"])
+            receipt = source.get("lifecycle_receipt_sha256")
+            if task_id in seen or not isinstance(receipt, str) or not SHA256.fullmatch(receipt):
+                return False
+            seen.add(task_id)
+            rows = connection.execute(
+                "SELECT * FROM tasks WHERE launcher_json IS NOT NULL AND "
+                "CASE WHEN json_valid(launcher_json) THEN "
+                "json_extract(launcher_json, '$.operation_retry_binding.source_task_id')=? "
+                "OR json_extract(launcher_json, '$.retry_binding.source_task_id')=? "
+                "ELSE instr(launcher_json, ?) > 0 END LIMIT 2",
+                (task_id, task_id, task_id),
+            ).fetchall()
+            if len(rows) != 1:
+                return False
+            successor = dict(rows[0])
+            if _persisted_task_operation_identity(successor) != operation:
+                return False
+            binding = json.loads(successor["launcher_json"]).get("operation_retry_binding")
+            if not isinstance(binding, dict):
+                return False
+            material = dict(binding)
+            digest = material.pop("binding_sha256", None)
+            if (digest != _sha256_json(material)
+                    or material.get("schema_version") != 1
+                    or material.get("kind") != "grabowski_operation_identity_retry"
+                    or material.get("source_task_id") != task_id
+                    or material.get("source_state") != "failed"
+                    or material.get("source_lifecycle_receipt_sha256") != receipt
+                    or material.get("source_operation_identity_sha256")
+                    != operation["operation_identity_sha256"]):
+                return False
+            source = successor
+    return (source["state"] == "completed"
+            and SHA256.fullmatch(str(source.get("lifecycle_receipt_sha256"))) is not None)
 
 
 def _task_lease_ttl(record: dict[str, Any], state: str) -> int:
