@@ -1309,6 +1309,52 @@ def _journal_response_lifecycle_lookback_probe(unit: str, *, scope: str = "user"
         "stderr_preview": _bounded_summary_text(result.get("stderr"), max_chars=240),
     }
 
+def _poll_and_discovery_evidence(
+    records: list[dict[str, Any]], events: list[dict[str, Any]],
+) -> tuple[int, dict[str, Any] | None]:
+    """Separate an answered compatibility probe from a control-plane poll gap."""
+    rejected = 0
+    last = None
+    pending = None
+    for record, event in zip(records, events, strict=True):
+        payload = _journal_record_payload(record)
+        message = payload.get("msg")
+        if (
+            event["component"] == "dispatcher"
+            and message == "dispatcher received MCP upstream error; posted error response to control plane"
+            and payload.get("rpc_method") == "server/discover"
+            and payload.get("failure_source") == "target_http"
+            and payload.get("upstream_response_received") is True
+            and payload.get("upstream_status") == 400
+            and event["http_statuses"] == [400]
+            and event["error_domains"] == ["client_http"]
+        ):
+            rejected += 1
+        if event["component"] != "controlplane":
+            continue
+        invocation = event["invocation_id"]
+        raw = str(record.get("__MONOTONIC_TIMESTAMP", ""))
+        tick = int(raw) if re.fullmatch(r"[0-9]{1,20}", raw) else None
+        if message == "poll failed; backing off":
+            delay = payload.get("retry_in_ms")
+            last = {
+                "timestamp": event["timestamp"],
+                "http_statuses": event["http_statuses"],
+                "retry_in_ms": delay if type(delay) is int and delay >= 0 else None,
+                "recovery_observed": False,
+                "until_recovery_ms": None,
+            }
+            pending = (invocation, tick) if invocation and tick is not None else None
+        elif message == "poller recovered; polling operational" and pending and last:
+            # Only compare monotonic journal times in the very same service invocation.
+            owner, start = pending
+            if invocation == owner and tick is not None and tick >= start:
+                last["recovery_observed"] = True
+                last["until_recovery_ms"] = (tick - start) // 1000
+                pending = None
+    return rejected, last
+
+
 def _journal_transport_probe(unit: str, max_lines: int, *, scope: str = "user") -> dict[str, Any]:
     name = operator._validate_unit(unit)
     if scope not in {"user", "system"}:
@@ -1528,7 +1574,12 @@ def _journal_transport_probe(unit: str, max_lines: int, *, scope: str = "user") 
     else:
         window_state = "errors_without_later_activity"
 
-    if window_state == "errors_without_later_activity":
+    discovery_rejections, last_poll_backoff = _poll_and_discovery_evidence(parsed, events)
+    # A returned discovery error proves a response path, not tool availability.
+    # Preserve the raw error counts and never infer recovery from an error reply.
+    if window_state == "errors_without_later_activity" and (
+        transport_error_count != discovery_rejections
+    ):
         transport_health_state = "unavailable_suspected"
     elif transport_error_count > 0:
         transport_health_state = "degraded"
@@ -1546,6 +1597,8 @@ def _journal_transport_probe(unit: str, max_lines: int, *, scope: str = "user") 
         "stderr_truncated": result["stderr_truncated"],
         "parsed_records": len(parsed),
         "invalid_json_records": invalid_json_records,
+        "discovery_rejections": discovery_rejections,
+        "last_poll_backoff": last_poll_backoff,
         "transport_error_count": transport_error_count,
         "journal_window_complete": journal_window_complete,
         "window_state": window_state,

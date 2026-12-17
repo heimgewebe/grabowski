@@ -2150,6 +2150,60 @@ class FrictionFailureRuntimeTests(unittest.TestCase):
         self.assertEqual(probe["completed_stop_invocation_count"], 1)
         self.assertEqual(probe["qualified_planned_stop_invocation_count"], 0)
 
+    def test_discovery_replies_and_poll_backoff_have_distinct_evidence(self) -> None:
+        module = self._load_module()
+
+        def row(at, msg, invocation="a", **extra):
+            return {
+                "_SYSTEMD_INVOCATION_ID": invocation * 32,
+                "__MONOTONIC_TIMESTAMP": str(at),
+                "MESSAGE": json.dumps({"component": "controlplane", "msg": msg, **extra}),
+            }
+
+        def probe(*records):
+            module._run_diagnostic_command = lambda *args, **kwargs: {
+                "returncode": 0, "timed_out": False, "stderr": "",
+                "stdout": "".join(json.dumps(r) + "\n" for r in records),
+                "stdout_truncated": False, "stderr_truncated": False,
+            }
+            return module._journal_transport_probe("tunnel-client-grabowski.service", 25)
+
+        def reply(method):
+            return row(
+                500, "dispatcher received MCP upstream error; posted error response to control plane",
+                component="dispatcher", rpc_method=method, status_code=400,
+                failure_source="target_http", upstream_status=400,
+                upstream_response_received=True,
+            )
+
+        discovery = reply("server/discover")
+        result = probe(discovery)
+        self.assertEqual(result["discovery_rejections"], 1)
+        self.assertEqual(result["transport_health_state"], "degraded")
+        self.assertEqual(result["transport_error_count"], 1)
+        self.assertEqual(result["post_error_activity_counts"], {})
+        self.assertIsNone(result["last_poll_backoff"])
+        mixed = probe(reply("tools/call"), discovery)
+        self.assertEqual(mixed["transport_health_state"], "unavailable_suspected")
+        self.assertEqual(mixed["discovery_rejections"], 1)
+
+        failure = row(1000, "poll failed; backing off", retry_in_ms=60000,
+                      status_code=504, error_message="do-not-emit")
+        recovered = "poller recovered; polling operational"
+        result = probe(discovery, failure, row(60235000, recovered), row(80000000, recovered))
+        last = result["last_poll_backoff"]
+        self.assertEqual(last["retry_in_ms"], 60000)
+        self.assertTrue(last["recovery_observed"])
+        self.assertEqual(last["until_recovery_ms"], 60234)
+        self.assertEqual(last["http_statuses"], [504])
+        self.assertNotIn("do-not-emit", json.dumps(result))
+        for end in (row(500, recovered), row(5000, recovered, "b"), row(None, recovered)):
+            last = probe(failure, end)["last_poll_backoff"]
+            self.assertFalse(last["recovery_observed"])
+            self.assertIsNone(last["until_recovery_ms"])
+        newest = row(4500, "poll failed; backing off", retry_in_ms=True, status_code=503)
+        self.assertIsNone(probe(failure, newest)["last_poll_backoff"]["retry_in_ms"])
+
     def test_connector_transport_probe_reports_activity_after_real_error(self) -> None:
         module = self._load_module()
         records = [
