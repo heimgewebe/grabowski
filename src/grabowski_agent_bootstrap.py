@@ -680,6 +680,73 @@ def _workspace_metrics_snapshot(limit: int) -> dict[str, Any]:
     return {**body, "snapshot_sha256": _stable_sha256(body)}
 
 
+def _diagnostic_practice(repo: str, subject_component: str) -> dict[str, Any]:
+    """Offer one scoped next observation. Never probe a host from bootstrap."""
+    # Match component tokens, not substrings or free-form user instructions.
+    tokens = set(subject_component.casefold().replace("_", "-").replace(".", "-").split("-"))
+    focus = repo.casefold().removeprefix("heimgewebe/")
+    if tokens & {"bureau", "lease", "queue"}:
+        focus = "bureau"
+    elif tokens & {"browser", "playwright", "web", "render"}:
+        focus = "browser"
+    elif tokens & {"ocr", "media", "gpu"}:
+        focus = "digitalisierer"
+
+    if tokens & {"timeout", "transport", "handshake", "retry", "mcp"}:
+        next_step = (
+            "Read original task/job receipt, worker exit signal and transport deadline. "
+            "If acceptance is unknown, reconcile the original effect before any retry."
+        )
+    elif tokens & {"memory", "ram", "oom", "heap"}:
+        next_step = (
+            "Check recorder freshness, memory.stat, memory.events and PSI in the affected cgroup. "
+            "Separate file cache from anon growth before profiling allocations on a reproducer."
+        )
+    elif tokens & {"cpu", "scheduler", "io", "hang", "latency"}:
+        next_step = (
+            "Use pidstat and PSI to separate CPU, I/O and waits. For a live hang check thread "
+            "wait channels first; use py-spy dump for Python or perf sched for scheduling gaps."
+        )
+    elif tokens & {"network", "ethernet", "gateway", "dns"}:
+        next_step = (
+            "Separate link counters, gateway, DNS and service reachability. Match boot and "
+            "interface before reusing a drop report. Partial coverage leaves drops unattributed."
+        )
+    elif tokens & {"ci", "build", "runner", "nix"}:
+        next_step = (
+            "Locate queue, job and slow step on the failing revision. For hung pytest retain "
+            "thread stacks before the job limit. For closure growth use nvd diff then nix why-depends."
+        )
+    elif focus == "bureau":
+        next_step = (
+            "Inspect original run, last transition, resource owner and release event. "
+            "Use EXPLAIN QUERY PLAN only for a demonstrated slow read."
+        )
+    elif focus in {"browser", "commonthing", "commonworld", "schauwerk"}:
+        next_step = (
+            "Check listener and browser startup before navigation, requests and DOM. "
+            "For an isolated Playwright test use --trace retain-on-failure on first run. "
+            "Keep traces private. Never replay a user write to collect evidence."
+        )
+    elif focus == "digitalisierer":
+        next_step = (
+            "Compare input metadata, stage timing and output quality on the same sample. "
+            "Use nvidia-smi before profiling a suspected GPU stage."
+        )
+    else:
+        next_step = (
+            "Locate the first failed transition. Verify cwd, tool availability and access in "
+            "the actual worker context before treating an old inventory miss as absence."
+        )
+    return {
+        "when": ["failure", "hang", "resource_pressure", "regression"],
+        "first": "Use current scoped evidence for the affected process, revision or CI step before edits.",
+        "next_observation": next_step,
+        "host_fallback": "For missing Heim-PC data follow countercheck.diagnostics and resolved_locator.diagnosticToolkit.",
+        "verification": "Measure only if it can change the decision. Recheck the affected user path and report residual uncertainty.",
+    }
+
+
 def agent_bootstrap(*, friction_limit: int = 100, outcome_limit: int = 200, repo: str = "", host: str = "", subject_component: str = "", pr_number: int | None = None, task_id: str = "") -> dict[str, Any]:
     if isinstance(friction_limit, bool) or not isinstance(friction_limit, int):
         raise ValueError("friction_limit must be an integer")
@@ -734,12 +801,7 @@ def agent_bootstrap(*, friction_limit: int = 100, outcome_limit: int = 200, repo
         "chronik_first": chronik_first,
         "adler_sidecar": ADLER_SIDECAR,
         "native_lane_advice": NATIVE_LANE_ADVICE,
-        "diagnostic_practice": {
-            "when": ["failure", "hang", "resource_pressure", "regression"],
-            "first": "Use current scoped evidence for the affected process, revision or CI step before edits.",
-            "host_fallback": "For missing Heim-PC data follow countercheck.diagnostics and resolved_locator.diagnosticToolkit.",
-            "verification": "Measure only gaps. Recheck the affected user path and report residual uncertainty.",
-        },
+        "diagnostic_practice": _diagnostic_practice(repo, subject_component),
         "countercheck": {
             "authority": "advisory_only",
             "inventory": "grabowski_coding_agent_catalog.quota_pool_runtime",
