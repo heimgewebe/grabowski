@@ -2315,7 +2315,7 @@ BROWSER_FORM_RESULT_CODES = {
     "target-discovery",
     "target-origin",
     "transport",
-    "element-contract",
+    "element-contract", "field-invalid", "field-unchanged",
     "identity-choice",
     "browser-fill",
     "submit-target",
@@ -3517,7 +3517,7 @@ BROWSER_ACTION_CATALOG: dict[str, dict[str, Any]] = {
     "fill_text": {
         "effect_class": "local_ui",
         "requires_element": True,
-        "required_element_role": "textbox",
+        "allowed_element_roles": ("textbox", "spinbutton", "combobox"),
         "required_adapter_family": "cdp",
         "requires_text_value": True,
     },
@@ -3597,7 +3597,7 @@ BROWSER_SEMANTIC_OUTCOME_CODES = {
     "stale_snapshot",
     "effect_not_implemented",
     "target_unavailable",
-    "element_contract",
+    "element_contract", "field_invalid", "field_unchanged", "already_equal",
     "unsafe_control", "unbound_pointer", "focus_required",
     "fresh_worker_required",
     "navigation_failed",
@@ -3615,6 +3615,7 @@ _BROWSER_NODE_RESULT_TO_OUTCOME = {
     "protocol": "protocol",
     "unsupported-op": "protocol",
     "element-contract": "element_contract",
+    "field-invalid": "field_invalid", "field-unchanged": "field_unchanged",
     "unsafe-control": "unsafe_control",
     "unbound-pointer": "unbound_pointer",
     "focus-required": "focus_required",
@@ -5581,6 +5582,157 @@ function sameState(left, right) {
     sameElements(left.elements, right.elements);
 }
 
+// Keep raw values in the isolated world. Only a fixed status crosses CDP.
+function bindTextInput(desired, origin) {
+  const el = this;
+  const input = el instanceof HTMLInputElement;
+  const type = el.type;
+  const root = el.getRootNode();
+  const form = el.form;
+  const href = location.href;
+  const row = el.closest('tr,[role="row"]');
+  const label = el.getAttribute('aria-labelledby');
+  const identities = () => [...Array.from(el.labels || []),
+    ...(label || '').split(/\s+/).filter(Boolean).map(id=>root.getElementById(id))];
+  const labels = identities().map(node=>[node,node?.textContent]);
+  const sameLabels = () => {
+    const current = identities();
+    return labels.length === current.length && labels.every(([node,text],i)=>
+      node && node === current[i] && node.isConnected && text === node.textContent);
+  };
+  const attrs = () => ['name','id','type','role','aria-label','aria-labelledby',
+    'autocomplete','inputmode','placeholder','pattern','lang'].map(a=>el.getAttribute(a));
+  const signature = JSON.stringify(attrs());
+  const eligible = () => el.isConnected && el.ownerDocument === document &&
+    el.getRootNode() === root && el.form === form && el.closest('tr,[role="row"]') === row &&
+    window.top === window && location.origin === origin && location.href === href &&
+    el.type === type && sameLabels() && signature === JSON.stringify(attrs()) &&
+    !el.readOnly && !el.matches(':disabled') &&
+    !el.closest('[inert],[hidden],[aria-hidden=true],[aria-disabled=true],[aria-readonly=true],[disabled],[readonly]') &&
+    el.getClientRects().length && el.checkVisibility({opacityProperty:true,visibilityProperty:true}) &&
+    !/\b(?:username|current-password|new-password|one-time-code|webauthn|cc-[\w-]+)\b/i.test(el.autocomplete || '');
+  if (!(input && ['text','search','email','tel','url','number'].includes(type) ||
+      el instanceof HTMLTextAreaElement) || !eligible()) return null;
+  const initial = el.value;
+  const native = type === 'number';
+  const unit = /[€£$%]/;
+  const masked = !native && input && (el.inputMode === 'decimal' || /[0-9]/.test(initial) && unit.test(initial) ||
+    !!el.pattern && el.inputMode === 'numeric');
+  // Never strip arbitrary separators. Three trailing digits without a
+  // declared locale can be grouping or a fraction. Refuse to guess.
+  function decimal(value) {
+    const m = /^([€£$])?\s*([+-]?)([0-9]+)(?:([.,])([0-9]+))?\s*([€£$%])?$/.exec(value.trim());
+    if (!m || m[1] && m[6] || m[5]?.length === 3 && !native) return null;
+    const digits = m[3].replace(/^0+(?=\d)/,'');
+    const fraction = (m[5] || '').replace(/0+$/,'');
+    const sign = m[2] === '-' && (digits !== '0' || fraction) ? '-' : '';
+    return {key:sign+digits+'.'+fraction, unit:m[1] || m[6] || '',
+      text:m[2]+m[3]+(m[4] ? m[4]+m[5] : '')};
+  }
+  const amount = native || masked ? decimal(desired) : null;
+  const previous = masked ? decimal(initial) : null;
+  if (native && (!amount || amount.unit || /,\d{3}$/.test(amount.text)) ||
+      masked && (!amount || amount.unit && amount.unit !== previous?.unit)) return null;
+  const text = native ? amount.text.replace(',','.') : masked ? amount.text : desired;
+  if (masked && text.length > 48 || el.maxLength >= 0 && text.length > el.maxLength) return null;
+  const equal = () => {
+    if (!amount) return el.value === desired;
+    const actual = decimal(el.value);
+    const requiredUnit = amount.unit || previous?.unit || '';
+    return actual?.key === amount.key && actual.unit === requiredUnit;
+  };
+  const invalid = () => !el.validity.valid || el.getAttribute('aria-invalid') === 'true';
+  const focused = () => root.activeElement === el;
+  return function(step) {
+    if (!eligible()) return 'lost';
+    if (step === 'inspect') {
+      if (equal()) return invalid() ? 'invalid' : 'equal';
+      return masked ? 'masked' : native ? 'number' : 'plain';
+    }
+    if (step === 'select') {
+      if (el.value !== initial) return 'lost';
+      el.focus();
+      if (!eligible() || !focused()) return 'focus';
+      if (el.value !== initial && !(previous && decimal(el.value)?.key === previous.key)) return 'lost';
+      el.select();
+      if (!eligible() || !focused() || el.selectionStart !== null &&
+          (el.selectionStart !== 0 || el.selectionEnd !== el.value.length)) return 'focus';
+      return 'ready';
+    }
+    if (step === 'focused') return focused() ? 'ready' : 'lost';
+    if (step === 'commit') {
+      if (!focused()) return 'lost';
+      el.blur();
+      return eligible() && !focused() ? 'ready' : 'lost';
+    }
+    if (invalid()) return 'invalid';
+    if (equal()) return 'equal';
+    return el.value === initial ? 'unchanged' : 'different';
+  };
+}
+
+async function fillBoundText(before, expected) {
+  const value = request.text_value;
+  if (typeof value !== 'string' || !value || Buffer.byteLength(value,'utf8') > 2048 ||
+      value.includes('\u0000')) throw new Error('element-contract');
+  const world = await call('Page.createIsolatedWorld', {
+    frameId:before.main_frame_id,worldName:'grabowski-native-form'
+  });
+  if (!Number.isInteger(world.executionContextId)) throw new Error('protocol');
+  const objectId = await verifyElementImmediately(expected,world.executionContextId);
+  let guard;
+  try {
+    const bound = await call('Runtime.callFunctionOn', {
+      objectId,functionDeclaration:bindTextInput.toString(),
+      arguments:[{value},{value:before.origin}],returnByValue:false
+    });
+    guard = bound.result?.objectId;
+    if (bound.exceptionDetails || !guard) throw new Error('element-contract');
+    async function check(step) {
+      const result = await call('Runtime.callFunctionOn',{
+        objectId:guard,functionDeclaration:'function(step){return this(step)}',
+        arguments:[{value:step}],returnByValue:true
+      });
+      if (result.exceptionDetails || !result.result?.value || result.result.value === 'lost')
+        throw new Error('navigation-uncorrelated');
+      return result.result.value;
+    }
+    const mode = await check('inspect');
+    if (mode === 'invalid') throw new Error('field-invalid');
+    if (mode !== 'equal') {
+      if (!['plain','number','masked'].includes(mode)) throw new Error('protocol');
+      if (!sameState(before,await readState())) throw new Error('stale-snapshot');
+      if (await check('select') !== 'ready') throw new Error('focus-required');
+      if (mode === 'masked') {
+        for (const key of value.trim().replace(/^[€£$]\s*|\s*[€£$%]$/g,'')) {
+          await check('focused');
+          await call('Input.dispatchKeyEvent',{type:'keyDown',key,text:key});
+          await check('focused');
+          await call('Input.dispatchKeyEvent',{type:'keyUp',key});
+        }
+      } else {
+        await check('focused');
+        await call('Input.insertText',{text:mode === 'number' ? value.trim().replace(',','.') : value});
+      }
+      if (mode !== 'plain') await check('commit');
+      // Observe asynchronous model validation without ever replaying input.
+      await new Promise(resolve=>setTimeout(resolve,250));
+    }
+    const first = await check('verify');
+    const state = await readState();
+    if (!sameState(before,state) || await check('verify') !== first)
+      throw new Error('navigation-uncorrelated');
+    if (first === 'invalid') throw new Error('field-invalid');
+    if (first === 'unchanged') throw new Error('field-unchanged');
+    if (first !== 'equal') throw new Error('navigation-uncorrelated');
+    return {state,already_equal:mode === 'equal'};
+  } finally {
+    for (const id of [guard,objectId]) {
+      if (id) try {await call('Runtime.releaseObject',{objectId:id});} catch {}
+    }
+  }
+}
+
 async function verifyElementImmediately(expected, executionContextId = undefined) {
   if (!expected || !/^[1-9][0-9]{0,19}$/.test(String(expected.backend_node_id || ''))) {
     throw new Error('element-contract');
@@ -6020,6 +6172,13 @@ try {
       expectedElement && element.backend_node_id === expectedElement.backend_node_id &&
       element.role === expectedElement.role && element.name === expectedElement.name
     );
+    if (request.op === 'fill_text') {
+      if (!selected || !['textbox','spinbutton','combobox'].includes(selected.role))
+        throw new Error('element-contract');
+      const result = await fillBoundText(before,selected);
+      emit({schema_version:1,ok:true,result_code:'ok',...result},0);
+      return attachedResult;
+    }
     if (!selected || expectedElement.role !== expectedRole) throw new Error('element-contract');
     const contextual = request.observation_filter && request.observation_filter.context_scope_role;
     if (contextual && (request.op !== 'click_button' || before.elements.length !== 1 ||
@@ -6090,7 +6249,7 @@ try {
       }
       const ready = await call('Runtime.callFunctionOn', {
         objectId,
-        functionDeclaration: "function (action) {if (!this || !this.isConnected) return false; const tag=String(this.localName||'').toLowerCase(); const type=String(this.getAttribute('type')||'').toLowerCase(); if (this.disabled || this.closest('[inert]')) return false; if (action==='click_button') return tag==='button'||(tag==='input'&&['button','submit','reset'].includes(type))||this.getAttribute('role')==='button'; const editable=tag==='textarea'||(tag==='input'&&['','text','search','email','url','tel'].includes(type)); if(!editable||this.readOnly) return false; this.focus(); const root=this.getRootNode(); const active=(root && 'activeElement' in root) ? root.activeElement : document.activeElement; if (active!==this) return false; if(action==='fill_text') this.select(); return true;}",
+        functionDeclaration: "function (action) {if (!this || !this.isConnected) return false; const tag=String(this.localName||'').toLowerCase(); const type=String(this.getAttribute('type')||'').toLowerCase(); if (this.disabled || this.closest('[inert]')) return false; if (action==='click_button') return tag==='button'||(tag==='input'&&['button','submit','reset'].includes(type))||this.getAttribute('role')==='button'; const editable=tag==='textarea'||(tag==='input'&&['','text','search','email','url','tel'].includes(type)); if(!editable||this.readOnly) return false; this.focus(); const root=this.getRootNode(); const active=(root && 'activeElement' in root) ? root.activeElement : document.activeElement; if (active!==this) return false; return true;}",
         arguments: [{value: request.op}],
         returnByValue: true,
         awaitPromise: false,
@@ -6110,21 +6269,6 @@ try {
         if (effect.exceptionDetails || !effect.result || effect.result.value !== true) {
           throw new Error('protocol');
         }
-      } else if (request.op === 'fill_text') {
-        if (typeof request.text_value !== 'string' ||
-            !request.text_value || Buffer.byteLength(request.text_value,'utf8') > 2048 ||
-            request.text_value.includes('\u0000')) throw new Error('element-contract');
-        await call('Input.insertText', {text: request.text_value});
-        const verified = await call('Runtime.callFunctionOn', {
-          objectId,
-          functionDeclaration: "function (expected) {return !!this && this.isConnected && this.value === expected;}",
-          arguments: [{value: request.text_value}],
-          returnByValue: true,
-          awaitPromise: false,
-        });
-        if (verified.exceptionDetails || !verified.result || verified.result.value !== true) {
-          throw new Error('protocol');
-        }
       } else {
         await call('Input.dispatchKeyEvent', {type:'keyDown',key:'Enter',code:'Enter',
           windowsVirtualKeyCode:13,nativeVirtualKeyCode:13});
@@ -6135,7 +6279,7 @@ try {
       try {await call('Runtime.releaseObject', {objectId});} catch {}
     }
     let state = await readState();
-    if (request.op !== 'fill_text') {
+    {
       const deadline = Date.now() + Math.min(request.timeout_ms, 6000);
       while (sameState(before, state) && Date.now() < deadline) {
         await new Promise((resolve) => setTimeout(resolve, 50));
@@ -6439,7 +6583,7 @@ try {
     throw new Error('unsupported-op');
   }
 } catch (error) {
-  const code = ['transport', 'protocol', 'target-discovery', 'element-contract', 'unsafe-control', 'unbound-pointer', 'focus-required', 'navigation-error', 'navigation-uncorrelated', 'stale-snapshot', 'name-incomplete', 'text-snapshot-unavailable', 'text-root-unavailable', 'text-layout-unavailable'].includes(error.message)
+  const code = ['transport', 'protocol', 'target-discovery', 'element-contract', 'field-invalid', 'field-unchanged', 'unsafe-control', 'unbound-pointer', 'focus-required', 'navigation-error', 'navigation-uncorrelated', 'stale-snapshot', 'name-incomplete', 'text-snapshot-unavailable', 'text-root-unavailable', 'text-layout-unavailable'].includes(error.message)
     ? error.message : 'protocol';
   emit({schema_version: 1, ok: false, result_code: code, state: null}, 1);
 } finally { if (attached) attached.setEventHandler(null); }
@@ -7093,6 +7237,8 @@ class ChromeCDPAdapter(CDPAdapter):
         if payload["ok"] is not True or not isinstance(payload.get("state"), dict):
             raise _BrowserSemanticError(payload.get("result_code") or "protocol")
         state = self._selected_state(payload["state"])
+        if intent["action_kind"] == "fill_text" and payload.get("already_equal") is True:
+            state["already_equal"] = True
         if intent["action_kind"] in BROWSER_TARGET_READS:
             detail = payload.get("detail")
             if not isinstance(detail, dict) or len(_canonical_json(detail).encode()) > 49152:
@@ -7902,7 +8048,9 @@ def browser_semantic_act(
         required_role = BROWSER_ACTION_CATALOG[intent["action_kind"]].get(
             "required_element_role"
         )
-        if required_role is not None and expected_element["role"] != required_role:
+        allowed_roles = BROWSER_ACTION_CATALOG[action_kind].get("allowed_element_roles")
+        if ((required_role is not None and expected_element["role"] != required_role)
+                or (allowed_roles is not None and expected_element["role"] not in allowed_roles)):
             return _browser_outcome(
                 action,
                 ok=False,
@@ -8066,6 +8214,7 @@ def browser_semantic_act(
                 result_code=_browser_outcome_code_from_node(exc.result_code),
                 effect_state=(
                     "not_applicable" if action_kind in BROWSER_TARGET_READS | {"verify_native_value"}
+                    else "observed" if action_kind == "fill_text" and exc.result_code in {"field-invalid", "field-unchanged"}
                     else "not_started" if action_kind in BROWSER_EXACT_POINTER_ACTIONS
                     and exc.result_code in {"element-contract", "stale-snapshot"}
                     else "unknown"
@@ -8074,11 +8223,12 @@ def browser_semantic_act(
                 post_observation=None,
             )
         effect_state = "not_applicable" if action_kind in BROWSER_TARGET_READS | {"verify_native_value"} else "observed"
+    already_equal = action_kind == "fill_text" and post_state.get("already_equal") is True
     outcome = _browser_outcome(
         action,
         ok=True,
-        result_code="ok",
-        effect_state=effect_state,
+        result_code="already_equal" if already_equal else "ok",
+        effect_state="not_started" if already_equal else effect_state,
         pre_observation=pre_observation,
         post_observation=_browser_observation(identifier, post_state, handle_key),
     )
@@ -8151,6 +8301,8 @@ def _browser_semantic_catalog() -> dict[str, Any]:
                     "requires_bound_navigation_target", False
                 ),
                 "requires_text_value": spec.get("requires_text_value", False),
+                **({"allowed_element_roles": list(spec["allowed_element_roles"])}
+                   if "allowed_element_roles" in spec else {}),
                 **({"semantic_target_resolvable": True, "requires_exact_origin_role_name": True}
                    if action_kind in BROWSER_NATIVE_FORM_ACTIONS | BROWSER_EXACT_POINTER_ACTIONS else {}),
                 **({"target_modes": ["exact", "visual"],
