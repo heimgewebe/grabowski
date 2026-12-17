@@ -14988,6 +14988,62 @@ def _task_consumer_projection(
     return projected
 
 
+def _start_isolated_agent(
+    host: str, argv: list[str], cwd: str | None, runtime_seconds: int, work: dict[str, Any],
+) -> dict[str, Any]:
+    """The native lane owns provisioning, leases, replay and the only writer job."""
+    import grabowski_work_acquire as lanes
+
+    if set(work) != {"source_id", "base_head", "write_paths", "retention_until_unix"}:
+        raise ValueError("isolated_work requires source_id, base_head, write_paths, retention_until_unix")
+    source = work["source_id"]
+    if not isinstance(source, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}", source):
+        raise ValueError("invalid isolated source_id")
+    # Positive forms only. Never forward workspace redirects, extra writable
+    # directories, permission overrides, session resumes or arbitrary wrappers.
+    if (argv[:-1] not in (
+        ["codex", "exec", "--sandbox", "workspace-write"],
+        ["claude", "-p", "--permission-mode", "acceptEdits"],
+    ) or not argv[-1].strip() or argv[-1].lstrip().startswith("-") or "\0" in argv[-1]):
+        raise ValueError("isolated_work requires a supported noninteractive writer and one prompt")
+    if not cwd or _mutating_agent_workspace(host, argv, cwd=cwd) != cwd:
+        raise ValueError("isolated_work requires a local canonical repository root")
+    repo = Path(cwd)
+    marker = repo / ".git"
+    if (str(repo.resolve(strict=True)) != cwd or not marker.is_dir() or marker.is_symlink()
+            or _local_git_root(cwd, environment=_git_repository_discovery_environment()) != repo):
+        raise ValueError("isolated_work requires the primary checkout")
+    head, branch = _workspace_scope_identity(cwd)
+    if branch not in {"main", "master"} or head == "0" * 40 or head != work["base_head"]:
+        raise ValueError("isolated_work requires the exact primary branch HEAD")
+    paths = work["write_paths"]
+    if not isinstance(paths, list) or not paths:
+        raise ValueError("isolated_work requires nonempty write_paths")
+    for item in paths:
+        if (not isinstance(item, str) or not item or item.strip() != item
+                or item.startswith(("/", "~")) or str(Path(item)) != item
+                or any(part in {"", ".", "..", ".git"} for part in item.split("/"))
+                or (repo / item).resolve() != repo / item):
+            raise ValueError("isolated_work requires canonical relative write_paths")
+    retention = work["retention_until_unix"]
+    if (not 120 <= runtime_seconds <= 84600 or type(retention) is not int
+            or retention < int(time.time()) + runtime_seconds + 1800):
+        raise ValueError("isolated_work requires runtime and retention covering closeout")
+    # One destination per source even if the command, revision or scope drifts.
+    key = hashlib.sha256(f"{cwd}\0{source}".encode()).hexdigest()[:24]
+    target = repo.parent / f".grabowski-direct-{key}"
+    if target.is_symlink():
+        raise ValueError("isolated_work target must not be a symlink")
+    return lanes.grabowski_work_acquire(
+        source_kind="direct-user", source_id=source, repo=cwd, base_head=head,
+        controller_actor="grabowski:task-start", scoped_writer_actor=f"scoped-writer:{argv[0]}",
+        branch=f"feat/direct-{key}", target_path=str(target), write_paths=paths,
+        purpose=f"Direct isolated agent {source}", idempotency_key=f"direct-{key}",
+        retention_until_unix=retention, ttl_seconds=runtime_seconds + 1800,
+        scoped_writer_argv=argv, scoped_writer_runtime_seconds=runtime_seconds,
+    )
+
+
 @mcp.tool(name="grabowski_task_start", annotations=MUTATING)
 async def _grabowski_task_start_tool(
     host: str,
@@ -15013,8 +15069,16 @@ async def _grabowski_task_start_tool(
     force_new_reason: str = "",
     effect_profile: str | None = None,
     view: TaskConsumerView = "full",
+    isolated_work: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Start one persistent local or fleet task in its own systemd unit.
+
+    For automatic isolation pass isolated_work with source_id, exact base_head,
+    relative write_paths and retention_until_unix (runtime plus 1800s minimum).
+    Use local primary cwd, resume_policy="never" and argv ["codex","exec",
+    "--sandbox","workspace-write",prompt] or ["claude","-p","--permission-mode",
+    "acceptEdits",prompt]. Returns the native work_acquire lane and writer_job
+    instead of a task. Retry only with identical inputs. No raw fallback.
 
     Direct local write-capable agent CLIs receive an implicit repository lease
     unless the caller supplies an explicit path or repository scope. Every
@@ -15034,6 +15098,18 @@ async def _grabowski_task_start_tool(
     """
     _validate_task_consumer_view(view)
     operator._require_operator_capability("durable_job")
+    if isolated_work is not None:
+        if (resume_policy != "never" or cpu_weight != 100 or io_weight != 100
+                or memory_max_bytes is not None or resource_keys is not None
+                or chronik_outbox or chronik_outbox_state_root is not None
+                or chronik_operation != "other" or chronik_component or chronik_bureau_task_id
+                or chronik_pr_number is not None or runtime_python or route_evidence is not None
+                or operation_identity is not None or supersedes_task_id or supersedes_receipt_sha256
+                or force_new_reason or effect_profile is not None):
+            raise ValueError("isolated_work requires resume_policy=never and no task overrides")
+        return await asyncio.to_thread(
+            _start_isolated_agent, host, argv, cwd, runtime_seconds, isolated_work,
+        )
     result = await asyncio.to_thread(
         grabowski_task_start,
         host,
