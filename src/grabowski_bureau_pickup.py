@@ -5960,7 +5960,10 @@ def _resume_same_scope(request, binding, candidate, revision, guard, observe):
     if status.get("run") == run and status.get("claim_intent_sha256") == original["intent_sha256"]:
         _validate_recoverable_orphan(status, original, candidate["acquisition"], identity)
         resources.release_resources(owner, keys, expected_leases=generation)
-        raise BureauPickupError("orphan-scope-apply-rejected")
+        raise BureauPickupError(
+            "orphan-scope-apply-rejected",
+            details={"code": reply.get("code") if isinstance(reply, dict) else None},
+        )
     return status, reply
 
 
@@ -6151,6 +6154,12 @@ def _resume_orphaned_run(
         arguments.extend(scope_options)
     return bureau._invoke_bureau(
         arguments,
+        # Both scoped recovery phases recheck live PR eligibility like a claim.
+        timeout_seconds=(
+            CLAIM_PHASE_TIMEOUT_SECONDS
+            if operation == "orphan-resume" and scope_options
+            else bureau.COMMAND_TIMEOUT_SECONDS
+        ),
         mutation=operation in {"orphan-resume", "active-scope-apply"} and "--scope-amendment-preview" not in arguments,
         required_readback=[
             f"bureau_run:{intent['run_id']}",
