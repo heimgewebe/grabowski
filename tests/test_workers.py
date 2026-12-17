@@ -8035,6 +8035,15 @@ globalThis.fetch = async url => ({
         self.assertEqual(catalog["click_button"]["effect_class"], "network_navigation")
         self.assertFalse(catalog["press_enter"]["requires_text_value"])
 
+    def test_fill_text_receipt_codes_stay_on_semantic_gateway(self):
+        for code in ("field-invalid", "field-unchanged"):
+            self.assertNotIn(code, workers.BROWSER_FORM_RESULT_CODES)
+            result = {"schema_version": 1, "ok": False, "result_code": code, "state": None}
+            receipt = workers._validate_node_browser_semantic_receipt(
+                {"returncode": 1, "stdout": json.dumps(result)}, {"op": "fill_text"})
+            self.assertEqual(workers._browser_outcome_code_from_node(receipt["result_code"]),
+                             code.replace("-", "_"))
+
     def test_browser_semantic_fill_text_binds_secret_to_worker_hmac_without_echo(self) -> None:
         worker = self._running_browser(port=9761)
         text = "unique-nonpublic-example-no-echo"
@@ -9239,6 +9248,14 @@ class NativeFormChromiumTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("GRABOWSKI_REAL_BROWSER_TEST") == "1",
                          "explicit real Chromium test opt-in")
     def test_native_form_states(self):
+        self._native_form_states(typed=False)
+
+    @unittest.skipUnless(os.environ.get("GRABOWSKI_REAL_BROWSER_TEST") == "1",
+                         "explicit real Chromium test opt-in")
+    def test_typed_fill_states(self):
+        self._native_form_states(typed=True)
+
+    def _native_form_states(self, *, typed):
         import functools
         import http.server
         import threading
@@ -9249,8 +9266,25 @@ class NativeFormChromiumTests(unittest.TestCase):
         self.assertTrue(chrome and node, "real Chrome and Node are required")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            fields = """<table><tr><td><input aria-label="Masked cost" type="currency" inputmode="decimal" value="0,00 €"
+ onbeforeinput="if(event.data?.length>1)event.preventDefault()"
+ onblur="count('Commit');setTimeout(()=>{this.value=this.value+' €'},80)"></td></tr></table>
+<input aria-label="Scale trap" inputmode="decimal" value="0,00" onblur="this.value=this.value.replace(',','')">
+<input aria-label="Late refusal" inputmode="decimal" value="0,00" onblur="setTimeout(()=>this.setCustomValidity('invalid'),100)">
+<input aria-label="Intercept" inputmode="decimal" value="0,00" onbeforeinput="event.preventDefault()">
+<input aria-label="Lost field" inputmode="decimal" value="0,00" oninput="this.replaceWith(this.cloneNode())">
+<input aria-label="Native quantity" type=number step=0.01 value="0">
+<input aria-label="Focus thief" inputmode=decimal oninput="this.nextElementSibling.focus()"><input aria-label="Untouched" value="safe">
+<input aria-label="Rate field" inputmode=decimal value="0.00 %" onblur="this.value+=' %'">
+<input aria-label="Plain note" value="Keep" oninput="count('Plain')">
+<input aria-label="Locked field" readonly value="Keep">
+<input aria-label="Label drift" inputmode=decimal oninput="this.setAttribute('aria-label','Reassigned')">
+<input aria-label="Item code" pattern="[0-9]+" inputmode=numeric value="00123"
+ oninput="this.insertAdjacentHTML('afterend','<input aria-label=&quot;Item code extra&quot;>')">
+<input aria-label="Large exact" inputmode=decimal value="9007199254740992.01">
+""" if typed else ""
             (root / "index.html").write_text("""<!doctype html><meta charset=utf-8>
-<title>Native form fixture</title>
+<title>Native form fixture</title>""" + fields + """
 <button type=button style="position:fixed;left:120px;top:170px;z-index:30"
  onclick="document.getElementById('gesture-zone').hidden=false;document.getElementById('pad').hidden=false;this.remove()">Show gestures</button>
 <form id=gesture-zone hidden style="position:fixed;left:0;top:0;z-index:20">
@@ -9420,6 +9454,37 @@ document.querySelector('select').addEventListener('change',()=>{
                     self.assertEqual(len(state["elements"]), 1, state)
                     return call(op, role, name, expected_state=state,
                                 expected_element=state["elements"][0], **more)
+
+                if typed:
+                    def fill(name, value, role="textbox"):
+                        return target("fill_text", role, name, text_value=value)
+
+                    cost = fill("Masked cost", "46,25")
+                    self.assertTrue(cost["ok"], cost)
+                    self.assertEqual(target("read_value", "textbox", "Masked cost")["detail"], {"value": "46,25 €"})
+                    self.assertTrue(fill("Masked cost", "46,25")["already_equal"])
+                    self.assertEqual(len(call("read_state", "heading", "Effect Commit")["state"]["elements"]), 1)
+                    self.assertEqual(fill("Scale trap", "46,25")["result_code"], "navigation-uncorrelated")
+                    self.assertEqual(fill("Late refusal", "46,25")["result_code"], "field-invalid")
+                    self.assertEqual(fill("Intercept", "46,25")["result_code"], "field-unchanged")
+                    self.assertFalse(fill("Lost field", "46,25")["ok"])
+                    self.assertFalse(fill("Focus thief", "46,25")["ok"])
+                    self.assertEqual(target("read_value", "textbox", "Untouched")["detail"], {"value": "safe"})
+                    self.assertTrue(fill("Native quantity", "46,25", "spinbutton")["ok"])
+                    self.assertEqual(target("read_value", "spinbutton", "Native quantity")["detail"], {"value": "46.25"})
+
+                    self.assertFalse(fill("Item code", "123")["already_equal"])
+                    self.assertEqual(len(call("read_state", "textbox", "Item code")["state"]["elements"]), 2)
+                    self.assertTrue(fill("Rate field", "12.5")["ok"])
+                    self.assertTrue(fill("Plain note", "any € text")["ok"])
+                    self.assertTrue(fill("Plain note", "any € text")["already_equal"])
+                    self.assertFalse(fill("Locked field", "new")["ok"])
+                    self.assertFalse(fill("Label drift", "25.6")["ok"])
+                    self.assertFalse(fill("Large exact", "1,234")["ok"])
+                    self.assertFalse(fill("Large exact", "9007199254740993.01")["already_equal"])
+                    self.assertEqual(target("read_value", "textbox", "Large exact")["detail"],
+                                     {"value": "9007199254740993.01"})
+                    return
 
                 self.assertEqual(target("read_value", "textbox", "Extended memo")["detail"],
                                  {"value": "a  b" * 100})
