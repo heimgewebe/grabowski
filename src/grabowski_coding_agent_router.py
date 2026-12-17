@@ -1504,7 +1504,17 @@ def _pool_gate(
         return False, ["cost is unknown or non-zero"], 0.0, False
     if pool.get("payg_fallback_allowed") is not False:
         return False, ["PAYG fallback is not forbidden"], 0.0, False
-    if pool.get("cost_mode") == "subscription_included":
+    # A signed-in account or a metered API with a zero nominal price
+    # does not establish a free entitlement, even with ample quota.
+    mode = pool.get("cost_mode")
+    if mode not in ("subscription_included", "temporary-free-account", "local-compute"):
+        return False, ["no verified zero-cost billing mode"], 0.0, False
+    if mode != "subscription_included" and (
+        pool.get("automatic_overage", False) is not False
+        or pool.get("credits_allowed", False) is not False
+    ):
+        return False, ["overage or purchased credits not excluded"], 0.0, False
+    if mode == "subscription_included":
         if pool.get("automatic_overage") is not False:
             return False, ["automatic subscription overage is not forbidden"], 0.0, False
         if pool.get("credits_allowed") is not False:
@@ -1519,7 +1529,7 @@ def _pool_gate(
         return False, [f"pool status {pool.get('status')}"], 0.0, False
     if pool["active_sessions"] >= int(pool.get("max_concurrency", 1)):
         return False, ["pool concurrency is saturated"], 0.0, False
-    if pool.get("cost_mode") == "temporary-free-account":
+    if mode == "temporary-free-account":
         verified = _parse_time(pool.get("verified_at"))
         freshness = int(pool.get("freshness_seconds", 86400))
         age = (_utc_now() - verified).total_seconds() if verified is not None else None

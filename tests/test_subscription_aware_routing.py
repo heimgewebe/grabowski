@@ -21,6 +21,46 @@ class SubscriptionAwareRoutingTests(unittest.TestCase):
         cls.catalog = json.loads(CATALOG.read_text(encoding="utf-8"))
         cls.routes = {route["id"]: route for route in cls.catalog["routes"]}
 
+    def test_no_enabled_harness_can_turn_quota_into_purchase_authority(self) -> None:
+        for name, pool in self.catalog["quota_pools"].items():
+            state = {"pools": {name: {
+                "verified_at": router._utc_now().isoformat(), "remaining_ratio": 0.9,
+            }}}
+            for field in ("payg_fallback_allowed", "automatic_overage", "credits_allowed"):
+                with self.subTest(pool=name, field=field):
+                    catalog = {"quota_pools": {name: {**pool, field: True}}}
+                    allowed, reasons, _, execution = router._pool_gate(
+                        name, catalog, state, critical=True,
+                    )
+                    self.assertFalse(allowed)
+                    self.assertFalse(execution)
+                    self.assertTrue(reasons)
+
+    def test_free_price_does_not_override_billing_mode(self) -> None:
+        name = "openai-agentic"
+        pool = self.catalog["quota_pools"][name]
+        state = {"pools": {name: {"remaining_ratio": 0.9}}}
+        for mode in ("metered-api", "signed-in-account", "unknown", None, "new-mode"):
+            with self.subTest(mode=mode):
+                catalog = {"quota_pools": {name: {**pool, "cost_mode": mode}}}
+                allowed, reasons, _, execution = router._pool_gate(
+                    name, catalog, state, critical=False,
+                )
+                self.assertFalse(allowed)
+                self.assertFalse(execution)
+                self.assertIn("no verified zero-cost billing mode", reasons)
+
+    def test_existing_free_and_included_pools_keep_their_own_checks(self) -> None:
+        for name in ("openai-agentic", "claude-pro", "opencode-free"):
+            with self.subTest(pool=name):
+                state = {"pools": {name: {
+                    "verified_at": router._utc_now().isoformat(), "remaining_ratio": 0.9,
+                }}}
+                allowed, _, _, execution = router._pool_gate(
+                    name, self.catalog, state, critical=False,
+                )
+                self.assertTrue(allowed and execution)
+
     def test_subscription_baselines_never_authorize_overage_or_api_payg(self) -> None:
         expected_plans = {
             "openai-agentic": "ChatGPT Pro",
