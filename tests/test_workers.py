@@ -8035,6 +8035,15 @@ globalThis.fetch = async url => ({
         self.assertEqual(catalog["click_button"]["effect_class"], "network_navigation")
         self.assertFalse(catalog["press_enter"]["requires_text_value"])
 
+    def test_fill_text_receipt_codes_stay_on_semantic_gateway(self):
+        for code in ("field-invalid", "field-unchanged"):
+            self.assertNotIn(code, workers.BROWSER_FORM_RESULT_CODES)
+            result = {"schema_version": 1, "ok": False, "result_code": code, "state": None}
+            receipt = workers._validate_node_browser_semantic_receipt(
+                {"returncode": 1, "stdout": json.dumps(result)}, {"op": "fill_text"})
+            self.assertEqual(workers._browser_outcome_code_from_node(receipt["result_code"]),
+                             code.replace("-", "_"))
+
     def test_browser_semantic_fill_text_binds_secret_to_worker_hmac_without_echo(self) -> None:
         worker = self._running_browser(port=9761)
         text = "unique-nonpublic-example-no-echo"
@@ -9270,6 +9279,8 @@ class NativeFormChromiumTests(unittest.TestCase):
 <input aria-label="Plain note" value="Keep" oninput="count('Plain')">
 <input aria-label="Locked field" readonly value="Keep">
 <input aria-label="Label drift" inputmode=decimal oninput="this.setAttribute('aria-label','Reassigned')">
+<input aria-label="Item code" pattern="[0-9]+" inputmode=numeric value="00123"
+ oninput="this.insertAdjacentHTML('afterend','<input aria-label=&quot;Item code extra&quot;>')">
 <input aria-label="Large exact" inputmode=decimal value="9007199254740992.01">
 """ if typed else ""
             (root / "index.html").write_text("""<!doctype html><meta charset=utf-8>
@@ -9462,6 +9473,8 @@ document.querySelector('select').addEventListener('change',()=>{
                     self.assertTrue(fill("Native quantity", "46,25", "spinbutton")["ok"])
                     self.assertEqual(target("read_value", "spinbutton", "Native quantity")["detail"], {"value": "46.25"})
 
+                    self.assertFalse(fill("Item code", "123")["already_equal"])
+                    self.assertEqual(len(call("read_state", "textbox", "Item code")["state"]["elements"]), 2)
                     self.assertTrue(fill("Rate field", "12.5")["ok"])
                     self.assertTrue(fill("Plain note", "any € text")["ok"])
                     self.assertTrue(fill("Plain note", "any € text")["already_equal"])

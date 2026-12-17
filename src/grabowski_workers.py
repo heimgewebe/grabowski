@@ -2315,7 +2315,7 @@ BROWSER_FORM_RESULT_CODES = {
     "target-discovery",
     "target-origin",
     "transport",
-    "element-contract", "field-invalid", "field-unchanged",
+    "element-contract",
     "identity-choice",
     "browser-fill",
     "submit-target",
@@ -3581,6 +3581,7 @@ BROWSER_SEMANTIC_RESULT_CODES = {
     "transport",
     "protocol",
     "target-discovery",
+    "field-invalid", "field-unchanged",
     "element-contract",
     "unsafe-control", "unbound-pointer", "focus-required",
     "navigation-error",
@@ -5616,8 +5617,8 @@ function bindTextInput(desired, origin) {
   const initial = el.value;
   const native = type === 'number';
   const unit = /[€£$%]/;
-  const masked = !native && input && (el.inputMode === 'decimal' || /[0-9]/.test(initial) && unit.test(initial) ||
-    !!el.pattern && el.inputMode === 'numeric');
+  const masked = !native && input && (el.inputMode === 'decimal' ||
+    unit.test(initial) && decimal(initial) !== null);
   // Never strip arbitrary separators. Three trailing digits without a
   // declared locale can be grouping or a fraction. Refuse to guess.
   function decimal(value) {
@@ -5720,7 +5721,11 @@ async function fillBoundText(before, expected) {
     }
     const first = await check('verify');
     const state = await readState();
-    if (!sameState(before,state) || await check('verify') !== first)
+    const sameDocument = ['origin','main_frame_id','loader_id','navigation_entry_id']
+      .every(key=>state[key] === before[key]);
+    const retained = state.elements.some(item=>item.backend_node_id === expected.backend_node_id &&
+      item.role === expected.role && item.name === expected.name);
+    if (!sameDocument || !retained || await check('verify') !== first)
       throw new Error('navigation-uncorrelated');
     if (first === 'invalid') throw new Error('field-invalid');
     if (first === 'unchanged') throw new Error('field-unchanged');
