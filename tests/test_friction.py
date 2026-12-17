@@ -301,6 +301,7 @@ class FrictionFailureRuntimeTests(unittest.TestCase):
         fake_operator.HOME = root
         fake_operator._redact = lambda value: value
         fake_operator._require_operator_capability = lambda capability: None
+        fake_operator._maulwurf_runtime_active = lambda: False
         fake_operator._validate_unit = lambda unit: unit
         fake_operator._safe_environment = lambda: {}
         fake_operator._redact_argv = lambda argv: argv
@@ -860,6 +861,40 @@ class FrictionFailureRuntimeTests(unittest.TestCase):
         diagnostics = module.connector_transport_live_diagnostics(limit=1, max_log_lines=25)
         self.assertEqual(diagnostics["transport_health_state"], "indeterminate")
         self.assertEqual(diagnostics["transport_window_state"], "indeterminate_no_recent_activity")
+
+    def test_maulwurf_transport_uses_its_own_user_units(self) -> None:
+        module = self._load_module()
+        module.operator._maulwurf_runtime_active = lambda: True
+        module.FRICTION_LOG.parent.mkdir(parents=True, exist_ok=True)
+        module.FRICTION_LOG.write_text("", encoding="utf-8")
+        expected = {
+            "kleiner-maulwurf-mcp.service",
+            "kleiner-maulwurf-transport-ingress.service",
+            "tunnel-client-kleiner-maulwurf.service",
+        }
+        seen = []
+
+        def observe(argv, **kwargs):
+            self.assertIn("--user", argv)
+            self.assertNotIn("--system", argv)
+            seen.extend(a for a in argv if a.endswith(".service"))
+            return {
+                "returncode": 0, "timed_out": False, "stderr": "",
+                "stdout": "LoadState=loaded\nActiveState=active\n" if argv[0] == "systemctl" else "",
+                "stdout_truncated": False, "stderr_truncated": False,
+            }
+
+        module._run_diagnostic_command = observe
+        result = module.connector_transport_live_diagnostics()
+        self.assertEqual(set(seen), expected)
+        for key in ("service_statuses", "journal_transport_probes",
+                    "response_lifecycle_lookback_probes"):
+            self.assertEqual(set(result[key]), expected)
+        self.assertEqual(result["transport_health_state"], "indeterminate")
+        guidance = module.connector_transport_diagnostics([])["recommended_bounded_probe"]
+        self.assertNotIn("grabowski-operator.service", str(guidance))
+        for name in expected:
+            self.assertIn(name, str(guidance))
 
     def test_connector_transport_live_diagnostics_captures_bounded_runtime_receipt(self) -> None:
         module = self._load_module()
