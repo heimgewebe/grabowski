@@ -325,7 +325,8 @@ class TaskConsumerProjectionTests(unittest.TestCase):
         self.assertEqual(compact["closeout"], self.full["closeout"])
         self.assertNotIn("argv", compact)
 
-    def test_isolated_start_uses_native_lane_once_and_never_falls_back(self) -> None:
+    @patch.object(tasks.fleet, "fleet_host", return_value={"transport": "local", "target": "local"})
+    def test_isolated_start_uses_native_lane_once_and_never_falls_back(self, _host) -> None:
         import grabowski_work_acquire as lanes
 
         with tempfile.TemporaryDirectory() as tmp:
