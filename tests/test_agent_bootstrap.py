@@ -22,6 +22,25 @@ class AgentBootstrapTests(unittest.TestCase):
         spec.loader.exec_module(module)
         return module
 
+    def test_scoped_diagnostics_prefer_failure_over_project_defaults(self) -> None:
+        module = self.load_module()
+        cases = [
+            ("heimgewebe/commonthing", "browser-handshake-timeout", "original effect"),
+            ("heimgewebe/bureau", "cgroup.memory", "memory.stat"),
+            ("grabowski", "process_hang", "wait channels"),
+            ("heim-pc", "Ethernet-drop-reasons", "Partial coverage"),
+            ("commonthing", "ci-runner", "slow step"),
+            ("heimgewebe/bureau", "", "resource owner"),
+            ("heimgewebe/commonthing", "", "--trace retain-on-failure"),
+            ("digitalisierer", "ocr", "output quality"),
+            ("other", "program", "actual worker context"),
+            ("another/commonthing", "", "actual worker context"),
+        ]
+        for repo, component, expected in cases:
+            with self.subTest(repo=repo, component=component):
+                practice = module._diagnostic_practice(repo, component)
+                self.assertIn(expected, practice["next_observation"])
+
     def test_call_shape_allows_one_bounded_read(self) -> None:
         module = self.load_module()
         result = module.call_shape_check(
@@ -423,6 +442,7 @@ class AgentBootstrapTests(unittest.TestCase):
         self.assertEqual(capsule["reuse_before_build"], policy)
         practice = capsule["diagnostic_practice"]
         self.assertIn("regression", practice["when"])
+        self.assertIn("actual worker context", practice["next_observation"])
         self.assertIn("resolved_locator.diagnosticToolkit", practice["host_fallback"])
         self.assertEqual(capsule["countercheck"]["diagnostics"], {
             "tool": policy["host_capability_tool"], "intent": "host.diagnostics",
