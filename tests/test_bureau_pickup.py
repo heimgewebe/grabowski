@@ -1539,6 +1539,33 @@ class BureauPickupTests(unittest.TestCase):
         self.assertEqual(intent["task_id"], validated["task_id"])
         self.assertIsNone(normalized["task_id"])
 
+    def test_scope_resume_deadline_does_not_change_effect_or_readback(self) -> None:
+        request = pickup._normalize_request(
+            {"worker_id": "operator-test", "capabilities": ["repository", "shell"]}
+        )
+        intent = self.intent()
+        for operation, options, timeout, mutation in (
+            ("orphan-resume", ["--scope-amendment-preview"], 90, False),
+            ("orphan-resume", ["--scope-amendment-apply", "a" * 64], 90, True),
+            ("orphan-resume", None, 30, True),
+            ("active-scope-preview", ["--scope-amendment-preview"], 30, False),
+            ("active-scope-apply", ["--scope-amendment-apply", "a" * 64], 30, True),
+        ):
+            with self.subTest(operation=operation, options=options), mock.patch.object(
+                pickup.bureau, "_invoke_bureau", return_value={}
+            ) as invoke:
+                pickup._resume_orphaned_run(
+                    request, intent, {"updated_at": "2026-12-17T00:00:00Z"}, "b" * 64,
+                    revision_proof=intent, operation=operation, scope_options=options,
+                )
+                invoke.assert_called_once()
+                self.assertEqual(timeout, invoke.call_args.kwargs["timeout_seconds"])
+                self.assertIs(mutation, invoke.call_args.kwargs["mutation"])
+                self.assertEqual(
+                    [f"bureau_run:{intent['run_id']}", f"grabowski_leases:{intent['lease_owner_id']}"],
+                    invoke.call_args.kwargs["required_readback"],
+                )
+
     def test_claim_phases_have_bounded_deadline_separate_from_readback(self) -> None:
         request = pickup._normalize_request(
             {"worker_id": "operator-test", "capabilities": ["repository", "shell"]}
