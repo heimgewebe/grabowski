@@ -377,7 +377,7 @@ class TaskConsumerProjectionTests(unittest.TestCase):
                 for change in ({"base_head": "0" * 40}, {"write_paths": []},
                                {"write_paths": ["../outside"]}, {"write_paths": ["link"]},
                                {"write_paths": [".git/config"]}, {"target_path": str(repo)},
-                               {"retention_until_unix": 1}):
+                               {"retention_until_unix": 0}):
                     with patch.dict(work, change), self.assertRaises(ValueError):
                         start()
                 acquire.assert_not_called()

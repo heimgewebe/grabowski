@@ -15026,9 +15026,8 @@ def _start_isolated_agent(
                 or (repo / item).resolve() != repo / item):
             raise ValueError("isolated_work requires canonical relative write_paths")
     retention = work["retention_until_unix"]
-    if (not 120 <= runtime_seconds <= 84600 or type(retention) is not int
-            or retention < int(time.time()) + runtime_seconds + 1800):
-        raise ValueError("isolated_work requires runtime and retention covering closeout")
+    if not 120 <= runtime_seconds <= 84600 or type(retention) is not int or retention <= 0:
+        raise ValueError("isolated_work requires valid runtime and retention")
     # One destination per source even if the command, revision or scope drifts.
     key = hashlib.sha256(f"{cwd}\0{source}".encode()).hexdigest()[:24]
     target = repo.parent / f".grabowski-direct-{key}"
@@ -15036,7 +15035,7 @@ def _start_isolated_agent(
         raise ValueError("isolated_work target must not be a symlink")
     return lanes.grabowski_work_acquire(
         source_kind="direct-user", source_id=source, repo=cwd, base_head=head,
-        controller_actor="grabowski:task-start", scoped_writer_actor=f"scoped-writer:{argv[0]}",
+        controller_actor=lanes.DIRECT_TASK_ACTOR, scoped_writer_actor=f"scoped-writer:{argv[0]}",
         branch=f"feat/direct-{key}", target_path=str(target), write_paths=paths,
         purpose=f"Direct isolated agent {source}", idempotency_key=f"direct-{key}",
         retention_until_unix=retention, ttl_seconds=runtime_seconds + 1800,

@@ -37,6 +37,7 @@ ACTOR_RE = re.compile(r"[A-Za-z0-9._:@/-]{1,256}\Z")
 SHA40_RE = re.compile(r"[0-9a-f]{40}\Z")
 IDEMPOTENCY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
 SUCCESS_STATES = frozenset({"CREATED", "ALREADY_CORRECT"})
+DIRECT_TASK_ACTOR = "grabowski:task-start"
 DIRECT_SOURCE_KINDS = frozenset({"direct", "direct-user"})
 WORK_SOURCE_KINDS = frozenset(
     DIRECT_SOURCE_KINDS | checkouts.TERMINAL_EVIDENCE_SOURCE_KINDS
@@ -6251,6 +6252,12 @@ def acquire_work(
                 "durable_receipt_path": str(receipt_path),
                 "replayed": True,
             }
+        # A lost response must remain replayable with the original hashed
+        # deadline. Only a new direct task writer needs a fresh full lease window.
+        if (writer_argv is not None and existing_writer_job is None
+                and inputs["controller"]["actor"] == DIRECT_TASK_ACTOR
+                and inputs["retention_until_unix"] < checkouts._now() + inputs["ttl_seconds"]):
+            raise ValueError("isolated_work retention must cover runtime and closeout")
         fresh_import = _fresh_base_import_record(existing, inputs)
         fresh_import_reentry = (
             existing is not None and existing.get("state") == "outcome_unknown"
