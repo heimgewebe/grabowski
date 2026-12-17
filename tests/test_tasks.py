@@ -325,6 +325,89 @@ class TaskConsumerProjectionTests(unittest.TestCase):
         self.assertEqual(compact["closeout"], self.full["closeout"])
         self.assertNotIn("argv", compact)
 
+    @patch.object(tasks.fleet, "fleet_host", return_value={"transport": "local", "target": "local"})
+    def test_isolated_start_uses_native_lane_once_and_never_falls_back(self, _host) -> None:
+        import grabowski_work_acquire as lanes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve() / "repo"
+            repo.mkdir()
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+            git("init", "-q", "-b", "main")
+            git("-c", "user.name=Test", "-c", "user.email=t@example.org",
+                "commit", "-qm", "base", "--allow-empty")
+            (repo / "dirty").write_text("keep")
+            (repo / "link").symlink_to("dirty")
+            work = dict(source_id="issue-123", base_head=git("rev-parse", "HEAD"),
+                        write_paths=["src/a.py"], retention_until_unix=int(time.time()) + 86400)
+            argv = ["codex", "exec", "--sandbox", "workspace-write", "fix a"]
+            def start(command=argv, **options):
+                return asyncio.run(tasks._grabowski_task_start_tool(
+                    "heim-pc", command, cwd=str(repo), runtime_seconds=1800,
+                    resume_policy="never", isolated_work=work, **options))
+
+            with (
+                patch.object(tasks.operator, "_require_operator_capability"),
+                patch.object(tasks, "grabowski_task_start") as raw,
+                patch.object(lanes, "grabowski_work_acquire", return_value={"state": "blocked"}) as acquire,
+            ):
+                self.assertEqual(start(), {"state": "blocked"})
+                acquire.assert_called_once()
+                first = acquire.call_args.kwargs
+                self.assertEqual(first["scoped_writer_argv"], argv)
+                self.assertEqual(first["base_head"], work["base_head"])
+                self.assertEqual(first["write_paths"], ["src/a.py"])
+                self.assertEqual(Path(first["target_path"]).parent, repo.parent)
+                self.assertNotEqual(first["target_path"], str(repo))
+                self.assertGreater(first["ttl_seconds"], 1800)
+                acquire.side_effect = TimeoutError
+                with self.assertRaises(TimeoutError):
+                    start()
+                self.assertEqual(acquire.call_args.kwargs, first)
+                acquire.reset_mock()
+                for bad in ([], ["sh", "-c", "true"], argv + ["--cd", str(repo)],
+                            argv[:-1] + ["--help"], ["claude", "--resume", "old"]):
+                    with self.assertRaises(ValueError):
+                        start(bad)
+                for overrides in ({"resource_keys": ["repo:" + str(repo)]},
+                                  {"operation_identity": {}}, {"effect_profile": "read_only"}):
+                    with self.assertRaises(ValueError):
+                        start(**overrides)
+                for change in ({"base_head": "0" * 40}, {"write_paths": []},
+                               {"write_paths": ["../outside"]}, {"write_paths": ["link"]},
+                               {"write_paths": [".git/config"]}, {"target_path": str(repo)},
+                               {"retention_until_unix": 0}):
+                    with patch.dict(work, change), self.assertRaises(ValueError):
+                        start()
+                acquire.assert_not_called()
+                raw.assert_not_called()
+                self.assertEqual((repo / "dirty").read_text(), "keep")
+
+            def inspect_writer(command, *, cwd, runtime_seconds):
+                self.assertEqual(command, argv)
+                self.assertNotEqual(cwd, str(repo))
+                self.assertFalse((Path(cwd) / "dirty").exists())
+                self.assertEqual(subprocess.check_output(
+                    ["git", "-C", cwd, "rev-parse", "HEAD"], text=True).strip(), work["base_head"])
+                raise lanes.ScopedWriterStartPreflight("stop before process launch")
+
+            with (
+                patch.dict(os.environ, GRABOWSKI_WORK_LANE_ROOT=str(repo.parent / "lanes")),
+                patch.object(lanes.resources, "RESOURCE_DB", repo.parent / "resources.sqlite3"),
+                patch.object(lanes.checkouts, "CHECKOUT_DB", repo.parent / "checkouts.sqlite3"),
+                patch.object(lanes.operator, "_require_operator_capability"),
+                patch.object(lanes.operator, "_require_operator_mutation"),
+                patch.object(lanes.operator.base, "_append_audit"),
+                patch.object(lanes.operator, "_start_job", side_effect=AssertionError),
+                patch.dict(lanes.acquire_work.__kwdefaults__, start_writer_fn=inspect_writer),
+            ):
+                result = start()
+                self.assertEqual(result.get("writer_start", {}).get("state"), "preflight_failed",
+                                 str(result)[-1600:])
+                self.assertEqual((repo / "dirty").read_text(), "keep")
+
     def test_start_wrapper_preserves_admission_reuse_and_reroute(self) -> None:
         for response in (
             {"task": self.full, "deduplicated_reuse": {"reused": True},
