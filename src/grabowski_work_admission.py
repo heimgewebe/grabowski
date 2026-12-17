@@ -83,6 +83,7 @@ HARD_BLOCK_CODES = frozenset(
         "lifecycle-owner-ambiguous",
         "target-checkout-unobservable",
         "target-checkout-main",
+        "target-checkout-owned",
         "target-checkout-detached",
         "target-branch-mismatch",
         "target-head-mismatch",
@@ -114,7 +115,16 @@ class WorkAdmissionBlocked(RuntimeError):
     def __init__(self, assessment: dict[str, Any]):
         self.assessment = assessment
         codes = ", ".join(assessment.get("blocker_codes", [])) or "unknown"
-        super().__init__(f"repository work admission blocked: {codes}")
+        hint = ""
+        if assessment.get("operation") == "broad_repository_lease" and (
+            assessment.get("scope_mode") == "repository"
+            and str(assessment.get("owner_id", "")).startswith("task:")
+        ):
+            hint = (
+                ". For independent coding work use agent-execution-happy-path "
+                "with a bounded Source, or start in a clean unowned linked feature checkout"
+            )
+        super().__init__(f"repository work admission blocked: {codes}{hint}")
 
 
 def _canonical_json(value: Any) -> str:
@@ -1206,6 +1216,19 @@ def assess_repository_admission(
         lifecycle_owner = (
             next(iter(lifecycle_owners)) if len(lifecycle_owners) == 1 else None
         )
+        # A fresh pair of leases is not a handoff from a retained or managed owner.
+        if task_existing_target and (
+            state not in {"unclassified_clean", "blocked_unarchived"} or lifecycle_owners
+            or (state == "blocked_unarchived" and not any(
+                isinstance(lease, dict) and lease.get("owner_id") == owner_id
+                and lease.get("blocking") is True
+                for lease in (item.get("coordination") or {}).get("resource_leases", [])
+            ))
+            or not isinstance(item.get("lifecycle"), dict)
+            or any(item["lifecycle"].get(key) is not None
+                   for key in ("binding", "retention", "latest_archive"))
+        ):
+            blockers.append({"code": "target-checkout-owned", "path": path, "state": state})
         requested_target_checkout = task_existing_target or (
             source_kind == "expired_same_owner_lease"
             and isinstance(source_id, str)

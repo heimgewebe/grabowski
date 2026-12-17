@@ -4318,6 +4318,49 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(count, 0)
         self.assertIsNone(tasks.resources.inspect_resource(f"repo:{self.root}"))
 
+    def test_linked_writer_reserves_both_keys_and_compensates_on_denial(self) -> None:
+        repo, linked = self.root / "main", self.root / "isolated"
+        subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+        git = ["git", "-C", str(repo)]
+        subprocess.run(git + ["-c", "user.name=Test", "-c", "user.email=test@example.org",
+                              "commit", "-q", "--allow-empty", "-m", "base"], check=True)
+        subprocess.run(git + ["worktree", "add", "-q", "-b", "fix/example", str(linked)], check=True)
+        (repo / "private").write_text("preserve")
+        keys = [f"path:{linked}", f"repo:{repo}:branch:fix/example"]
+        argv = ["/opt/codex", "exec", "--sandbox", "workspace-write"]
+        with patch.object(tasks.fleet, "fleet_host", return_value=LOCAL_HOST), patch.object(
+            tasks, "_validate_command", return_value=argv
+        ), patch.object(tasks, "_dispatch", return_value=_launcher()) as dispatch, patch.object(
+            tasks.base, "_append_audit"
+        ), patch.object(
+            tasks, "_require_recovery_gate", return_value={"checked_at_unix": 150}
+        ), patch.object(
+            tasks.resources.work_admission, "require_repository_admission",
+            wraps=self.admission_patch.temp_original,
+        ) as gate, patch("grabowski_checkouts.CHECKOUT_DB", self.root / "checkouts.sqlite3"):
+            (linked / "unfinished").write_text("private")
+            with self.assertRaisesRegex(RuntimeError, "dirty-worktree"):
+                tasks.grabowski_task_start("local", argv, cwd=str(linked), runtime_seconds=60)
+            dispatch.assert_not_called()
+            for key in keys:
+                self.assertIsNone(tasks.resources.inspect_resource(key))
+            (linked / "unfinished").unlink()
+            result = tasks.grabowski_task_start("local", argv, cwd=str(linked), runtime_seconds=60)
+            self.assertEqual(gate.call_args.kwargs["operation"], "task_existing_checkout")
+            self.assertEqual(gate.call_args.kwargs["requested_scope"]["resource_keys"], keys)
+            self.assertEqual(result["task"]["resource_keys"], keys)
+            for key in keys:
+                self.assertEqual(tasks.resources.inspect_resource(key)["owner_id"],
+                                 result["task"]["lease_owner_id"])
+            with patch.object(tasks, "_observe", return_value={
+                "state": "running", "observed_at_unix": tasks._now(),
+                "properties": {"LoadState": "loaded", "ActiveState": "active", "SubState": "running"},
+            }), self.assertRaises(tasks.resources.ResourceConflict):
+                tasks.grabowski_task_start("local", argv, cwd=str(linked), runtime_seconds=60)
+            dispatch.assert_called_once()
+            self.assertEqual((repo / "private").read_text(), "preserve")
+            self.assertIsNone(tasks.resources.inspect_resource(f"repo:{repo}"))
+
     def test_mutating_codex_task_implicitly_leases_workspace(self) -> None:
         argv = ["/opt/codex", "exec", "--sandbox", "workspace-write"]
         with patch.object(tasks.fleet, "fleet_host", return_value=LOCAL_HOST), patch.object(

@@ -496,10 +496,7 @@ class WorkAdmissionTests(unittest.TestCase):
         self.assertIn("binding-reconciliation-blocking", result["blocker_codes"])
 
     def test_existing_task_checkout_allows_exact_clean_feature_scope(self) -> None:
-        target = self._linked(
-            state="managed_active_attention",
-            owner="workspace-owner",
-        )
+        target = self._linked(state="unclassified_clean")
         target["head"] = "a" * 40
         target["detached"] = False
         target_path = str(target["path"])
@@ -531,10 +528,12 @@ class WorkAdmissionTests(unittest.TestCase):
             requested_scope=scope,
             target_path=target_path,
             branch=branch,
-            inventory_loader=lambda _repo: {
-                "worktrees": [self._main(dirty=True), target, unrelated],
-                "inventory_sha256": "a" * 64,
-            },
+            inventory_loader=lambda _repo: self._complete_inventory([
+                self._main(dirty=True),
+                *[dict(unrelated, path=f"{target_path}-{i}", branch=f"other/{i}")
+                  for i in range(admission.MAX_WORKTREES + 1)],
+                target,
+            ]),
             reconciliation_loader=lambda _repo: self._reconciliation(),
         )
 
@@ -548,6 +547,8 @@ class WorkAdmissionTests(unittest.TestCase):
 
     def test_existing_task_checkout_fails_closed_on_target_drift_or_foreign_live_work(self) -> None:
         for mutation, expected_code in (
+            ({}, "target-checkout-owned"),
+            ({"lifecycle_state": "retained"}, "target-checkout-owned"),
             ({"status": {"dirty": True}}, "dirty-worktree"),
             ({"head": "b" * 40}, "target-head-mismatch"),
             ({"branch": "feat/other"}, "target-branch-mismatch"),
