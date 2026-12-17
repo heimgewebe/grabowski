@@ -4393,6 +4393,64 @@ def _task_read_routing_advisory(
     }
 
 
+def _linked_writer_scope(workspace: str, requested: list[str]) -> dict[str, Any] | None:
+    """Narrow only a real, independent Git worktree. Never reinterpret a broad lease."""
+    marker = Path(workspace) / ".git"
+    if not marker.is_file() or marker.is_symlink():
+        return None
+    if _local_git_root(
+        workspace, environment=_git_repository_discovery_environment()
+    ) != Path(workspace):
+        return None
+    import grabowski_physical_checkout as physical
+
+    identity = physical.capture_physical_checkout_identity(workspace)
+    common = Path(identity["common_dir"]["path"])
+    git_dir = Path(identity["git_dir"]["path"])
+    if common.name != ".git" or git_dir.parent != common / "worktrees":
+        return None
+    repo = str(common.parent)
+    head, branch = _workspace_scope_identity(workspace)
+    if branch in {"main", "master", "unversioned"} or branch.startswith("detached/"):
+        raise ValueError("direct linked writer requires an attached feature branch")
+    keys = _resource_keys([f"path:{workspace}", f"repo:{repo}:branch:{branch}"])
+    if not set(requested).issubset(keys):
+        # Never turn an explicit repository or additional resource claim into
+        # an implicit checkout claim. A covering path must not bypass admission.
+        if (_workspace_lease_resource_keys(workspace, requested)
+                and f"repo:{workspace}" not in requested):
+            raise ValueError("linked writer scope must match checkout path and branch")
+        return None
+    return {
+        "schema_version": 1,
+        "repository": repo,
+        "worktree": workspace,
+        "head": head,
+        "branch": branch,
+        "resource_keys": keys,
+        "physical_identity": identity,
+    }
+
+
+def _admit_linked_writer(scope: dict[str, Any], task_id: str) -> None:
+    import grabowski_physical_checkout as physical
+
+    contract = dict(scope)
+    identity = contract.pop("physical_identity")
+    owner = _lease_owner(task_id)
+    assessment = resources.work_admission.require_repository_admission(
+        repo=contract["repository"], owner_id=owner,
+        operation="task_existing_checkout", requested_scope=contract,
+        target_path=contract["worktree"], branch=contract["branch"],
+    )
+    if assessment.get("scope_mode") != "exact_checkout":
+        raise RuntimeError("linked writer admission lost its exact checkout")
+    physical.verify_physical_checkout_identity(identity)
+    if _workspace_scope_identity(contract["worktree"]) != (contract["head"], contract["branch"]):
+        raise RuntimeError("linked writer checkout changed during admission")
+    resources.task_lease_delegation_evidence(owner, task_id, contract["resource_keys"])
+
+
 def _task_resource_keys(
     host: str,
     argv: list[str],
@@ -9785,8 +9843,9 @@ def grabowski_task_start(
 ) -> dict[str, Any]:
     """Start one persistent local or fleet task in its own systemd unit.
 
-    Direct local write-capable agent CLIs receive an implicit repository lease
-    unless the caller supplies an explicit path or repository scope. Before any new
+    An isolated linked feature checkout receives exact path and branch leases.
+    For new isolated work use agent-execution-happy-path with a bounded Source.
+    Other direct writers default to a repository lease unless scoped. Before any new
     local writer process starts, its exact checkout first passes the repository admission
     bound to its task resource lease. Task effect classification remains local and
     deterministic; it does not invoke an external checkout sensor. Every task-owned broad
@@ -10020,12 +10079,20 @@ def grabowski_task_start(
         }
     operation_retry_binding = operation_resolution["retry_binding"]
     requested_resources = _resource_keys(resource_keys)
-    task_resources, implicit_workspace_resource = _task_resource_keys(
-        host,
-        command,
-        cwd=working_directory,
-        requested=requested_resources,
+    linked_scope = (
+        _linked_writer_scope(mutating_agent_workspace, requested_resources)
+        if mutating_agent_workspace is not None else None
     )
+    if linked_scope is not None:
+        task_resources = linked_scope["resource_keys"]
+        implicit_workspace_resource = None
+    else:
+        task_resources, implicit_workspace_resource = _task_resource_keys(
+            host,
+            command,
+            cwd=working_directory,
+            requested=requested_resources,
+        )
     workspace_lease_resource_keys = (
         _workspace_lease_resource_keys(
             mutating_agent_workspace, task_resources
@@ -10446,6 +10513,7 @@ def grabowski_task_start(
             {
                 "pending": True,
                 command_identity.TASK_TERMINAL_JOURNAL_BINDING: True,
+                **({"linked_writer_scope": linked_scope} if linked_scope is not None else {}),
                 **({"chronik_release_admission": chronik_release_admission}
                    if chronik_release_admission is not None else {}),
                 **(
@@ -10505,6 +10573,9 @@ def grabowski_task_start(
         ),
     }
     try:
+        # Run under both leases and inside the existing prelaunch compensation.
+        if linked_scope is not None:
+            _admit_linked_writer(linked_scope, task_id)
         if executor_request is not None:
             if executor_intent is None or executor_authority_contract is None:
                 raise RuntimeError(
@@ -10789,6 +10860,7 @@ def grabowski_task_start(
     launcher = {
         **_launch(record),
         command_identity.TASK_TERMINAL_JOURNAL_BINDING: True,
+        **({"linked_writer_scope": linked_scope} if linked_scope is not None else {}),
         **({"chronik_release_admission": chronik_release_admission}
            if chronik_release_admission is not None else {}),
         **(
@@ -11267,6 +11339,20 @@ def grabowski_task_resume(
         raise RuntimeError("Task outcome is unknown; verify the authoritative unit before retry")
     interrupted_recovery_binding = None
     recovery_launcher_bindings: dict[str, Any] = {}
+    previous_launcher = json.loads(record["launcher_json"] or "{}")
+    linked_scope = previous_launcher.get("linked_writer_scope")
+    if "linked_writer_scope" in previous_launcher:
+        workspace = _mutating_agent_workspace(
+            str(record["host"]), command, cwd=str(record["cwd"])
+        )
+        keys = _record_resource_keys(record)
+        if (
+            not isinstance(linked_scope, dict) or workspace is None
+            or keys != linked_scope.get("resource_keys")
+            or _linked_writer_scope(workspace, []) != linked_scope
+        ):
+            raise RuntimeError("linked writer checkout changed before resume")
+        recovery_launcher_bindings["linked_writer_scope"] = linked_scope
     if _interrupted_recovery_context is not None:
         interrupted_recovery_binding = _validate_interrupted_recovery_context(
             _interrupted_recovery_context,
@@ -11446,7 +11532,26 @@ def grabowski_task_resume(
             lease_mode = (
                 "reconciled" if lease_result.get("preserved") else "reacquired"
             )
+    if linked_scope is not None:
+        try:
+            _admit_linked_writer(linked_scope, task_id)
+        except Exception:
+            # Compensate only rows acquired by this attempt. Renewed and
+            # preserved leases still belong to the previous execution.
+            if lease_mode in {"reconciled", "reacquired"}:
+                fresh = [
+                    row for row in lease_result["leases"]
+                    if row["resource_key"] not in lease_result["preserved"]
+                ]
+                if fresh:
+                    resources.release_resources(
+                        lease_owner, [row["resource_key"] for row in fresh],
+                        expected_leases=[resources._release_lease_snapshot(row) for row in fresh],
+                    )
+            raise
     launcher = {**_launch(candidate), command_identity.TASK_TERMINAL_JOURNAL_BINDING: True}
+    if linked_scope is not None:
+        launcher["linked_writer_scope"] = linked_scope
     if task_output_remote_target is not None:
         launcher = {
             **launcher,
