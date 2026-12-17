@@ -33,6 +33,9 @@ class AgentBootstrapTests(unittest.TestCase):
             ("heimgewebe/bureau", "", "resource owner"),
             ("heimgewebe/commonthing", "", "--trace retain-on-failure"),
             ("digitalisierer", "ocr", "output quality"),
+            ("commonthing", "gpu", "nvidia-smi"),
+            ("bureau", "browser", "--trace retain-on-failure"),
+            ("digitalisierer", "queue", "resource owner"),
             ("other", "program", "actual worker context"),
             ("another/commonthing", "", "actual worker context"),
         ]

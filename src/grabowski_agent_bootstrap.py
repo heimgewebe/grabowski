@@ -684,7 +684,14 @@ def _diagnostic_practice(repo: str, subject_component: str) -> dict[str, Any]:
     """Offer one scoped next observation. Never probe a host from bootstrap."""
     # Match component tokens, not substrings or free-form user instructions.
     tokens = set(subject_component.casefold().replace("_", "-").replace(".", "-").split("-"))
-    project = repo.casefold().removeprefix("heimgewebe/")
+    focus = repo.casefold().removeprefix("heimgewebe/")
+    if tokens & {"bureau", "lease", "queue"}:
+        focus = "bureau"
+    elif tokens & {"browser", "playwright", "web", "render"}:
+        focus = "browser"
+    elif tokens & {"ocr", "media", "gpu"}:
+        focus = "digitalisierer"
+
     if tokens & {"timeout", "transport", "handshake", "retry", "mcp"}:
         next_step = (
             "Read original task/job receipt, worker exit signal and transport deadline. "
@@ -710,20 +717,18 @@ def _diagnostic_practice(repo: str, subject_component: str) -> dict[str, Any]:
             "Locate queue, job and slow step on the failing revision. For hung pytest retain "
             "thread stacks before the job limit. For closure growth use nvd diff then nix why-depends."
         )
-    elif tokens & {"bureau", "lease", "queue"} or project == "bureau":
+    elif focus == "bureau":
         next_step = (
             "Inspect original run, last transition, resource owner and release event. "
             "Use EXPLAIN QUERY PLAN only for a demonstrated slow read."
         )
-    elif tokens & {"browser", "playwright", "web", "render"} or project in {
-        "commonthing", "commonworld", "schauwerk",
-    }:
+    elif focus in {"browser", "commonthing", "commonworld", "schauwerk"}:
         next_step = (
             "Check listener and browser startup before navigation, requests and DOM. "
             "For an isolated Playwright test use --trace retain-on-failure on first run. "
             "Keep traces private. Never replay a user write to collect evidence."
         )
-    elif project == "digitalisierer" or tokens & {"ocr", "media", "gpu"}:
+    elif focus == "digitalisierer":
         next_step = (
             "Compare input metadata, stage timing and output quality on the same sample. "
             "Use nvidia-smi before profiling a suspected GPU stage."
