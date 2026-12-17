@@ -2592,10 +2592,21 @@ class WorkAcquireTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "retention must cover"):
                 work_acquire.acquire_work(params, **kwargs)
         acquire.assert_not_called()
-        with patch.object(work_acquire.checkouts, "_now", return_value=now):
+        with (
+            patch.object(work_acquire.checkouts, "_now", return_value=now),
+            patch("grabowski_tasks._workspace_scope_identity", return_value=("f" * 40, "main")) as primary,
+        ):
+            with self.assertRaisesRegex(ValueError, "primary branch HEAD"):
+                work_acquire.acquire_work(params, **kwargs)
+            acquire.assert_not_called()
+            primary.return_value = (params["base_head"], "main")
             first = work_acquire.acquire_work(params, **kwargs)
-        with patch.object(work_acquire.checkouts, "_now", return_value=now + 1):
+        with (
+            patch.object(work_acquire.checkouts, "_now", return_value=now + 1),
+            patch("grabowski_tasks._workspace_scope_identity", return_value=("f" * 40, "main")) as advanced,
+        ):
             second = work_acquire.acquire_work(params, **kwargs)
+            advanced.assert_not_called()
         self.assertEqual(first["writer_job"], second["writer_job"])
         self.assertEqual(second["writer_start"]["state"], "reused")
         self.assertTrue(second["replayed"])

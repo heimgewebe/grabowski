@@ -6255,9 +6255,14 @@ def acquire_work(
         # A lost response must remain replayable with the original hashed
         # deadline. Only a new direct task writer needs a fresh full lease window.
         if (writer_argv is not None and existing_writer_job is None
-                and inputs["controller"]["actor"] == DIRECT_TASK_ACTOR
-                and inputs["retention_until_unix"] < checkouts._now() + inputs["ttl_seconds"]):
-            raise ValueError("isolated_work retention must cover runtime and closeout")
+                and inputs["controller"]["actor"] == DIRECT_TASK_ACTOR):
+            if inputs["retention_until_unix"] < checkouts._now() + inputs["ttl_seconds"]:
+                raise ValueError("isolated_work retention must cover runtime and closeout")
+            from grabowski_tasks import _workspace_scope_identity
+
+            head, branch = _workspace_scope_identity(inputs["repo"])
+            if branch not in {"main", "master"} or head != inputs["base_head"]:
+                raise ValueError("isolated_work requires the exact primary branch HEAD")
         fresh_import = _fresh_base_import_record(existing, inputs)
         fresh_import_reentry = (
             existing is not None and existing.get("state") == "outcome_unknown"

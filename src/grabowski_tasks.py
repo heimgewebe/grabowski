@@ -15013,9 +15013,9 @@ def _start_isolated_agent(
     if (str(repo.resolve(strict=True)) != cwd or not marker.is_dir() or marker.is_symlink()
             or _local_git_root(cwd, environment=_git_repository_discovery_environment()) != repo):
         raise ValueError("isolated_work requires the primary checkout")
-    head, branch = _workspace_scope_identity(cwd)
-    if branch not in {"main", "master"} or head == "0" * 40 or head != work["base_head"]:
-        raise ValueError("isolated_work requires the exact primary branch HEAD")
+    head = work["base_head"]
+    if not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head) or head == "0" * 40:
+        raise ValueError("isolated_work requires an exact base commit")
     paths = work["write_paths"]
     if not isinstance(paths, list) or not paths:
         raise ValueError("isolated_work requires nonempty write_paths")
