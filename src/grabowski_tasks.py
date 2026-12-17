@@ -10513,6 +10513,7 @@ def grabowski_task_start(
             {
                 "pending": True,
                 command_identity.TASK_TERMINAL_JOURNAL_BINDING: True,
+                **({"linked_writer_scope": linked_scope} if linked_scope is not None else {}),
                 **({"chronik_release_admission": chronik_release_admission}
                    if chronik_release_admission is not None else {}),
                 **(
@@ -10859,6 +10860,7 @@ def grabowski_task_start(
     launcher = {
         **_launch(record),
         command_identity.TASK_TERMINAL_JOURNAL_BINDING: True,
+        **({"linked_writer_scope": linked_scope} if linked_scope is not None else {}),
         **({"chronik_release_admission": chronik_release_admission}
            if chronik_release_admission is not None else {}),
         **(
@@ -11337,6 +11339,20 @@ def grabowski_task_resume(
         raise RuntimeError("Task outcome is unknown; verify the authoritative unit before retry")
     interrupted_recovery_binding = None
     recovery_launcher_bindings: dict[str, Any] = {}
+    previous_launcher = json.loads(record["launcher_json"] or "{}")
+    linked_scope = previous_launcher.get("linked_writer_scope")
+    if "linked_writer_scope" in previous_launcher:
+        workspace = _mutating_agent_workspace(
+            str(record["host"]), command, cwd=str(record["cwd"])
+        )
+        keys = _record_resource_keys(record)
+        if (
+            not isinstance(linked_scope, dict) or workspace is None
+            or keys != linked_scope.get("resource_keys")
+            or _linked_writer_scope(workspace, []) != linked_scope
+        ):
+            raise RuntimeError("linked writer checkout changed before resume")
+        recovery_launcher_bindings["linked_writer_scope"] = linked_scope
     if _interrupted_recovery_context is not None:
         interrupted_recovery_binding = _validate_interrupted_recovery_context(
             _interrupted_recovery_context,
@@ -11516,7 +11532,26 @@ def grabowski_task_resume(
             lease_mode = (
                 "reconciled" if lease_result.get("preserved") else "reacquired"
             )
+    if linked_scope is not None:
+        try:
+            _admit_linked_writer(linked_scope, task_id)
+        except Exception:
+            # Compensate only rows acquired by this attempt. Renewed and
+            # preserved leases still belong to the previous execution.
+            if lease_mode in {"reconciled", "reacquired"}:
+                fresh = [
+                    row for row in lease_result["leases"]
+                    if row["resource_key"] not in lease_result["preserved"]
+                ]
+                if fresh:
+                    resources.release_resources(
+                        lease_owner, [row["resource_key"] for row in fresh],
+                        expected_leases=[resources._release_lease_snapshot(row) for row in fresh],
+                    )
+            raise
     launcher = {**_launch(candidate), command_identity.TASK_TERMINAL_JOURNAL_BINDING: True}
+    if linked_scope is not None:
+        launcher["linked_writer_scope"] = linked_scope
     if task_output_remote_target is not None:
         launcher = {
             **launcher,
