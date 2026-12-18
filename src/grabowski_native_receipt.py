@@ -1922,6 +1922,77 @@ def promotion_plan(parameters: dict[str, str] | None) -> dict[str, Any]:
     }
 
 
+def _boot_ingress_identity(live: dict[str, str]) -> str:
+    """Check the user manager's loaded paths, not just files left on disk.
+
+    A successful signed snapshot may come from an emergency runtime drop-in.
+    Keep that path available for recovery, but never promote on its strength.
+    """
+    booted = Path(live["booted"])
+    unit = "grabowski-transport-ingress.service"
+    fields = ("Id", "LoadState", "ActiveState", "SubState", "Transient",
+              "NeedDaemonReload", "FragmentPath", "DropInPaths", "InvocationID", "MainPID")
+    try:
+        result = subprocess.run(
+            [str(booted / "sw/bin/systemctl"), "--user", "show", "--no-pager",
+             "--property=" + ",".join(fields), unit],
+            env={"LC_ALL": "C", "XDG_RUNTIME_DIR": f"/run/user/{os.getuid()}"},
+            capture_output=True, text=True, timeout=5, check=True,
+        )
+    except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("boot ingress observation unavailable") from exc
+    props: dict[str, str] = {}
+    for line in result.stdout.splitlines():
+        key, sep, value = line.partition("=")
+        if not sep or key not in fields or key in props:
+            raise RuntimeError("invalid boot ingress observation")
+        props[key] = value
+    expected = {"Id": unit, "LoadState": "loaded", "ActiveState": "active",
+                "SubState": "running", "Transient": "no", "NeedDaemonReload": "no"}
+    if (set(props) != set(fields) or any(props[k] != v for k, v in expected.items())
+            or not re.fullmatch(r"[1-9][0-9]*", props["MainPID"])
+            or not re.fullmatch(r"[0-9a-f]{32}", props["InvocationID"])
+            or props["InvocationID"] == "0" * 32):
+        raise RuntimeError("boot ingress is not active and current")
+    dropins = props["DropInPaths"].split()
+    targets = []
+    for path in (props["FragmentPath"], *dropins):
+        if (not path.startswith("/") or "\\" in path or ".." in Path(path).parts
+                or path.startswith(("/run/", "/var/run/", "/tmp/"))):
+            raise RuntimeError("temporary or ambiguous boot ingress unit configuration")
+        try:
+            target = Path(path).resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise RuntimeError("unresolved boot ingress unit configuration") from exc
+        if str(target).startswith(("/run/", "/var/run/", "/tmp/")):
+            raise RuntimeError("temporary boot ingress unit target")
+        targets.append(str(target))
+    # systemd resolves the unit directory but keeps the final drop-in symlink.
+    declared = booted / "etc/systemd/user" / (unit + ".d") / "overrides.conf"
+    if declared.is_symlink() or declared.exists():
+        if str(declared.parent.resolve(strict=True) / declared.name) not in dropins:
+            raise RuntimeError("booted ingress override is not loaded")
+    # Reloading the manager can drop a runtime override from DropInPaths
+    # without replacing its running process. Check the generation's existing
+    # interpreter projection when usable, preserving the independent fallback.
+    selector = Path("/run/systemd/generator/grabowski-operator.service.d/ingress-python")
+    selected = None
+    try:
+        try:
+            candidate = os.readlink(selector)
+        except FileNotFoundError:
+            candidate = None
+        if candidate and os.access(candidate, os.X_OK):
+            selected = candidate
+            prefix = os.fsencode(selected) + b"\0-I\0-B\0-m\0grabowski_transport_ingress\0"
+            with (Path("/proc") / props["MainPID"] / "cmdline").open("rb") as stream:
+                if stream.read(len(prefix)) != prefix:
+                    raise RuntimeError("boot ingress does not match the selected interpreter")
+    except OSError as exc:
+        raise RuntimeError("boot ingress process observation unavailable") from exc
+    return _canonical_digest({"loaded": props, "targets": targets, "selected": selected})
+
+
 def _functional_promotion_acceptance(live: dict[str, str]) -> dict[str, Any]:
     """Reuse current runtime/recovery and the existing signed client observation.
 
@@ -2339,6 +2410,7 @@ def _promote_authenticated_testboot(
     observation = _observe_staged_boot_under_lease(
         operator, privileged, repo, live, staging_path, staging_raw, staging,
         require_lease)
+    ingress = _boot_ingress_identity(live)
     acceptance = _functional_promotion_acceptance(live)
     require_lease()
     if admit() != admission or _live_boot_identity() != live:
@@ -2378,6 +2450,8 @@ def _promote_authenticated_testboot(
                 or _canonical_digest(candidate_authority) != digest):
             raise PermissionError("promotion admission binding changed")
         current = _functional_promotion_acceptance(live)
+        if _boot_ingress_identity(live) != ingress:
+            raise RuntimeError("boot ingress changed before promotion")
         if any(current.get(key) != acceptance.get(key) for key in identity_keys):
             raise RuntimeError("functional acceptance identity changed before promotion")
 
