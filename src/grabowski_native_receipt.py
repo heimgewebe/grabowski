@@ -1955,16 +1955,24 @@ def _boot_ingress_identity(live: dict[str, str]) -> str:
             or props["InvocationID"] == "0" * 32):
         raise RuntimeError("boot ingress is not active and current")
     dropins = props["DropInPaths"].split()
+    targets = []
     for path in (props["FragmentPath"], *dropins):
         if (not path.startswith("/") or "\\" in path or ".." in Path(path).parts
                 or path.startswith(("/run/", "/var/run/", "/tmp/"))):
             raise RuntimeError("temporary or ambiguous boot ingress unit configuration")
+        try:
+            target = Path(path).resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise RuntimeError("unresolved boot ingress unit configuration") from exc
+        if str(target).startswith(("/run/", "/var/run/", "/tmp/")):
+            raise RuntimeError("temporary boot ingress unit target")
+        targets.append(str(target))
     # systemd resolves the unit directory but keeps the final drop-in symlink.
     declared = booted / "etc/systemd/user" / (unit + ".d") / "overrides.conf"
     if declared.is_symlink() or declared.exists():
         if str(declared.parent.resolve(strict=True) / declared.name) not in dropins:
             raise RuntimeError("booted ingress override is not loaded")
-    return _canonical_digest(props)
+    return _canonical_digest({"loaded": props, "targets": targets})
 
 
 def _functional_promotion_acceptance(live: dict[str, str]) -> dict[str, Any]:

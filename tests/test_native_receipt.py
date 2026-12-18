@@ -2206,6 +2206,12 @@ class NativePostBootObservationTests(unittest.TestCase):
                 read(original, "ActiveState=active\n")
             with self.assertRaises(RuntimeError):
                 read({k: v for k, v in original.items() if k != "DropInPaths"})
+            with patch.object(Path, "resolve", return_value=Path("/run/user/1000/recovery.conf")):
+                with self.assertRaisesRegex(RuntimeError, "temporary boot ingress unit target"):
+                    read(original)
+            with patch.object(Path, "resolve", side_effect=FileNotFoundError):
+                with self.assertRaisesRegex(RuntimeError, "unresolved"):
+                    read(original)
             show.side_effect = native.subprocess.TimeoutExpired("systemctl", 5)
             with self.assertRaisesRegex(RuntimeError, "unavailable"):
                 native._boot_ingress_identity(self.live)
