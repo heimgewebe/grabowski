@@ -15534,6 +15534,42 @@ class TaskTests(unittest.TestCase):
             self.assertFalse(result["retry_authorized"])
             dispatch.assert_called_once()
 
+    def test_lost_start_readback_binds_requested_and_effective_inputs(self) -> None:
+        for index, (argv, runtime_python) in enumerate((
+            (["python3", "-c", "pass"], True),
+            (["/opt/codex", "exec", "--sandbox", "workspace-write"], False),
+        )):
+            identity = self._operation_identity_fixture(source="de"[index])
+            args = dict(host="local", argv=argv, cwd=str(self.root), runtime_python=runtime_python)
+            with (
+                self.subTest(runtime_python=runtime_python),
+                patch.object(tasks.fleet, "fleet_host", return_value=LOCAL_HOST),
+                patch.object(tasks, "_validate_command", return_value=argv),
+                patch.object(tasks, "_is_local_grabowski_checkout", return_value=True),
+                patch.object(tasks, "GRABOWSKI_RUNTIME_PYTHON", Path(sys.executable)),
+                patch.object(tasks, "_dispatch", return_value=_launcher()) as dispatch,
+                patch.object(tasks.base, "_append_audit"),
+                patch.object(tasks, "_require_recovery_gate", return_value={"checked_at_unix": 123}),
+            ):
+                task = tasks.grabowski_task_start(**args, operation_identity=identity)["task"]
+                if runtime_python:
+                    self.assertEqual(sys.executable, task["argv"][0])
+                else:
+                    self.assertEqual([f"repo:{self.root}"], task["resource_keys"])
+                with patch.object(tasks, "_bind_grabowski_runtime_python", side_effect=AssertionError):
+                    def lookup(**changes):
+                        return asyncio.run(tasks._grabowski_task_start_tool(**{
+                            **args, "operation_identity": {"readback": identity}, **changes,
+                        }))
+
+                    with patch.object(tasks, "grabowski_task_peek", return_value=task):
+                        result = lookup()
+                        self.assertEqual(task["task_id"], result["task"]["task_id"])
+                        self.assertFalse(result["retry_authorized"])
+                        self.assertEqual("outcome_unknown", lookup(runtime_python=not runtime_python)["status"])
+                        self.assertEqual("outcome_unknown", lookup(resource_keys=["host:heim-pc"])["status"])
+                dispatch.assert_called_once()
+
     def test_lost_start_readback_refuses_ambiguous_snapshot(self) -> None:
         with (
             patch.object(tasks.fleet, "fleet_host", return_value=LOCAL_HOST),

@@ -10490,6 +10490,16 @@ def grabowski_task_start(
     executor_lease_binding_journal: dict[str, Any] | None = None
     executor_lease_binding: dict[str, Any] | None = None
     executor_lease_binding_evidence: dict[str, Any] | None = None
+    # Retain hashes only. Runtime interpreter projection and implicit leases
+    # can change between dispatch and a readback after a release.
+    operation_binding = {}
+    if normalized_operation_identity is not None:
+        operation_binding = {
+            "operation_identity": dict(normalized_operation_identity),
+            "start_input_sha256": _start_input_digest(
+                argv, requested_resources, runtime_python, argv_sha256, task_resources,
+            ),
+        }
     record = {
         "task_id": task_id,
         "host": host,
@@ -10548,11 +10558,7 @@ def grabowski_task_start(
                     if retry_binding is not None
                     else {}
                 ),
-                **(
-                    {"operation_identity": dict(normalized_operation_identity)}
-                    if normalized_operation_identity is not None
-                    else {}
-                ),
+                **operation_binding,
                 **(
                     {"operation_retry_binding": dict(operation_retry_binding)}
                     if operation_retry_binding is not None
@@ -10898,11 +10904,8 @@ def grabowski_task_start(
         }
     if retry_binding is not None:
         launcher = {**launcher, "retry_binding": dict(retry_binding)}
-    if normalized_operation_identity is not None:
-        launcher = {
-            **launcher,
-            "operation_identity": dict(normalized_operation_identity),
-        }
+    if operation_binding:
+        launcher = {**launcher, **operation_binding}
     if operation_retry_binding is not None:
         launcher = {
             **launcher,
@@ -15043,9 +15046,19 @@ def _start_isolated_agent(
     )
 
 
+def _start_input_digest(
+    argv: list[str], requested: list[str], runtime_python: bool,
+    effective_argv_sha256: str, effective_keys: list[str],
+) -> str:
+    return _sha256_json({
+        "argv": argv, "requested": requested, "runtime_python": runtime_python,
+        "effective_argv_sha256": effective_argv_sha256, "effective_keys": effective_keys,
+    })
+
+
 def _recover_task_start(
     host: str, argv: list[str], cwd: str | None, resource_keys: list[str] | None,
-    request: dict[str, Any], view: TaskConsumerView,
+    request: dict[str, Any], view: TaskConsumerView, runtime_python: bool,
 ) -> dict[str, Any]:
     """Resolve one lost reply. No fall-through to admission, even on a miss."""
     if set(request) != {"readback"} or not isinstance(request["readback"], dict):
@@ -15055,7 +15068,6 @@ def _recover_task_start(
     if identity is None:
         raise ValueError("readback requires an operation identity")
     digest = identity["operation_identity_sha256"]
-    command = _validate_command(argv)
     keys = _resource_keys(resource_keys)
     envelope = {"no_process_started": True, "retry_authorized": False,
                 "operation_identity_sha256": digest}
@@ -15079,9 +15091,20 @@ def _recover_task_start(
     record = dict(rows[0])
     if (_persisted_task_operation_identity(record) != identity
             or record["host"] != host or record["cwd"] != directory
-            or record["argv_sha256"] != command_identity.argv_sha256(command)
-            or json.loads(record["argv_json"]) != command
-            or _record_resource_keys(record) != keys or record["attempt"] != 1):
+            or record["attempt"] != 1):
+        return unresolved("request_or_attempt_mismatch")
+    effective = _record_resource_keys(record)
+    stored = json.loads(record["argv_json"])
+    if command_identity.argv_sha256(stored) != record["argv_sha256"]:
+        return unresolved("stored_command_mismatch")
+    launcher = json.loads(record["launcher_json"])
+    if "start_input_sha256" in launcher:
+        if launcher["start_input_sha256"] != _start_input_digest(
+            argv, keys, runtime_python, record["argv_sha256"], effective,
+        ):
+            return unresolved("request_or_attempt_mismatch")
+    elif runtime_python or stored != argv or effective != keys:
+        # Legacy receipts cannot prove transformations. Never infer them.
         return unresolved("request_or_attempt_mismatch")
     _require_reused_task_target_identity(record)
     if record["state"] in TASK_STATE_PROJECTIONS["active"]:
@@ -15127,8 +15150,8 @@ async def _grabowski_task_start_tool(
 
     For a transport-sensitive write supply a unique operation_identity before
     launch. After losing the reply, pass operation_identity={"readback": original}
-    with identical host, cwd, argv and resource keys. This observes the original
-    task only. A missing, changed or ambiguous match never authorizes a retry.
+    with identical host, cwd, argv, runtime_python and requested resource keys.
+    This observes the original task only. A missing, changed or ambiguous match never authorizes a retry.
 
     For automatic isolation pass isolated_work with source_id, exact base_head,
     relative write_paths and retention_until_unix (runtime plus 1800s minimum).
@@ -15160,7 +15183,7 @@ async def _grabowski_task_start_tool(
                 or supersedes_receipt_sha256 or force_new_reason):
             raise ValueError("readback cannot be combined with a launch or retry")
         return await asyncio.to_thread(
-            _recover_task_start, host, argv, cwd, resource_keys, operation_identity, view,
+            _recover_task_start, host, argv, cwd, resource_keys, operation_identity, view, runtime_python,
         )
     if isolated_work is not None:
         if (resume_policy != "never" or cpu_weight != 100 or io_weight != 100
