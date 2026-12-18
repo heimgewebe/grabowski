@@ -9,7 +9,8 @@ SCHEMA_VERSION = 1
 MAX_REPOSITORIES = 8
 MAX_TASKS = 500
 MAX_LEASES = 1000
-MAX_WORKTREES = 1000
+MAX_WORKTREES_PER_REPOSITORY = 1000
+MAX_WORKTREES = 3 * MAX_WORKTREES_PER_REPOSITORY
 MAX_WORKERS = 500
 MAX_TMUX_SESSIONS = 500
 MAX_PROCESSES = 1000
@@ -2297,6 +2298,7 @@ def build_current_work_projection(
     view: str = "current",
     limit: int = 20,
     cursor: str | None = None,
+    freeze: bool = False,
 ) -> dict[str, Any]:
     generated_at_unix = _integer(generated_at_unix, "generated_at_unix")
     if view not in CURRENT_WORK_VIEWS:
@@ -2352,7 +2354,7 @@ def build_current_work_projection(
             )
         seen_repositories.add(repository)
         checkout_truncated |= _boolean(payload.get("truncated"), f"checkout_payloads[{index}].truncated")
-        for raw in _records(payload, "worktrees", MAX_WORKTREES, f"checkout[{repository}]"):
+        for raw in _records(payload, "worktrees", MAX_WORKTREES_PER_REPOSITORY, f"checkout[{repository}]"):
             checkouts.append(_checkout(raw, repository))
         if len(checkouts) > MAX_WORKTREES:
             raise CurrentWorkProjectionError(
@@ -2474,40 +2476,10 @@ def build_current_work_projection(
         "repository_filters": repositories,
     }
     snapshot_sha256 = _digest(snapshot_material)
-    offset = _cursor_offset(cursor, snapshot_sha256)
-    if offset > len(projected):
-        raise CurrentWorkProjectionError("cursor offset exceeds live snapshot")
-    page = projected[offset : offset + limit]
-    next_offset = offset + len(page)
-    has_more = next_offset < len(projected)
     state_counts = {
         state: sum(1 for group in projected if group["projection_state"] == state)
         for state in sorted(PROJECTION_STATES)
     }
-    page_positive_bound = sum(1 for group in page if _has_positive_binding(group))
-    page_heuristic_only = sum(1 for group in page if _is_heuristic_only_group(group))
-    page_hygiene = sum(1 for group in page if group["projection_state"] == "hygiene")
-    # Selection is unsafe when hygiene/heuristic inventory crowds out operative surfaces.
-    selection_safe = not (
-        len(page) > 0
-        and page_heuristic_only * 2 >= len(page)
-        and page_positive_bound > 0
-        and any(
-            group["projection_state"] in {"active", "blocking", "resumable"}
-            and _has_positive_binding(group)
-            for group in projected
-        )
-    )
-
-    warnings: list[str] = []
-    if any(source_truncation.values()):
-        warnings.append("one or more source surfaces were truncated")
-    if errors:
-        warnings.append("one or more source surfaces returned errors or malformed records")
-    if not selection_safe:
-        warnings.append(
-            "bounded page mixes heuristic-only hygiene with positively bound work"
-        )
     scope_notes = [
         "repository filters apply only to checkout and checkout-binding reconciliation "
         "sources; aggregate values also include global operator sources and may change "
@@ -2520,7 +2492,7 @@ def build_current_work_projection(
         for group in projected
     )
 
-    return {
+    snapshot = {
         "schema_version": SCHEMA_VERSION,
         "projection": "current-operator-work",
         "view": view,
@@ -2528,27 +2500,12 @@ def build_current_work_projection(
         "snapshot_sha256": snapshot_sha256,
         "repository_filters": repositories,
         "scope_contract": scope_contract,
-        "count": len(page),
+        "work": projected,
         "total_projected": len(projected),
         "total_projected_scope": MIXED_SOURCE_SCOPE,
         "state_counts": state_counts,
         "state_counts_scope": MIXED_SOURCE_SCOPE,
         "convergence_summary_scope": MIXED_SOURCE_SCOPE,
-        "selection": {
-            "authority_or_physical_bound_count": page_positive_bound,
-            "heuristic_only_count": page_heuristic_only,
-            "hygiene_count": page_hygiene,
-            "selection_safe": selection_safe,
-            "scope": "returned_page",
-        },
-        "work": page,
-        "pagination": {
-            "limit": limit,
-            "offset": offset,
-            "has_more": has_more,
-            "next_cursor": f"cw1.{snapshot_sha256[:32]}.{next_offset}" if has_more else None,
-            "snapshot_bound": True,
-        },
         "source_authority": {
             "tasks": "persistent task store",
             "attention": "task store plus create-only decision and outcome receipts",
@@ -2599,7 +2556,6 @@ def build_current_work_projection(
             ),
         },
         "scope_notes": scope_notes,
-        "warnings": warnings,
         "recommended_next_action_scope": MIXED_SOURCE_SCOPE,
         "recommended_next_action": (
             "inspect the first positively bound blocking work group and its authority references"
@@ -2641,4 +2597,70 @@ def build_current_work_projection(
             "repository-scoped total_projected, state_counts or convergence_summary from repository_filters alone",
             "repository-filter-invariant aggregate values from globally sourced work groups",
         ],
+    }
+
+    if freeze:
+        return snapshot
+    return projection_page(snapshot, limit, cursor)
+
+
+def projection_page(
+    snapshot: dict[str, Any], limit: int, cursor: str | None
+) -> dict[str, Any]:
+    """Apply the same selection and coverage rules to fresh and frozen groups."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= PAGE_LIMIT_MAX:
+        raise CurrentWorkProjectionError(f"limit must be between 1 and {PAGE_LIMIT_MAX}")
+    projected = snapshot["work"]
+    snapshot_sha256 = snapshot["snapshot_sha256"]
+    source_truncation = snapshot["source_truncation"]
+    errors = snapshot["source_errors"]
+    offset = _cursor_offset(cursor, snapshot_sha256)
+    if offset > len(projected):
+        raise CurrentWorkProjectionError("cursor offset exceeds live snapshot")
+    page = projected[offset : offset + limit]
+    next_offset = offset + len(page)
+    has_more = next_offset < len(projected)
+    page_positive_bound = sum(1 for group in page if _has_positive_binding(group))
+    page_heuristic_only = sum(1 for group in page if _is_heuristic_only_group(group))
+    page_hygiene = sum(1 for group in page if group["projection_state"] == "hygiene")
+    # Selection is unsafe when hygiene/heuristic inventory crowds out operative surfaces.
+    selection_safe = not (
+        len(page) > 0
+        and page_heuristic_only * 2 >= len(page)
+        and page_positive_bound > 0
+        and any(
+            group["projection_state"] in {"active", "blocking", "resumable"}
+            and _has_positive_binding(group)
+            for group in projected
+        )
+    )
+
+    warnings: list[str] = []
+    if any(source_truncation.values()):
+        warnings.append("one or more source surfaces were truncated")
+    if errors:
+        warnings.append("one or more source surfaces returned errors or malformed records")
+    if not selection_safe:
+        warnings.append(
+            "bounded page mixes heuristic-only hygiene with positively bound work"
+        )
+    return {
+        **snapshot,
+        "count": len(page),
+        "warnings": warnings,
+        "selection": {
+            "authority_or_physical_bound_count": page_positive_bound,
+            "heuristic_only_count": page_heuristic_only,
+            "hygiene_count": page_hygiene,
+            "selection_safe": selection_safe,
+            "scope": "returned_page",
+        },
+        "work": page,
+        "pagination": {
+            "limit": limit,
+            "offset": offset,
+            "has_more": has_more,
+            "next_cursor": f"cw1.{snapshot_sha256[:32]}.{next_offset}" if has_more else None,
+            "snapshot_bound": True,
+        },
     }

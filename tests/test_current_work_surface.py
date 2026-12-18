@@ -1073,17 +1073,85 @@ class CurrentWorkSurfaceTests(unittest.TestCase):
                 [REPOSITORY, "/home/alex/repos/../repos/grabowski"]
             )
 
+    def _freeze(self, count=3):
+        tasks = [dict(task_payload()["tasks"][0], task_id=f"t{n}") for n in range(count)]
+        return surface.current_work.build_current_work_projection(
+            tasks_payload={"tasks": tasks, "pagination": {"has_more": False}},
+            attention_payload={"records": [], "pagination": {"has_more": True}},
+            resources_payload={"leases": [], "truncated": False},
+            checkout_payloads=[{"repository": REPOSITORY, "worktrees": [], "truncated": True}],
+            repository_filters=[REPOSITORY], tmux_payload={"returncode": 0, "stdout": ""},
+            process_payload={"returncode": 0, "lines": []},
+            browser_payload={"workers": [], "has_more": False},
+            gui_payload={"workers": [], "has_more": False},
+            generated_at_unix=123, freeze=True,
+        )
+
+    def test_pinned_cursor_replays_without_any_new_observation(self):
+        frozen = self._freeze()
+        expected = [item["work_id"] for item in frozen["work"]]
+        first = surface._pinned_page(frozen, 1, None)
+        cursor = first["pagination"]["next_cursor"]
+        self.assertTrue(cursor.startswith("cw2."))
+        frozen["work"].clear()
+        with patch.object(surface, "_operator"), patch.object(
+            surface, "ThreadPoolExecutor", side_effect=AssertionError("unexpected live read")
+        ):
+            second = surface.grabowski_current_work([REPOSITORY], limit=2, cursor=cursor)
+            again = surface.grabowski_current_work([REPOSITORY], limit=2, cursor=cursor)
+            self.assertEqual(second, again)
+            for args in [([REPOSITORY], "history"), (["/somewhere-else"], "current")]:
+                with self.assertRaisesRegex(ValueError, "scope"):
+                    surface.grabowski_current_work(*args, cursor=cursor)
+            for limit in [True, 0, 51]:
+                with self.assertRaises(ValueError):
+                    surface.grabowski_current_work([REPOSITORY], limit=limit, cursor=cursor)
+        self.assertEqual([x["work_id"] for x in first["work"] + second["work"]], expected)
+        self.assertFalse(second["pagination"]["has_more"])
+        self.assertTrue(second["pagination"]["snapshot_replay"])
+        self.assertEqual(second["generated_at_unix"], 123)
+        self.assertEqual(second["source_truncation"], first["source_truncation"])
+        self.assertTrue(second["source_truncation"]["checkouts"])
+        self.assertEqual(second["snapshot_sha256"], first["snapshot_sha256"])
+
+    def test_pinned_cursor_revocation_expiration_and_capacity(self):
+        with patch.object(surface, "_SNAPSHOTS", {}), patch.object(surface, "_operator") as op:
+            snap = self._freeze()
+            first = surface._pinned_page(snap, 1, None)
+            cursor = first["pagination"]["next_cursor"]
+            with patch.object(surface, "_principal", return_value="other"):
+                with self.assertRaisesRegex(ValueError, "unavailable"):
+                    surface.grabowski_current_work([REPOSITORY], cursor=cursor)
+            op.return_value._require_operator_capability.side_effect = PermissionError("revoked")
+            with self.assertRaises(PermissionError):
+                surface.grabowski_current_work([REPOSITORY], cursor=cursor)
+            for _ in range(8):
+                last = surface._pinned_page(snap, 1, None)
+            self.assertEqual(len(surface._SNAPSHOTS), 8)
+            with self.assertRaisesRegex(ValueError, "unavailable"):
+                surface.grabowski_current_work([REPOSITORY], cursor=cursor)
+            with patch.object(surface.time, "monotonic", return_value=float("inf")):
+                with self.assertRaisesRegex(ValueError, "expired"):
+                    surface.grabowski_current_work(
+                        [REPOSITORY], cursor=last["pagination"]["next_cursor"]
+                    )
+            self.assertFalse(surface._SNAPSHOTS)
+            with patch.object(surface, "_SNAPSHOT_BYTES", 1):
+                fallback = surface._pinned_page(snap, 1, None)
+            self.assertTrue(fallback["pagination"]["next_cursor"].startswith("cw1."))
+            self.assertFalse(surface._SNAPSHOTS)
+
     def test_multi_repository_observation_shares_the_projection_bound(self) -> None:
         def inventory(repository, **kwargs):
-            count = min(kwargs["max_worktrees"], 2 if repository == "small" else 1000)
+            count = min(kwargs["max_worktrees"], 2 if repository == "small" else 1200)
             return {"repository": repository, "worktrees": [{}] * count,
-                    "truncated": repository != "small", "omitted_worktree_count": 1000 - count}
+                    "truncated": repository != "small", "omitted_worktree_count": max(0, 1200 - count)}
         checkouts = SimpleNamespace(checkout_inventory=inventory,
                                     _strict_inventory_readonly_scope=nullcontext)
         errors = []
         with patch.object(surface, "_module", return_value=checkouts):
             data = surface._checkout_payloads(["large", "small", "large2"], errors)
-        self.assertEqual(sum(len(row["worktrees"]) for row in data), surface.current_work.MAX_WORKTREES)
+        self.assertEqual([len(row["worktrees"]) for row in data], [1000, 2, 1000])
         self.assertEqual([row["repository"] for row in errors], ["large", "large2"])
         self.assertTrue(all(row["error"] == "CheckoutObservationPartial" for row in errors))
 
