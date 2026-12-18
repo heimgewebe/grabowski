@@ -3406,9 +3406,22 @@ def _audit_descriptor_identity(descriptor: int, path: Path) -> tuple[int, ...]:
         raise RuntimeError("Audit log changed while being observed")
     return opened_identity
 
+_AUDIT_EXISTING_ONLY: ContextVar[bool] = ContextVar("audit_existing_only", default=False)
+
+
+@contextmanager
+def _existing_audit_files_only() -> Iterator[None]:
+    """A historical read must never initialize the live audit store."""
+    token = _AUDIT_EXISTING_ONLY.set(True)
+    try:
+        yield
+    finally:
+        _AUDIT_EXISTING_ONLY.reset(token)
+
+
 def _audit_parent(path: Path) -> Path:
     parent = path.parent
-    if parent == STATE_DIR:
+    if parent == STATE_DIR and not _AUDIT_EXISTING_ONLY.get():
         _state_root()
     if parent.is_symlink():
         raise PermissionError("Audit parent directory may not be a symlink")
@@ -3473,12 +3486,18 @@ def _acquire_flock(descriptor: int, *, exclusive: bool) -> None:
 def _audit_coordination_lock(path: Path, *, exclusive: bool):
     parent = _audit_parent(path)
     lock_path = _audit_storage_paths(path)["coordination_lock"]
-    flags = os.O_RDWR | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+    existing_only = _AUDIT_EXISTING_ONLY.get()
+    if exclusive and existing_only:
+        raise PermissionError("exclusive audit access during historical read")
+    mode = os.O_RDONLY if existing_only else os.O_RDWR
+    flags = mode | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
     created = False
     try:
         try:
             descriptor = os.open(lock_path, flags)
         except FileNotFoundError:
+            if existing_only:
+                raise
             try:
                 descriptor = os.open(
                     lock_path,
