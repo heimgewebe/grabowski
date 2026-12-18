@@ -2180,7 +2180,10 @@ class NativePostBootObservationTests(unittest.TestCase):
                     "DropInPaths": "/home/alex/.config/systemd/user/" + unit + ".d/90-local.conf "
                                    + directory + "/overrides.conf"}
 
+        import io
+
         with patch.object(native.subprocess, "run") as show, \
+                patch.object(native.os, "readlink", side_effect=FileNotFoundError) as selector, \
                 patch.object(Path, "is_symlink", return_value=True), \
                 patch.object(Path, "resolve", return_value=Path(directory)):
             def read(props, extra=""):
@@ -2212,6 +2215,20 @@ class NativePostBootObservationTests(unittest.TestCase):
             with patch.object(Path, "resolve", side_effect=FileNotFoundError):
                 with self.assertRaisesRegex(RuntimeError, "unresolved"):
                     read(original)
+            selector.side_effect = None
+            selector.return_value = "/nix/store/current/bin/python3"
+            with patch.object(native.os, "access", return_value=False):
+                self.assertEqual(identity, read(original))
+            with patch.object(native.os, "access", return_value=True):
+                cmd = b"/nix/store/current/bin/python3\0-I\0-B\0-m\0grabowski_transport_ingress\0"
+                with patch.object(Path, "open", return_value=io.BytesIO(cmd + b"--host\0")):
+                    self.assertNotEqual(identity, read(original))
+                with patch.object(Path, "open", return_value=io.BytesIO(b"/old/python3\0")):
+                    with self.assertRaisesRegex(RuntimeError, "selected interpreter"):
+                        read(original)
+                with patch.object(Path, "open", side_effect=ProcessLookupError):
+                    with self.assertRaisesRegex(RuntimeError, "process observation unavailable"):
+                        read(original)
             show.side_effect = native.subprocess.TimeoutExpired("systemctl", 5)
             with self.assertRaisesRegex(RuntimeError, "unavailable"):
                 native._boot_ingress_identity(self.live)

@@ -1972,7 +1972,25 @@ def _boot_ingress_identity(live: dict[str, str]) -> str:
     if declared.is_symlink() or declared.exists():
         if str(declared.parent.resolve(strict=True) / declared.name) not in dropins:
             raise RuntimeError("booted ingress override is not loaded")
-    return _canonical_digest({"loaded": props, "targets": targets})
+    # Reloading the manager can drop a runtime override from DropInPaths
+    # without replacing its running process. Check the generation's existing
+    # interpreter projection when usable, preserving the independent fallback.
+    selector = Path("/run/systemd/generator/grabowski-operator.service.d/ingress-python")
+    selected = None
+    try:
+        try:
+            candidate = os.readlink(selector)
+        except FileNotFoundError:
+            candidate = None
+        if candidate and os.access(candidate, os.X_OK):
+            selected = candidate
+            prefix = os.fsencode(selected) + b"\0-I\0-B\0-m\0grabowski_transport_ingress\0"
+            with (Path("/proc") / props["MainPID"] / "cmdline").open("rb") as stream:
+                if stream.read(len(prefix)) != prefix:
+                    raise RuntimeError("boot ingress does not match the selected interpreter")
+    except OSError as exc:
+        raise RuntimeError("boot ingress process observation unavailable") from exc
+    return _canonical_digest({"loaded": props, "targets": targets, "selected": selected})
 
 
 def _functional_promotion_acceptance(live: dict[str, str]) -> dict[str, Any]:
