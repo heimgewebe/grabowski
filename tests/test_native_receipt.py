@@ -2130,6 +2130,12 @@ class NativePostBootObservationTests(unittest.TestCase):
                                                         return_value=observation))
             accepted = stack.enter_context(patch.object(native, "_functional_promotion_acceptance",
                                                          return_value=acceptance))
+            ingress = stack.enter_context(patch.object(native, "_boot_ingress_identity",
+                                                         return_value="stable"))
+            if failure == "temporary_ingress":
+                ingress.side_effect = RuntimeError("runtime-only recovery")
+            if failure == "ingress_drift":
+                ingress.side_effect = ["stable", "restarted"]
             if failure == "functional":
                 accepted.side_effect = RuntimeError("functional readiness missing")
             if failure == "process_drift":
@@ -2153,7 +2159,7 @@ class NativePostBootObservationTests(unittest.TestCase):
             if failure in ("foreign", "legacy", "unverified"):
                 observe.assert_not_called()
                 accepted.assert_not_called()
-            if failure in ("foreign", "legacy", "unverified", "functional"):
+            if failure in ("foreign", "legacy", "unverified", "functional", "temporary_ingress"):
                 issue.assert_not_called()
                 execute.assert_not_called()
             else:
@@ -2163,6 +2169,69 @@ class NativePostBootObservationTests(unittest.TestCase):
                 self.assertEqual(acceptance, result["pre_promotion_functional_acceptance"])
                 self.assertEqual("promotion_not_started", result["status"])
             return result
+
+    def test_boot_ingress_reads_exact_loaded_user_unit_without_recovery_override(self):
+        unit = "grabowski-transport-ingress.service"
+        directory = "/nix/store/test-user-units/" + unit + ".d"
+        original = {"Id": unit, "LoadState": "loaded", "ActiveState": "active",
+                    "SubState": "running", "Transient": "no", "NeedDaemonReload": "no",
+                    "MainPID": "1928", "InvocationID": "e" * 32,
+                    "FragmentPath": "/home/alex/.config/systemd/user/" + unit,
+                    "DropInPaths": "/home/alex/.config/systemd/user/" + unit + ".d/90-local.conf "
+                                   + directory + "/overrides.conf"}
+
+        import io
+
+        with patch.object(native.subprocess, "run") as show, \
+                patch.object(native.os, "readlink", side_effect=FileNotFoundError) as selector, \
+                patch.object(Path, "is_symlink", return_value=True), \
+                patch.object(Path, "resolve", return_value=Path(directory)):
+            def read(props, extra=""):
+                show.return_value.stdout = "".join(f"{k}={v}\n" for k, v in props.items()) + extra
+                return native._boot_ingress_identity(self.live)
+
+            identity = read(original)
+            self.assertEqual(show.call_args.args[0][-1], unit)
+            self.assertIn("--user", show.call_args.args[0])
+            self.assertTrue(show.call_args.kwargs["check"])
+            self.assertNotEqual(identity, read(dict(original, InvocationID="f" * 32)))
+            for key, value in (
+                ("ActiveState", "failed"), ("MainPID", "0"), ("InvocationID", "bad"),
+                ("NeedDaemonReload", "yes"), ("Transient", "yes"),
+                ("FragmentPath", "/run/user/1000/systemd/user/" + unit),
+                ("DropInPaths", original["DropInPaths"] + " /run/user/1000/systemd/user/"
+                 + unit + ".d/zz-native-ingress-659-recovery.conf"),
+                ("DropInPaths", ""), ("DropInPaths", directory + "/different.conf"),
+            ):
+                with self.subTest(key=key, value=value), self.assertRaises(RuntimeError):
+                    read(dict(original, **{key: value}))
+            with self.assertRaises(RuntimeError):
+                read(original, "ActiveState=active\n")
+            with self.assertRaises(RuntimeError):
+                read({k: v for k, v in original.items() if k != "DropInPaths"})
+            with patch.object(Path, "resolve", return_value=Path("/run/user/1000/recovery.conf")):
+                with self.assertRaisesRegex(RuntimeError, "temporary boot ingress unit target"):
+                    read(original)
+            with patch.object(Path, "resolve", side_effect=FileNotFoundError):
+                with self.assertRaisesRegex(RuntimeError, "unresolved"):
+                    read(original)
+            selector.side_effect = None
+            selector.return_value = "/nix/store/current/bin/python3"
+            with patch.object(native.os, "access", return_value=False):
+                self.assertEqual(identity, read(original))
+            with patch.object(native.os, "access", return_value=True):
+                cmd = b"/nix/store/current/bin/python3\0-I\0-B\0-m\0grabowski_transport_ingress\0"
+                with patch.object(Path, "open", return_value=io.BytesIO(cmd + b"--host\0")):
+                    self.assertNotEqual(identity, read(original))
+                with patch.object(Path, "open", return_value=io.BytesIO(b"/old/python3\0")):
+                    with self.assertRaisesRegex(RuntimeError, "selected interpreter"):
+                        read(original)
+                with patch.object(Path, "open", side_effect=ProcessLookupError):
+                    with self.assertRaisesRegex(RuntimeError, "process observation unavailable"):
+                        read(original)
+            show.side_effect = native.subprocess.TimeoutExpired("systemctl", 5)
+            with self.assertRaisesRegex(RuntimeError, "unavailable"):
+                native._boot_ingress_identity(self.live)
 
     def test_authenticated_admission_reaches_only_exact_existing_dispatch(self):
         result = self.run_authenticated_promotion()
@@ -2176,6 +2245,7 @@ class NativePostBootObservationTests(unittest.TestCase):
         self.assertTrue(result["lease_release_verified"])
         for failure, status in (("revoked", "promotion_blocked"),
                                 ("unverified", "promotion_evidence_unconfirmed"),
+                                ("temporary_ingress", "promotion_blocked"),
                                 ("functional", "promotion_blocked"),
                                 ("lost_dispatch", "promotion_unconfirmed")):
             with self.subTest(failure=failure):
@@ -2197,7 +2267,7 @@ class NativePostBootObservationTests(unittest.TestCase):
                 self.assertFalse(result["effect_started"])
 
     def test_authenticated_admission_rechecks_policy_and_functional_identity(self):
-        for failure in ("revoked", "process_drift", "binding_drift"):
+        for failure in ("revoked", "process_drift", "binding_drift", "ingress_drift"):
             with self.subTest(failure=failure):
                 self.setUp()
                 result = self.run_authenticated_promotion(failure)
