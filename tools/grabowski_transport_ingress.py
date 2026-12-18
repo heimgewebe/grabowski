@@ -8,6 +8,7 @@ import fcntl
 import hashlib
 import hmac
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -584,11 +585,24 @@ def _forward_headers(request: Any, token: str) -> dict[str, str]:
     return result
 
 
+FAILURE_HEADER = "x-grabowski-ingress-failure"
+
+
+def _failure_headers(phase: str, status: int) -> dict[str, str]:
+    # Only local constants and a fresh reference, never client-supplied IDs,
+    # request material or exception text. A lost header cannot prove delivery.
+    reference = secrets.token_hex(16)
+    logging.getLogger(__name__).warning(
+        "ingress_failure phase=%s status=%d ref=%s", phase, status, reference
+    )
+    return {FAILURE_HEADER: reference}
+
+
 def _response_headers(response: Any) -> dict[str, str]:
     result: dict[str, str] = {}
     for name, value in response.headers.items():
         lowered = name.lower()
-        if lowered in HOP_BY_HOP_HEADERS or lowered == "content-length":
+        if lowered in HOP_BY_HOP_HEADERS or lowered in {"content-length", FAILURE_HEADER}:
             continue
         result[name] = value
     return result
@@ -815,7 +829,8 @@ class TransportIngress:
             route = self._route()
         except IngressConfigurationError:
             return JSONResponse(
-                {"error": "routing_selector_unavailable"}, status_code=503
+                {"error": "routing_selector_unavailable"}, status_code=503,
+                headers={"Cache-Control": "no-store", **_failure_headers("selector", 503)},
             )
         declared_length: int | None = None
         content_length = request.headers.get("content-length")
@@ -875,7 +890,7 @@ class TransportIngress:
             return JSONResponse(
                 {"error": "operator_unavailable", "upstream_request_sent": False},
                 status_code=503,
-                headers={"Cache-Control": "no-store"},
+                headers={"Cache-Control": "no-store", **_failure_headers("connect", 503)},
             )
         except BaseException:
             await client.aclose()
@@ -885,10 +900,13 @@ class TransportIngress:
             await upstream.aclose()
             await client.aclose()
 
+        response_headers = _response_headers(upstream)
+        if upstream.status_code in (503, 504):
+            response_headers.update(_failure_headers("upstream", upstream.status_code))
         return StreamingResponse(
             upstream.aiter_raw(),
             status_code=upstream.status_code,
-            headers=_response_headers(upstream),
+            headers=response_headers,
             background=BackgroundTask(close_upstream),
         )
 
