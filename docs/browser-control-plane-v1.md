@@ -1,5 +1,22 @@
 # Browser Control Plane v1
 
+## Feldvertrag vor einer Eingabe prüfen
+
+`diagnose_fill` ist eine Leseaktion im semantischen Gateway. Für das zuvor
+beobachtete Feld genau denselben Filter, Snapshot und Element-Handle wie
+für `fill_text` sowie den beabsichtigten `text_value` verwenden. Der Kandidat
+wird nur zur Vertragsprüfung verwendet. Kein visueller Ersatztreffer,
+keine Eingabe, keine Fokus-, Auswahl- oder Scrollaktion und kein Blur.
+
+`target_detail.reason` unterscheidet Elementtyp, Bindung, Editierbarkeit,
+Dezimalformat, Einheit und Länge. Die übrigen Kategorien beschreiben
+Widget-Struktur, aktive Auswahl und Maskenhinweise. Eine interne Ausnahme
+(`bind_exception`) bleibt von einem fehlenden Ergebnis (`missing_result`)
+getrennt. Ausnahmetexte, DOM-IDs, Namen und Feldinhalte gehören nicht in
+die Diagnose. `eligible` besagt nur, dass die Vorprüfung bestanden ist.
+Weder Fokusübernahme noch Anwendungsannahme oder Persistenz sind bewiesen.
+Ein neuer Versuch erfordert eine neue Zustandsprüfung.
+
 ## Typgebundene Texteingabe
 
 `fill_text` verwendet im persönlichen und verwalteten Tab dasselbe CDP-Ziel.

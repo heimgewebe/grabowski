@@ -625,7 +625,7 @@ PERSONAL_ATTACHMENT_OPERATIONS = frozenset({
     "read_state", "navigate", "activate", "scroll_into_view", "click_button",
     "click_treeitem", "click_gridcell", "hover_button", "fill_text", "press_enter",
     "set_native_value", "verify_native_value",
-    "read_value", "inspect_view", "mouse_move", "mouse_click", "mouse_double_click", "mouse_drag", "mouse_wheel", "key_press",
+    "diagnose_fill", "read_value", "inspect_view", "mouse_move", "mouse_click", "mouse_double_click", "mouse_drag", "mouse_wheel", "key_press",
 })
 PERSONAL_ATTACHMENT_FILES = (
     worker_process.PERSONAL_ATTACHMENT_BINDING,
@@ -3460,7 +3460,13 @@ BROWSER_TARGET_READS = frozenset({"read_value", "inspect_view"})
 BROWSER_TARGET_ACTIONS = BROWSER_TARGET_READS | {
     "mouse_move", "mouse_click", "mouse_double_click", "mouse_drag", "mouse_wheel", "key_press",
 }
+BROWSER_DETAIL_READS = BROWSER_TARGET_READS | {"diagnose_fill"}
 BROWSER_ACTION_CATALOG: dict[str, dict[str, Any]] = {
+    "diagnose_fill": {
+        "effect_class": "read", "requires_element": True,
+        "allowed_element_roles": ("textbox", "spinbutton", "combobox"),
+        "required_adapter_family": "cdp", "requires_text_value": True,
+    },
     "read_value": {"effect_class": "read", "requires_element": True,
                   "required_adapter_family": "cdp"},
     "inspect_view": {"effect_class": "read", "requires_element": True,
@@ -5584,11 +5590,15 @@ function sameState(left, right) {
 }
 
 // Keep raw values in the isolated world. Only a fixed status crosses CDP.
-function bindTextInput(desired, origin) {
+function bindTextInput(desired, origin, diagnose = false) {
   const el = this;
+  // Probe and write use the same eligibility checks. Only fixed categories
+  // cross the diagnostic boundary, never labels, selectors or field contents.
   const input = el instanceof HTMLInputElement;
+  const area = el instanceof HTMLTextAreaElement;
   const type = el.type;
   const root = el.getRootNode();
+  const permitted = input && ['text','search','email','tel','url','number'].includes(type);
   const form = el.form;
   const href = location.href;
   const row = el.closest('tr,[role="row"]');
@@ -5596,24 +5606,56 @@ function bindTextInput(desired, origin) {
   const identities = () => [...Array.from(el.labels || []),
     ...(label || '').split(/\s+/).filter(Boolean).map(id=>root.getElementById(id))];
   const labels = identities().map(node=>[node,node?.textContent]);
-  const sameLabels = () => {
+  const labelState = () => {
     const current = identities();
-    return labels.length === current.length && labels.every(([node,text],i)=>
-      node && node === current[i] && node.isConnected && text === node.textContent);
+    if (labels.some(([node])=>!node)) return 'missing_label';
+    if (labels.some(([node])=>!node.isConnected)) return 'detached_label';
+    if (labels.length !== current.length || labels.some(([node,text],i)=>
+        node !== current[i] || text !== node.textContent)) return 'label_drift';
+    return 'stable';
   };
   const attrs = () => ['name','id','type','role','aria-label','aria-labelledby',
     'autocomplete','inputmode','placeholder','pattern','lang'].map(a=>el.getAttribute(a));
   const signature = JSON.stringify(attrs());
-  const eligible = () => el.isConnected && el.ownerDocument === document &&
-    el.getRootNode() === root && el.form === form && el.closest('tr,[role="row"]') === row &&
-    window.top === window && location.origin === origin && location.href === href &&
-    el.type === type && sameLabels() && signature === JSON.stringify(attrs()) &&
-    !el.readOnly && !el.matches(':disabled') &&
-    !el.closest('[inert],[hidden],[aria-hidden=true],[aria-disabled=true],[aria-readonly=true],[disabled],[readonly]') &&
-    el.getClientRects().length && el.checkVisibility({opacityProperty:true,visibilityProperty:true}) &&
-    !/\b(?:username|current-password|new-password|one-time-code|webauthn|cc-[\w-]+)\b/i.test(el.autocomplete || '');
-  if (!(input && ['text','search','email','tel','url','number'].includes(type) ||
-      el instanceof HTMLTextAreaElement) || !eligible()) return null;
+  function binding() {
+    if (!el.isConnected || el.ownerDocument !== document || el.getRootNode() !== root)
+      return 'detached';
+    if (window.top !== window || location.origin !== origin || location.href !== href)
+      return 'document';
+    if (el.form !== form || el.closest('tr,[role="row"]') !== row) return 'owner_drift';
+    if (el.type !== type || signature !== JSON.stringify(attrs())) return 'attribute_drift';
+    return labelState();
+  }
+  function editability() {
+    if (el.readOnly) return 'readonly';
+    if (el.matches(':disabled')) return 'disabled';
+    if (el.closest('[inert],[hidden],[aria-hidden=true]')) return 'inert_hidden';
+    if (el.closest('[aria-disabled=true],[aria-readonly=true]')) return 'aria_locked';
+    if (el.closest('[disabled],[readonly]')) return 'attribute_locked';
+    if (!el.getClientRects().length ||
+        !el.checkVisibility({opacityProperty:true,visibilityProperty:true})) return 'invisible';
+    if (/\b(?:username|current-password|new-password|one-time-code|webauthn|cc-[\w-]+)\b/i.test(
+        el.autocomplete || '')) return 'protected';
+    return permitted || area ? 'editable' : 'unsupported';
+  }
+  const eligible = () => binding() === 'stable' && editability() === 'editable';
+  function report(reason, mode = 'unchecked') {
+    if (!diagnose) return null;
+    const active = root.activeElement === el;
+    const focus = !active ? 'elsewhere' : (permitted || area) &&
+      el.selectionStart === 0 && el.selectionEnd === el.value.length && el.selectionEnd > 0
+      ? 'selected' : 'focused';
+    const kind = permitted ? type : area ? 'textarea' : input ? 'other_input' :
+      el.isContentEditable ? 'contenteditable' : el.localName.includes('-') ? 'custom' : 'other';
+    const widget = root instanceof ShadowRoot ? 'shadow' : el.shadowRoot ? 'shadow_host' :
+      el.querySelector('input,textarea,[contenteditable=true]') ? 'nested' :
+      el.closest('[role=combobox]') ? 'combobox' : row ? 'row' : 'direct';
+    return {reason,kind,widget,focus,mode,binding:binding(),editability:editability(),
+      decimalHint:el.inputMode === 'decimal',patternHint:el.hasAttribute('pattern')};
+  }
+  if (!permitted && !area) return report('element_type');
+  if (binding() !== 'stable') return report('binding');
+  if (editability() !== 'editable') return report('editability');
   const initial = el.value;
   const native = type === 'number';
   const unit = /[€£$%]/;
@@ -5632,10 +5674,14 @@ function bindTextInput(desired, origin) {
   }
   const amount = native || masked ? decimal(desired) : null;
   const previous = masked ? decimal(initial) : null;
-  if (native && (!amount || amount.unit || /,\d{3}$/.test(amount.text)) ||
-      masked && (!amount || amount.unit && amount.unit !== previous?.unit)) return null;
+  const mode = native ? 'number' : masked ? 'masked' : 'plain';
+  if ((native || masked) && !amount) return report('invalid_decimal',mode);
+  if (native && /,\d{3}$/.test(amount.text)) return report('ambiguous_separator',mode);
+  if (amount?.unit && (native || amount.unit !== previous?.unit)) return report('unit_mismatch',mode);
   const text = native ? amount.text.replace(',','.') : masked ? amount.text : desired;
-  if (masked && text.length > 48 || el.maxLength >= 0 && text.length > el.maxLength) return null;
+  if (masked && text.length > 48) return report('mask_length',mode);
+  if (el.maxLength >= 0 && text.length > el.maxLength) return report('maxlength',mode);
+  if (diagnose) return report('eligible',mode);
   const equal = () => {
     if (!amount) return el.value === desired;
     const actual = decimal(el.value);
@@ -5648,7 +5694,7 @@ function bindTextInput(desired, origin) {
     if (!eligible()) return 'lost';
     if (step === 'inspect') {
       if (equal()) return invalid() ? 'invalid' : 'equal';
-      return masked ? 'masked' : native ? 'number' : 'plain';
+      return mode;
     }
     if (step === 'select') {
       if (el.value !== initial) return 'lost';
@@ -5673,6 +5719,7 @@ function bindTextInput(desired, origin) {
 }
 
 async function fillBoundText(before, expected) {
+  const diagnose = request.op === 'diagnose_fill';
   const value = request.text_value;
   if (typeof value !== 'string' || !value || Buffer.byteLength(value,'utf8') > 2048 ||
       value.includes('\u0000')) throw new Error('element-contract');
@@ -5685,9 +5732,18 @@ async function fillBoundText(before, expected) {
   try {
     const bound = await call('Runtime.callFunctionOn', {
       objectId,functionDeclaration:bindTextInput.toString(),
-      arguments:[{value},{value:before.origin}],returnByValue:false
+      arguments:[{value},{value:before.origin},{value:diagnose}],returnByValue:diagnose,
+      silent:diagnose, userGesture:false
     });
     guard = bound.result?.objectId;
+    if (diagnose) {
+      // No page exception messages, field values or raw DOM identifiers.
+      const detail = bound.exceptionDetails ? {reason:'bind_exception'} :
+        bound.result?.value ?? {reason:'missing_result'};
+      const state = await readState();
+      if (!sameState(before,state)) throw new Error('stale-snapshot');
+      return {state,detail};
+    }
     if (bound.exceptionDetails || !guard) throw new Error('element-contract');
     async function check(step) {
       const result = await call('Runtime.callFunctionOn',{
@@ -6168,7 +6224,7 @@ try {
     } finally {
       try {await call('Runtime.releaseObject',{objectId});} catch {}
     }
-  } else if (['click_button', 'fill_text', 'press_enter'].includes(request.op)) {
+  } else if (['click_button', 'fill_text', 'press_enter'].includes(request.op) || request.op === 'diagnose_fill') {
     const before = await readState();
     if (!sameState(before, request.expected_state)) throw new Error('stale-snapshot');
     const expectedElement = request.expected_element;
@@ -6177,7 +6233,7 @@ try {
       expectedElement && element.backend_node_id === expectedElement.backend_node_id &&
       element.role === expectedElement.role && element.name === expectedElement.name
     );
-    if (request.op === 'fill_text') {
+    if (request.op === 'fill_text' || request.op === 'diagnose_fill') {
       if (!selected || !['textbox','spinbutton','combobox'].includes(selected.role))
         throw new Error('element-contract');
       const result = await fillBoundText(before,selected);
@@ -7159,6 +7215,26 @@ class CDPAdapter:
         raise NotImplementedError
 
 
+_FILL_DIAGNOSTIC_CODES = {
+    "kind": "text search email tel url number textarea other_input contenteditable custom other".split(),
+    "widget": "shadow shadow_host nested combobox row direct".split(),
+    "focus": "selected focused elsewhere".split(),
+    "mode": "unchecked masked number plain".split(),
+    "binding": "missing_label detached_label label_drift stable detached document owner_drift attribute_drift".split(),
+    "editability": "readonly disabled inert_hidden aria_locked attribute_locked invisible protected editable unsupported".split(),
+    "reason": "element_type binding editability invalid_decimal unit_mismatch ambiguous_separator mask_length maxlength eligible".split(),
+}
+
+
+def _valid_fill_diagnostic(detail: dict[str, Any]) -> bool:
+    if set(detail) == {"reason"}:
+        return detail["reason"] in ("missing_result", "bind_exception")
+    flags = {"decimalHint", "patternHint"}
+    return (set(detail) == set(_FILL_DIAGNOSTIC_CODES) | flags
+            and all(type(detail[key]) is bool for key in flags)
+            and all(detail[key] in codes for key, codes in _FILL_DIAGNOSTIC_CODES.items()))
+
+
 def _valid_field_detail(detail: dict[str, Any]) -> bool:
     if set(detail) == {"value"}:
         return isinstance(detail["value"], str)
@@ -7244,7 +7320,7 @@ class ChromeCDPAdapter(CDPAdapter):
         state = self._selected_state(payload["state"])
         if intent["action_kind"] == "fill_text" and payload.get("already_equal") is True:
             state["already_equal"] = True
-        if intent["action_kind"] in BROWSER_TARGET_READS:
+        if intent["action_kind"] in BROWSER_DETAIL_READS:
             detail = payload.get("detail")
             if not isinstance(detail, dict) or len(_canonical_json(detail).encode()) > 49152:
                 raise _BrowserSemanticError("protocol")
@@ -7254,6 +7330,9 @@ class ChromeCDPAdapter(CDPAdapter):
                         or not re.fullmatch(r"/9j/[A-Za-z0-9+/]+=*", detail["jpeg"])
                         or any(type(detail[k]) is not int or not 0 <= detail[k] <= 32768
                                for k in ("left", "top", "width", "height"))):
+                    raise _BrowserSemanticError("protocol")
+            elif intent["action_kind"] == "diagnose_fill":
+                if not _valid_fill_diagnostic(detail):
                     raise _BrowserSemanticError("protocol")
             elif not _valid_field_detail(detail):
                 raise _BrowserSemanticError("protocol")
@@ -8218,7 +8297,7 @@ def browser_semantic_act(
                 ok=False,
                 result_code=_browser_outcome_code_from_node(exc.result_code),
                 effect_state=(
-                    "not_applicable" if action_kind in BROWSER_TARGET_READS | {"verify_native_value"}
+                    "not_applicable" if action_kind in BROWSER_DETAIL_READS | {"verify_native_value"}
                     else "observed" if action_kind == "fill_text" and exc.result_code in {"field-invalid", "field-unchanged"}
                     else "not_started" if action_kind in BROWSER_EXACT_POINTER_ACTIONS
                     and exc.result_code in {"element-contract", "stale-snapshot"}
@@ -8227,7 +8306,7 @@ def browser_semantic_act(
                 pre_observation=pre_observation,
                 post_observation=None,
             )
-        effect_state = "not_applicable" if action_kind in BROWSER_TARGET_READS | {"verify_native_value"} else "observed"
+        effect_state = "not_applicable" if action_kind in BROWSER_DETAIL_READS | {"verify_native_value"} else "observed"
     already_equal = action_kind == "fill_text" and post_state.get("already_equal") is True
     outcome = _browser_outcome(
         action,
@@ -8237,7 +8316,7 @@ def browser_semantic_act(
         pre_observation=pre_observation,
         post_observation=_browser_observation(identifier, post_state, handle_key),
     )
-    if action_kind in BROWSER_TARGET_READS:
+    if action_kind in BROWSER_DETAIL_READS:
         outcome["target_detail"] = post_state["target_detail"]
     return outcome
 
@@ -8306,12 +8385,14 @@ def _browser_semantic_catalog() -> dict[str, Any]:
                     "requires_bound_navigation_target", False
                 ),
                 "requires_text_value": spec.get("requires_text_value", False),
+                **({"returns_target_detail": True, "target_modes": ["snapshot"]}
+                   if action_kind == "diagnose_fill" else {}),
                 **({"allowed_element_roles": list(spec["allowed_element_roles"])}
                    if "allowed_element_roles" in spec else {}),
                 **({"semantic_target_resolvable": True, "requires_exact_origin_role_name": True}
                    if action_kind in BROWSER_NATIVE_FORM_ACTIONS | BROWSER_EXACT_POINTER_ACTIONS else {}),
                 **({"target_modes": ["exact", "visual"],
-                    "returns_target_detail": action_kind in BROWSER_TARGET_READS,
+                    "returns_target_detail": action_kind in BROWSER_DETAIL_READS,
                     **({"text_value_format": "signed vertical delta, 1..1200 CSS pixels"}
                        if action_kind == "mouse_wheel" else {}),
                     **({"text_value_format": "relative dx,dy within one surface"}
@@ -8816,10 +8897,10 @@ def browser_semantic_gateway(
             requested_element_id=outcome["requested_element_id"],
             pre_action_snapshot_id=outcome["pre_action_snapshot_id"],
             post_action_snapshot_id=outcome["post_action_snapshot_id"],
-            observation=outcome["observation"],
+            observation=None if action_kind == "diagnose_fill" else outcome["observation"],
             target_hmac_sha256=outcome["target_hmac_sha256"],
         )
-        if action_kind in BROWSER_TARGET_READS and outcome["ok"] is True:
+        if action_kind in BROWSER_DETAIL_READS and outcome["ok"] is True:
             result["target_detail"] = outcome["target_detail"]
         if action_kind == "download_audio" and outcome["ok"] is True:
             result["artifact"] = outcome["artifact"]

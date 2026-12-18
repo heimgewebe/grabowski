@@ -573,7 +573,7 @@ const attachedOperations = new Set([
   'read_state', 'navigate', 'activate', 'scroll_into_view', 'click_button',
   'click_treeitem', 'click_gridcell', 'hover_button', 'fill_text', 'press_enter',
   'set_native_value', 'verify_native_value',
-  'read_value', 'inspect_view', 'mouse_move', 'mouse_click', 'mouse_double_click',
+  'diagnose_fill', 'read_value', 'inspect_view', 'mouse_move', 'mouse_click', 'mouse_double_click',
   'mouse_drag', 'mouse_wheel', 'key_press',
 ]);
 const attachedPageMethods = new Set([
@@ -988,7 +988,7 @@ async function runPersonalAttachment(bindingPath) {
           }
           busy = true;
           executing = true;
-          readOnly = ['read_state','read_value','inspect_view','verify_native_value'].includes(request.op);
+          readOnly = ['read_state','diagnose_fill','read_value','inspect_view','verify_native_value'].includes(request.op);
           clearTimeout(timer);
           timer = setTimeout(() => stop(1, 'request-timeout'), request.timeout_ms + 3000);
           const outcome = await runSemantic(request, transport);
