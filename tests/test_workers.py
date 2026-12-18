@@ -8122,6 +8122,38 @@ globalThis.fetch = async url => ({
             self.assertNotIn(value, json.dumps(outcome))
             self.assertNotIn(value, json.dumps([call.args[0] for call in audit.call_args_list]))
 
+    def test_diagnose_fill_gateway_private_read_only(self):
+        worker = self._running_browser(port=9766)
+        before = self._semantic_state_payload(elements=[{
+            "backend_node_id": "201", "role": "textbox", "name": "Private label",
+        }])
+        detail = dict(reason="binding", binding="missing_label", kind="text",
+                      widget="row", focus="selected", mode="unchecked",
+                      editability="editable", decimalHint=True, patternHint=False)
+        self.assertIn("diagnose_fill", workers.PERSONAL_ATTACHMENT_OPERATIONS)
+        self.assertTrue(workers._valid_fill_diagnostic({"reason": "bind_exception"}))
+        for bad in (dict(detail, value="secret"), dict(detail, reason="secret"),
+                    dict(detail, focus="raw"), dict(detail, decimalHint=1), {"reason": "eligible"}):
+            self.assertFalse(workers._valid_fill_diagnostic(bad))
+        with patch.object(workers.operator, "_require_operator_capability"), patch.object(
+            workers.operator, "_require_operator_mutation"
+        ) as mutate, patch.object(
+            workers, "_observe", return_value=self._running_observation()
+        ), patch.object(
+            workers, "_run_node_browser_semantic", side_effect=[before, before, dict(before, detail=detail)]
+        ) as node, patch.object(workers.base, "_append_audit_with_digest", return_value="a" * 64) as audit:
+            snap = workers.browser_semantic_observe(worker["worker_id"])
+            result = workers.grabowski_browser_worker_semantic(
+                worker["worker_id"], "act", action_kind="diagnose_fill",
+                snapshot_id=snap["snapshot_id"], element_id=snap["elements"][0]["element_id"],
+                text_value="candidate-marker")
+        self.assertEqual(node.call_args.args[1]["op"], "diagnose_fill")
+        self.assertEqual(result["target_detail"], detail)
+        self.assertEqual(result["effect_state"], "not_applicable")
+        mutate.assert_not_called()
+        for token in ("candidate-marker", "Private label", "backend_node_id"):
+            self.assertNotIn(token, repr(result) + repr(audit.call_args_list))
+
     def test_browser_target_value_is_complete_and_absent_from_audit(self) -> None:
         worker = self._running_browser(port=9766)
         selection = {"role": "textbox", "name_contains": "Memo",
@@ -9281,6 +9313,16 @@ class NativeFormChromiumTests(unittest.TestCase):
 <input aria-label="Label drift" inputmode=decimal oninput="this.setAttribute('aria-label','Reassigned')">
 <input aria-label="Item code" pattern="[0-9]+" inputmode=numeric value="00123"
  oninput="this.insertAdjacentHTML('afterend','<input aria-label=&quot;Item code extra&quot;>')">
+<div role=textbox aria-label="Shell"><input aria-label="Inner"></div>
+<input aria-label="Broken reference" aria-labelledby="absent-id" value="sensitive-marker">
+<input aria-label="Short entry" maxlength=3 value="abc">
+<input aria-label="Probe count" value="0" readonly id="counter">
+<script>
+for (const name of ['focus','blur','input','change','select','keydown','keyup','beforeinput'])
+  document.addEventListener(name,e=>{
+    if(e.target.getAttribute('aria-label')==='Masked cost') document.getElementById('counter').value++;
+  },true);
+</script>
 <input aria-label="Large exact" inputmode=decimal value="9007199254740992.01">
 """ if typed else ""
             (root / "index.html").write_text("""<!doctype html><meta charset=utf-8>
@@ -9458,6 +9500,26 @@ document.querySelector('select').addEventListener('change',()=>{
                 if typed:
                     def fill(name, value, role="textbox"):
                         return target("fill_text", role, name, text_value=value)
+
+                    def diagnose(name, value="46,25"):
+                        result = target("diagnose_fill", "textbox", name, text_value=value)
+                        self.assertTrue(result["ok"], result.get("result_code"))
+                        self.assertTrue(workers._valid_fill_diagnostic(result["detail"]))
+                        return result["detail"]
+
+                    detail = diagnose("Masked cost")
+                    self.assertEqual((detail["reason"], detail["mode"], detail["widget"], detail["focus"]),
+                                     ("eligible", "masked", "row", "elsewhere"))
+                    self.assertEqual(diagnose("Masked cost", "bad")["reason"], "invalid_decimal")
+                    self.assertEqual(diagnose("Masked cost", "1.25 %")["reason"], "unit_mismatch")
+                    self.assertEqual(diagnose("Short entry")["reason"], "maxlength")
+                    self.assertEqual(diagnose("Locked field")["editability"], "readonly")
+                    self.assertEqual(diagnose("Shell")["widget"], "nested")
+                    broken = diagnose("Broken reference")
+                    self.assertEqual(broken["binding"], "missing_label")
+                    self.assertNotIn("sensitive-marker", repr(broken))
+                    self.assertEqual(target("read_value", "textbox", "Probe count")["detail"], {"value": "0"})
+                    self.assertEqual(target("read_value", "textbox", "Masked cost")["detail"], {"value": "0,00 €"})
 
                     cost = fill("Masked cost", "46,25")
                     self.assertTrue(cost["ok"], cost)
