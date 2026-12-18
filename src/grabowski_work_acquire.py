@@ -1040,6 +1040,16 @@ def _terminal_closeout_audit_lookup(
             if len(lines) != segment.records:
                 raise RuntimeError("verified audit segment record count changed")
             for line in lines:
+                # The snapshot has already verified the chain and the loader
+                # checked the segment bytes. Only skip projection for objects
+                # that cannot contain the transition key. JSON permits escaped
+                # ASCII in keys, so retain every possible Unicode escape.
+                if (
+                    b'"terminal_transition_sha256"' not in line
+                    and b"\\u" not in line
+                    and line.lstrip().startswith(b"{")
+                ):
+                    continue
                 record = json.loads(line.decode("utf-8"))
                 if not isinstance(record, dict):
                     raise RuntimeError("verified audit chain yielded a non-object record")
