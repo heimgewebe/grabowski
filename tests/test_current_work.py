@@ -1531,6 +1531,37 @@ class CurrentWorkProjectionTests(unittest.TestCase):
         self.assertFalse(summary["finishable_chain_prioritized"])
         self.assertEqual(summary["cleanup_ready_closed_not_cleaned_count"], 0)
 
+    def test_mixed_sources_paginate_beyond_one_thousand_groups(self) -> None:
+        other = "/home/alex/repos/bureau"
+        tasks = [task(f"item{i}") for i in range(2)]
+        inputs = dict(
+            tasks_payload={"tasks": tasks, "pagination": {"has_more": False}},
+            repository_filters=[REPOSITORY, other],
+            checkout_payloads=[
+                {"repository": repo, "worktrees": [
+                    checkout(f"tree{i}", f"{repo}/tree{i}", dirty=True)
+                    for i in range(base, base + 500)
+                ]} for repo, base in ((REPOSITORY, 0), (other, 500))
+            ],
+            resources_payload={"leases": [lease("task:item0", "path:/tmp/bound")]},
+            limit=50,
+        )
+        page = project(**inputs)
+        self.assertEqual(page["total_projected"], 1002)
+        seen = []
+        for _ in range(21):
+            seen.extend(item["work_id"] for item in page["work"])
+            if not page["pagination"]["has_more"]:
+                break
+            page = project(**inputs, cursor=page["pagination"]["next_cursor"])
+        self.assertFalse(page["pagination"]["has_more"])
+        self.assertEqual(len(seen), 1002)
+        self.assertEqual(len(set(seen)), 1002)
+        self.assertIn("task:item0", seen)
+        inputs["checkout_payloads"][1]["worktrees"].append(checkout("extra", "/tmp/extra"))
+        with self.assertRaisesRegex(current_work.CurrentWorkProjectionError, "combined worktrees"):
+            project(**inputs)
+
     def test_pagination_is_snapshot_bound_and_deterministic(self) -> None:
         tasks = [task("task1", updated=30), task("task2", updated=20)]
         first = project(
