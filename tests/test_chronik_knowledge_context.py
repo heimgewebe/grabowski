@@ -66,6 +66,47 @@ class KnowledgeQueryTests(unittest.TestCase):
             selectors=selectors or {"repo": "heimgewebe/grabowski"},
             limit=5, configuration=self.config, executor=self.execute)
 
+    def test_snapshot_uses_validated_selectors_and_same_contract(self):
+        self.config = {"snapshot_only": True}
+        result = self.run_query(keyword="--help")
+        self.assertTrue(result["available"])
+        self.assertEqual(json.loads(self.calls[0][0]), {"keyword": "--help", "limit": 5})
+        self.payload["ledger_snapshot"]["integrity_valid"] = False
+        self.assertEqual(self.run_query()["failure_code"], "chronik_knowledge_contract_failed")
+        with self.assertRaises(ValueError):
+            self.run_query(keyword="foo", event_id=knowledge_event(1)["event_id"])
+
+    def test_snapshot_is_isolated_and_fails_closed(self):
+        from unittest.mock import patch
+        import grabowski_agent_sandbox as sandbox
+
+        home = Path(self.tmp.name)
+        root = home / ".local/state/chronik-readonly"
+        root.mkdir(parents=True, mode=0o700)
+        reader = root / "snapshot-1/reader"
+        reader.mkdir(parents=True)
+        (reader / "knowledge_ledger.py").touch()
+        (root / "reader-python313").mkdir()
+        (root / "current").mkdir()
+        ledger = root / "current/knowledge.ledger.jsonl"
+        ledger.touch()
+        with patch.object(Path, "home", return_value=home), patch.object(
+            sandbox, "require_bwrap", return_value=Path("/usr/bin/bwrap")
+        ):
+            cmd = search.snapshot_search_argv('{"keyword":"diagnose","limit":1}')
+            self.assertIn("--unshare-net", cmd)
+            self.assertNotIn("--bind", cmd)
+            self.assertIn("--ro-bind", cmd)
+            self.assertIn("-I", cmd)
+            self.assertLess(cmd[-3].index("CHRONIK_DATA_DIR"), cmd[-3].index("import knowledge_ledger"))
+            ledger.unlink()
+            ledger.symlink_to(reader / "knowledge_ledger.py")
+            with self.assertRaises(ValueError):
+                search.snapshot_search_argv("{}")
+            (root / "snapshot-2/reader").mkdir(parents=True)
+            with self.assertRaisesRegex(ValueError, "ambiguous"):
+                search.snapshot_search_argv("{}")
+
     def test_related_diagnostics_keep_exact_counts_filters_and_separate_proof(self):
         for phrase, term in (
             ("Python Interpreter inkompatibel", "Python-ABI"),

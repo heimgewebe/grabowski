@@ -399,6 +399,49 @@ def _related_hints(result: dict[str, Any], literal_ids: set[str]) -> dict[str, A
     }
 
 
+# The secondary has the same Chronik library as its refresh job, but no
+# repository CLI. Import it only in the isolated child, never in the operator.
+_SNAPSHOT_QUERY = """
+import json, os, sys
+os.environ['CHRONIK_DATA_DIR'] = '/data'
+sys.path.insert(0, sys.argv[1])
+import knowledge_ledger as ledger
+options = json.loads(sys.argv[2])
+if 'event_id' in options:
+    result = ledger.get(options['event_id'])
+    print(json.dumps(result))
+    sys.exit(0 if result['found'] else 3)
+print(json.dumps(ledger.search(**options)))
+"""
+
+
+def snapshot_search_argv(options: str) -> list[str]:
+    """Bind the existing private knowledge copy without mounting any writer state."""
+    from grabowski_agent_sandbox import minimal_sandbox_argv, require_bwrap
+
+    root = Path.home() / ".local/state/chronik-readonly"
+    data = root / "current"
+    venv = root / "reader-python313"
+    readers = list(root.glob("snapshot-*/reader"))
+    if len(readers) != 1:
+        raise ValueError("ambiguous or missing Chronik reader")
+    reader = readers[0]
+    for path in (root, reader, venv, data, reader / "knowledge_ledger.py",
+                 data / "knowledge.ledger.jsonl"):
+        if path.resolve(strict=True) != path:
+            raise ValueError("unexpected Chronik snapshot link")
+    if root.stat().st_mode & 0o077:
+        raise ValueError("Chronik snapshot must be private")
+    command = minimal_sandbox_argv(
+        workspace=reader, workspace_writable=False,
+        extra_read_only=((data, Path("/data")), (venv, Path("/venv"))),
+        command=["/venv/bin/python", "-I", "-B", "-c", _SNAPSHOT_QUERY,
+                 str(reader), options],
+    )
+    command[:1] = [str(require_bwrap()), "--unshare-net"]
+    return command
+
+
 def knowledge_query(
     *, selectors: dict[str, Any], limit: int = 10,
     configuration: dict[str, Any], executor: Executor,
@@ -457,30 +500,34 @@ def _knowledge_query(
         raise ValueError("at least one knowledge selector required")
     if type(limit) is not int or not 1 <= limit <= KNOWLEDGE_LIMIT:
         raise ValueError("limit must be between 1 and 20")
-    if not configuration.get("available"):
-        return _knowledge_failure(str(configuration.get("reason") or "chronik_unavailable"))
-    repo = Path(configuration["repository"])
-    cli = repo / "tools" / "knowledge_ledger.py"
-    python = Path(configuration["python"])
-    data_dir = Path(configuration["data_dir"])
-    if (not repo.is_absolute() or not repo.is_dir()
-        or not cli.is_file() or cli.is_symlink()
-        or not python.is_absolute() or not python.is_file()
-        or not data_dir.is_dir()):
-        return _knowledge_failure("chronik_knowledge_runtime_unavailable")
-    argv = [str(python), str(cli), "--data-dir", str(data_dir)]
-    if event_id:
-        argv.extend(("get", "--event-id", event_id))
+    if configuration.get("snapshot_only") is True:
+        options = filters if event_id else {**filters, "limit": limit}
+        result = executor([json.dumps(options)], Path.home())
     else:
-        argv.append("search")
-        for name, value in filters.items():
-            flag = "--" + name.replace("_", "-")
-            if name == "current_only":
-                argv.append(flag)
-            else:
-                argv.extend((flag, value))
-        argv.extend(("--limit", str(limit)))
-    result = executor(argv, repo)
+        if not configuration.get("available"):
+            return _knowledge_failure(str(configuration.get("reason") or "chronik_unavailable"))
+        repo = Path(configuration["repository"])
+        cli = repo / "tools" / "knowledge_ledger.py"
+        python = Path(configuration["python"])
+        data_dir = Path(configuration["data_dir"])
+        if (not repo.is_absolute() or not repo.is_dir()
+            or not cli.is_file() or cli.is_symlink()
+            or not python.is_absolute() or not python.is_file()
+            or not data_dir.is_dir()):
+            return _knowledge_failure("chronik_knowledge_runtime_unavailable")
+        argv = [str(python), str(cli), "--data-dir", str(data_dir)]
+        if event_id:
+            argv.extend(("get", "--event-id", event_id))
+        else:
+            argv.append("search")
+            for name, value in filters.items():
+                flag = "--" + name.replace("_", "-")
+                if name == "current_only":
+                    argv.append(flag)
+                else:
+                    argv.extend((flag, value))
+            argv.extend(("--limit", str(limit)))
+        result = executor(argv, repo)
     rc = result.get("returncode") if isinstance(result, dict) else None
     if (type(rc) is not int or not (rc == 0 or (event_id and rc == 3))
         or result.get("timed_out") is True

@@ -15950,9 +15950,12 @@ def grabowski_chronik_full_search(
 def _chronik_read_only_executor(configuration: dict[str, Any]):
     def executor(argv: list[str], cwd: Path) -> dict[str, Any]:
         try:
-            command = full_search.read_only_search_argv(
-                argv, cwd, Path(configuration["data_dir"]),
-            )
+            if configuration.get("snapshot_only") is True:
+                command = full_search.snapshot_search_argv(argv[0])
+            else:
+                command = full_search.read_only_search_argv(
+                    argv, cwd, Path(configuration["data_dir"]),
+                )
         except (OSError, RuntimeError, ValueError):
             # No unsandboxed fallback, as for the full agent-ledger search.
             return {"returncode": 1, "stdout": "", "stderr": "Chronik sandbox unavailable"}
@@ -15976,7 +15979,10 @@ def chronik_knowledge_search(
     through the same read-only sandbox as grabowski_chronik_full_search.
     """
     operator._require_operator_capability("durable_job")
-    configuration = chronik.coding_memory_configuration()
+    configuration = (
+        {"snapshot_only": True} if operator._maulwurf_runtime_active()
+        else chronik.coding_memory_configuration()
+    )
     return full_search.knowledge_query(
         selectors={
             "repo": repo, "host": host, "keyword": keyword,
