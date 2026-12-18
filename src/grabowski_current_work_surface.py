@@ -92,9 +92,12 @@ def _attempt_source(
     loader: Callable[[], Any],
     errors: list[dict[str, Any]],
     default: Any,
+    admitted: list[str] | None = None,
 ) -> Any:
     try:
         _operator()._require_operator_capability(capability)
+        if admitted is not None:
+            admitted.append(capability)
         # Attention starts after checkout/binding observation and can overlap
         # a second transient WAL creation/checkpoint on the task store. Retry
         # its whole read at most twice; no individual snapshot is reused.
@@ -534,6 +537,7 @@ def _collect_independent_source(
     capability: str,
     loader: Callable[[list[dict[str, Any]]], Any],
     default: Any,
+    admitted: list[str] | None = None,
 ) -> tuple[Any, list[dict[str, Any]]]:
     errors: list[dict[str, Any]] = []
     value = _attempt_source(
@@ -542,6 +546,7 @@ def _collect_independent_source(
         lambda: loader(errors),
         errors,
         default,
+        admitted,
     )
     return value, errors
 
@@ -585,7 +590,7 @@ def _compact_current_work(payload: dict[str, Any]) -> dict[str, Any]:
 
 # Bind cached pages to the server-verified connector. Never retain raw process
 # arguments, SQLite snapshots, leases or live handles. A cursor is not authority.
-_SNAPSHOTS: dict[str, tuple[float, bytes, str | None]] = {}
+_SNAPSHOTS: dict[str, tuple[float, bytes, str | None, tuple[str, ...]]] = {}
 _SNAPSHOT_LOCK = threading.Lock()
 _SNAPSHOT_TTL = 300
 _SNAPSHOT_BYTES = 32 * 1024 * 1024
@@ -598,13 +603,13 @@ def _principal() -> str | None:
 
 
 def _expire(now: float) -> None:
-    for key, (deadline, _, _) in list(_SNAPSHOTS.items()):
+    for key, (deadline, _, _, _) in list(_SNAPSHOTS.items()):
         if deadline <= now:
             del _SNAPSHOTS[key]
 
 
 def _pinned_page(snapshot: dict[str, Any], limit: int, cursor: str | None,
-                 handle: str | None = None) -> dict[str, Any]:
+                 handle: str | None = None, *, admitted: tuple[str, ...]) -> dict[str, Any]:
     page = current_work.projection_page(snapshot, limit, cursor)
     pagination = page["pagination"]
     replay = handle is not None
@@ -622,7 +627,7 @@ def _pinned_page(snapshot: dict[str, Any], limit: int, cursor: str | None,
                 len(entry[1]) for entry in _SNAPSHOTS.values()
             ) + len(data) > _SNAPSHOT_BYTES:
                 del _SNAPSHOTS[next(iter(_SNAPSHOTS))]
-            _SNAPSHOTS[handle] = (now + _SNAPSHOT_TTL, data, owner)
+            _SNAPSHOTS[handle] = (now + _SNAPSHOT_TTL, data, owner, admitted)
     if handle:
         pagination["snapshot_replay"] = replay
         pagination["snapshot_ttl_seconds"] = _SNAPSHOT_TTL
@@ -647,11 +652,10 @@ def _replay(cursor: str, repositories: list[str], view: str, limit: int) -> dict
     if snapshot["repository_filters"] != repositories or snapshot["view"] != view:
         raise current_work.CurrentWorkProjectionError("cursor belongs to another scope")
     # Revocation must take effect even if the caller still has a handle.
-    for capability in ("git_cli", "resource_lease", "durable_job", "tmux_interaction",
-                       "process_inspect", "browser_worker", "gui_worker"):
+    for capability in entry[3]:
         _operator()._require_operator_capability(capability)
     legacy = f"cw1.{snapshot['snapshot_sha256'][:32]}.{offset}"
-    return _pinned_page(snapshot, limit, legacy, handle)
+    return _pinned_page(snapshot, limit, legacy, handle, admitted=entry[3])
 
 
 def grabowski_current_work(
@@ -672,6 +676,8 @@ def grabowski_current_work(
         page = _replay(cursor, repository_filters, view, limit)
         return _compact_current_work(page) if compact else page
 
+    # Capture admissions, not error labels. Two sources can share a capability.
+    admitted: list[str] = []
     source_errors: list[dict[str, Any]] = []
     independent_sources = [
         (
@@ -729,6 +735,7 @@ def grabowski_current_work(
                 capability,
                 loader,
                 default,
+                admitted,
             )
             for source, capability, loader, default in independent_sources
         }
@@ -741,6 +748,7 @@ def grabowski_current_work(
             _resources_payload,
             source_errors,
             {"leases": [], "count": 0, "truncated": True},
+            admitted,
         )
         lease_task_ids, lease_task_ids_truncated = _task_lease_ids(resources_payload)
         tasks_payload = _attempt_source(
@@ -753,6 +761,7 @@ def grabowski_current_work(
             ),
             source_errors,
             {"tasks": [], "pagination": {"has_more": True}},
+            admitted,
         )
 
         # Checkout inventory and binding reconciliation share checkout-binding
@@ -771,6 +780,7 @@ def grabowski_current_work(
                 "pagination": {"has_more": True},
                 "total_count": 0,
             },
+            admitted,
         )
         for source, future in futures.items():
             if source == "checkouts":
@@ -811,6 +821,7 @@ def grabowski_current_work(
             "durable_job",
             attention_loader,
             {"records": [], "pagination": {"has_more": True}},
+            admitted,
         )
 
     independent_payloads: dict[str, Any] = {}
@@ -844,5 +855,5 @@ def grabowski_current_work(
         limit=limit,
         freeze=True,
     )
-    payload = _pinned_page(snapshot, limit, cursor)
+    payload = _pinned_page(snapshot, limit, cursor, admitted=tuple(sorted(set(admitted))))
     return _compact_current_work(payload) if compact else payload

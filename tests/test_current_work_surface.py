@@ -749,6 +749,7 @@ class CurrentWorkSurfaceTests(unittest.TestCase):
             loader: object,
             _errors: list[dict],
             _default: object,
+            _admitted: list[str],
         ) -> object:
             seen_sources.append(source)
             return loader()
@@ -960,9 +961,11 @@ class CurrentWorkSurfaceTests(unittest.TestCase):
             if capability == "tmux_interaction":
                 raise PermissionError("denied")
 
+        tasks = task_payload()
+        tasks["tasks"].append(dict(tasks["tasks"][0], task_id="other"))
         operator = SimpleNamespace(_require_operator_capability=gate)
         with patch.object(surface, "_operator", return_value=operator), patch.object(
-            surface, "_task_payload", return_value=task_payload()
+            surface, "_task_payload", return_value=tasks
         ), patch.object(
             surface,
             "_attention_payload",
@@ -990,7 +993,16 @@ class CurrentWorkSurfaceTests(unittest.TestCase):
             "_worker_payload",
             side_effect=lambda kind, view: {"workers": [], "has_more": False},
         ):
-            result = surface.grabowski_current_work([REPOSITORY])
+            result = surface.grabowski_current_work([REPOSITORY], limit=1)
+            cursor = result["pagination"]["next_cursor"]
+            follow = surface.grabowski_current_work([REPOSITORY], cursor=cursor)
+            self.assertEqual(follow["source_errors"], result["source_errors"])
+            self.assertNotEqual(follow["work"][0]["work_id"], result["work"][0]["work_id"])
+            operator._require_operator_capability = lambda cap: gate(
+                "tmux_interaction" if cap == "durable_job" else cap
+            )
+            with self.assertRaises(PermissionError):
+                surface.grabowski_current_work([REPOSITORY], cursor=cursor)
 
         self.assertTrue(any(item["source"] == "tmux" for item in result["source_errors"]))
         self.assertIn("one or more source surfaces returned errors or malformed records", result["warnings"])
@@ -1090,7 +1102,7 @@ class CurrentWorkSurfaceTests(unittest.TestCase):
     def test_pinned_cursor_replays_without_any_new_observation(self):
         frozen = self._freeze()
         expected = [item["work_id"] for item in frozen["work"]]
-        first = surface._pinned_page(frozen, 1, None)
+        first = surface._pinned_page(frozen, 1, None, admitted=("durable_job",))
         cursor = first["pagination"]["next_cursor"]
         self.assertTrue(cursor.startswith("cw2."))
         frozen["work"].clear()
@@ -1117,7 +1129,7 @@ class CurrentWorkSurfaceTests(unittest.TestCase):
     def test_pinned_cursor_revocation_expiration_and_capacity(self):
         with patch.object(surface, "_SNAPSHOTS", {}), patch.object(surface, "_operator") as op:
             snap = self._freeze()
-            first = surface._pinned_page(snap, 1, None)
+            first = surface._pinned_page(snap, 1, None, admitted=("durable_job",))
             cursor = first["pagination"]["next_cursor"]
             with patch.object(surface, "_principal", return_value="other"):
                 with self.assertRaisesRegex(ValueError, "unavailable"):
@@ -1126,7 +1138,7 @@ class CurrentWorkSurfaceTests(unittest.TestCase):
             with self.assertRaises(PermissionError):
                 surface.grabowski_current_work([REPOSITORY], cursor=cursor)
             for _ in range(8):
-                last = surface._pinned_page(snap, 1, None)
+                last = surface._pinned_page(snap, 1, None, admitted=("durable_job",))
             self.assertEqual(len(surface._SNAPSHOTS), 8)
             with self.assertRaisesRegex(ValueError, "unavailable"):
                 surface.grabowski_current_work([REPOSITORY], cursor=cursor)
@@ -1137,7 +1149,7 @@ class CurrentWorkSurfaceTests(unittest.TestCase):
                     )
             self.assertFalse(surface._SNAPSHOTS)
             with patch.object(surface, "_SNAPSHOT_BYTES", 1):
-                fallback = surface._pinned_page(snap, 1, None)
+                fallback = surface._pinned_page(snap, 1, None, admitted=("durable_job",))
             self.assertTrue(fallback["pagination"]["next_cursor"].startswith("cw1."))
             self.assertFalse(surface._SNAPSHOTS)
 
