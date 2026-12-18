@@ -1,5 +1,32 @@
 # Browser Control Plane v1
 
+## Typgebundene Texteingabe
+
+`fill_text` verwendet im persönlichen und verwalteten Tab dasselbe CDP-Ziel.
+Es akzeptiert einen beobachteten Handle für ein editierbares natives Textfeld,
+ein Zahlenfeld oder den editierbaren Input einer Combobox. Der Browser
+bestimmt den effektiven Eingabetyp. Die Rolle allein erteilt keine Freigabe.
+Die Optionsauswahl bleibt eine eigene fachliche Handlung. Für Datum, Zeit,
+Auswahl und Schalter gelten weiterhin die Verträge von `set_native_value`
+und `verify_native_value`.
+
+Vor dem Schreiben prüft der Worker den Feldinhalt in einer isolierten Welt.
+`already_equal` bedeutet, dass er weder fokussiert noch geschrieben hat.
+Text wird direkt eingefügt. Dezimalmasken mit inputmode=decimal oder
+sichtbarer Währungs-/Prozentangabe erhalten einzelne Tastenereignisse.
+Der Worker prüft zwischen den Zeichen Fokus und Feldbindung. Numerische
+Eingaben werden nach Blur mit einer kurzen Validierungsfrist und einem
+zweiten Readback geprüft. Ziffernfolgen bleiben exakt. Keine Gruppierung
+angeben. Bei Masken sind drei Nachkommastellen mehrdeutig. Die Einheit
+muss erhalten bleiben. Prozentwerte sind Prozentpunkte.
+
+`field_invalid` meldet eine beobachtete Validierungsablehnung,
+`field_unchanged` denselben Feldinhalt nach dem Versuch. Beides schließt
+weitere Anwendungswirkungen nicht aus. Bei Austausch des Elements,
+Fokusverlust während der Eingabe oder unklarem Ergebnis keine Wiederholung.
+Neu beobachten und die Zeile fachlich zuordnen. Ein Feld-Readback beweist
+weder eine spätere Servervalidierung noch Persistenz nach dem Wiederöffnen.
+
 ## Playwright im verwalteten Chrome
 
 Der semantische Worker verwendet Playwright Core 1.64.1 für den Transport,
