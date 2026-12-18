@@ -956,6 +956,7 @@ class CurrentWorkSurfaceTests(unittest.TestCase):
         self.assertTrue(checkout_finished.is_set())
         self.assertTrue(reconciliation_started.is_set())
 
+    @patch.object(surface, "_principal", new=lambda: "cursor-test-connector")
     def test_source_capability_failure_is_visible_as_partial_evidence(self) -> None:
         def gate(capability: str) -> None:
             if capability == "tmux_interaction":
@@ -1099,6 +1100,7 @@ class CurrentWorkSurfaceTests(unittest.TestCase):
             generated_at_unix=123, freeze=True,
         )
 
+    @patch.object(surface, "_principal", new=lambda: "cursor-test-connector")
     def test_pinned_cursor_replays_without_any_new_observation(self):
         frozen = self._freeze()
         expected = [item["work_id"] for item in frozen["work"]]
@@ -1126,6 +1128,7 @@ class CurrentWorkSurfaceTests(unittest.TestCase):
         self.assertTrue(second["source_truncation"]["checkouts"])
         self.assertEqual(second["snapshot_sha256"], first["snapshot_sha256"])
 
+    @patch.object(surface, "_principal", new=lambda: "cursor-test-connector")
     def test_pinned_cursor_revocation_expiration_and_capacity(self):
         with patch.object(surface, "_SNAPSHOTS", {}), patch.object(surface, "_operator") as op:
             snap = self._freeze()
