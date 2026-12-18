@@ -55,6 +55,7 @@ class ExecutionGovernorRuntimeTests(unittest.TestCase):
         fake_operator.MUTATING = {}
         fake_operator.STATE_DIR = root / "state"
         fake_operator.HOME = root
+        fake_operator._maulwurf_runtime_active = lambda: False
         fake_operator._redact = lambda value: value
         fake_operator._require_operator_capability = lambda capability: None
         fake_operator._validate_unit = lambda unit: unit

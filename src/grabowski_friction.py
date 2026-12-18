@@ -743,6 +743,16 @@ def _historical_http_status_counts(events: list[dict[str, Any]]) -> dict[str, in
     return dict(sorted(counts.items()))
 
 
+def _connector_units() -> tuple[str, ...]:
+    if operator._maulwurf_runtime_active():
+        return (
+            "kleiner-maulwurf-mcp.service",
+            "kleiner-maulwurf-transport-ingress.service",
+            "tunnel-client-kleiner-maulwurf.service",
+        )
+    return CONNECTOR_DIAGNOSTIC_UNITS
+
+
 def connector_transport_diagnostics(events: list[dict[str, Any]]) -> dict[str, Any]:
     transport_events = [
         event
@@ -764,7 +774,7 @@ def connector_transport_diagnostics(events: list[dict[str, Any]]) -> dict[str, A
         ),
         "recommended_bounded_probe": [
             "grabowski_status for runtime contract and client snapshot visibility",
-            "grabowski_service_status for grabowski-operator.service and tunnel-client-grabowski.service",
+            "grabowski_service_status for " + " and ".join(_connector_units()),
             "bounded recent journal search for streamable_http, Received exception from stream, POST /mcp, timeout, 404 and 502",
             "one adjacent small typed read-only call to determine whether the transport failure is still active",
         ],
@@ -1726,21 +1736,22 @@ def connector_transport_live_diagnostics(
     records = _load_event_records(limit)
     events = list(records["events"])
     history = connector_transport_diagnostics(events)
+    units = _connector_units()
     service_statuses = {
         unit: _service_status_probe(unit)
-        for unit in CONNECTOR_DIAGNOSTIC_UNITS
+        for unit in units
     }
     journal_probes = {
         unit: _journal_transport_probe(
             unit, max_log_lines, scope=service_statuses[unit]["scope"]
         )
-        for unit in CONNECTOR_DIAGNOSTIC_UNITS
+        for unit in units
     }
     response_lifecycle_lookbacks = {
         unit: _journal_response_lifecycle_lookback_probe(
             unit, scope=service_statuses[unit]["scope"]
         )
-        for unit in CONNECTOR_DIAGNOSTIC_UNITS
+        for unit in units
     }
     for unit, probe in journal_probes.items():
         service = service_statuses[unit]
