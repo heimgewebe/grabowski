@@ -15456,6 +15456,135 @@ class TaskTests(unittest.TestCase):
             "scope_sha256": "c" * 64,
         }
 
+    def test_lost_start_readback_never_redispatches(self) -> None:
+        identity = self._operation_identity_fixture()
+        args = dict(host="local", argv=["/bin/echo", "one"], cwd=str(self.root))
+
+        def recover(**changes):
+            return asyncio.run(tasks._grabowski_task_start_tool(**{
+                **args, "operation_identity": {"readback": identity}, **changes,
+            }))
+
+        with (
+            patch.object(tasks.fleet, "fleet_host", return_value=LOCAL_HOST),
+            patch.object(tasks, "_dispatch", return_value=_launcher()) as dispatch,
+            patch.object(tasks.base, "_append_audit"),
+            patch.object(tasks, "_require_recovery_gate", return_value={"checked_at_unix": 123}),
+        ):
+            first = tasks.grabowski_task_start(**args, operation_identity=identity)
+            task_id = first["task"]["task_id"]
+            with patch.object(tasks, "grabowski_task_start", side_effect=AssertionError):
+                with patch.object(tasks, "grabowski_task_peek", return_value=first["task"]) as peek:
+                    self.assertEqual(task_id, recover()["task"]["task_id"])
+                    peek.assert_called_once_with(task_id)
+                for changes in ({"argv": ["/bin/echo", "two"]}, {"host": "other"},
+                                {"resource_keys": ["host:heim-pc"]},
+                                {"operation_identity": {"readback": self._operation_identity_fixture(source="d")}}):
+                    with self.subTest(changes=changes):
+                        miss = recover(**changes)
+                        self.assertEqual("outcome_unknown", miss["status"])
+                        self.assertFalse(miss["retry_authorized"])
+                        self.assertNotIn("task", miss)
+                with self.assertRaises(ValueError):
+                    recover(force_new_reason="repeat")
+                with self.assertRaises(ValueError):
+                    recover(operation_identity={"readback": None})
+                tasks._set_state(task_id, "completed", observation={
+                    "state": "completed", "observed_at_unix": tasks._now(),
+                })
+                later = tasks._now() + tasks.TASK_OPERATION_REUSE_WINDOW_SECONDS + 1
+                with patch.object(tasks, "_now", return_value=later):
+                    result = recover(view="compact")
+                self.assertEqual("completed", result["task"]["state"])
+                self.assertEqual(task_id, result["task"]["task_id"])
+                self.assertTrue(result["no_process_started"])
+                self.assertNotIn("argv", result["task"])
+            dispatch.assert_called_once()
+
+    def test_lost_start_readback_retains_uncertainty_and_rejects_drift(self) -> None:
+        identity = self._operation_identity_fixture()
+        args = dict(host="local", argv=["/bin/echo", "uncertain"], cwd=str(self.root))
+
+        def recover():
+            return asyncio.run(tasks._grabowski_task_start_tool(
+                **args, operation_identity={"readback": identity},
+            ))
+
+        with (
+            patch.object(tasks.fleet, "fleet_host", return_value=LOCAL_HOST),
+            patch.object(tasks, "_dispatch", return_value=_launcher()) as dispatch,
+            patch.object(tasks.base, "_append_audit"),
+            patch.object(tasks, "_require_recovery_gate", return_value={"checked_at_unix": 123}),
+        ):
+            original = tasks.grabowski_task_start(**args, operation_identity=identity)["task"]
+            task_id = original["task_id"]
+
+            def change_during_observation(identifier):
+                self.assertEqual(task_id, identifier)
+                tasks._set_state(identifier, "outcome_unknown", observation={
+                    "state": "outcome_unknown", "observed_at_unix": tasks._now(),
+                })
+                return original
+
+            with patch.object(tasks, "grabowski_task_peek", side_effect=change_during_observation):
+                self.assertEqual("attempt_changed", recover()["reason"])
+            result = recover()
+            self.assertEqual(task_id, result["task"]["task_id"])
+            self.assertEqual("outcome_unknown", result["task"]["state"])
+            self.assertFalse(result["retry_authorized"])
+            dispatch.assert_called_once()
+
+    def test_lost_start_readback_binds_requested_and_effective_inputs(self) -> None:
+        for index, (argv, runtime_python) in enumerate((
+            (["python3", "-c", "pass"], True),
+            (["/opt/codex", "exec", "--sandbox", "workspace-write"], False),
+        )):
+            identity = self._operation_identity_fixture(source="de"[index])
+            args = dict(host="local", argv=argv, cwd=str(self.root), runtime_python=runtime_python)
+            with (
+                self.subTest(runtime_python=runtime_python),
+                patch.object(tasks.fleet, "fleet_host", return_value=LOCAL_HOST),
+                patch.object(tasks, "_validate_command", return_value=argv),
+                patch.object(tasks, "_is_local_grabowski_checkout", return_value=True),
+                patch.object(tasks, "GRABOWSKI_RUNTIME_PYTHON", Path(sys.executable)),
+                patch.object(tasks, "_dispatch", return_value=_launcher()) as dispatch,
+                patch.object(tasks.base, "_append_audit"),
+                patch.object(tasks, "_require_recovery_gate", return_value={"checked_at_unix": 123}),
+            ):
+                task = tasks.grabowski_task_start(**args, operation_identity=identity)["task"]
+                if runtime_python:
+                    self.assertEqual(sys.executable, task["argv"][0])
+                else:
+                    self.assertEqual([f"repo:{self.root}"], task["resource_keys"])
+                with patch.object(tasks, "_bind_grabowski_runtime_python", side_effect=AssertionError):
+                    def lookup(**changes):
+                        return asyncio.run(tasks._grabowski_task_start_tool(**{
+                            **args, "operation_identity": {"readback": identity}, **changes,
+                        }))
+
+                    with patch.object(tasks, "grabowski_task_peek", return_value=task):
+                        result = lookup()
+                        self.assertEqual(task["task_id"], result["task"]["task_id"])
+                        self.assertFalse(result["retry_authorized"])
+                        self.assertEqual("outcome_unknown", lookup(runtime_python=not runtime_python)["status"])
+                        self.assertEqual("outcome_unknown", lookup(resource_keys=["host:heim-pc"])["status"])
+                dispatch.assert_called_once()
+
+    def test_lost_start_readback_refuses_ambiguous_snapshot(self) -> None:
+        with (
+            patch.object(tasks.fleet, "fleet_host", return_value=LOCAL_HOST),
+            patch.object(tasks, "_task_readonly_snapshot") as snapshot,
+            patch.object(tasks, "grabowski_task_start", side_effect=AssertionError),
+        ):
+            connection = snapshot.return_value.__enter__.return_value
+            connection.execute.return_value.fetchall.return_value = [{}, {}]
+            result = asyncio.run(tasks._grabowski_task_start_tool(
+                "local", ["/bin/echo", "one"], cwd=str(self.root),
+                operation_identity={"readback": self._operation_identity_fixture()},
+            ))
+            self.assertEqual("ambiguous", result["reason"])
+            self.assertFalse(result["retry_authorized"])
+
     def test_operation_identity_reuses_recent_success_across_argv_changes(self) -> None:
         operation_identity = self._operation_identity_fixture()
         with (
