@@ -1219,3 +1219,53 @@ def source_terminal_evidence(
     if canonical_kind != kind:
         evidence = _terminal_evidence({**core, "source_kind_alias": kind})
     return evidence
+
+
+def _closeout_readback(lane_id: str) -> dict[str, Any]:
+    """Recover historical evidence only. Never invoke a closeout or acquire a lease."""
+    import grabowski_work_acquire as work
+
+    unknown = {"status": "unknown", "retry_authorized": False}
+    if not isinstance(lane_id, str) or re.fullmatch(r"[a-f0-9]{32}", lane_id) is None:
+        return {**unknown, "reason": "invalid_lane_id"}
+    try:
+        # Derive the event from the original lane, even if a successor now
+        # occupies the checkout. This requires a unique verified audit match.
+        evidence = work_lane_terminal_evidence(lane_id)
+        record = work._read_state(work._state_root() / f"{lane_id}.json")
+        if (
+            not record or record.get("lane_id") != lane_id
+            or record["receipt_sha256"] != evidence["lane_receipt_sha256"]
+            or "terminal_closeout_pending" in record
+        ):
+            return {**unknown, "reason": "receipt_changed_or_pending"}
+        publication = record["terminal_closeout"].get("published_pr")
+        result = {
+            "status": "historical_closeout_verified",
+            "retry_authorized": False,
+            "lane_id": lane_id,
+            "terminal_state": evidence["terminal_state"],
+            "receipt_sha256": evidence["lane_receipt_sha256"],
+            "audit_record_sha256": evidence["terminal_closeout_audit_record_sha256"],
+            "does_not_establish": ["current_pr_state", "deployment", "response_delivery"],
+        }
+        if publication is not None:
+            result["pr_number"] = publication["pr_number"]
+            result["published_head_sha"] = publication.get("published_head_sha", publication["head_sha"])
+        return result
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, RecursionError):
+        return {**unknown, "reason": "missing_or_unverified_closeout"}
+
+
+def _main() -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Verify an original lane after a lost closeout response.")
+    parser.add_argument("--lane", required=True, help="Original work lane ID (no mutations or retries)")
+    result = _closeout_readback(parser.parse_args().lane)
+    print(json.dumps(result, sort_keys=True))
+    return 0 if result["status"] == "historical_closeout_verified" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())
