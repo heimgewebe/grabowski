@@ -1558,7 +1558,16 @@ class CurrentWorkProjectionTests(unittest.TestCase):
         self.assertEqual(len(seen), 1002)
         self.assertEqual(len(set(seen)), 1002)
         self.assertIn("task:item0", seen)
-        inputs["checkout_payloads"][1]["worktrees"].append(checkout("extra", "/tmp/extra"))
+        inputs["checkout_payloads"][1]["worktrees"].append(checkout("extra", "/tmp/extra", dirty=True))
+        self.assertEqual(project(**inputs)["total_projected"], 1003)
+        # Keep both the per-repository and aggregate limits independently enforced.
+        rows = inputs["checkout_payloads"][0]["worktrees"]
+        rows.extend(rows)
+        inputs["checkout_payloads"][1]["worktrees"] = rows
+        for repo in ["/tmp/third", "/tmp/fourth"]:
+            inputs["repository_filters"].append(repo)
+            inputs["checkout_payloads"].append({"repository": repo, "worktrees": rows})
+        inputs["checkout_payloads"][-1]["worktrees"] = rows[:1]
         with self.assertRaisesRegex(current_work.CurrentWorkProjectionError, "combined worktrees"):
             project(**inputs)
 
