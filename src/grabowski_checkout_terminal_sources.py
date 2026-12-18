@@ -1231,7 +1231,8 @@ def _closeout_readback(lane_id: str) -> dict[str, Any]:
     try:
         # Derive the event from the original lane, even if a successor now
         # occupies the checkout. This requires a unique verified audit match.
-        evidence = work_lane_terminal_evidence(lane_id)
+        with work.operator.base._existing_audit_files_only():
+            evidence = work_lane_terminal_evidence(lane_id)
         record = work._read_state(work._state_root() / f"{lane_id}.json")
         if (
             not record or record.get("lane_id") != lane_id

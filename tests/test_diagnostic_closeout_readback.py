@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
@@ -55,6 +55,37 @@ class DiagnosticReadbackTests(unittest.TestCase):
             for key in ("audit", "release", "lifecycle", "pr"):
                 mocks[key].assert_called_once()
             mocks["acquire"].assert_not_called()
+
+    def test_missing_audit_parent_or_lock_never_created(self):
+        base = work.operator.base
+        root = self.fixture.root / "restored"
+        log = root / "write-audit.jsonl"
+        lock = base._audit_storage_paths(log)["coordination_lock"]
+        with self.fixture.native_pr_closeout_fixture() as (invoke, path, receipt, _, _release):
+            work._write_state(path, {**receipt, "created_at_unix": 1})
+            invoke(selector_only=True)
+            lane = receipt["lane_id"]
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(base, "STATE_DIR", root))
+            stack.enter_context(patch.object(base, "AUDIT_LOG", log))
+            stack.enter_context(patch.object(base, "QUARANTINE_DIR", root / "quarantine"))
+            stack.enter_context(patch.object(base, "KILL_SWITCH_PATH", root / "kill-switch"))
+            self.assertEqual("unknown", sources._closeout_readback(lane)["status"])
+            self.assertFalse(root.exists())
+            root.mkdir(mode=0o700)
+            log.touch(mode=0o600)
+            self.assertEqual("unknown", sources._closeout_readback(lane)["status"])
+            self.assertFalse(lock.exists())
+            self.assertEqual([log], list(root.iterdir()))
+            # The context must not leak into the regular writer.
+            record = work._read_state(path)
+            event = work._terminal_closeout_audit_event(record, work._terminal_closeout_assessment(record))
+            expected = base._append_audit_with_digest(event)
+            self.assertTrue(lock.is_file())
+            with patch.object(base, "_state_root", side_effect=AssertionError("unexpected mkdir")):
+                result = sources._closeout_readback(lane)
+            self.assertEqual(expected, result["audit_record_sha256"])
+            self.assertFalse(result["retry_authorized"])
 
     def test_unknown_never_echoes_a_path_or_permits_retry(self):
         for lane in ("../private", "0" * 32):
