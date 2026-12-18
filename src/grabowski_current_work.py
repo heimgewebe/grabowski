@@ -13,7 +13,13 @@ MAX_WORKTREES = 1000
 MAX_WORKERS = 500
 MAX_TMUX_SESSIONS = 500
 MAX_PROCESSES = 1000
-MAX_GROUPS = 1000
+# At most one new group per input row. Tasks and attention, checkout
+# inventory and reconciliation, and browser and GUI are separate feeds.
+# Keep the entire bounded snapshot for cross-source joins and cursor checks.
+MAX_GROUPS = (
+    2 * MAX_TASKS + MAX_LEASES + 2 * MAX_WORKTREES
+    + 2 * MAX_WORKERS + MAX_TMUX_SESSIONS + MAX_PROCESSES
+)
 MAX_EVIDENCE = 100
 MAX_UNBOUND_SAMPLE = 50
 MAX_TEXT = 512
