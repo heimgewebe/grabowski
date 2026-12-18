@@ -115,7 +115,9 @@ def _ctx(headers: dict[str, str]) -> SimpleNamespace:
 
 
 class _FakeJSONResponse:
-    def __init__(self, content: object, *, status_code: int = 200) -> None:
+    def __init__(self, content: object, *, status_code: int = 200,
+                 headers: dict[str, str] | None = None) -> None:
+        self.headers = headers or {}
         self.status_code = status_code
         self.body = json.dumps(content, separators=(",", ":")).encode("utf-8")
 
@@ -476,6 +478,61 @@ class TransportIngressTests(unittest.TestCase):
                 canonical["selector_sha256"],
             )
 
+    def test_selector_failure_correlates_without_disclosing_request(self) -> None:
+        proxy = ingress.TransportIngress(
+            token=SECRET, upstream=ingress.DEFAULT_UPSTREAM,
+            runtime_binding_sha256=_runtime_sha256(),
+        )
+        with mock.patch.object(proxy, "_route", side_effect=ingress.IngressConfigurationError(SECRET)):
+            with self.assertLogs(ingress.__name__, level="WARNING") as logs:
+                response = _run_locally_rejected_proxy(proxy, self.FakeRequest([_tool_body()]))
+        self.assertEqual(response.status_code, 503)
+        ref = response.headers[ingress.FAILURE_HEADER]
+        self.assertRegex(ref, r"^[a-f0-9]{32}$")
+        self.assertEqual([r.getMessage() for r in logs.records], [
+            f"ingress_failure phase=selector status=503 ref={ref}"
+        ])
+
+    def test_upstream_failure_reference_cannot_be_spoofed(self) -> None:
+        if (importlib.util.find_spec("httpx") is None
+                or importlib.util.find_spec("starlette") is None):
+            self.skipTest("runtime HTTP dependencies unavailable")
+        proxy = ingress.TransportIngress(
+            token=SECRET, upstream=ingress.DEFAULT_UPSTREAM,
+            runtime_binding_sha256=_runtime_sha256(),
+        )
+        refs = set()
+        for status in (503, 504, 200):
+            request = self.FakeRequest([_tool_body()])
+            request.method = "POST"
+            upstream = mock.Mock(status_code=status, headers={
+                ingress.FAILURE_HEADER.upper(): "spoofed", "x-other": "preserved",
+            })
+            upstream.aclose = mock.AsyncMock()
+            with mock.patch("httpx.AsyncClient") as factory:
+                client = factory.return_value
+                client.send = mock.AsyncMock(return_value=upstream)
+                client.aclose = mock.AsyncMock()
+                with mock.patch.object(ingress.logging.getLogger(ingress.__name__), "warning") as warn:
+                    response = asyncio.run(proxy.proxy(request))
+                self.assertEqual(response.status_code, status)
+                self.assertEqual(response.headers["x-other"], "preserved")
+                if status == 200:
+                    warn.assert_not_called()
+                    self.assertNotIn(ingress.FAILURE_HEADER, response.headers)
+                else:
+                    ref = response.headers[ingress.FAILURE_HEADER]
+                    self.assertRegex(ref, r"^[a-f0-9]{32}$")
+                    warn.assert_called_once_with(
+                        "ingress_failure phase=%s status=%d ref=%s", "upstream", status, ref
+                    )
+                    refs.add(ref)
+                client.send.assert_awaited_once()
+                asyncio.run(response.background())
+                upstream.aclose.assert_awaited_once()
+                client.aclose.assert_awaited_once()
+        self.assertEqual(len(refs), 2)
+
     def test_real_unavailable_upstream_returns_json_503(self) -> None:
         if (importlib.util.find_spec("httpx") is None
                 or importlib.util.find_spec("starlette") is None):
@@ -545,12 +602,18 @@ class TransportIngressTests(unittest.TestCase):
                     fake_httpx.AsyncClient = mock.Mock(return_value=client)
                     fake_responses.JSONResponse.reset_mock()
                     if preconnect:
-                        response = asyncio.run(proxy.proxy(request))
+                        with self.assertLogs(ingress.__name__, level="WARNING") as logs:
+                            response = asyncio.run(proxy.proxy(request))
                         self.assertIs(response, fake_responses.JSONResponse.return_value)
+                        ref = fake_responses.JSONResponse.call_args.kwargs["headers"][ingress.FAILURE_HEADER]
+                        self.assertRegex(ref, r"^[a-f0-9]{32}$")
+                        self.assertEqual([r.getMessage() for r in logs.records], [
+                            f"ingress_failure phase=connect status=503 ref={ref}"
+                        ])
                         fake_responses.JSONResponse.assert_called_once_with(
                             {"error": "operator_unavailable", "upstream_request_sent": False},
                             status_code=503,
-                            headers={"Cache-Control": "no-store"},
+                            headers={"Cache-Control": "no-store", ingress.FAILURE_HEADER: ref},
                         )
                     else:
                         with self.assertRaises(error_type):
