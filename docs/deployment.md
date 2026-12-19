@@ -192,6 +192,14 @@ eine systemd-Unit. Die konkreten Prozesse sind:
 - Runtime-Ziel: `heim-pc`
 - Deployment-Instanz: die jeweilige `release_id`
 
+Der Tunnel startet nach dem signierten Ingress (`Wants=`/`After=`), folgt aber
+nicht dessen Neustarts: kein `PartOf=` und kein `BindsTo=`. Ein Tunnel-Neustart
+bricht laufende Dispatches ab und verliert bereits ausgeführte Antworten
+(#1624). Der Ingress wartet beim Stopp selbst auf laufende Anfragen und lehnt
+neue Verbindungen sofort ab. Geplante Stopps des ganzen Pfads stoppen den
+Tunnel ausdrücklich und nach Drain. Systemd-Drop-ins können Abhängigkeiten nicht
+entfernen, ein `PartOf=` in der Basis-Unit muss deshalb dort entfernt werden.
+
 `grabowski_context` gibt diese Ebenen als `service_model` aus.
 `grabowski_runtime_health` erhält den bisherigen `healthy`-Integritätsvertrag
 für Deployment, Audit und Kill-Switch. Das getrennte Read-Tool

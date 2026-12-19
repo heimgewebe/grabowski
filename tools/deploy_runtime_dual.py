@@ -135,9 +135,12 @@ TUNNEL_OPERATOR_DEPENDENCY_EXPECTED_DIRECTIVES = {
     "Unit": {
         "Wants": TRANSPORT_INGRESS_SERVICE,
         "After": TRANSPORT_INGRESS_SERVICE,
-        "PartOf": TRANSPORT_INGRESS_SERVICE,
     }
 }
+# The tunnel must not follow ingress restarts: a tunnel restart aborts
+# in-flight dispatches and loses already executed responses (#1624). The ingress
+# drains its own in-flight requests; full-path stops stop the tunnel explicitly.
+TUNNEL_OPERATOR_DEPENDENCY_FORBIDDEN_RELATIONS = ("PartOf", "BindsTo")
 TUNNEL_OPERATOR_DEPENDENCY_EFFECTIVE_PROPERTIES = (
     "LoadState",
     "Wants",
@@ -1742,10 +1745,9 @@ def verify_tunnel_operator_dependency(
     for name in ("Wants", "After"):
         if TRANSPORT_INGRESS_SERVICE not in observed[name]:
             violations.append(name)
-    if observed["PartOf"] != (TRANSPORT_INGRESS_SERVICE,):
-        violations.append("PartOf")
-    if TRANSPORT_INGRESS_SERVICE in observed["BindsTo"]:
-        violations.append("BindsTo")
+    for name in TUNNEL_OPERATOR_DEPENDENCY_FORBIDDEN_RELATIONS:
+        if TRANSPORT_INGRESS_SERVICE in observed[name]:
+            violations.append(name)
     expected_dropin = str(asset.target.resolve())
     loaded_dropins = {str(Path(path).resolve()) for path in observed["DropInPaths"]}
     if expected_dropin not in loaded_dropins:

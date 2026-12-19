@@ -2395,7 +2395,7 @@ class WatchdogHostAssetProjectionTests(unittest.TestCase):
             "LoadState": ("loaded",),
             "Wants": (dual.TRANSPORT_INGRESS_SERVICE, "network-online.target"),
             "After": (dual.TRANSPORT_INGRESS_SERVICE, "network-online.target"),
-            "PartOf": (dual.TRANSPORT_INGRESS_SERVICE,),
+            "PartOf": (),
             "BindsTo": (),
             "DropInPaths": (str(target.resolve()),),
         }
@@ -2407,11 +2407,8 @@ class WatchdogHostAssetProjectionTests(unittest.TestCase):
         )
         invalid = {
             "binds-to": expected + b"BindsTo=grabowski-transport-ingress.service\n",
-            "extra-partof": expected.replace(
-                b"PartOf=grabowski-transport-ingress.service",
-                b"PartOf=grabowski-transport-ingress.service other.service",
-            ),
-            "duplicate": expected + b"PartOf=grabowski-transport-ingress.service\n",
+            "restart-coupling": expected + b"PartOf=grabowski-transport-ingress.service\n",
+            "duplicate": expected + b"After=grabowski-transport-ingress.service\n",
             "extra-section": expected + b"[Service]\nType=oneshot\n",
             "missing-newline": expected.rstrip(b"\n"),
         }
@@ -2427,14 +2424,14 @@ class WatchdogHostAssetProjectionTests(unittest.TestCase):
             "LoadState=loaded\n"
             "Wants=grabowski-transport-ingress.service network-online.target\n"
             "After=grabowski-transport-ingress.service network-online.target\n"
-            "PartOf=grabowski-transport-ingress.service\n"
+            "PartOf=\n"
             "BindsTo=\n"
             f"DropInPaths={path}\n",
             "",
         )
         with mock.patch.object(core, "run", return_value=completed) as run:
             observed = dual.verify_tunnel_operator_dependency()
-        self.assertEqual((dual.TRANSPORT_INGRESS_SERVICE,), observed["PartOf"])
+        self.assertEqual((), observed["PartOf"])
         self.assertIn(dual.TRANSPORT_INGRESS_SERVICE, observed["After"])
         self.assertIn(dual.TRANSPORT_INGRESS_SERVICE, observed["Wants"])
         self.assertEqual((), observed["BindsTo"])
@@ -2460,8 +2457,8 @@ class WatchdogHostAssetProjectionTests(unittest.TestCase):
             "load-state": {**base, "LoadState": ("not-found",)},
             "wants": {**base, "Wants": ()},
             "after": {**base, "After": ()},
-            "missing-partof": {**base, "PartOf": ()},
-            "extra-partof": {
+            "restart-coupling": {**base, "PartOf": (dual.TRANSPORT_INGRESS_SERVICE,)},
+            "restart-coupling-mixed": {
                 **base,
                 "PartOf": tuple(sorted((dual.TRANSPORT_INGRESS_SERVICE, "other.service"))),
             },
@@ -2600,7 +2597,10 @@ class WatchdogHostAssetProjectionTests(unittest.TestCase):
                 mode=0o600,
                 reloads_systemd=True,
             )
-            preimage = {**self.dependency_observation(target), "PartOf": ()}
+            preimage = {
+                **self.dependency_observation(target),
+                "PartOf": (dual.TRANSPORT_INGRESS_SERVICE,),
+            }
             with (
                 mock.patch.object(core, "git_show", return_value=expected),
                 mock.patch.object(
@@ -2645,7 +2645,7 @@ class WatchdogHostAssetProjectionTests(unittest.TestCase):
             preimage = {
                 **self.dependency_observation(target),
                 "DropInPaths": (),
-                "PartOf": (),
+                "PartOf": (dual.TRANSPORT_INGRESS_SERVICE,),
             }
             with (
                 mock.patch.object(core, "git_show", return_value=expected),
@@ -2681,7 +2681,7 @@ class WatchdogHostAssetProjectionTests(unittest.TestCase):
             )
             dependency_preimage = {
                 **self.dependency_observation(target),
-                "PartOf": (),
+                "PartOf": (dual.TRANSPORT_INGRESS_SERVICE,),
                 "DropInPaths": (),
             }
             projection = dual.WatchdogHostAssetProjection(

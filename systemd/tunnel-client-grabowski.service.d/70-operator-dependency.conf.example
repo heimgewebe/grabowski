@@ -1,5 +1,7 @@
 [Unit]
-# Follow the signed ingress; the ingress itself follows the operator lifecycle.
+# Start after the signed ingress, but do not follow its restarts. A tunnel
+# restart aborts in-flight dispatches, whereas the ingress drains its in-flight
+# requests itself and refuses new connections while it is down (#1624).
+# Planned stops of the whole path stop the tunnel explicitly (deploy_runtime_dual).
 Wants=grabowski-transport-ingress.service
 After=grabowski-transport-ingress.service
-PartOf=grabowski-transport-ingress.service
