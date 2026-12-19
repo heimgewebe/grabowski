@@ -108,7 +108,7 @@ class DurableSystemdContractTests(unittest.TestCase):
         self.assertIn("--service tunnel-client-grabowski.service", tunnel)
         self.assertNotIn("grabowski-operator.service", tunnel)
 
-    def test_tunnel_restart_follows_signed_ingress_without_failure_binding(self) -> None:
+    def test_tunnel_starts_after_signed_ingress_without_restart_coupling(self) -> None:
         text = (
             ROOT
             / "systemd"
@@ -117,7 +117,8 @@ class DurableSystemdContractTests(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertIn("Wants=grabowski-transport-ingress.service", text)
         self.assertIn("After=grabowski-transport-ingress.service", text)
-        self.assertIn("PartOf=grabowski-transport-ingress.service", text)
+        # A tunnel restart aborts in-flight dispatches (#1624).
+        self.assertNotIn("PartOf=", text)
         self.assertNotIn("BindsTo=", text)
 
     def test_maulwurf_x_services_follow_primary_transport_lifecycle_one_way(self) -> None:
