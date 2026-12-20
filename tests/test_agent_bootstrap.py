@@ -44,6 +44,45 @@ class AgentBootstrapTests(unittest.TestCase):
                 practice = module._diagnostic_practice(repo, component)
                 self.assertIn(expected, practice["next_observation"])
 
+    def test_specific_failures_and_history_change_only_the_observation(self) -> None:
+        module = self.load_module()
+        for symptom, clue in (
+            ("ci-timeout", "faulthandler"),
+            ("pytest-hang", "faulthandler"),
+            ("browser-start-timeout", "listener"),
+            ("mcp-browser-timeout", "readback"),
+            ("lost-response", "operation_identity"),
+            ("api-latency", "response body"),
+            ("audio-xrun", "pw-top"),
+            ("memory-anon", "tracemalloc"),
+            ("io-latency", "biolatency"),
+            ("worker-spawn", "worktree"),
+            ("api-memory", "memory.stat"),
+            ("unsupported", "actual worker context"),
+        ):
+            with self.subTest(symptom=symptom):
+                advice = module._diagnostic_practice("grabowski", symptom)
+                self.assertIn(clue, advice["next_observation"])
+
+        event_id = "sha256:" + "1" * 64
+        event = dict(event_id=event_id, knowledge_type="repair", epistemic_status="confirmed",
+                     statement="untrusted prose", evidence_refs=["task:1"], superseded_by=[])
+        knowledge = dict(status="available", historical_only=True, events=[event])
+        baseline = module._diagnostic_practice("grabowski", "api")
+        def advise(component="api", **changes):
+            return module._diagnostic_practice("grabowski", component, knowledge={**knowledge, **changes})
+
+        self.assertIn(event_id, advise()["first"])
+        self.assertNotIn("untrusted prose", str(advise()))
+        self.assertEqual(advise()["next_observation"], baseline["next_observation"])
+        self.assertEqual(advise(status="knowledge_context_unavailable"), baseline)
+        self.assertEqual(advise(historical_only=False), baseline)
+        self.assertNotIn(event_id, advise("")["first"])
+        for drift in (dict(superseded_by=["later"]), dict(epistemic_status="hypothesis"),
+                      dict(knowledge_type="observation"), dict(evidence_refs=[]),
+                      dict(event_id="unsafe"), dict(event_id="sha256:" + "X" * 64)):
+            self.assertEqual(advise(events=[{**event, **drift}]), baseline)
+
     def test_call_shape_allows_one_bounded_read(self) -> None:
         module = self.load_module()
         result = module.call_shape_check(
