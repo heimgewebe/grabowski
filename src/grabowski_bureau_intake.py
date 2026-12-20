@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
+import socket
 import hashlib
 import json
 import os
@@ -1386,6 +1388,63 @@ def grabowski_bureau_candidate_record(
 
 
 @mcp.tool(name="grabowski_bureau_task_find", annotations=READ_ONLY)
+def _commonserver_run_status(repo: str, task_id: str, query: str, state: str, limit: int) -> dict[str, Any]:
+    """The secondary host has a partial run history, never a task frontier."""
+    result = {
+        "schema_version": 1, "kind": "grabowski_bureau_task_find",
+        "repo": repo, "resource": f"repo.{repo}", "read_only": True, "advisory_only": True,
+        "upstream": "bureau-status-capsule", "tasks": [], "runs": [],
+        "next_action": "Use primary Grabowski for task state, absent entries or claims.",
+        "does_not_establish": ["task_absence", "task_verification", "claim_authority", "live_frontier"],
+    }
+    if state:
+        return {**result, "status": "frontier_required"}
+    path = Path.home() / ".local/state/bureau-readonly/status-capsule.json"
+    try:
+        # Fixed path, bounded read. A content digest detects corruption, not provenance.
+        with open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise ValueError
+            raw = handle.read(2_000_001)
+        if len(raw) > 2_000_000:
+            raise ValueError
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError
+        digest = data.pop("content_sha256")
+        body = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        if (hashlib.sha256(body.encode()).hexdigest() != digest
+                or data["kind"] != "bureau-status-capsule" or data["schema_version"] != 1
+                or data["read_only"] is not True
+                or data["observation_scope"]["state_store"] != "consistent-read-only-sqlite-backup"):
+            raise ValueError
+        created = datetime.fromisoformat(data["created_at"].replace("Z", "+00:00"))
+        age = (datetime.now(timezone.utc) - created).total_seconds()
+        freshness = data["freshness"]
+        if (freshness["status_at_creation"] != "fresh"
+                or not 0 <= age < min(900, freshness["threshold_seconds"])):
+            return {**result, "status": "snapshot_unavailable", "reason": "stale_or_future"}
+        # Only PR-bound rows establish a repository. Never infer it from a task name.
+        prefix = f"github-pr:heimgewebe/{repo}#"
+        seen = set()
+        matches = []
+        for row in data["runs"]["active"] + data["runs"]["recent"]:
+            rid, tid = row["run_id"], row["task_id"]
+            if not (row.get("external_id") or "").startswith(prefix) or rid in seen:
+                continue
+            if (task_id and task_id != tid) or (query and query not in f"{tid} {rid}".casefold()):
+                continue
+            seen.add(rid)
+            matches.append({key: row[key] for key in ("run_id", "task_id", "state", "updated_at")})
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
+        return {**result, "status": "snapshot_unavailable", "reason": "missing_or_invalid"}
+    return {
+        **result, "status": "snapshot_only", "created_at": data["created_at"],
+        "age_seconds": int(age), "runs": matches[:limit], "partial": True,
+        "returned_count": min(limit, len(matches)), "more_matches": len(matches) > limit,
+    }
+
+
 def grabowski_bureau_task_find(
     repo: str,
     task_id: str = "",
@@ -1430,6 +1489,9 @@ def grabowski_bureau_task_find(
         raise ValueError("state must be one known Bureau task state")
     if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 25:
         raise ValueError("limit must be an integer between 1 and 25")
+
+    if socket.gethostname() == "commonserver":
+        return _commonserver_run_status(selected_repo, selected_id, selected_query, state, limit)
 
     arguments = ["--json", "--json-envelope", "frontier", "--resource", resource]
     for capability in (
