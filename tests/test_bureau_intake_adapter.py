@@ -2956,6 +2956,22 @@ class CommonserverRunStatusTests(unittest.TestCase):
         data["content_sha256"] = hashlib.sha256(body.encode()).hexdigest()
         self.path.write_text(json.dumps(data), encoding="utf-8")
 
+    def test_registered_mcp_dispatches_by_host_and_preserves_defaults(self):
+        if not hasattr(intake.mcp, "_tool_manager"):
+            self.skipTest("FastMCP unavailable")
+        self.write()
+        def find():
+            return asyncio.run(intake.mcp._tool_manager.call_tool(
+                "grabowski_bureau_task_find", {"repo": "heimgewebe/demo"}
+            ))
+
+        self.assertEqual(find()["runs"][0]["run_id"], "R1")
+        with mock.patch.object(intake.socket, "gethostname", return_value="heim-pc"), mock.patch.object(
+            intake, "_invoke_bureau", return_value={"items": []}
+        ) as primary:
+            self.assertEqual(find()["status"], "not_found")
+            primary.assert_called_once()
+
     def test_scoped_run_status_never_advertises_claims(self):
         self.write()
         answer = intake.grabowski_bureau_task_find("repo.demo", task_id="T1", query="r1")

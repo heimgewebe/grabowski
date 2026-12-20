@@ -3,12 +3,12 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import socket
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import socket
 import stat
 import subprocess
 from typing import Any, Iterator, Literal
@@ -1387,7 +1387,6 @@ def grabowski_bureau_candidate_record(
     return {**payload, "adapter_request_sha256": request_id}
 
 
-@mcp.tool(name="grabowski_bureau_task_find", annotations=READ_ONLY)
 def _commonserver_run_status(repo: str, task_id: str, query: str, state: str, limit: int) -> dict[str, Any]:
     """The secondary host has a partial run history, never a task frontier."""
     result = {
@@ -1445,6 +1444,7 @@ def _commonserver_run_status(repo: str, task_id: str, query: str, state: str, li
     }
 
 
+@mcp.tool(name="grabowski_bureau_task_find", annotations=READ_ONLY)
 def grabowski_bureau_task_find(
     repo: str,
     task_id: str = "",
