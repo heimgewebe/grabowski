@@ -15465,7 +15465,7 @@ class TaskTests(unittest.TestCase):
         args = dict(host="local", argv=["/bin/echo", "one"], cwd=str(self.root))
         marker = self.root / "effects"
 
-        def launch(*args, **kwargs):
+        def launch(*_args, **_kwargs):
             with marker.open("a") as out:
                 out.write("accepted\n")
             return _launcher()
@@ -15488,8 +15488,10 @@ class TaskTests(unittest.TestCase):
                 with server.makefile("rb") as stream:
                     accepted = request(json.load(stream))
                 task_id = accepted["task"]["task_id"]
-                server.close()
-                self.assertEqual(client.recv(1), b"")
+                # The actual attempt to send the handler result must fail.
+                client.close()
+                with self.assertRaises((BrokenPipeError, ConnectionResetError)):
+                    server.sendall(json.dumps(accepted).encode())
             tasks._set_state(task_id, "completed", observation={
                 "state": "completed", "observed_at_unix": tasks._now(),
             })

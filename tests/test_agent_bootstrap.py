@@ -53,6 +53,8 @@ class AgentBootstrapTests(unittest.TestCase):
             ("mcp-browser-timeout", "readback"),
             ("lost-response", "operation_identity"),
             ("api-latency", "response body"),
+            ("api-timeout", "readback"),
+            ("io-hang", "wait channels"),
             ("audio-xrun", "pw-top"),
             ("memory-anon", "tracemalloc"),
             ("io-latency", "biolatency"),
@@ -69,10 +71,26 @@ class AgentBootstrapTests(unittest.TestCase):
                      statement="untrusted prose", evidence_refs=["task:1"], superseded_by=[])
         knowledge = dict(status="available", historical_only=True, events=[event])
         baseline = module._diagnostic_practice("grabowski", "api")
+
         def advise(component="api", **changes):
             return module._diagnostic_practice("grabowski", component, knowledge={**knowledge, **changes})
 
         self.assertIn(event_id, advise()["first"])
+        newer = dict(event, event_id="sha256:" + "2" * 64, epistemic_status="production_verified")
+        self.assertIn(newer["event_id"], advise(events=[newer, event])["first"])
+        self.assertEqual(advise(events=None), baseline)
+        self.assertEqual(advise(events=[None]), baseline)
+        from unittest.mock import patch
+        with (
+            patch.object(module, "_chronik_first_context", return_value={"knowledge": knowledge}),
+            patch.object(module.grabowski_friction, "friction_summary", return_value={}),
+            patch.object(module.grabowski_friction, "execution_governor_summary") as governor,
+        ):
+            for valid in (True, False):
+                governor.return_value = {"ledger_integrity_valid": valid, "candidates": []}
+                capsule = module.agent_bootstrap(repo="grabowski", subject_component="api")
+                self.assertEqual(event_id in capsule["diagnostic_practice"]["first"], valid)
+                self.assertFalse(capsule["automatic_live_routing_enabled"])
         self.assertNotIn("untrusted prose", str(advise()))
         self.assertEqual(advise()["next_observation"], baseline["next_observation"])
         self.assertEqual(advise(status="knowledge_context_unavailable"), baseline)

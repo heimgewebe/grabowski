@@ -686,10 +686,12 @@ def _prior_diagnostic_check(knowledge: dict[str, Any] | None) -> str:
     if (not knowledge or knowledge.get("status") != "available"
             or knowledge.get("historical_only") is not True):
         return ""
-    for event in knowledge.get("events", []):
+    for event in knowledge.get("events") or []:
+        if not isinstance(event, dict):
+            continue
         event_id = event.get("event_id")
-        if (event.get("knowledge_type") in {"repair", "root_cause", "refutation"}
-                and event.get("epistemic_status") == "confirmed"
+        if (event.get("knowledge_type") in ("repair", "root_cause", "refutation")
+                and event.get("epistemic_status") in ("confirmed", "production_verified")
                 and event.get("superseded_by") == [] and event.get("evidence_refs")
                 and isinstance(event_id, str) and re.fullmatch(r"sha256:[a-f0-9]{64}", event_id)):
             return (
