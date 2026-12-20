@@ -2927,6 +2927,81 @@ class BureauFailureIdentityTests(unittest.TestCase):
         )
 
 
+class CommonserverRunStatusTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name)
+        self.path = home / ".local/state/bureau-readonly/status-capsule.json"
+        self.path.parent.mkdir(parents=True)
+        for obj, attr, value in ((intake.socket, "gethostname", "commonserver"), (Path, "home", home)):
+            patch = mock.patch.object(obj, attr, return_value=value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        deny = mock.patch.object(intake, "_invoke_bureau", side_effect=AssertionError("primary only"))
+        deny.start()
+        self.addCleanup(deny.stop)
+        self.now = intake.datetime.now(intake.timezone.utc)
+        self.row = dict(task_id="T1", run_id="R1", state="verifying", updated_at=self.now.isoformat(),
+                        external_id="github-pr:heimgewebe/demo#1@abc", error="private details")
+
+    def write(self, **fields):
+        data = dict(kind="bureau-status-capsule", schema_version=1, read_only=True,
+                    observation_scope={"state_store": "consistent-read-only-sqlite-backup"},
+                    created_at=self.now.isoformat(),
+                    freshness={"status_at_creation": "fresh", "threshold_seconds": 900},
+                    runs={"active": [self.row], "recent": [self.row]})
+        data.update(fields)
+        body = json.dumps(data, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        data["content_sha256"] = hashlib.sha256(body.encode()).hexdigest()
+        self.path.write_text(json.dumps(data), encoding="utf-8")
+
+    def test_registered_mcp_dispatches_by_host_and_preserves_defaults(self):
+        if not hasattr(intake.mcp, "_tool_manager"):
+            self.skipTest("FastMCP unavailable")
+        self.write()
+        def find():
+            return asyncio.run(intake.mcp._tool_manager.call_tool(
+                "grabowski_bureau_task_find", {"repo": "heimgewebe/demo"}
+            ))
+
+        self.assertEqual(find()["runs"][0]["run_id"], "R1")
+        with mock.patch.object(intake.socket, "gethostname", return_value="heim-pc"), mock.patch.object(
+            intake, "_invoke_bureau", return_value={"items": []}
+        ) as primary:
+            self.assertEqual(find()["status"], "not_found")
+            primary.assert_called_once()
+
+    def test_scoped_run_status_never_advertises_claims(self):
+        self.write()
+        answer = intake.grabowski_bureau_task_find("repo.demo", task_id="T1", query="r1")
+        self.assertEqual(answer["status"], "snapshot_only")
+        self.assertEqual(answer["tasks"], [])
+        self.assertTrue(answer["partial"])
+        self.assertEqual(answer["runs"], [{k: self.row[k] for k in ("task_id", "run_id", "state", "updated_at")}])
+        for repo, filters in [("other", {}), ("demo", {"task_id": "T2"}), ("demo", {"query": "absent"})]:
+            missing = intake.grabowski_bureau_task_find(repo, **filters)
+            self.assertEqual((missing["status"], missing["runs"]), ("snapshot_only", []))
+        self.assertEqual(intake.grabowski_bureau_task_find("demo", state="ready")["status"], "frontier_required")
+
+    def test_rejects_missing_stale_future_wrong_scope_and_corrupt(self):
+        from datetime import timedelta
+
+        def check():
+            answer = intake.grabowski_bureau_task_find("demo")
+            self.assertEqual((answer["status"], answer["runs"]), ("snapshot_unavailable", []))
+
+        check()
+        for delta in (-901, 120):
+            self.write(created_at=(self.now + timedelta(seconds=delta)).isoformat())
+            check()
+        self.write(observation_scope={})
+        check()
+        self.write()
+        self.path.write_bytes(self.path.read_bytes().replace(b"verifying", b"succeeded"))
+        check()
+
+
 class BureauTaskFinderTests(unittest.TestCase):
     def _rows(self):
         return [
