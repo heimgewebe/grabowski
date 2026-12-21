@@ -16226,6 +16226,7 @@ def grabowski_chronik_full_search(
     knowledge_type: str = "",
     epistemic_status: str = "",
     current_only: bool = False,
+    service: str = "",
 ) -> dict[str, Any]:
     """Search a selected committed Chronik ledger with explicit corpus scope.
 
@@ -16237,10 +16238,11 @@ def grabowski_chronik_full_search(
     Use event_id alone for one exact knowledge ID. Otherwise since, until,
     epistemic_status and current_only refine knowledge search. Related hints
     are historical leads, separate from literal matches.
-    Semantic knowledge.ledger does not support agent-event filters or cursor; query
-    it explicitly instead of inferring 'not found' from agent.ledger.
-    Require at least one selector. limit accepts 1..20 (default 10); use cursor
-    only for agent.ledger. since/until require timezone-aware ISO 8601 timestamps
+    Knowledge supports pr_number with repo, task_id, service and a snapshot-bound
+    cursor. Reuse identical selectors. current_only excludes refuted or superseded
+    claims. Read refuted_by and superseded_by before reuse.
+    Require at least one selector. limit accepts 1..20 (default 10).
+    since/until require timezone-aware ISO 8601 timestamps
     (for example 2026-11-05T00:00:00+01:00); date-only values are invalid.
     Historical evidence is never a present-state or successful-deployment claim.
     """
@@ -16249,23 +16251,22 @@ def grabowski_chronik_full_search(
         # MCP tool, authority boundary, or implicit fallback to run events.
         if (
             component or kind or operation or task_class or outcome
-            or pr_number is not None or bureau_task_id or run_id or task_id
-            or cursor
+            or bureau_task_id or run_id
         ):
-            raise ValueError(
-                "knowledge.ledger supports repo, host, subject_component, "
-                "keyword, knowledge filters or exact ID, not agent-event filters or cursor"
-            )
+            raise ValueError("knowledge.ledger does not support agent-event filters")
+        if pr_number is not None and not repo:
+            raise ValueError("knowledge pr_number requires repo")
         return chronik_knowledge_search(
             repo=repo, host=host, keyword=keyword,
             knowledge_type=knowledge_type, component=subject_component,
             event_id=event_id, since=since, until=until,
             epistemic_status=epistemic_status, current_only=current_only,
+            pr_number=pr_number, task_id=task_id, service=service, cursor=cursor,
             limit=limit,
         )
     if ledger != "agent.ledger":
         raise ValueError("ledger must be agent.ledger or knowledge.ledger")
-    if epistemic_status or current_only:
+    if epistemic_status or current_only or service:
         raise ValueError("knowledge filter requires ledger=knowledge.ledger")
     if knowledge_type:
         raise ValueError("knowledge_type requires ledger=knowledge.ledger")
@@ -16328,6 +16329,7 @@ def chronik_knowledge_search(
     knowledge_type: str = "", limit: int = 10, component: str = "",
     event_id: str = "", since: str = "", until: str = "",
     epistemic_status: str = "", current_only: bool = False,
+    pr_number: int | None = None, task_id: str = "", service: str = "", cursor: str = "",
 ) -> dict[str, Any]:
     """Internal read-only knowledge.ledger search for the agent bootstrap.
 
@@ -16345,6 +16347,7 @@ def chronik_knowledge_search(
             "repo": repo, "host": host, "keyword": keyword,
             "knowledge_type": knowledge_type, "component": component,
             "event_id": event_id, "since": since, "until": until,
+            "pr_number": pr_number, "task_id": task_id, "service": service, "cursor": cursor,
             "epistemic_status": epistemic_status, "current_only": current_only,
         },
         limit=limit,

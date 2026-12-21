@@ -88,7 +88,7 @@ class ChronikFullSearchToolSchemaTests(unittest.TestCase):
         read.assert_called_once_with(
             repo="", host="", keyword="libgit2", knowledge_type="",
             component="", limit=3, event_id="", since="", until="",
-            epistemic_status="", current_only=False,
+            epistemic_status="", current_only=False, pr_number=None, task_id="", service="", cursor="",
         )
 
     @unittest.skipUnless(
@@ -108,7 +108,9 @@ class ChronikFullSearchToolSchemaTests(unittest.TestCase):
             mock.patch.object(tasks, "_chronik_read_only_executor"),
         ):
             with mock.patch.object(tasks.full_search, "knowledge_query") as read:
-                for args in ({"event_id": exact}, filters):
+                scope = {"repo": "heimgewebe/chronik", "pr_number": 315,
+                         "service": "reader", "task_id": "t1", "cursor": "a" * 64 + ":20"}
+                for args in ({"event_id": exact}, filters, scope):
                     search(ledger="knowledge.ledger", **args)
                     selectors = read.call_args.kwargs["selectors"]
                     self.assertEqual({k: v for k, v in selectors.items() if v}, args)
@@ -125,12 +127,12 @@ class ChronikFullSearchToolSchemaTests(unittest.TestCase):
         import grabowski_tasks as tasks
 
         forbidden = (
-            ("cursor", "page-2"),
+            ("bureau_task_id", "not-a-knowledge-filter"),
             ("component", "producer"),
             ("pr_number", 17),
             ("operation", "deploy"),
             ("kind", "agent.run.completed"),
-            ("task_id", "task-old"),
+            ("run_id", "run-old"),
         )
         with (
             mock.patch.object(tasks.operator, "_require_operator_capability"),
@@ -138,7 +140,7 @@ class ChronikFullSearchToolSchemaTests(unittest.TestCase):
         ):
             for field, value in forbidden:
                 with self.subTest(field=field):
-                    with self.assertRaisesRegex(ValueError, "agent-event filters or cursor"):
+                    with self.assertRaisesRegex(ValueError, "agent-event filters|requires repo"):
                         tasks.grabowski_chronik_full_search(
                             ledger="knowledge.ledger",
                             keyword="libgit2",
@@ -197,6 +199,7 @@ class ChronikFullSearchToolSchemaTests(unittest.TestCase):
             repo="", host="heim-pc", keyword="",
             knowledge_type="root_cause", component="nixos-release",
             limit=20, event_id="", since="", until="", epistemic_status="", current_only=False,
+            pr_number=None, task_id="", service="", cursor="",
         )
 
 

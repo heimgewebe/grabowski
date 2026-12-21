@@ -41,8 +41,15 @@ Angabe sucht das Werkzeug weiter im Ereignisprotokoll der Agenten.
   relevante Nachfolger jeweils über ihre eigene ID.
 - Grenze eine Suche mit `repo`, `host`, `subject_component`, `knowledge_type`,
   `epistemic_status`, `since` oder `until` ein. Zeitangaben benötigen eine
-  Zeitzone. Ergänze `current_only=True`, um abgelöste Einträge auszublenden.
-  `hidden_superseded` gibt die Zahl der ausgeblendeten Einträge an.
+  Zeitzone. Mit Chronik ab #323 werden `pr_number` zusammen mit `repo`,
+  `service` und `task_id` vor der Seitengrenze ausgewertet. Für die Folgeseite
+  bei gleichen Filtern `next_cursor` als `cursor` senden. Nach Snapshotwechsel
+  neu beginnen. Ältere Leser können diese Anfragen ablehnen.
+- `current_only=True` schließt widerlegte und abgelöste Aussagen aus.
+  `hidden_superseded` und `hidden_refuted` zählen sie getrennt. Prüfe bei
+  historischen Treffern auch `refuted_by`, `amended_by` und `confirmed_by`.
+  Der Agenteneinstieg markiert Auslassungen mit `statement_truncated`.
+  Die vollständige Aussage bleibt über die Ereignis-ID abrufbar.
 - Bei einzelnen mehrteiligen Diagnosefragen kann zusätzlich zur wörtlichen
   Suche eine zweite, begrenzte Abfrage desselben Ledgers erfolgen. Beispielsweise
   kann „fehlende Python-Module“ zum Fehlernamen `ModuleNotFoundError` führen.
