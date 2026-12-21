@@ -158,8 +158,26 @@ class PublicationTests(unittest.TestCase):
                 self.assertFalse(result["queued"])
                 self.assertNotIn(diagnostic, json.dumps(result))
 
+    def test_exact_evidence_text_rejections_preserve_redaction(self):
+        for diagnostic in (
+            "evidence_ref must be a nonempty bounded string",
+            "evidence_ref contains a NUL character",
+            "evidence_ref contains forbidden raw or credential-like data",
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                result = self.publish(capture=lambda *_: {
+                    "returncode": 2, "stdout": "",
+                    "stderr": "chronik-knowledge: ValueError: " + diagnostic + "\n",
+                })
+                self.assertEqual(result["status"], "invalid_record")
+                self.assertEqual(result["validation_error"], "evidence_reference")
+                self.assertFalse(result["outcome_unknown"])
+                self.assertFalse(result["queued"])
+                self.assertNotIn(diagnostic, json.dumps(result))
+
     def test_unrecognized_or_truncated_capture_failure_remains_unknown(self):
         for failure in (
+            {"returncode": 2, "stderr": "chronik-knowledge: ValueError: evidence_ref contains a NUL character (partial)\n"},
             {"returncode": 2, "stderr": "chronik-knowledge: ValueError: unexpected storage failure\n"},
             {"returncode": 2, "stderr": "chronik-knowledge: ValueError: invalid evidence reference\n",
              "stderr_truncated": True},
@@ -343,6 +361,12 @@ class InstalledChronikIntegrationTests(unittest.TestCase):
                     value, configuration=configuration, outbox_root=outbox,
                     capture_executor=execute, read_executor=execute,
                 )
+
+            rejected = publish({**record, "evidence_refs": ["test:bad\x00ref"]})
+            self.assertEqual(rejected["status"], "invalid_record", rejected)
+            self.assertEqual(rejected["validation_error"], "evidence_reference")
+            self.assertFalse(rejected["outcome_unknown"])
+            self.assertFalse(list(outbox.rglob("*.json")))
 
             captured = publish(record)
             self.assertTrue(captured["queued"], captured)
