@@ -1577,7 +1577,8 @@ def quota_update_plan(
                 "--status",
                 str(status),
                 "--remaining-ratio",
-                format(float(remaining), ".12g"),
+                # The receipt compares the parsed float to the original observation.
+                repr(float(remaining)),
                 "--reset-at",
                 str(reset_at),
                 "--verified-now",
