@@ -15493,19 +15493,45 @@ class TaskTests(unittest.TestCase):
             patch.object(tasks.base, "_append_audit"),
             patch.object(tasks, "_require_recovery_gate", return_value={"checked_at_unix": 123}),
         ):
-            for index in range(2):
-                operation["source_fingerprint_sha256"] = "de"[index] * 64
-                task = tasks.grabowski_task_start(
-                    "local", ["/bin/echo", str(index)], cwd=str(self.root),
-                    operation_identity=operation,
-                )["task"]
-                tasks._set_state(task["task_id"], "completed", observation={"state": "completed"})
-                if not index:
-                    self.assertEqual(tasks.grabowski_task_find_by_request_id(rid),
-                                     {"task_id": task["task_id"]})
-                    self.assertIsNone(tasks.grabowski_task_find_by_request_id("other:dispatch-1"))
-            with self.assertRaisesRegex(RuntimeError, "ambiguous"):
-                tasks.grabowski_task_find_by_request_id(rid)
+            args = dict(
+                host="local", argv=["/bin/echo", "original"], cwd=str(self.root),
+                operation_identity=operation, resume_policy="never", runtime_seconds=90,
+            )
+            first = tasks.grabowski_task_start(**args)["task"]
+            tid = first["task_id"]
+            self.assertEqual(tasks.grabowski_task_find_by_request_id(rid), {"task_id": tid})
+            self.assertIsNone(tasks.grabowski_task_find_by_request_id("other:dispatch-1"))
+            for changes in (
+                {"argv": ["/bin/echo", "changed"]},
+                {"resource_keys": ["path:" + str(self.root / "other")]},
+                {"operation_identity": dict(operation, source_fingerprint_sha256="e" * 64)},
+                {"runtime_seconds": 120},
+                {"force_new_reason": "duplicate"},
+            ):
+                with self.assertRaisesRegex(RuntimeError, "Bureau dispatch"):
+                    tasks.grabowski_task_start(**{**args, **changes})
+            tasks._set_state(tid, "completed", observation={"state": "completed"})
+            with patch.object(tasks, "_now", return_value=tasks._now() + 86400):
+                replay = tasks.grabowski_task_start(**args)
+                self.assertEqual(replay["task"]["task_id"], tid)
+                self.assertTrue(replay["audit"]["no_process_started"])
+            with patch.object(tasks, "_task_readonly_snapshot") as snapshot:
+                connection = snapshot.return_value.__enter__.return_value
+                connection.execute.return_value.fetchall.return_value = [{}, {}]
+                with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+                    tasks.grabowski_task_find_by_request_id(rid)
+                with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+                    tasks.grabowski_task_start(**args)
+            self.assertEqual(launch.call_count, 1)
+            other = dict(operation, purpose="bureau-dispatch:other:dispatch-1")
+            args["operation_identity"] = other
+            second = tasks.grabowski_task_start(**args)["task"]
+            self.assertNotEqual(second["task_id"], tid)
+            tasks._set_state(second["task_id"], "cancelled", observation={"state": "cancelled"})
+            stopped = tasks.grabowski_task_start(**args)
+            self.assertEqual(stopped["task"]["state"], "cancelled")
+            self.assertEqual(stopped["task"]["task_id"], second["task_id"])
+            self.assertTrue(stopped["audit"]["no_process_started"])
             self.assertEqual(launch.call_count, 2)
 
     def test_disconnect_after_acceptance_recovers_one_effect(self) -> None:

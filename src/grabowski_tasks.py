@@ -10083,12 +10083,40 @@ def grabowski_task_start(
         ),
         cwd=working_directory,
     )
-    operation_resolution = _resolve_task_operation_identity(
-        normalized_operation_identity,
-        supersedes_task_id=supersedes_task_id,
-        supersedes_receipt_sha256=supersedes_receipt_sha256,
-        force_new_reason=force_new_reason,
-    )
+    # A Bureau dispatch key names one attempt even after cancellation or
+    # expiry of generic success reuse. This call still holds the task writer
+    # lock. Recover only exact inputs, never infer identity from the command.
+    bound_dispatch = None
+    if (
+        executor_request is None and normalized_operation_identity is not None
+        and normalized_operation_identity["purpose"].startswith("bureau-dispatch:")
+        and os.path.lexists(TASK_DB)
+    ):
+        dispatch_key = normalized_operation_identity["purpose"].removeprefix("bureau-dispatch:")
+        bound_dispatch = grabowski_task_find_by_request_id(dispatch_key)
+    if bound_dispatch is not None:
+        if supersedes_task_id or supersedes_receipt_sha256 or force_new_reason or _retry_context is not None:
+            raise RuntimeError("bound Bureau dispatch cannot be superseded by task start")
+        original = _recover_task_start(
+            host, argv, cwd, resource_keys, {"readback": operation_identity}, "full", runtime_python,
+        )
+        if (original["status"] != "original_task"
+                or original["task"]["task_id"] != bound_dispatch["task_id"]):
+            raise RuntimeError("Bureau dispatch identity or inputs changed; reconcile original")
+        prior = _row_raw(bound_dispatch["task_id"])
+        if (prior["runtime_seconds"], prior["resume_policy"], prior["cpu_weight"],
+                prior["io_weight"], prior["memory_max_bytes"]) != (runtime, policy, cpu, io, memory):
+            raise RuntimeError("Bureau dispatch execution limits changed; reconcile original")
+        operation_resolution = {
+            "reuse": prior, "reuse_reason": "bound_bureau_dispatch", "retry_binding": None,
+        }
+    else:
+        operation_resolution = _resolve_task_operation_identity(
+            normalized_operation_identity,
+            supersedes_task_id=supersedes_task_id,
+            supersedes_receipt_sha256=supersedes_receipt_sha256,
+            force_new_reason=force_new_reason,
+        )
     reused_record = operation_resolution["reuse"]
     if reused_record is not None:
         _require_reused_task_target_identity(reused_record)
