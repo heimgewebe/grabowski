@@ -486,6 +486,95 @@ class DirectTaskRoutingShadowTests(unittest.TestCase):
         )
         self.assertNotIn("source_commitment", legacy)
 
+    def test_direct_scope_requires_the_serving_process_and_checkout(self) -> None:
+        from unittest.mock import patch
+
+        import grabowski_tasks as tasks
+
+        head = "b" * 40
+        root = Path(self.temporary.name)
+        repo = root / "repos/grabowski"
+        repo.mkdir(parents=True)
+        serving = {"serves_deployed_release": True, "process_repo_head": head}
+        with (
+            patch.object(Path, "home", return_value=root),
+            patch.object(tasks.base, "serving_process_identity", return_value=serving),
+            patch.object(tasks.subprocess, "check_output", return_value=head) as git,
+        ):
+            scope = tasks._direct_route_scope
+            self.assertEqual(scope(str(repo), "heim-pc", head), {"runtime_head": head})
+            git.return_value = "c" * 40
+            self.assertEqual(scope(str(repo), "heim-pc", head)["excluded"], "checkout_revision_mismatch")
+            serving["serves_deployed_release"] = False
+            self.assertEqual(scope(str(repo), "heim-pc", head)["excluded"], "runtime_revision_mismatch")
+            self.assertEqual(scope(str(repo), "commonserver", head)["excluded"], "unsupported_host")
+
+    def test_routed_closeout_requires_exact_projected_attempt_and_release(self) -> None:
+        from unittest.mock import patch
+
+        import grabowski_friction as friction
+        import grabowski_tasks as tasks
+
+        head = "b" * 40
+        op = tasks._normalize_task_operation_identity({
+            "purpose": "test verified terminal outcome", "repository_head": head,
+            "source_fingerprint_sha256": "c" * 64, "scope_sha256": "d" * 64,
+        }, cwd="/repo")
+        scope = {"lane_id": "e" * 32, "inputs_sha256": "f" * 64}
+        evidence = {
+            "scope": scope, "route": self.route,
+            "operation_identity_sha256": op["operation_identity_sha256"],
+        }
+        launcher = {"direct_execution": evidence, "operation_identity": op}
+        proof = {
+            "service_result": "success", "exit_code": "exited", "exit_status": "0",
+            "unit": "unit", "argv_sha256": "2" * 64,
+        }
+        row = {
+            "cwd": "/repo", "host": "heim-pc", "state": "completed", "attempt": 1,
+            "task_id": self.task_id, "launcher_json": json.dumps(launcher),
+            "terminalization_sha256": "3" * 64, "lifecycle_receipt_sha256": "4" * 64,
+            "created_at_unix": 50, "terminalized_at_unix": 55, "authoritative_unit": "unit",
+            "argv_sha256": proof["argv_sha256"],
+            "last_observation_json": json.dumps({"exit_evidence": proof}),
+        }
+        transition = {
+            "task_id": self.task_id, "phase": "projected", "terminal_state": "completed",
+            "missing_resource_keys": [], "leases_revoked_at_unix": 55, "attempt": 1,
+            "transition_sha256": "3" * 64, "lifecycle_receipt_sha256": "4" * 64,
+            "task_projection": dict(row), "task_projection_sha256": tasks._sha256_json(row),
+            "projected_at_unix": 56,
+        }
+        publication = {"lane_id": scope["lane_id"], "checkout_path": "/repo", "head_sha": head}
+        release = {
+            "live_owner_lease_count": 1, "state": "released", "owner_id": "lane:" + scope["lane_id"],
+        }
+        lane = dict(scope, terminal_closeout={"published_pr": publication}, resource_lease_closeout=release)
+        log = Path(self.temporary.name) / "outcomes.jsonl"
+        observe = tasks._direct_execution_outcome
+        with (
+            patch.object(friction, "EXECUTION_OUTCOME_LOG", log),
+            patch.object(friction.base, "_append_audit"),
+            patch.object(tasks.resources, "task_terminalization_record", return_value=transition),
+            patch.object(tasks, "_outcome_receipt_paths"),
+            patch.object(tasks, "_existing_outcome_receipt", return_value="4" * 64),
+        ):
+            self.assertEqual(observe(row)["excluded"], "requires_lane_closeout")
+            self.assertIn("excluded", observe(row, lane))
+            release["live_owner_lease_count"] = 0
+            for state in ("cancelled", "running", "failed", "unknown"):
+                self.assertIn("excluded", observe(dict(row, state=state), lane))
+            self.assertIn("excluded", observe(dict(row, attempt=2), lane))
+            self.assertIn("excluded", observe(dict(row, lifecycle_receipt_sha256="5" * 64), lane))
+            self.assertFalse(log.exists())
+            self.assertFalse(observe(row, lane)["idempotent"])
+            before = log.read_bytes()
+            self.assertTrue(observe(row, lane)["idempotent"])
+            publication["head_sha"] = "0" * 40
+            self.assertIn("excluded", observe(row, lane))
+            self.assertEqual(before, log.read_bytes())
+            self.assertEqual(json.loads(before)["actual_route"], "direct_operator")
+
     def test_direct_task_case_seals_only_explicit_outcome(self) -> None:
         self._capture()
         sealed = capture.seal_direct_task_case(

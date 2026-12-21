@@ -10580,6 +10580,21 @@ def grabowski_task_start(
                 argv, requested_resources, runtime_python, argv_sha256, task_resources,
             ),
         }
+    if normalized_route_evidence is not None:
+        # Keep the verified input in the launcher covered by terminal projection.
+        # No retrospective attribution to earlier unrouted tasks.
+        identity = normalized_operation_identity or {}
+        try:
+            scope = (
+                _direct_route_scope(working_directory, host, identity["repository_head"])
+                if identity else {"excluded": "missing_operation_identity"}
+            )
+        except Exception as exc:
+            scope = {"excluded": "scope_unavailable", "error_class": type(exc).__name__}
+        operation_binding["direct_execution"] = {
+            "scope": scope, "route": route_evidence,
+            "operation_identity_sha256": identity.get("operation_identity_sha256"),
+        }
     record = {
         "task_id": task_id,
         "host": host,
@@ -11129,6 +11144,141 @@ def grabowski_task_start(
     }
 
 
+def _direct_route_scope(cwd: str, host: str, head: str) -> dict[str, Any]:
+    """Observe the checkout before launch. This never grants writer authority."""
+    if host != "heim-pc":
+        return {"excluded": "unsupported_host"}
+    if str(Path(cwd).resolve(strict=True)) != cwd:
+        return {"excluded": "noncanonical_checkout"}
+    if cwd == str(Path.home() / "repos/grabowski"):
+        serving = base.serving_process_identity()
+        if serving.get("serves_deployed_release") is not True or serving.get("process_repo_head") != head:
+            return {"excluded": "runtime_revision_mismatch"}
+        scope = {"runtime_head": head}
+    else:
+        import grabowski_work_acquire as work
+
+        owners = [
+            item["owner_id"] for item in resources.grabowski_resource_list()["leases"]
+            if item["resource_key"] == "path:" + cwd
+        ]
+        if len(owners) != 1 or not re.fullmatch(r"lane:[0-9a-f]{32}", owners[0]):
+            return {"excluded": "missing_unique_lane"}
+        lane_id = owners[0][5:]
+        lane = work._read_state(work._state_root() / f"{lane_id}.json")
+        if (
+            not lane or lane["lane_id"] != lane_id or lane["state"] != "ready"
+            or lane.get("terminal_closeout") or lane.get("terminal_closeout_pending")
+            or lane["inputs"]["lease_owner_id"] != owners[0]
+            or lane["inputs"]["target_path"] != cwd
+            or lane["inputs"]["scoped_writer"] is not None
+            or lane["inputs_sha256"] != work._sha(lane["inputs"])
+        ):
+            return {"excluded": "lane_identity_mismatch"}
+        scope = {"lane_id": lane_id, "inputs_sha256": lane["inputs_sha256"]}
+    observed = subprocess.check_output(
+        ["git", "-C", cwd, "rev-parse", "--verify", "HEAD"], text=True, timeout=5,
+    ).strip()
+    return scope if observed == head else {"excluded": "checkout_revision_mismatch"}
+
+
+def _direct_execution_outcome(
+    row: dict[str, Any], lane: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Count one verified systemd task, never infer PR, repair or workspace success."""
+    launcher = json.loads(row["launcher_json"])
+    evidence = launcher["direct_execution"]
+    scope = evidence["scope"]
+    if "excluded" in scope:
+        return scope
+    if row["state"] != "completed":
+        return {"excluded": "task_" + row["state"]}
+    if row["attempt"] != 1 or launcher.get("retry_binding") or launcher.get("operation_retry_binding"):
+        return {"excluded": "retry"}
+    op = _persisted_task_operation_identity(row)
+    if not op or op["operation_identity_sha256"] != evidence["operation_identity_sha256"]:
+        return {"excluded": "operation_drift"}
+    head = op["repository_head"]
+    if "lane_id" in scope:
+        if lane is None:
+            return {"excluded": "requires_lane_closeout"}
+        publication = lane["terminal_closeout"].get("published_pr") or {}
+        release = lane.get("resource_lease_closeout") or {}
+        if (
+            lane["lane_id"] != scope["lane_id"]
+            or lane["inputs_sha256"] != scope["inputs_sha256"]
+            or publication.get("lane_id") != lane["lane_id"]
+            or publication.get("checkout_path") != row["cwd"]
+            or publication.get("head_sha") != head
+            or publication.get("published_head_sha", head) != head
+            or release.get("owner_id") != "lane:" + lane["lane_id"]
+            or release.get("live_owner_lease_count") != 0
+            or release.get("state") not in {"released", "already_absent"}
+        ):
+            return {"excluded": "unverified_lane_release_or_revision"}
+    elif lane is not None or scope.get("runtime_head") != head or _direct_route_scope(
+        row["cwd"], row["host"], head,
+    ) != scope:
+        return {"excluded": "runtime_revision_mismatch"}
+
+    task = row["task_id"]
+    transition = resources.task_terminalization_record(task, include_projection=True)
+    receipt = row.get("lifecycle_receipt_sha256")
+    if (
+        not transition or transition["phase"] != "projected" or not receipt
+        or transition["task_id"] != task or transition["attempt"] != 1
+        or transition["terminal_state"] != "completed"
+        or transition["missing_resource_keys"]
+        or transition["projected_at_unix"] is None
+        or transition["transition_sha256"] != row["terminalization_sha256"]
+        or transition["lifecycle_receipt_sha256"] != receipt
+        or transition["leases_revoked_at_unix"] != row["terminalized_at_unix"]
+        or transition["task_projection_sha256"] != _sha256_json(transition["task_projection"])
+        or any(row[k] != v for k, v in transition["task_projection"].items())
+        or _existing_outcome_receipt(
+            _outcome_receipt_paths(task, terminalizing=True), transition["transition_sha256"]
+        ) != receipt
+    ):
+        return {"excluded": "unverified_task_closeout"}
+    exit_proof = json.loads(row["last_observation_json"]).get("exit_evidence") or {}
+    if (
+        exit_proof.get("unit") != row["authoritative_unit"]
+        or exit_proof.get("argv_sha256") != row["argv_sha256"]
+        or exit_proof.get("service_result") != "success"
+        or exit_proof.get("exit_code") != "exited" or exit_proof.get("exit_status") != "0"
+    ):
+        return {"excluded": "unverified_exit"}
+    import grabowski_agent_workspace as workspace
+    import grabowski_friction as friction
+
+    route = workspace._normalize_route_evidence(evidence["route"], execution_surface="direct_task")
+    result = friction.record_execution_outcome_once(
+        binding_id=_sha256_json({"direct_task": task, "attempt": 1}),
+        recommendation_id=route["recommendation_id"],
+        operation_class="long_running", risk_level=workspace._workspace_risk_level(route),
+        recommended_route=route["recommended_route"], actual_route=route["actual_route"],
+        first_pass_success=True, unchanged_retries=0, ambiguous_mutation_outcomes=0,
+        tool_call_count=1, elapsed_ms=(row["terminalized_at_unix"] - row["created_at_unix"]) * 1000,
+        evidence_ref=f"task:{task}:{receipt}",
+    )
+    return {
+        "outcome_id": result["outcome_id"], "basis": "one_terminal_task",
+        "idempotent": result["idempotent"],
+    }
+
+
+def _lane_execution_outcome(lane: dict[str, Any]) -> dict[str, Any]:
+    with _task_readonly_snapshot() as connection:
+        rows = connection.execute(
+            "SELECT * FROM tasks WHERE cwd=? AND json_valid(launcher_json) AND "
+            "json_extract(launcher_json, '$.direct_execution.scope.lane_id')=? LIMIT 2",
+            (lane["inputs"]["target_path"], lane["lane_id"]),
+        ).fetchall()
+    if len(rows) != 1:
+        return {"excluded": "ambiguous_routed_tasks" if rows else "missing_routed_task"}
+    return _direct_execution_outcome(dict(rows[0]), lane)
+
+
 def grabowski_task_status(task_id: str) -> dict[str, Any]:
     """Refresh one task only after the real shared mutation gate succeeds."""
     operator._require_operator_mutation("durable_job", task_id=task_id)
@@ -11163,6 +11313,11 @@ def _task_status_after_mutation_guard(
     result["closeout"] = task_attention.terminal_closeout_plan(stored)
     result["lease_maintenance"] = lease_maintenance
     if _is_terminal_state(stored["state"]):
+        if "direct_execution" in json.loads(stored["launcher_json"]):
+            try:
+                result["execution_outcome"] = _direct_execution_outcome(stored)
+            except Exception as exc:
+                result["execution_outcome"] = {"unconfirmed": type(exc).__name__}
         try:
             knowledge_status = chronik.terminal_knowledge_capture_status(
                 stored, stored["state"]
