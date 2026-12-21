@@ -28,6 +28,7 @@ KNOWLEDGE_LIMIT = 20
 KNOWLEDGE_SELECTORS = (
     "repo", "host", "keyword", "knowledge_type", "component",
     "epistemic_status", "since", "until", "current_only", "event_id",
+    "pr_number", "task_id", "service", "cursor",
 )
 
 
@@ -292,7 +293,18 @@ def _validate_knowledge(payload: Any, limit: int) -> dict[str, Any]:
             or not isinstance(event.get("statement"), str)
             or not isinstance(item.get("superseded_by"), list)):
             raise ValueError("Chronik knowledge event shape mismatch")
+        for key in ("superseded_by", "refuted_by", "confirmed_by", "amended_by"):
+            ids = item.get(key, [])
+            if (not isinstance(ids, list) or not all(_knowledge_id(i) for i in ids)
+                    or event["event_id"] in ids or len(set(ids)) != len(ids)):
+                raise ValueError("invalid incoming knowledge relation")
         seen.add(event["event_id"])
+    if "next_cursor" in payload:
+        cursor = payload["next_cursor"]
+        if ((cursor is not None and (not isinstance(cursor, str)
+                or not re.fullmatch(r"[a-f0-9]{64}:[1-9][0-9]{0,9}", cursor)))
+                or payload["has_more"] != (cursor is not None)):
+            raise ValueError("invalid knowledge page binding")
     return payload
 
 
@@ -315,7 +327,8 @@ def _knowledge_lookup(data: Any, event_id: str, rc: int) -> dict[str, Any]:
             raise ValueError("wrong knowledge event")
     elif event is not None or newer:
         raise ValueError("inconsistent knowledge miss")
-    items = [{"event": event, "superseded_by": newer}] if rc == 0 else []
+    links = {k: data[k] for k in ("refuted_by", "confirmed_by", "amended_by") if k in data}
+    items = [{"event": event, "superseded_by": newer, **links}] if rc == 0 else []
     return {
         "schema_version": "chronik-knowledge-search.v1",
         "historical_only": data["historical_only"],
@@ -329,7 +342,7 @@ def _related_query(filters: dict[str, Any]) -> dict[str, Any] | None:
     """Translate a narrow diagnostic phrase into one native search, preserving filters."""
     keyword = filters.get("keyword", "")
     words = set(re.findall(r"[^\W_]+", keyword.casefold()))
-    if len(words) < 2:
+    if len(words) < 2 or filters.get("cursor"):
         return None
     if "python" in words:
         if words & {"abi", "versionskonflikt", "inkompatibel", "incompatible", "mismatch"}:
@@ -337,8 +350,15 @@ def _related_query(filters: dict[str, Any]) -> dict[str, Any] | None:
         if (words & {"fehlt", "fehlend", "fehlende", "missing"}
                 and words & {"abhängigkeiten", "abhängigkeit", "modul", "module", "dependencies", "dependency"}):
             return {**filters, "keyword": "ModuleNotFoundError"}
-    if (words & {"release", "deployment", "auslieferung"}
-            and words & {"voriger", "vorheriger", "letzter", "previous", "prior", "rollback"}):
+    if filters.get("repo") and words & {"journal", "journale", "ledger", "backup", "sicherung"}:
+        if any(w.startswith(("wiederherstell", "wiederhergestell", "restor")) for w in words):
+            return {**filters, "keyword": "restore"}
+    if (filters.get("repo") and words & {"warum", "wieso", "why", "blockiert"}
+            and any(w.startswith(("import", "rollout", "auslieferung", "deployment")) for w in words)):
+        return {**filters, "keyword": "blockiert"}
+    previous = any(re.fullmatch(r"(?:vorig|vorherig|letzt)(?:e|er|es|en|em)", w) for w in words)
+    if (words & {"release", "deployment", "auslieferung", "version"}
+            and (previous or words & {"previous", "prior", "rollback"})):
         scoped = dict(filters)
         if "chronik" in words:
             if scoped.get("repo", "heimgewebe/chronik") != "heimgewebe/chronik":
@@ -359,6 +379,9 @@ def _related_hints(result: dict[str, Any], literal_ids: set[str]) -> dict[str, A
         event = item["event"]
         if event["event_id"] in literal_ids or not _knowledge_id(event["event_id"]):
             continue
+        if (item.get("refuted_by") or item.get("superseded_by")
+                or event.get("epistemic_status") in {"refuted", "superseded"}):
+            continue
         statement = event["statement"]
         anchor = re.search(r"(?<!\w)" + re.escape(term) + r"(?!\w)", statement, re.I)
         if not anchor:
@@ -371,6 +394,15 @@ def _related_hints(result: dict[str, Any], literal_ids: set[str]) -> dict[str, A
             ):
                 continue
             score += bool(re.search(r"\b[0-9a-f]{7,40}\b", statement))
+        elif term == "restore":
+            if not re.search(r"\b(?:backup|restic|ledger|snapshot|sicherung)\b", statement, re.I):
+                continue
+            score += bool(re.search(r"\b(?:verify|verified|verifiziert)\b", statement, re.I))
+            score += "agent.ledger" in statement and "knowledge.ledger" in statement
+        elif term == "blockiert":
+            if not re.search(r"\b(?:release|deploy\w*|rollout|import\w*)\b", statement, re.I):
+                continue
+            score += "release" in statement.casefold()
         elif term == "python-abi":
             score += bool(re.search(r"interpreter|cpython|python[- ]?3\.", statement, re.I))
         else:
@@ -456,10 +488,12 @@ def knowledge_query(
     if not related or related == exact["query"]:
         return exact
     alternate = _knowledge_query(
-        selectors=related, limit=limit - exact["returned"],
+        selectors=related, limit=KNOWLEDGE_LIMIT,
         configuration=configuration, executor=executor,
     )
     alternate = _related_hints(alternate, {item["event"]["event_id"] for item in exact["events"]})
+    if alternate.get("available"):
+        alternate["hints"] = alternate["hints"][:limit - exact["returned"]]
     return {
         **exact, "related_search": alternate,
         "does_not_establish": [
@@ -484,6 +518,11 @@ def _knowledge_query(
     for name, value in selectors.items():
         if value is None or value == "":
             continue
+        if name == "pr_number":
+            if type(value) is not int or value < 1 or not selectors.get("repo"):
+                raise ValueError("positive knowledge pr_number requires repo")
+            filters[name] = value
+            continue
         if name == "current_only":
             if type(value) is not bool:
                 raise ValueError("current_only must be a boolean")
@@ -496,7 +535,7 @@ def _knowledge_query(
     event_id = filters.get("event_id")
     if event_id and (len(filters) != 1 or not _knowledge_id(event_id)):
         raise ValueError("event_id requires one exact knowledge ID and no other filter")
-    if not filters.keys() - {"current_only"}:
+    if not filters.keys() - {"current_only", "cursor"}:
         raise ValueError("at least one knowledge selector required")
     if type(limit) is not int or not 1 <= limit <= KNOWLEDGE_LIMIT:
         raise ValueError("limit must be between 1 and 20")
@@ -525,7 +564,7 @@ def _knowledge_query(
                 if name == "current_only":
                     argv.append(flag)
                 else:
-                    argv.extend((flag, value))
+                    argv.extend((flag, str(value)))
             argv.extend(("--limit", str(limit)))
         result = executor(argv, repo)
     rc = result.get("returncode") if isinstance(result, dict) else None
@@ -545,14 +584,27 @@ def _knowledge_query(
             hidden = data.get("hidden_superseded")
             if type(hidden) is not int or hidden < 0:
                 raise ValueError("invalid hidden knowledge count")
-            if any(item["superseded_by"] for item in data["events"]):
-                raise ValueError("superseded event in current knowledge")
+            refuted = data.get("hidden_refuted")
+            if type(refuted) is not int or refuted < 0:
+                raise ValueError("unverified counterevidence coverage")
+            if any(item["superseded_by"] or item.get("refuted_by")
+                   or item["event"].get("epistemic_status") in {"superseded", "refuted"}
+                   for item in data["events"]):
+                raise ValueError("inactive event in current knowledge")
+        for key in ("repo", "pr_number", "task_id", "service"):
+            if key == "repo" and "pr_number" not in filters:
+                continue
+            if key in filters and any(row["event"]["subject"].get(key) != filters[key]
+                                      for row in data["events"]):
+                raise ValueError("knowledge target mismatch")
     except (ValueError, TypeError, KeyError, json.JSONDecodeError):
         return _knowledge_failure("chronik_knowledge_contract_failed")
     return {
         "kind": "grabowski_chronik_knowledge_search", "schema_version": 1,
         "available": True, "historical_only": True, "query": filters,
-        **({"hidden_superseded": data["hidden_superseded"]} if filters.get("current_only") else {}),
+        **({"hidden_superseded": data["hidden_superseded"],
+            "hidden_refuted": data["hidden_refuted"]} if filters.get("current_only") else {}),
+        "next_cursor": data.get("next_cursor"),
         "returned": data["returned"], "matching_count": data["matching_count"],
         "has_more": data["has_more"], "events": data["events"],
         "ledger_snapshot": data["ledger_snapshot"],

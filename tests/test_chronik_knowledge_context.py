@@ -121,7 +121,7 @@ class KnowledgeQueryTests(unittest.TestCase):
             related = result["related_search"]
             self.assertEqual(related["query"]["keyword"], term)
             self.assertEqual(related["query"]["host"], "heim-pc")
-            self.assertEqual(self.calls[-1][-1], "4")
+            self.assertEqual(self.calls[-1][-1], "20")
             self.assertNotEqual(result["result_sha256"], related["source_sha256"])
         self.assertEqual(related["query"]["repo"], "heimgewebe/chronik")
 
@@ -170,6 +170,44 @@ class KnowledgeQueryTests(unittest.TestCase):
 
         self.assertEqual(result["hints"][1]["event_id"], knowledge_event(3)["event_id"])
 
+    def test_release_inflection_and_independent_hint_window(self):
+        for phrase in ("vorherige Chronik Version", "letzten Release", "vorheriger Release"):
+            self.calls.clear()
+            result = self.run_query(repo="heimgewebe/chronik", keyword=phrase)
+            self.assertEqual(result["related_search"]["query"]["keyword"], "release")
+            self.assertEqual(self.calls[-1][-1], "20")
+
+    def test_topic_hints_need_scope_context_and_uncontested_claims(self):
+        for phrase, target in (("Backup wiederherstellen", "restore"),
+                               ("Wieso scheiterte das Deployment?", "blockiert")):
+            self.assertIsNone(search._related_query({"keyword": phrase}))
+            query = search._related_query({"keyword": phrase, "repo": "a/b"})
+            self.assertEqual(query["keyword"], target)
+            entry = knowledge_event(1)
+            entry["statement"] = target + " Farben"
+            row = {"event": entry, "superseded_by": []}
+            data = dict(available=True, query=query, events=[row], result_sha256="a"*64,
+                        matching_count=1, returned=1, ledger_snapshot={})
+            self.assertEqual(search._related_hints(data, set())["hints"], [])
+            entry["statement"] = target + " Release Restic"
+            self.assertEqual(len(search._related_hints(data, set())["hints"]), 1)
+            row["refuted_by"] = [knowledge_event(2)["event_id"]]
+            self.assertEqual(search._related_hints(data, set())["hints"], [])
+
+    def test_scope_and_counterevidence_propagate(self):
+        row = self.payload["events"][0]
+        row["event"]["subject"].update(pr_number=315, service="reader", task_id="T1")
+        row["refuted_by"] = [knowledge_event(2)["event_id"]]
+        scoped = dict(repo="heimgewebe/grabowski", pr_number=315, service="reader", task_id="T1")
+        result = self.run_query(**scoped)
+        self.assertEqual(result["events"][0]["refuted_by"], row["refuted_by"])
+        self.assertIn("315", self.calls[0])
+        self.assertFalse(self.run_query(**{**scoped, "task_id": "other"})["available"])
+        self.payload.update(hidden_refuted=0, hidden_superseded=0)
+        self.assertFalse(self.run_query(**scoped, current_only=True)["available"])
+        row["refuted_by"] = ["malformed"]
+        self.assertFalse(self.run_query(**scoped)["available"])
+
     def test_related_outage_preserves_literal_observation(self):
         def execute(argv, cwd):
             if "Python-ABI" in argv:
@@ -213,6 +251,7 @@ class KnowledgeQueryTests(unittest.TestCase):
 
     def test_native_knowledge_filters_are_passed_through(self):
         self.payload["hidden_superseded"] = 2
+        self.payload["hidden_refuted"] = 1
         filters = {
             "repo": "heimgewebe/grabowski",
             "epistemic_status": "confirmed",
@@ -293,7 +332,7 @@ class KnowledgeQueryTests(unittest.TestCase):
         self.execute = lambda argv, cwd: {"returncode": 2, "stdout": ""}
         self.assertEqual(self.run_query()["failure_code"], "chronik_knowledge_cli_failed")
         with self.assertRaises(ValueError):
-            search.knowledge_query(selectors={"task_id": "x"}, configuration=self.config,
+            search.knowledge_query(selectors={"run_id": "x"}, configuration=self.config,
                                    executor=self.execute)
         with self.assertRaises(ValueError):
             search.knowledge_query(selectors={"repo": ""}, configuration=self.config,
@@ -377,6 +416,28 @@ class BootstrapKnowledgeContextTests(unittest.TestCase):
         self.assertEqual(section["discarded_by_target_constraints"], 1)
         self.assertLessEqual(len(section["events"][0]["statement"]),
                              module.KNOWLEDGE_STATEMENT_CHARS)
+
+    def test_pr_filter_pushdown_and_refutation_prevent_wrong_advice(self):
+        module = self.load_module()
+        old = knowledge_event(1, pr_number=315, task_id="T1")
+        old["statement"] = "Intro" + "x" * 590 + "qualification"
+        counter = knowledge_event(2)["event_id"]
+
+        def knowledge(**kw):
+            self.assertEqual(kw["pr_number"], 315)
+            self.assertEqual(kw["task_id"], "T1")
+            return {"available": True, "historical_only": True, "matching_count": 1,
+                    "ledger_snapshot": {"integrity_valid": True, "sha256": "e" * 64},
+                    "events": [{"event": old, "superseded_by": [], "refuted_by": [counter]}]}
+
+        section = module._chronik_knowledge_context(
+            repo="heimgewebe/grabowski", host="", subject_component="", task_id="T1",
+            pr_number=315, knowledge_search_fn=knowledge)
+        row = section["events"][0]
+        self.assertEqual(row["refuted_by"], [counter])
+        self.assertTrue(row["statement_truncated"])
+        self.assertTrue(row["statement"].endswith("qualification"))
+        self.assertEqual(module._prior_diagnostic_check(section, task_id="T1"), "")
 
     def test_component_pushdown_finds_older_incident_past_first_page(self):
         module = self.load_module()
