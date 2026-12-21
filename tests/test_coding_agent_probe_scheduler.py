@@ -556,6 +556,24 @@ else:
         self.assertEqual(0, receipt["paid_api_requests_authorized"])
         self.assertEqual(1, rate_result["rateLimitResetCredits"]["availableCount"])
 
+    def test_direct_quota_survives_cli_round_trip_at_41_percent_used(self) -> None:
+        self.write_router(spark_configured=True)
+        models, limits = self.direct_codex_results()
+        main = limits["rateLimitsByLimitId"]["codex"]
+        main["primary"]["usedPercent"] = 41
+        main["rateLimitReachedType"] = None
+        direct = SCHEDULER.parse_codex_app_server_observations(models, limits)
+        with mock.patch.object(
+            SCHEDULER, "collect_codex_app_server_observations", return_value=direct
+        ):
+            self.assertEqual(0, SCHEDULER.main(self.arguments()))
+
+        pool = SCHEDULER.CODEX_QUOTA_POOL
+        state = json.loads(self.state.read_text(encoding="utf-8"))
+        receipt = json.loads(self.receipt.read_text(encoding="utf-8"))
+        self.assertEqual(direct[pool]["remaining_ratio"], state["pools"][pool]["remaining_ratio"])
+        self.assertEqual(direct[pool], receipt["quota_observations"][pool])
+
     def test_codex_main_quota_denies_inconsistent_spark_and_paid_credits(self) -> None:
         for missing in ("model", "rate_limit"):
             with self.subTest(missing=missing):
