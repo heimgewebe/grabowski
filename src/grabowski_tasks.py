@@ -5936,9 +5936,30 @@ def _guard_unprepared_managed_cargo_retry(
     return True
 
 
+def _different_native_release(
+    record: dict[str, Any] | None, target: dict[str, Any] | None,
+) -> bool:
+    # Only the native release planner supplies this target. The unit command
+    # is constant across revisions. Preserve all uncertain and unbound runs.
+    if (target is None or record is None or record["state"] != "failed"
+            or record.get("resume_policy") != "manual"
+            or not SHA256.fullmatch(str(record.get("lifecycle_receipt_sha256")))):
+        return False
+    prior = _persisted_task_operation_identity(record)
+    return (
+        prior is not None
+        and prior["purpose"] == target["purpose"] == "native operator application release"
+        and prior["scope_sha256"] == target["scope_sha256"]
+        and prior["canonical_cwd"] == target["canonical_cwd"]
+        and prior["repository_head"] != target["repository_head"]
+        and prior["source_fingerprint_sha256"] != target["source_fingerprint_sha256"]
+    )
+
+
 def _guard_unchanged_terminal_retry(
     identity: dict[str, Any],
     retry_context: dict[str, Any] | None,
+    *, native_target: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     latest = _latest_matching_execution_record(identity)
     if retry_context is not None:
@@ -5959,12 +5980,15 @@ def _guard_unchanged_terminal_retry(
             identity=identity,
         )
 
-    _guard_direct_terminal_retry_record(latest)
+    if not _different_native_release(latest, native_target):
+        _guard_direct_terminal_retry_record(latest)
     latest_task_id = str(latest["task_id"]) if latest is not None else None
     for source in _matching_attention_execution_records(identity):
         if str(source["task_id"]) == latest_task_id:
             continue
         if _retained_retry_successor_for_source(str(source["task_id"])) is not None:
+            continue
+        if _different_native_release(source, native_target):
             continue
         if _completed_operation_retry_chain(source):
             continue
@@ -9566,6 +9590,30 @@ def _persisted_task_operation_identity(
     return dict(identity)
 
 
+def grabowski_task_find_by_request_id(request_id: str) -> dict[str, str] | None:
+    """Read one pre-bound Bureau dispatch. Never infer ownership from argv."""
+    if not isinstance(request_id, str) or not re.fullmatch(
+        r"[A-Za-z0-9._:-]+:dispatch-1", request_id
+    ) or len(request_id) > 200:
+        raise ValueError("invalid Bureau dispatch request ID")
+    purpose = "bureau-dispatch:" + request_id
+    with _task_readonly_snapshot() as connection:
+        rows = connection.execute(
+            "SELECT * FROM tasks WHERE json_valid(launcher_json) "
+            "AND json_extract(launcher_json, '$.operation_identity.purpose')=? LIMIT 2",
+            (purpose,),
+        ).fetchall()
+    if not rows:
+        return None
+    if len(rows) != 1:
+        raise RuntimeError("ambiguous Bureau request identity; reconcile")
+    record = dict(rows[0])
+    identity = _persisted_task_operation_identity(record)
+    if identity is None or identity["purpose"] != purpose:
+        raise RuntimeError("inconsistent Bureau operation identity")
+    return {"task_id": record["task_id"]}
+
+
 def _latest_task_for_operation_identity(
     operation_identity_sha256: str,
 ) -> dict[str, Any] | None:
@@ -9840,6 +9888,7 @@ def grabowski_task_start(
     _retry_context: dict[str, Any] | None = None,
     *,
     _chronik_release_authorized: bool = False,
+    _native_app_release: bool = False,
 ) -> dict[str, Any]:
     """Start one persistent local or fleet task in its own systemd unit.
 
@@ -10414,6 +10463,7 @@ def grabowski_task_start(
     else:
         retry_binding = _guard_unchanged_terminal_retry(
             execution_identity, _retry_context,
+            native_target=normalized_operation_identity if _native_app_release else None,
         )
     routing_shadow_capture: dict[str, Any] | None = None
     if normalized_route_evidence is not None:

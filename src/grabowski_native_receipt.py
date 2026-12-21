@@ -2837,6 +2837,7 @@ def _app_task(operator: Any, *, argv: list[str], cwd: Path, keys: list[str],
         host="heim-pc", argv=argv, cwd=str(cwd), runtime_seconds=runtime_seconds,
         resource_keys=keys, resume_policy="manual", operation_identity=identity,
         chronik_outbox=True, chronik_operation="deploy", chronik_component="grabowski",
+        _native_app_release=purpose == "native operator application release",
         **retry)
     return result["task"]
 

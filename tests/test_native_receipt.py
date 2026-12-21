@@ -2803,6 +2803,16 @@ class NativeAppReleaseTests(unittest.TestCase):
         planner.assert_not_called()
         task.assert_not_called()
 
+    def test_only_native_activation_supplies_private_target_marker(self):
+        for purpose in ("native operator application release", "native operator build"):
+            with patch.object(native.tasks, "_latest_task_for_operation_identity", return_value=None), \
+                    patch.object(native.tasks, "grabowski_task_start", autospec=True,
+                                 return_value={"task": {"state": "running"}}) as start:
+                native._app_task(self.op, argv=["fixed"], cwd=self.home, keys=["host:heim-pc"],
+                                 revision=OTHER, fingerprint=IDENTITY, purpose=purpose, runtime_seconds=600)
+                self.assertIs(start.call_args.kwargs["_native_app_release"],
+                              purpose == "native operator application release")
+
     def test_native_app_release_reuses_exact_task_without_second_start(self):
         with patch.object(native.tasks, "_latest_task_for_operation_identity",
                           return_value={"task_id": TASK_ID}), \
