@@ -343,6 +343,45 @@ class AuditSegmentLifecycleTests(unittest.TestCase):
                     before["total_records"] + 1,
                 )
 
+    def test_cold_audit_verification_preserves_one_bounded_contention_window(self) -> None:
+        for persistent in (False, True):
+            with self.subTest(persistent=persistent), tempfile.TemporaryDirectory() as directory:
+                state = Path(directory) / "state"
+                state.mkdir(mode=0o700)
+                audit, patches = self._patches(state)
+                with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6]:
+                    grabowski_mcp._append_audit({"operation": "cold-setup"})
+                    before = grabowski_mcp._verify_audit_log(audit)
+                    capture = grabowski_mcp._capture_verified_audit_head
+                    now = 0.0
+                    captures = 0
+
+                    def cold_capture(path):
+                        nonlocal now, captures
+                        captures += 1
+                        self.assertLessEqual(captures, 2)
+                        head, predecessor, identity = capture(path)
+                        if captures == 1 or persistent:
+                            now += grabowski_mcp.AUDIT_APPEND_CONTENTION_TIMEOUT_SECONDS + 1
+                            identity = (*identity[:-1], identity[-1] + 1)
+                        return head, predecessor, identity
+
+                    with (
+                        patch.object(grabowski_mcp, "_capture_verified_audit_head", cold_capture),
+                        patch.object(grabowski_mcp.time, "monotonic", lambda: now),
+                        patch.object(grabowski_mcp.time, "sleep", return_value=None),
+                    ):
+                        if persistent:
+                            with self.assertRaisesRegex(RuntimeError, "contention retry timed out"):
+                                grabowski_mcp._append_audit({"operation": "cold-conflict"})
+                        else:
+                            grabowski_mcp._append_audit({"operation": "cold-recovered"})
+
+                    self.assertEqual(captures, 2)
+                    after = grabowski_mcp._verify_audit_log(audit)
+                    self.assertTrue(after["valid"], after)
+                    self.assertEqual(after["total_records"], before["total_records"] + int(not persistent))
+
     def test_append_contention_retries_beyond_legacy_attempt_ceiling(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory) / "state"
