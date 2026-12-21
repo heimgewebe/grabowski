@@ -3,7 +3,7 @@ from __future__ import annotations
 import ast
 import asyncio
 import base64
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, closing, contextmanager, nullcontext
 from datetime import datetime, timezone
 import fcntl
@@ -22,7 +22,7 @@ import tempfile
 import threading
 import time
 import uuid
-from typing import Annotated, Any, Literal, cast, get_args
+from typing import Annotated, Any, Literal, TypeVar, cast, get_args
 
 # The real MCP runtime provides Pydantic; keep dependency-free local tests
 # importable when FastMCP is unavailable.
@@ -11285,13 +11285,44 @@ def _direct_execution_outcome(
     }
 
 
+_InventoryResult = TypeVar("_InventoryResult")
+
+
+def _read_stable_task_inventory(read: Callable[[], _InventoryResult]) -> _InventoryResult:
+    """Discard an invalidated read in full. Keep all effects outside this retry."""
+    for attempt in range(3):
+        try:
+            return read()
+        except TaskSchemaInventoryChanged as exc:
+            missing = exc.__cause__
+            # No-cause inventory drift may be a sidecar created on close.
+            # Only actual missing WAL/SHM filenames may retry on entry.
+            if (
+                attempt == 2
+                or (
+                    missing is not None
+                    and (
+                        not isinstance(missing, FileNotFoundError)
+                        or missing.filename not in {
+                            str(TASK_DB) + "-wal", str(TASK_DB) + "-shm",
+                        }
+                    )
+                )
+            ):
+                raise
+    raise AssertionError("bounded task inventory retry ended unexpectedly")
+
+
 def _lane_execution_outcome(lane: dict[str, Any]) -> dict[str, Any]:
-    with _task_readonly_snapshot() as connection:
-        rows = connection.execute(
-            "SELECT * FROM tasks WHERE cwd=? AND json_valid(launcher_json) AND "
-            "json_extract(launcher_json, '$.direct_execution.scope.lane_id')=? LIMIT 2",
-            (lane["inputs"]["target_path"], lane["lane_id"]),
-        ).fetchall()
+    def read_rows() -> list[sqlite3.Row]:
+        with _task_readonly_snapshot() as connection:
+            return connection.execute(
+                "SELECT * FROM tasks WHERE cwd=? AND json_valid(launcher_json) AND "
+                "json_extract(launcher_json, '$.direct_execution.scope.lane_id')=? LIMIT 2",
+                (lane["inputs"]["target_path"], lane["lane_id"]),
+            ).fetchall()
+
+    rows = _read_stable_task_inventory(read_rows)
     if len(rows) != 1:
         return {"excluded": "ambiguous_routed_tasks" if rows else "missing_routed_task"}
     return _direct_execution_outcome(dict(rows[0]), lane)
@@ -15181,30 +15212,13 @@ def grabowski_task_list(
             limit, state, view, cursor, fields, schema_only, read_only=read_only,
             decision_aware=decision_aware,
         )
-    for attempt in range(3):
-        try:
-            return _grabowski_task_list_once(
-                limit, state, view, cursor, fields, schema_only, read_only=True,
-                decision_aware=decision_aware,
-            )
-        except TaskSchemaInventoryChanged as exc:
-            missing = exc.__cause__
-            # No-cause inventory drift may be a sidecar created on close.
-            # Only actual missing WAL/SHM filenames may retry on entry.
-            if (
-                attempt == 2
-                or (
-                    missing is not None
-                    and (
-                        not isinstance(missing, FileNotFoundError)
-                        or missing.filename not in {
-                            str(TASK_DB) + "-wal", str(TASK_DB) + "-shm",
-                        }
-                    )
-                )
-            ):
-                raise
-    raise AssertionError("bounded task-list snapshot retry ended unexpectedly")
+    def read_page() -> dict[str, Any]:
+        return _grabowski_task_list_once(
+            limit, state, view, cursor, fields, schema_only, read_only=True,
+            decision_aware=decision_aware,
+        )
+
+    return _read_stable_task_inventory(read_page)
 
 
 TaskConsumerView = Literal["full", "compact"]
