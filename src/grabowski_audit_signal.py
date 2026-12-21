@@ -1024,24 +1024,30 @@ def _audit_friction_signals(
         },
     }
 
-    blockade_groups: dict[str, list[dict[str, Any]]] = {}
-    for event in events:
-        if event.get("failure_class") != "policy_gate" or not _audit_event_unresolved(
-            event
-        ):
-            continue
-        operation = _label(event.get("operation"), fallback="unknown")
-        blockade_groups.setdefault(operation, []).append(event)
-    repeated_groups = {
-        operation: grouped
-        for operation, grouped in blockade_groups.items()
-        if len(grouped) >= 3
-    }
+    # A display label is not an identity. Apply the threshold before
+    # redaction and preserve source order without sorting by private text.
+    blockades = [
+        event
+        for event in events
+        if event.get("failure_class") == "policy_gate" and _audit_event_unresolved(event)
+    ]
+    operations = Counter(
+        op
+        for event in blockades
+        if isinstance(op := event.get("operation"), str)
+        and op.strip()
+        and not op.endswith("…")
+        and "<redacted" not in op.lower()
+    )
+    # The friction provider can already have truncated or masked an operation.
+    identities_complete = operations.total() == len(blockades)
+    blockade_complete = window_complete and identities_complete
     repeated_events = [
         event
-        for operation in sorted(repeated_groups)
-        for event in repeated_groups[operation]
+        for event in blockades
+        if isinstance(op := event.get("operation"), str) and operations[op] >= 3
     ]
+    public_counts = Counter(_label(event["operation"]) for event in repeated_events)
     blockade_refs = [
         f"friction-event:{event['event_id']}"
         for event in repeated_events
@@ -1051,13 +1057,13 @@ def _audit_friction_signals(
         "status": (
             "observed"
             if repeated_events
-            else ("clear" if window_complete else "indeterminate")
+            else ("clear" if blockade_complete else "indeterminate")
         ),
         "severity": (
-            "medium" if repeated_events else ("none" if window_complete else "unknown")
+            "medium" if repeated_events else ("none" if blockade_complete else "unknown")
         ),
         "count": len(repeated_events),
-        "observed_count": sum(len(group) for group in blockade_groups.values()),
+        "observed_count": len(blockades),
         "evidence_refs": blockade_refs,
         "evidence_quality": "structured_unresolved_policy_gate_grouping",
         "recommended_action": (
@@ -1067,12 +1073,10 @@ def _audit_friction_signals(
         ),
         "details": {
             "repeat_threshold": 3,
-            "repeated_by_operation": {
-                operation: len(grouped)
-                for operation, grouped in sorted(repeated_groups.items())
-            },
+            "repeated_by_operation": dict(sorted(public_counts.items())),
             "window_complete": window_complete,
-            "count_semantics": "exact" if window_complete else "lower_bound",
+            "operation_identities_complete": identities_complete,
+            "count_semantics": "exact" if blockade_complete else "lower_bound",
         },
     }
 

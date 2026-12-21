@@ -15,6 +15,38 @@ import grabowski_audit_signal as signal  # noqa: E402
 
 
 class AuditSignalTests(unittest.TestCase):
+    def test_blockade_identity_precedes_public_label_redaction(self) -> None:
+        def project(operations):
+            events = [
+                {
+                    "event_id": f"gate{i}",
+                    "operation": op,
+                    "failure_class": "policy_gate",
+                    "recorded_at_unix": 50,
+                    "resolved": False,
+                }
+                for i, op in enumerate(operations)
+            ]
+            return signal._audit_friction_signals(
+                {"available": True, "integrity_valid": True, "events": events},
+                {}, start_unix=0, end_unix=100,
+            )[1]
+
+        distinct = ["private A", "private B", "private C"]
+        self.assertEqual(project(distinct)["count"], 0)
+        for missing in (None, "", "private…", "access <REDACTED>"):
+            incomplete = project([missing] * 3)
+            self.assertEqual(incomplete["count"], 0)
+            self.assertEqual(incomplete["status"], "indeterminate")
+            self.assertEqual(incomplete["details"]["count_semantics"], "lower_bound")
+        mixed = project(distinct + ["private A", "private B"] * 2 + ["safe"] * 3)
+        self.assertEqual(mixed["count"], 9)
+        self.assertNotIn("friction-event:gate2", mixed["evidence_refs"])
+        self.assertEqual(
+            mixed["details"]["repeated_by_operation"], {"<redacted>": 6, "safe": 3}
+        )
+        self.assertNotIn("private", json.dumps(mixed))
+
     def test_emits_five_evidence_bound_signals(self) -> None:
         now = 1_800_000_000
         records = [
