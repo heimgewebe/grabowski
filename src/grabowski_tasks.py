@@ -10089,7 +10089,7 @@ def grabowski_task_start(
     bound_dispatch = None
     if (
         executor_request is None and normalized_operation_identity is not None
-        and normalized_operation_identity["purpose"].startswith("bureau-dispatch:")
+        and normalized_operation_identity.get("purpose", "").startswith("bureau-dispatch:")
         and os.path.lexists(TASK_DB)
     ):
         dispatch_key = normalized_operation_identity["purpose"].removeprefix("bureau-dispatch:")
