@@ -7172,7 +7172,9 @@ def _launch_argv(
         # only the native post-hook needs the manager-owned journal stream.
         "--property=StandardOutput=journal",
         "--property=StandardError=journal",
-        command_identity.task_terminal_post_property(record["argv_sha256"], capture_python=command[0]),
+        command_identity.task_terminal_post_property(
+            record["argv_sha256"], capture_python=TASK_OUTPUT_CAPTURE_PYTHON,
+        ),
         f"--property=LogRateLimitIntervalSec={TASK_LOG_RATE_LIMIT_INTERVAL_SECONDS}s",
         f"--property=LogRateLimitBurst={TASK_LOG_RATE_LIMIT_BURST}",
         f"--property=RuntimeMaxSec={record['runtime_seconds']}s",
