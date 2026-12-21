@@ -15456,6 +15456,58 @@ class TaskTests(unittest.TestCase):
             "scope_sha256": "c" * 64,
         }
 
+    def test_native_target_only_excludes_proven_other_failed_releases(self) -> None:
+        raw = dict(self._operation_identity_fixture(), purpose="native operator application release")
+        prior = tasks._normalize_task_operation_identity(raw, cwd=str(self.root))
+        new = tasks._normalize_task_operation_identity(
+            dict(raw, repository_head="e"*40, source_fingerprint_sha256="f"*64),
+            cwd=str(self.root),
+        )
+        row = dict(task_id="1"*24, state="failed", resume_policy="manual",
+                   lifecycle_receipt_sha256="a"*64, cwd=str(self.root),
+                   launcher_json=json.dumps({"operation_identity": prior}))
+        with (
+            patch.object(tasks, "_latest_matching_execution_record", return_value=row) as latest,
+            patch.object(tasks, "_matching_attention_execution_records", return_value=[row]),
+            patch.object(tasks, "_retained_retry_successor_for_source", return_value=None),
+            patch.object(tasks, "_completed_operation_retry_chain", return_value=False),
+        ):
+            for current in (row, None):
+                latest.return_value = current
+                self.assertIsNone(tasks._guard_unchanged_terminal_retry({}, None, native_target=new))
+                for target in (None, prior, dict(new, scope_sha256="d"*64),
+                               dict(new, repository_head=prior["repository_head"]),
+                               dict(new, source_fingerprint_sha256=prior["source_fingerprint_sha256"])):
+                    with self.assertRaisesRegex(RuntimeError, "unchanged terminal task retry"):
+                        tasks._guard_unchanged_terminal_retry({}, None, native_target=target)
+        for changes in ({"state": "outcome_unknown"}, {"state": "running"},
+                        {"lifecycle_receipt_sha256": None}, {"launcher_json": "{}"}):
+            self.assertFalse(tasks._different_native_release(dict(row, **changes), new))
+
+    def test_bureau_lookup_uses_validated_unique_persisted_identity(self) -> None:
+        rid = "BUR-RUN-20261221T061000Z-0123456789:dispatch-1"
+        operation = dict(self._operation_identity_fixture(), purpose="bureau-dispatch:" + rid)
+        with (
+            patch.object(tasks.fleet, "fleet_host", return_value=LOCAL_HOST),
+            patch.object(tasks, "_dispatch", return_value=_launcher()) as launch,
+            patch.object(tasks.base, "_append_audit"),
+            patch.object(tasks, "_require_recovery_gate", return_value={"checked_at_unix": 123}),
+        ):
+            for index in range(2):
+                operation["source_fingerprint_sha256"] = "de"[index] * 64
+                task = tasks.grabowski_task_start(
+                    "local", ["/bin/echo", str(index)], cwd=str(self.root),
+                    operation_identity=operation,
+                )["task"]
+                tasks._set_state(task["task_id"], "completed", observation={"state": "completed"})
+                if not index:
+                    self.assertEqual(tasks.grabowski_task_find_by_request_id(rid),
+                                     {"task_id": task["task_id"]})
+                    self.assertIsNone(tasks.grabowski_task_find_by_request_id("other:dispatch-1"))
+            with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+                tasks.grabowski_task_find_by_request_id(rid)
+            self.assertEqual(launch.call_count, 2)
+
     def test_disconnect_after_acceptance_recovers_one_effect(self) -> None:
         # Keep the real task store and MCP handler. Substitute the launcher
         # with a local effect, and drop the reply on a private socket pair.
