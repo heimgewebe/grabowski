@@ -11331,7 +11331,7 @@ def _task_status_after_mutation_guard(
     result["closeout"] = task_attention.terminal_closeout_plan(stored)
     result["lease_maintenance"] = lease_maintenance
     if _is_terminal_state(stored["state"]):
-        if "direct_execution" in json.loads(stored["launcher_json"]):
+        if "direct_execution" in result.get("launcher", {}):
             try:
                 result["execution_outcome"] = _direct_execution_outcome(stored)
             except Exception as exc:
