@@ -4799,13 +4799,16 @@ def _append_audit_with_digest(record: dict[str, Any]) -> str:
     with AUDIT_APPEND_LOCK:
         if AUDIT_LOG.is_symlink():
             raise PermissionError(f"Audit log may not be a symlink: {AUDIT_LOG}")
-        contention_deadline = (
-            time.monotonic() + AUDIT_APPEND_CONTENTION_TIMEOUT_SECONDS
-        )
+        # A cold chain verification can outlast the contention budget.
+        # Start it once, on the first pre-append conflict, never on a write.
+        contention_deadline: float | None = None
         contention_attempt = 0
         while True:
             if contention_attempt:
-                remaining = contention_deadline - time.monotonic()
+                now = time.monotonic()
+                if contention_deadline is None:
+                    contention_deadline = now + AUDIT_APPEND_CONTENTION_TIMEOUT_SECONDS
+                remaining = contention_deadline - now
                 if remaining <= 0:
                     raise RuntimeError(
                         "Audit append contention retry timed out"
