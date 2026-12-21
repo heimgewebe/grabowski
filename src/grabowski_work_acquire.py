@@ -1789,6 +1789,19 @@ def converge_terminal_resource_closeout(
         }
 
 
+def _attach_lane_outcome(result: dict[str, Any]) -> None:
+    """Optional observation only after native closeout and audit have converged."""
+    if not result["terminal_closeout"].get("published_pr"):
+        return
+    try:
+        import grabowski_tasks as tasks
+
+        result["execution_outcome"] = tasks._lane_execution_outcome(result)
+    except Exception as exc:
+        # The PR and lease transition remain authoritative even on ledger failure.
+        result["execution_outcome"] = {"unconfirmed": type(exc).__name__}
+
+
 def _persist_terminal_closeout_impl(
     lane_id: str,
     assessment: dict[str, Any] | None,
@@ -1891,6 +1904,7 @@ def _persist_terminal_closeout_impl(
                 result["checkout_lifecycle_closeout"] = lifecycle
             if resource_closeout is not None:
                 result["resource_lease_closeout"] = resource_closeout
+            _attach_lane_outcome(result)
             return result
 
         if (
@@ -2029,6 +2043,7 @@ def _persist_terminal_closeout_impl(
             result["checkout_lifecycle_closeout"] = lifecycle
         if resource_closeout is not None:
             result["resource_lease_closeout"] = resource_closeout
+        _attach_lane_outcome(result)
         return result
 
 
