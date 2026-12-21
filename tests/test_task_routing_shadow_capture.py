@@ -509,6 +509,47 @@ class DirectTaskRoutingShadowTests(unittest.TestCase):
             self.assertEqual(scope(str(repo), "heim-pc", head)["excluded"], "runtime_revision_mismatch")
             self.assertEqual(scope(str(repo), "commonserver", head)["excluded"], "unsupported_host")
 
+    def test_direct_exit_before_and_after_collection(self) -> None:
+        import grabowski_tasks as tasks
+
+        unit = tasks._task_unit(self.task_id, 1)
+        props = {
+            "LoadState": "loaded", "ActiveState": "inactive", "Result": "success",
+            "ExecMainCode": "1", "ExecMainStatus": "0",
+        }
+        probe = {"argv": ["systemctl", "--user", "show", unit], "returncode": 0}
+        observation = {"state": "completed", "properties": props, "probe": probe}
+
+        def verified():
+            return tasks._verified_direct_exit({
+                "task_id": self.task_id, "authoritative_unit": unit,
+                "argv_sha256": "a" * 64, "last_observation_json": json.dumps(observation),
+            })
+
+        self.assertTrue(verified())
+        for key, value in (("ExecMainCode", "2"), ("ExecMainStatus", "1"),
+                           ("ActiveState", "active"), ("Result", "timeout")):
+            observation["properties"] = {**props, key: value}
+            self.assertFalse(verified())
+        observation["properties"] = props
+        observation["probe"] = {**probe, "timed_out": True}
+        self.assertFalse(verified())
+        observation["probe"] = {**probe, "argv": [*probe["argv"][:3], "other.service"]}
+        self.assertFalse(verified())
+        observation["probe"] = probe
+        observation["exit_evidence"] = {}
+        self.assertFalse(verified())
+        observation["exit_evidence"] = {
+            "source": "systemd-journal-terminal-v1",
+            "unit": unit, "argv_sha256": "a" * 64, "service_result": "success",
+            "exit_code": "exited", "exit_status": "0",
+        }
+        self.assertFalse(verified())
+        observation["properties"] = {"LoadState": "not-found"}
+        self.assertTrue(verified())
+        observation["exit_evidence"]["argv_sha256"] = "b" * 64
+        self.assertFalse(verified())
+
     def test_routed_closeout_requires_exact_projected_attempt_and_release(self) -> None:
         from unittest.mock import patch
 
@@ -528,15 +569,18 @@ class DirectTaskRoutingShadowTests(unittest.TestCase):
         launcher = {"direct_execution": evidence, "operation_identity": op}
         proof = {
             "service_result": "success", "exit_code": "exited", "exit_status": "0",
-            "unit": "unit", "argv_sha256": "2" * 64,
+            "source": "systemd-journal-terminal-v1",
+            "unit": tasks._task_unit(self.task_id, 1), "argv_sha256": "2" * 64,
         }
         row = {
             "cwd": "/repo", "host": "heim-pc", "state": "completed", "attempt": 1,
             "task_id": self.task_id, "launcher_json": json.dumps(launcher),
             "terminalization_sha256": "3" * 64, "lifecycle_receipt_sha256": "4" * 64,
-            "created_at_unix": 50, "terminalized_at_unix": 55, "authoritative_unit": "unit",
+            "created_at_unix": 50, "terminalized_at_unix": 55, "authoritative_unit": proof["unit"],
             "argv_sha256": proof["argv_sha256"],
-            "last_observation_json": json.dumps({"exit_evidence": proof}),
+            "last_observation_json": json.dumps({
+                "state": "completed", "properties": {"LoadState": "not-found"}, "exit_evidence": proof,
+            }),
         }
         transition = {
             "task_id": self.task_id, "phase": "projected", "terminal_state": "completed",

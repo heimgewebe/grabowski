@@ -11182,6 +11182,30 @@ def _direct_route_scope(cwd: str, host: str, head: str) -> dict[str, Any]:
     return scope if observed == head else {"excluded": "checkout_revision_mismatch"}
 
 
+def _verified_direct_exit(row: dict[str, Any]) -> bool:
+    observation = json.loads(row["last_observation_json"])
+    unit = row["authoritative_unit"]
+    if unit != _task_unit(row["task_id"], 1) or observation.get("state") != "completed":
+        return False
+    properties = observation.get("properties") or {}
+    if "exit_evidence" in observation:
+        # Never fall back from an invalid journal proof to manager properties.
+        proof = observation["exit_evidence"]
+        return (
+            isinstance(proof, dict) and properties.get("LoadState") == "not-found"
+            and proof.get("source") == "systemd-journal-terminal-v1"
+            and proof.get("unit") == unit and proof.get("argv_sha256") == row["argv_sha256"]
+            and _classify_terminal_result(
+                proof.get("service_result"), proof.get("exit_code"), proof.get("exit_status")
+            ) == "completed"
+        )
+    probe = observation.get("probe") or {}
+    return (
+        probe.get("argv", [])[:4] == ["systemctl", "--user", "show", unit]
+        and _classify_observation(probe, properties) == "completed"
+    )
+
+
 def _direct_execution_outcome(
     row: dict[str, Any], lane: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -11240,13 +11264,7 @@ def _direct_execution_outcome(
         ) != receipt
     ):
         return {"excluded": "unverified_task_closeout"}
-    exit_proof = json.loads(row["last_observation_json"]).get("exit_evidence") or {}
-    if (
-        exit_proof.get("unit") != row["authoritative_unit"]
-        or exit_proof.get("argv_sha256") != row["argv_sha256"]
-        or exit_proof.get("service_result") != "success"
-        or exit_proof.get("exit_code") != "exited" or exit_proof.get("exit_status") != "0"
-    ):
+    if not _verified_direct_exit(row):
         return {"excluded": "unverified_exit"}
     import grabowski_agent_workspace as workspace
     import grabowski_friction as friction
