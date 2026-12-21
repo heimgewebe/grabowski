@@ -9400,7 +9400,9 @@ class WorkAcquireTests(unittest.TestCase):
     ):
         params = self.parameters()
         params["scoped_writer_actor"] = None
-        if source_kind != "direct":
+        if source_kind == "work_lane":
+            params.update(source_kind=source_kind, source_id="b" * 32)
+        elif source_kind != "direct":
             params.update(source_kind=source_kind, source_id="heimgewebe/grabowski#1907")
         inputs, receipt = self.store_lane(params)
         lane_id = str(inputs["lane_id"])
@@ -9412,6 +9414,8 @@ class WorkAcquireTests(unittest.TestCase):
                 "checkout_key": checkout_key, "checkout_path": str(self.target),
                 "expected_branch": params["branch"], "owner_id": f"lane:{lane_id}",
                 "source": inputs["source"],
+                **({"identity": {"action": "new"}, "expected_head": inputs["base_head"]}
+                   if source_kind == "work_lane" else {}),
             }},
         })
         checkout = {"checkout_key": checkout_key, "head": SHA, "branch": params["branch"]}
@@ -9457,6 +9461,32 @@ class WorkAcquireTests(unittest.TestCase):
                 "acquire": stack.enter_context(patch.object(work_acquire, "acquire_work")),
             }
             yield invoke, path, receipt, mocks, release
+
+    def test_separate_successor_closeout_binds_own_checkout_without_publication_grant(self) -> None:
+        with self.native_pr_closeout_fixture(source_kind="work_lane") as (invoke, path, record, mocks, _):
+            self.assertFalse(work_acquire._published_pr_controller_record(record))
+            self.assertTrue(work_acquire._published_pr_closeout_controller(record))
+            for key, value in (
+                ("owner_id", "lane:" + "b" * 32),
+                ("source", {"kind": "work_lane", "id": "c" * 32}),
+                ("checkout_path", str(self.repo)),
+                ("identity", {"action": "reuse"}),
+                ("expected_branch", "other"),
+                ("expected_head", "d" * 40),
+            ):
+                changed = json.loads(json.dumps(record))
+                changed["worktree_receipt"]["lifecycle"][key] = value
+                self.assertFalse(work_acquire._published_pr_closeout_controller(changed), key)
+            for key, value in (("checkout_handoff", {}), ("lifecycle_source", {})):
+                self.assertFalse(work_acquire._published_pr_closeout_controller({**record, key: value}))
+            scoped = json.loads(json.dumps(record))
+            scoped["inputs"]["scoped_writer"] = {"actor": "another"}
+            self.assertFalse(work_acquire._published_pr_closeout_controller(scoped))
+            result = invoke(selector_only=True)
+            self.assertEqual("pr_opened", result["terminal_closeout"]["closeout_state"])
+            self.assertEqual(record["lane_id"], result["terminal_closeout"]["published_pr"]["lane_id"])
+            self.assertTrue(invoke(selector_only=True)["replayed"])
+            mocks["acquire"].assert_not_called()
 
     def test_native_published_pr_closeout_binds_current_inner_receipt_and_readback(self) -> None:
         with self.native_pr_closeout_fixture() as (invoke, path, receipt, mocks, _release):
