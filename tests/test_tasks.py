@@ -15456,6 +15456,56 @@ class TaskTests(unittest.TestCase):
             "scope_sha256": "c" * 64,
         }
 
+    def test_disconnect_after_acceptance_recovers_one_effect(self) -> None:
+        # Keep the real task store and MCP handler. Substitute the launcher
+        # with a local effect, and drop the reply on a private socket pair.
+        import socket
+
+        identity = self._operation_identity_fixture()
+        args = dict(host="local", argv=["/bin/echo", "one"], cwd=str(self.root))
+        marker = self.root / "effects"
+
+        def launch(*_args, **_kwargs):
+            with marker.open("a") as out:
+                out.write("accepted\n")
+            return _launcher()
+
+        def request(binding):
+            return asyncio.run(tasks._grabowski_task_start_tool(**args, operation_identity=binding))
+
+        with (
+            patch.object(tasks.fleet, "fleet_host", return_value=LOCAL_HOST),
+            patch.object(tasks, "_dispatch", side_effect=launch) as dispatch,
+            patch.object(tasks.base, "_append_audit"),
+            patch.object(tasks, "_require_recovery_gate", return_value={"checked_at_unix": 123}),
+        ):
+            client, server = socket.socketpair()
+            with client, server:
+                client.settimeout(2)
+                server.settimeout(2)
+                client.sendall(json.dumps(identity).encode())
+                client.shutdown(socket.SHUT_WR)
+                with server.makefile("rb") as stream:
+                    accepted = request(json.load(stream))
+                task_id = accepted["task"]["task_id"]
+                # The actual attempt to send the handler result must fail.
+                client.close()
+                with self.assertRaises((BrokenPipeError, ConnectionResetError)):
+                    server.sendall(json.dumps(accepted).encode())
+            tasks._set_state(task_id, "completed", observation={
+                "state": "completed", "observed_at_unix": tasks._now(),
+            })
+            # A caller holding only the original request can observe twice.
+            for _ in range(2):
+                reply = request({"readback": identity})
+                self.assertEqual(reply["status"], "original_task")
+                self.assertEqual(reply["task"]["task_id"], task_id)
+                self.assertEqual(reply["task"]["state"], "completed")
+                self.assertTrue(reply["no_process_started"])
+                self.assertFalse(reply["retry_authorized"])
+            dispatch.assert_called_once()
+            self.assertEqual(marker.read_text(), "accepted\n")
+
     def test_lost_start_readback_never_redispatches(self) -> None:
         identity = self._operation_identity_fixture()
         args = dict(host="local", argv=["/bin/echo", "one"], cwd=str(self.root))

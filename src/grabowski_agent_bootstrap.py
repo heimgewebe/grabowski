@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any
 
 import grabowski_friction
@@ -680,7 +681,29 @@ def _workspace_metrics_snapshot(limit: int) -> dict[str, Any]:
     return {**body, "snapshot_sha256": _stable_sha256(body)}
 
 
-def _diagnostic_practice(repo: str, subject_component: str) -> dict[str, Any]:
+def _prior_diagnostic_check(knowledge: dict[str, Any] | None) -> str:
+    """Point back to a scoped, verified source without copying its free text."""
+    if (not knowledge or knowledge.get("status") != "available"
+            or knowledge.get("historical_only") is not True):
+        return ""
+    for event in knowledge.get("events") or []:
+        if not isinstance(event, dict):
+            continue
+        event_id = event.get("event_id")
+        if (event.get("knowledge_type") in ("repair", "root_cause", "refutation")
+                and event.get("epistemic_status") in ("confirmed", "production_verified")
+                and event.get("superseded_by") == [] and event.get("evidence_refs")
+                and isinstance(event_id, str) and re.fullmatch(r"sha256:[a-f0-9]{64}", event_id)):
+            return (
+                f"Compare the historical {event['knowledge_type']} {event_id} with the current "
+                "target, boot and version. Check its evidence before reuse. No retry authority."
+            )
+    return ""
+
+
+def _diagnostic_practice(
+    repo: str, subject_component: str, *, knowledge: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Offer one scoped next observation. Never probe a host from bootstrap."""
     # Match component tokens, not substrings or free-form user instructions.
     tokens = set(subject_component.casefold().replace("_", "-").replace(".", "-").split("-"))
@@ -692,15 +715,54 @@ def _diagnostic_practice(repo: str, subject_component: str) -> dict[str, Any]:
     elif tokens & {"ocr", "media", "gpu"}:
         focus = "digitalisierer"
 
-    if tokens & {"timeout", "transport", "handshake", "retry", "mcp"}:
+    transport = tokens & {"transport", "handshake", "retry", "mcp", "connector", "disconnect"}
+    if transport or {"lost", "response"} <= tokens:
         next_step = (
-            "Read original task/job receipt, worker exit signal and transport deadline. "
-            "If acceptance is unknown, reconcile the original effect before any retry."
+            "Reconcile the original effect before any retry. For a lost task_start reply with "
+            "prebound identity pass operation_identity={'readback': original} with identical "
+            "host, cwd, argv, runtime_python "
+            "and resource keys. Missing or ambiguous evidence means stop, never relaunch."
+        )
+    elif tokens & {"ci", "pytest", "runner"} and tokens & {"hang", "timeout", "stuck"}:
+        next_step = (
+            "Match the last test and worker exit to the runner, job and application deadlines. "
+            "For a reproducible pytest hang use faulthandler_timeout below the first limit."
+        )
+    elif tokens & {"browser", "playwright"} and tokens & {"spawn", "start", "launch", "timeout"}:
+        next_step = (
+            "Check server and listener, browser stderr and the last completed phase. "
+            "Separate launch, navigation and request deadlines. Never replay a user write."
+        )
+    elif "timeout" in tokens:
+        next_step = (
+            "Compare the original task/job receipt, client disconnect, worker exit signal and unit "
+            "deadline. Attribute only an observed limit. Unknown effects require readback, not retry."
+        )
+    elif tokens & {"spawn", "cwd", "worktree"}:
+        next_step = (
+            "Verify the bound worktree, resolved executable and session on the target worker. "
+            "If the worktree is ambiguous stop before launch. Never substitute another checkout."
         )
     elif tokens & {"memory", "ram", "oom", "heap"}:
         next_step = (
             "Check recorder freshness, memory.stat, memory.events and PSI in the affected cgroup. "
-            "Separate file cache from anon growth before profiling allocations on a reproducer."
+            "Check reclaim for file cache, slab for kernel growth and tracemalloc or Memray "
+            "on a reproducer for growing anonymous Python memory."
+        )
+    elif tokens & {"audio", "pipewire", "xrun"}:
+        next_step = (
+            "Correlate PipeWire errors in pw-top with the affected node, quantum and user session. "
+            "Compare scheduling pressure at the same time before changing buffering."
+        )
+    elif tokens & {"io", "disk", "block"} and tokens & {"latency", "slow", "wait"}:
+        next_step = (
+            "Compare I/O PSI, device await and queue depth for the affected interval. "
+            "Use biolatency only if available and permitted and a distribution changes the decision."
+        )
+    elif tokens & {"api", "http"}:
+        next_step = (
+            "Check status, timings and expected response body on a safe read via the real proxy. "
+            "Match the request to service logs. Keep credentials and payloads out of reports."
         )
     elif tokens & {"cpu", "scheduler", "io", "hang", "latency"}:
         next_step = (
@@ -738,9 +800,10 @@ def _diagnostic_practice(repo: str, subject_component: str) -> dict[str, Any]:
             "Locate the first failed transition. Verify cwd, tool availability and access in "
             "the actual worker context before treating an old inventory miss as absence."
         )
+    prior = _prior_diagnostic_check(knowledge) if subject_component else ""
     return {
         "when": ["failure", "hang", "resource_pressure", "regression"],
-        "first": "Use current scoped evidence for the affected process, revision or CI step before edits.",
+        "first": prior or "Use current scoped evidence for the affected process, revision or CI step before edits.",
         "next_observation": next_step,
         "host_fallback": "For missing Heim-PC data follow countercheck.diagnostics and resolved_locator.diagnosticToolkit.",
         "verification": "Measure only if it can change the decision. Recheck the affected user path and report residual uncertainty.",
@@ -801,7 +864,9 @@ def agent_bootstrap(*, friction_limit: int = 100, outcome_limit: int = 200, repo
         "chronik_first": chronik_first,
         "adler_sidecar": ADLER_SIDECAR,
         "native_lane_advice": NATIVE_LANE_ADVICE,
-        "diagnostic_practice": _diagnostic_practice(repo, subject_component),
+        "diagnostic_practice": _diagnostic_practice(
+            repo, subject_component, knowledge=chronik_first.get("knowledge") if adaptive_enabled else None,
+        ),
         "countercheck": {
             "authority": "advisory_only",
             "inventory": "grabowski_coding_agent_catalog.quota_pool_runtime",
