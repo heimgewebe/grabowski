@@ -646,6 +646,35 @@ def serialize_controller_branch_publication(
         return result
 
 
+def _published_pr_closeout_controller(record: dict[str, Any]) -> bool:
+    """A separate successor may close only its own newly managed checkout.
+
+    This does not confer source publication or same-checkout handoff rights.
+    The predecessor ID is provenance, never an owner or a lease grant.
+    """
+    if _published_pr_controller_record(record):
+        return True
+    inputs = record.get("inputs") or {}
+    source = inputs.get("source") or {}
+    lifecycle = (record.get("worktree_receipt") or {}).get("lifecycle") or {}
+    lane_id = record.get("lane_id")
+    prior = source.get("id")
+    return (
+        inputs.get("scoped_writer") is None
+        and record.get("checkout_handoff") is None
+        and source.get("kind") == "work_lane"
+        and isinstance(prior, str) and re.fullmatch(r"[a-f0-9]{32}", prior) is not None
+        and prior != lane_id
+        and inputs.get("lane_id") == lane_id
+        and record.get("lifecycle_source") == lifecycle.get("source") == source
+        and lifecycle.get("owner_id") == inputs.get("lease_owner_id") == f"lane:{lane_id}"
+        and (lifecycle.get("identity") or {}).get("action") == "new"
+        and lifecycle.get("checkout_path") == inputs.get("target_path")
+        and lifecycle.get("expected_branch") == inputs.get("branch")
+        and lifecycle.get("expected_head") == inputs.get("base_head")
+    )
+
+
 def _published_pr_receipt_binding(
     record: dict[str, Any],
     assessment: dict[str, Any],
@@ -666,7 +695,7 @@ def _published_pr_receipt_binding(
         or inputs.get("lane_id") != record.get("lane_id")
         or inputs.get("lease_owner_id") != f"lane:{record.get('lane_id')}"
         or inputs.get("scoped_writer") is not None
-        or not _published_pr_controller_record(record)
+        or not _published_pr_closeout_controller(record)
         or type(pr_number) is not int
         or pr_number <= 0
         or pr_origin not in lane_closeout.PR_ORIGINS
@@ -2226,7 +2255,7 @@ def _observe_published_pr_closeout(
         or record.get("inputs_sha256") != _sha(inputs)
         or record.get("state") != "ready"
         or inputs.get("scoped_writer") is not None
-        or not _published_pr_controller_record(record)
+        or not _published_pr_closeout_controller(record)
     ):
         raise RuntimeError("published PR closeout requires the exact ready controller lane")
     lane_id = str(record["lane_id"])
