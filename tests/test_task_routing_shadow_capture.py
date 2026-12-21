@@ -550,6 +550,51 @@ class DirectTaskRoutingShadowTests(unittest.TestCase):
         observation["exit_evidence"]["argv_sha256"] = "b" * 64
         self.assertFalse(verified())
 
+    def test_lane_outcome_discards_rows_on_snapshot_exit_before_recording(self) -> None:
+        from contextlib import contextmanager
+        from unittest.mock import Mock, patch
+
+        import grabowski_tasks as tasks
+
+        lane = {"inputs": {"target_path": "/repo"}, "lane_id": "e" * 32}
+        reads = []
+
+        @contextmanager
+        def snapshot():
+            reads.append(len(reads) + 1)
+            connection = Mock()
+            connection.execute.return_value.fetchall.return_value = [{"read": reads[-1]}]
+            yield connection
+            if len(reads) == 1:
+                raise tasks.TaskSchemaInventoryChanged("WAL appeared on snapshot exit")
+
+        with patch.object(tasks, "_task_readonly_snapshot", snapshot), patch.object(
+            tasks, "_direct_execution_outcome"
+        ) as record:
+            tasks._lane_execution_outcome(lane)
+            record.assert_called_once_with({"read": 2}, lane)
+            # Even the same exception from the recorder must never replay a write.
+            record.reset_mock()
+            record.side_effect = tasks.TaskSchemaInventoryChanged("recording uncertain")
+            with self.assertRaises(tasks.TaskSchemaInventoryChanged):
+                tasks._lane_execution_outcome(lane)
+            record.assert_called_once_with({"read": 3}, lane)
+            self.assertEqual(reads, [1, 2, 3])
+
+    def test_lane_outcome_fails_closed_on_persistent_inventory_drift(self) -> None:
+        from unittest.mock import patch
+
+        import grabowski_tasks as tasks
+
+        lane = {"inputs": {"target_path": "/repo"}, "lane_id": "e" * 32}
+        with patch.object(
+            tasks, "_task_readonly_snapshot", side_effect=tasks.TaskSchemaInventoryChanged("churn")
+        ) as read, patch.object(tasks, "_direct_execution_outcome") as record:
+            with self.assertRaises(tasks.TaskSchemaInventoryChanged):
+                tasks._lane_execution_outcome(lane)
+            self.assertEqual(read.call_count, 3)
+            record.assert_not_called()
+
     def test_routed_closeout_requires_exact_projected_attempt_and_release(self) -> None:
         from unittest.mock import patch
 
