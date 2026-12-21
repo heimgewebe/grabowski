@@ -350,9 +350,11 @@ def _chronik_knowledge_context(
         if len(statement) > KNOWLEDGE_STATEMENT_CHARS:
             statement = statement[:KNOWLEDGE_STATEMENT_CHARS - 1] + "…"
         refs = event.get("evidence_refs")
+        subject_id = subject.get("task_id")
         superseded_by = item.get("superseded_by")
         compact.append({
             "event_id": event.get("event_id"),
+            "subject_task_id": subject_id if isinstance(subject_id, str) and len(subject_id) <= 256 else None,
             "observed_at": event.get("ts"),
             "knowledge_type": event.get("knowledge_type"),
             "epistemic_status": event.get("epistemic_status"),
@@ -681,13 +683,16 @@ def _workspace_metrics_snapshot(limit: int) -> dict[str, Any]:
     return {**body, "snapshot_sha256": _stable_sha256(body)}
 
 
-def _prior_diagnostic_check(knowledge: dict[str, Any] | None) -> str:
+def _prior_diagnostic_check(knowledge: dict[str, Any] | None, *, task_id: str = "") -> str:
     """Point back to a scoped, verified source without copying its free text."""
     if (not knowledge or knowledge.get("status") != "available"
             or knowledge.get("historical_only") is not True):
         return ""
     for event in knowledge.get("events") or []:
         if not isinstance(event, dict):
+            continue
+        # Keep project history visible, but do not steer an exact task with another task.
+        if task_id and event.get("subject_task_id") != task_id:
             continue
         event_id = event.get("event_id")
         if (event.get("knowledge_type") in ("repair", "root_cause", "refutation")
@@ -702,7 +707,7 @@ def _prior_diagnostic_check(knowledge: dict[str, Any] | None) -> str:
 
 
 def _diagnostic_practice(
-    repo: str, subject_component: str, *, knowledge: dict[str, Any] | None = None,
+    repo: str, subject_component: str, *, knowledge: dict[str, Any] | None = None, task_id: str = "",
 ) -> dict[str, Any]:
     """Offer one scoped next observation. Never probe a host from bootstrap."""
     # Match component tokens, not substrings or free-form user instructions.
@@ -800,7 +805,7 @@ def _diagnostic_practice(
             "Locate the first failed transition. Verify cwd, tool availability and access in "
             "the actual worker context before treating an old inventory miss as absence."
         )
-    prior = _prior_diagnostic_check(knowledge) if subject_component else ""
+    prior = _prior_diagnostic_check(knowledge, task_id=task_id) if subject_component else ""
     return {
         "when": ["failure", "hang", "resource_pressure", "regression"],
         "first": prior or "Use current scoped evidence for the affected process, revision or CI step before edits.",
@@ -865,7 +870,8 @@ def agent_bootstrap(*, friction_limit: int = 100, outcome_limit: int = 200, repo
         "adler_sidecar": ADLER_SIDECAR,
         "native_lane_advice": NATIVE_LANE_ADVICE,
         "diagnostic_practice": _diagnostic_practice(
-            repo, subject_component, knowledge=chronik_first.get("knowledge") if adaptive_enabled else None,
+            repo, subject_component, task_id=task_id,
+            knowledge=chronik_first.get("knowledge") if adaptive_enabled else None,
         ),
         "countercheck": {
             "authority": "advisory_only",

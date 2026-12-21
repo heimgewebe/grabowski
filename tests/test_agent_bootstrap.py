@@ -22,6 +22,46 @@ class AgentBootstrapTests(unittest.TestCase):
         spec.loader.exec_module(module)
         return module
 
+    def test_exact_task_scopes_first_hint_without_hiding_history(self) -> None:
+        from unittest.mock import patch
+
+        module = self.load_module()
+
+        def event(task, digit):
+            return {"event": {
+                "event_id": "sha256:" + digit * 64, "knowledge_type": "repair",
+                "epistemic_status": "production_verified", "evidence_refs": ["task:" + digit],
+                "subject": {"component": "grabowski", "host": "heim-pc", "task_id": task},
+            }, "superseded_by": []}
+
+        other, unbound, exact = event("router", "1"), event(None, "2"), event("journal", "3")
+        response = dict(available=True, historical_only=True, ledger_snapshot={"integrity_valid": True},
+                        events=[other, unbound, exact])
+        knowledge = module._chronik_knowledge_context(
+            repo="heimgewebe/grabowski", host="heim-pc", subject_component="grabowski",
+            pr_number=None, knowledge_search_fn=lambda **kwargs: response,
+        )
+        self.assertEqual(len(knowledge["events"]), 3)
+
+        def first(task):
+            with (
+                patch.object(module, "_chronik_first_context", return_value={"knowledge": knowledge}),
+                patch.object(module.grabowski_friction, "friction_summary", return_value={}),
+                patch.object(module.grabowski_friction, "execution_governor_summary",
+                             return_value={"ledger_integrity_valid": True, "candidates": []}),
+            ):
+                return module.agent_bootstrap(
+                    repo="heimgewebe/grabowski", host="heim-pc",
+                    subject_component="grabowski", task_id=task,
+                )["diagnostic_practice"]["first"]
+
+        self.assertIn(exact["event"]["event_id"], first("journal"))
+        self.assertNotIn("sha256:", first("journal-other"))
+        self.assertIn(other["event"]["event_id"], first(""))
+        knowledge["events"][2]["superseded_by"] = ["sha256:" + "4" * 64]
+        self.assertNotIn("sha256:", first("journal"))
+        self.assertIn(other["event"]["event_id"], first("router"))
+
     def test_scoped_diagnostics_prefer_failure_over_project_defaults(self) -> None:
         module = self.load_module()
         cases = [
