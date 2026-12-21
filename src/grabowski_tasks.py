@@ -9590,13 +9590,15 @@ def _persisted_task_operation_identity(
     return dict(identity)
 
 
-def grabowski_task_find_by_request_id(request_id: str) -> dict[str, str] | None:
+def grabowski_task_find_by_request_id(
+    bureau_dispatch_request_id: str,
+) -> dict[str, str] | None:
     """Read one pre-bound Bureau dispatch. Never infer ownership from argv."""
-    if not isinstance(request_id, str) or not re.fullmatch(
-        r"[A-Za-z0-9._:-]+:dispatch-1", request_id
-    ) or len(request_id) > 200:
+    if not isinstance(bureau_dispatch_request_id, str) or not re.fullmatch(
+        r"[A-Za-z0-9._:-]+:dispatch-1", bureau_dispatch_request_id
+    ) or len(bureau_dispatch_request_id) > 200:
         raise ValueError("invalid Bureau dispatch request ID")
-    purpose = "bureau-dispatch:" + request_id
+    purpose = "bureau-dispatch:" + bureau_dispatch_request_id
     with _task_readonly_snapshot() as connection:
         rows = connection.execute(
             "SELECT * FROM tasks WHERE json_valid(launcher_json) "
