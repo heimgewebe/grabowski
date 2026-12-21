@@ -149,6 +149,52 @@ class TaskExitObservationTruthTests(unittest.TestCase):
                 "properties":{"LoadState":"not-found","ActiveState":"inactive","SubState":"dead",
                               "Result":"success","ExecMainCode":"0","ExecMainStatus":"0"}}
 
+    def test_user_terminal_post_waits_only_for_its_own_record(self):
+        import io
+        import select
+        import stat
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        digest = "d" * 64
+        prop = command_identity.task_terminal_post_property(digest, capture_python="/usr/bin/python3")
+        argv = shlex.split(prop.split("ExecStopPost=-", 1)[1])
+        self.assertEqual(argv[:5], ["/usr/bin/python3", "-I", "-S", "-B", "-c"])
+        self.assertNotIn(chr(36), prop)
+        self.assertNotIn("%", prop)
+        with self.assertRaises(ValueError):
+            command_identity.task_terminal_post_property(digest, capture_python="/bad path")
+        inv = "a" * 32
+        env = dict(SERVICE_RESULT="exit-code", EXIT_CODE="exited", EXIT_STATUS="9", INVOCATION_ID=inv)
+        expected = (command_identity.TASK_TERMINAL_MESSAGE_PREFIX + "argv_sha256=" + digest
+                    + " service_result=exit-code exit_code=exited exit_status=9 invocation=" + inv)
+        for unavailable in (False, True):
+            with (
+                self.subTest(unavailable=unavailable),
+                patch.dict(os.environ, env),
+                patch.object(sys, "argv", ["-c", argv[-1]]),
+                patch.object(os, "fstat", return_value=SimpleNamespace(st_mode=stat.S_IFSOCK)),
+                patch.object(sys, "stdout", new_callable=io.StringIO) as out,
+                patch.object(subprocess, "Popen") as start,
+                patch.object(select, "select", return_value=([], [], [])) as wait,
+            ):
+                reader = MagicMock()
+                start.return_value.__enter__.return_value = reader
+                if unavailable:
+                    start.side_effect = FileNotFoundError
+                exec(argv[5], {})
+                self.assertEqual(out.getvalue(), expected + "\n")
+                query = start.call_args.args[0]
+                self.assertIn("_PID=" + str(os.getpid()), query)
+                self.assertIn("_TRANSPORT=stdout", query)
+                self.assertIn("_SYSTEMD_INVOCATION_ID=" + inv, query)
+                self.assertIn("MESSAGE=" + expected, query)
+                if unavailable:
+                    wait.assert_not_called()
+                else:
+                    wait.assert_called_once_with([reader.stdout], [], [], 2)
+                    reader.kill.assert_called_once_with()
+
     def test_native_finalizer_reads_environment_without_manager_expansion(self):
         digest = "a" * 64
         for root in (False, True):
@@ -677,7 +723,8 @@ class TaskTests(unittest.TestCase):
         self.assertIn("--property=UMask=0077", launch)
         self.assertNotIn("--property=RemainAfterExit=yes", launch)
         self.assertNotIn("--property=ExitType=cgroup", launch)
-        self.assertTrue(any(x.startswith("--property=ExecStopPost=-/usr/bin/env awk ") for x in launch))
+        post, = [x for x in launch if x.startswith("--property=ExecStopPost=")]
+        self.assertTrue(post.startswith("--property=ExecStopPost=-" + tasks.TASK_OUTPUT_CAPTURE_PYTHON + " -I -S -B -c "))
         managed_launch_env = {
             "--setenv=XDG_RUNTIME_DIR=/run/user/1000",
             "--setenv=HEIM_NODE_RUNTIME_ENV_DIR=/run/user/1000/grabowski-node-runtime-env",
