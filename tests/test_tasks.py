@@ -11387,6 +11387,41 @@ class TaskTests(unittest.TestCase):
         resume.assert_not_called()
         audit.assert_not_called()
 
+    def test_native_release_handoff_only_for_exact_local_activation(self):
+        prefix = ["sudo", "-n", "/run/current-system/sw/bin/systemctl", "start"]
+        hooks = ["--property=On" + when + "=grabowski-running-task-reconcile.service"
+                 for when in ("Success", "Failure")]
+        for suffix, local, expected in (
+            ("update", True, True), ("update-auto", True, True),
+            ("update", False, False), ("rollback", True, False),
+        ):
+            command = prefix + [f"grabowski-operator-release@{suffix}.service"]
+            record = dict(unit=tasks._task_unit("a" * 24, 1), argv_sha256="b" * 64,
+                          argv_json=json.dumps(command), host="heim-pc", runtime_seconds=600,
+                          cwd="/home/alex", cpu_weight=50, io_weight=50, memory_max_bytes=None)
+            with patch.object(tasks, "_task_output_capture_argv", return_value=["true"]):
+                launch = tasks._launch_argv(record, include_managed_runtime=local)
+            self.assertEqual([x for x in launch if x.startswith("--property=On")], hooks if expected else [])
+
+    def test_native_release_handoff_observes_even_a_fresh_running_row(self):
+        ordinary = self._start()["task"]["task_id"]
+        release = self._start()["task"]["task_id"]
+        command = ["sudo", "-n", "/run/current-system/sw/bin/systemctl", "start",
+                   "grabowski-operator-release@update-auto.service"]
+        now = tasks._now()
+        observation = json.dumps({"state": "running", "observed_at_unix": now,
+                                  "properties": {"ActiveState": "active", "SubState": "running"}})
+        with sqlite3.connect(self.database) as connection:
+            connection.execute("UPDATE tasks SET state='running', updated_at_unix=?, last_observation_json=?",
+                               (now, observation))
+            connection.execute("UPDATE tasks SET host='heim-pc', argv_json=?, argv_sha256=? WHERE task_id=?",
+                               (json.dumps(command), command_identity.argv_sha256(command), release))
+        self.assertTrue(tasks._task_has_fresh_active_observation(tasks._row_raw(release), now=now))
+        page = tasks._reconcile_active_refresh_page(10)
+        self.assertEqual([row["task_id"] for row in page["rows"]], [release])
+        self.assertEqual(tasks._row_raw(ordinary)["state"], "running")
+        self.assertEqual(tasks._row_raw(release)["state"], "running")
+
     def test_reconcile_cli_refresh_defaults_to_bounded_cursor_mode(self) -> None:
         refreshed = {"mode": "refresh", "scanned": 0}
         with (
