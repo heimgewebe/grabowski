@@ -621,6 +621,21 @@ class BootstrapKnowledgeContextTests(unittest.TestCase):
         self.assertEqual(section["context_gap"], "stale_knowledge_snapshot")
         self.assertEqual(section["snapshot_freshness"], freshness)
 
+    def test_bootstrap_run_searches_are_marked_as_bootstrap_usage(self):
+        module = self.load_module()
+        seen = []
+
+        def run_events(**kwargs):
+            seen.append(search.USAGE_CALLER.get())
+            return self.run_events(**kwargs)
+
+        module._chronik_first_context(
+            host="heim-pc", search_fn=run_events,
+            knowledge_search_fn=lambda **kwargs: {"available": False})
+        self.assertTrue(seen)
+        self.assertEqual(set(seen), {"agent_bootstrap"})
+        self.assertEqual(search.USAGE_CALLER.get(), "mcp_tool")
+
     def test_knowledge_outage_never_changes_run_event_status(self):
         module = self.load_module()
 

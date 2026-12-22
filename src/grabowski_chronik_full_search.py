@@ -6,6 +6,7 @@ authoritative. Callers must not treat historical evidence as live system truth.
 """
 from __future__ import annotations
 
+import contextvars
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -31,6 +32,10 @@ KNOWLEDGE_LIMIT = 20
 # older than this most likely means a stalled import or an outdated copy.
 KNOWLEDGE_STALE_AFTER_HOURS = 24
 USAGE_LINE_PREFIX = "grabowski-chronik-search-usage "
+# Internal callers (the agent bootstrap) mark their searches so usage lines
+# separate automatic lookups from searches an agent requested explicitly.
+USAGE_CALLER: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "grabowski_chronik_usage_caller", default="mcp_tool")
 KNOWLEDGE_SELECTORS = (
     "repo", "host", "keyword", "knowledge_type", "component",
     "epistemic_status", "since", "until", "current_only", "event_id",

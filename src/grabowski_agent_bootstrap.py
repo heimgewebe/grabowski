@@ -522,7 +522,9 @@ def _chronik_run_event_context(
         search_fn = grabowski_chronik_full_search
 
     results: list[tuple[str, dict[str, Any]]] = []
+    import grabowski_chronik_full_search as full_search
     for scope, query in queries:
+        token = full_search.USAGE_CALLER.set("agent_bootstrap")
         try:
             result = search_fn(**query, limit=10)
         except Exception as exc:
@@ -531,6 +533,8 @@ def _chronik_run_event_context(
                 "failure_code": type(exc).__name__, "failed_scope": scope,
                 "events": [],
             }
+        finally:
+            full_search.USAGE_CALLER.reset(token)
         if not isinstance(result, dict) or result.get("available") is not True:
             failure = result.get("failure") if isinstance(result, dict) else None
             return {

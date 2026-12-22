@@ -16370,7 +16370,7 @@ def grabowski_chronik_full_search(
         configuration=configuration,
         executor=read_only_executor,
     )
-    full_search.record_usage(result, ledger="agent.ledger", caller="mcp_tool",
+    full_search.record_usage(result, ledger="agent.ledger", caller=full_search.USAGE_CALLER.get(),
                              selectors={**selectors, "cursor": cursor})
     return result
 
