@@ -231,6 +231,9 @@ def heim_pc_jobs(evidence: dict[str, str] | None, state: dict) -> dict[str, bool
                 "chronik-import-veraltet": None}
     now = int(evidence["now"])
     backup_ok = False
+    # Only a valid record may be remembered; a rejected one must not let an
+    # older cached snapshot clear the incident while Heim-PC is unreachable.
+    state["_last_backup_snapshot"] = None
     try:
         record = json.loads(evidence.get("backup") or "null")
         snapshot = record.get("snapshot_time_unix")
@@ -282,15 +285,24 @@ def _save_job_state(path: Path, value: dict) -> None:
 
 def report_job_incidents(
     results: dict[str, bool | None], state: dict, now: float,
+    save=lambda _state: None,
 ) -> list[str]:
     """One alert when an incident starts, one all-clear when it ends.
 
-    The alert identity is bound to the incident start, so a crash between
-    enqueue and state persistence replays the same receipt instead of a
-    duplicate. Returns the events enqueued in this run.
+    The alert identity is bound to the incident start, which is saved
+    before anything is enqueued. A crash between enqueue and the final save
+    therefore replays the same receipt instead of creating a duplicate.
+    Returns the events enqueued in this run.
     """
     events = []
     incidents = state.setdefault("incidents", {})
+    opened = False
+    for name, ok in results.items():
+        if ok is False and name not in incidents:
+            incidents[name] = {"since": int(now), "alerted": False}
+            opened = True
+    if opened:
+        save(state)
     for name, ok in results.items():
         if ok is None:
             continue
@@ -308,8 +320,6 @@ def report_job_incidents(
                     events.append(f"recovery:{name}")
                 del incidents[name]
             continue
-        if incident is None:
-            incident = incidents[name] = {"since": int(now), "alerted": False}
         if not incident["alerted"] and now - incident["since"] >= JOB_GRACE_SECONDS.get(name, 0):
             enqueue_alert(
                 event_class="service_failure", producer="maulwurf_readiness",
@@ -378,12 +388,18 @@ def main(argv: list[str] | None = None) -> int:
         jobs = {"job_state": False}
     if not args.check_only:
         delivery = True
+        if job_state is not None:
+            try:
+                def save(value: dict) -> None:
+                    _save_job_state(args.job_state, value)
+
+                job_events = report_job_incidents(jobs, job_state, now, save=save)
+                save(job_state)
+            except Exception:
+                delivery = False
+        # Independent of job-state storage: fallback alerts and the retry
+        # scheduling of every queued alert must still run.
         try:
-            if job_state is not None:
-                # Enqueue before persisting; the deterministic receipt makes
-                # a replay after a crash idempotent.
-                job_events = report_job_incidents(jobs, job_state, now)
-                _save_job_state(args.job_state, job_state)
             report_failures(checks)
         except Exception:
             delivery = False

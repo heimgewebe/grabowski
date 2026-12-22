@@ -302,12 +302,38 @@ class JobFreshnessTests(unittest.TestCase):
             self.assertEqual(enqueue.call_count, 1)
             self.assertEqual(enqueue.call_args.kwargs["event_class"], "service_failure")
 
-    def test_crash_before_state_save_replays_the_same_receipt(self):
+    def test_crash_before_final_save_replays_the_same_receipt(self):
         with tempfile.TemporaryDirectory() as root, \
-             mock.patch.dict(os.environ, {"GRABOWSKI_ALERT_OUTBOX_ROOT": root}):
-            for _ in range(2):
-                probe.report_job_incidents({"backup-veraltet": False}, {}, self.NOW)
+             mock.patch.dict(os.environ, {"GRABOWSKI_ALERT_OUTBOX_ROOT": root + "/outbox"}):
+            path = Path(root) / "state.json"
+            save = lambda value: probe._save_job_state(path, value)
+            # First run: incident start is saved, alert enqueued, then the
+            # process dies before the final save (alerted=True is lost).
+            probe.report_job_incidents({"backup-veraltet": False}, {}, self.NOW, save=save)
+            self.assertFalse(json.loads(path.read_text())["incidents"]["backup-veraltet"]["alerted"])
+            # Next timer run, later: same incident start, same receipt.
+            state = probe._load_job_state(path)
+            probe.report_job_incidents({"backup-veraltet": False}, state, self.NOW + 300, save=save)
             self.assertEqual(len(probe.list_alerts(state="all", limit=10)["alerts"]), 1)
+            self.assertTrue(state["incidents"]["backup-veraltet"]["alerted"])
+
+    def test_rejected_backup_record_is_not_cleared_by_old_cache(self):
+        state = {"_last_backup_snapshot": self.NOW - 3600}
+        self.assertFalse(probe.heim_pc_jobs(self.evidence(backup="garbage"), state)["backup-veraltet"])
+        with mock.patch.object(probe.time, "time", return_value=self.NOW):
+            self.assertIsNone(probe.heim_pc_jobs(None, state)["backup-veraltet"])
+
+    def test_job_state_failure_does_not_suppress_fallback_reporting(self):
+        with tempfile.TemporaryDirectory() as root, \
+             mock.patch.object(probe, "observe", return_value={"operator": False}), \
+             mock.patch.object(probe, "observe_jobs", return_value={"backup-veraltet": False}), \
+             mock.patch.object(probe, "_save_job_state", side_effect=OSError("read-only")), \
+             mock.patch.object(probe, "enqueue_alert"), \
+             mock.patch.object(probe, "report_failures") as report, \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(probe.main(["--job-state", str(Path(root) / "s.json")]), 1)
+            report.assert_called_once_with({"operator": False})
+            self.assertFalse(json.loads(output.getvalue())["outbox_scheduling_ok"])
 
     def test_main_persists_incident_state_privately(self):
         with tempfile.TemporaryDirectory() as root, \
