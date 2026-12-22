@@ -1396,6 +1396,72 @@ class FrictionFailureRuntimeTests(unittest.TestCase):
         self.assertIsNone(event["response_lifecycle_signal"])
         self.assertEqual(event["request_identity_sha256"], "a" * 64)
 
+    def test_transport_delivery_requires_unambiguous_request_scope(self) -> None:
+        module = self._load_module()
+        forward = "dispatcher forwarded command to MCP server"
+        delivered = "dispatcher received MCP upstream error; posted error response to control plane"
+        first, second = "a" * 32, "b" * 32
+
+        def row(message, request, invocation=first):
+            payload = dict(component="dispatcher", msg=message,
+                           cmd_request_id="shared-command", rpc_request_id=0)
+            if request is not None:
+                payload["request_id"] = request
+            return {"_SYSTEMD_INVOCATION_ID": invocation,
+                    "__REALTIME_TIMESTAMP": "100" if message == forward else "110",
+                    "MESSAGE": json.dumps(payload)}
+
+        start = row(forward, "private-request")
+        finish = row(delivered, "private-request")
+        for records, expected in (
+            ([start, finish], 1),
+            ([start, row(delivered, "different")], 0),
+            ([start, row(delivered, None)], 0),
+            ([start, row(delivered, "private-request", second)], 0),
+            ([start, start, finish], 0),
+            ([start, finish, finish], 0),
+            ([start, {**finish, "__REALTIME_TIMESTAMP": "90"}], 0),
+            ([start, {**finish, "__REALTIME_TIMESTAMP": ""}], 0),
+            ([row(forward, None)] * 104 + [row(delivered, None)], 0),
+            ([row(forward, ""), row(delivered, "")], 0),
+            ([start, row(forward, "different"), finish], 1),
+        ):
+            with self.subTest(count=len(records), expected=expected):
+                stdout = "".join(json.dumps(item) + "\n" for item in records)
+                module._run_diagnostic_command = lambda *a, **kw: {
+                    "returncode": 0, "timed_out": False, "stdout": stdout, "stderr": "",
+                    "stdout_truncated": False, "stderr_truncated": False,
+                }
+                probe = module._journal_transport_probe("tunnel-client-grabowski.service", 120)
+                delivery = probe["response_delivery"]
+                self.assertEqual(delivery["matched_forwarding_request_identity_count"], expected)
+                self.assertEqual(
+                    delivery["terminal_delivery_count"],
+                    sum(json.loads(r["MESSAGE"])["msg"] == delivered for r in records),
+                )
+                self.assertNotIn("private-request", json.dumps(probe))
+
+    def test_repeated_ttl_does_not_identify_a_late_response(self) -> None:
+        module = self._load_module()
+        records = [
+            {"__REALTIME_TIMESTAMP": str(i + 100), "MESSAGE": json.dumps({
+                "component": "dispatcher" if i < 2 else "controlplane",
+                "msg": message, "cmd_request_id": "shared", "rpc_request_id": 0,
+            })}
+            for i, message in enumerate([
+                "MCP connection TTL reached; stopping response forwarding",
+                "MCP connection TTL reached; stopping response forwarding",
+                "response already fulfilled or unknown request",
+            ])
+        ]
+        module._run_diagnostic_command = lambda *a, **kw: {
+            "returncode": 0, "timed_out": False, "stderr": "",
+            "stdout": "".join(json.dumps(item) + "\n" for item in records),
+            "stdout_truncated": False, "stderr_truncated": False,
+        }
+        probe = module._journal_transport_probe("tunnel-client-grabowski.service", 120)
+        self.assertEqual(probe["response_lifecycle"]["paired_late_response_count"], 0)
+
     def test_connector_transport_probe_correlates_forwarding_with_terminal_delivery(self) -> None:
         module = self._load_module()
         request_id = "wfr_sensitive_delivery/abcd"
