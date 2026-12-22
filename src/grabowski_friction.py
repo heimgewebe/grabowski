@@ -1343,25 +1343,40 @@ def _poll_and_discovery_evidence(
         if event["component"] != "controlplane":
             continue
         invocation = event["invocation_id"]
+        owner_key = (invocation, record.get("_BOOT_ID")) if invocation else None
         raw = str(record.get("__MONOTONIC_TIMESTAMP", ""))
         tick = int(raw) if re.fullmatch(r"[0-9]{1,20}", raw) else None
         if message == "poll failed; backing off":
             delay = payload.get("retry_in_ms")
+            # Count only the visible, monotonic suffix of this poll failure
+            # sequence. A limited journal window may omit earlier failures.
+            first, count = tick, 1
+            if pending and tick is not None:
+                owner, previous, initial, failures = pending
+                if owner_key == owner and tick >= previous:
+                    first, count = initial, failures + 1
             last = {
                 "timestamp": event["timestamp"],
                 "http_statuses": event["http_statuses"],
+                "observed_failure_count": count,
+                "first_observed_failure_to_recovery_ms": None,
                 "retry_in_ms": delay if type(delay) is int and delay >= 0 else None,
                 "recovery_observed": False,
                 "until_recovery_ms": None,
             }
-            pending = (invocation, tick) if invocation and tick is not None else None
+            pending = (
+                (owner_key, tick, first, count)
+                if owner_key and tick is not None else None
+            )
         elif message == "poller recovered; polling operational" and pending and last:
             # Only compare monotonic journal times in the very same service invocation.
-            owner, start = pending
-            if invocation == owner and tick is not None and tick >= start:
+            owner, start, first, _ = pending
+            if owner_key == owner and tick is not None and tick >= start:
                 last["recovery_observed"] = True
                 last["until_recovery_ms"] = (tick - start) // 1000
-                pending = None
+                last["first_observed_failure_to_recovery_ms"] = (tick - first) // 1000
+            # Do not bridge an unassignable recovery into a later sequence.
+            pending = None
     return rejected, last
 
 

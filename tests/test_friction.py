@@ -2239,6 +2239,30 @@ class FrictionFailureRuntimeTests(unittest.TestCase):
         newest = row(4500, "poll failed; backing off", retry_in_ms=True, status_code=503)
         self.assertIsNone(probe(failure, newest)["last_poll_backoff"]["retry_in_ms"])
 
+        # Two actual 504s in one invocation: the last delay omits the first wait.
+        second = row(66190000, "poll failed; backing off", retry_in_ms=60000,
+                     status_code=504)
+        end = row(126406000, recovered)
+        last = probe(failure, discovery, second, end)["last_poll_backoff"]
+        self.assertEqual(last["observed_failure_count"], 2)
+        self.assertEqual(last["until_recovery_ms"], 60216)
+        self.assertEqual(last["first_observed_failure_to_recovery_ms"], 126405)
+        self.assertIsNone(probe(failure, second)["last_poll_backoff"][
+            "first_observed_failure_to_recovery_ms"
+        ])
+        for earlier in (
+            row(2000, "poll failed; backing off", "b"),
+            {**row(2000, "poll failed; backing off"), "_BOOT_ID": "f" * 32},
+            row(None, "poll failed; backing off"),
+            row(70000000, "poll failed; backing off"),
+        ):
+            last = probe(earlier, second, end)["last_poll_backoff"]
+            self.assertEqual(last["observed_failure_count"], 1)
+            self.assertEqual(last["first_observed_failure_to_recovery_ms"], 60216)
+        for previous in (row(10000, recovered), row(None, recovered)):
+            last = probe(failure, previous, second, end)["last_poll_backoff"]
+            self.assertEqual(last["observed_failure_count"], 1)
+
     def test_connector_transport_probe_reports_activity_after_real_error(self) -> None:
         module = self._load_module()
         records = [
