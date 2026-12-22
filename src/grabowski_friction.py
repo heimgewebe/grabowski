@@ -1075,11 +1075,19 @@ def _connector_request_identity_sha256(payload: dict[str, Any]) -> str | None:
         normalized_rpc_request_id = int(rpc_request_id)
     else:
         return None
+    # The tunnel can reuse a command and RPC id across many handshakes.
+    # A missing or malformed stronger identifier must never match a present one.
+    identity = {
+        "cmd_request_id": cmd_request_id,
+        "rpc_request_id": normalized_rpc_request_id,
+    }
+    if "request_id" in payload:
+        request_id = payload["request_id"]
+        if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 512:
+            return None
+        identity["request_id"] = request_id
     canonical = json.dumps(
-        {
-            "cmd_request_id": cmd_request_id,
-            "rpc_request_id": normalized_rpc_request_id,
-        },
+        identity,
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
@@ -1105,6 +1113,30 @@ def _is_known_non_transport_reported_error(payload: dict[str, Any]) -> bool:
         and isinstance(error, str)
         and error.endswith("base URL must use https")
     )
+
+
+def _exclude_ambiguous_request_ids(events: list[dict[str, Any]]) -> None:
+    """Keep the observations, but do not pair repeated stages by a shared key."""
+    observed: dict[tuple[str, str], int | None] = {}
+    ambiguous: set[str] = set()
+    for event in events:
+        identity = event["request_identity_sha256"]
+        if not identity:
+            continue
+        stage = event["activity"] or event["response_lifecycle_signal"]
+        key = (identity, stage)
+        if key in observed:
+            ambiguous.add(identity)
+        observed[key] = event["realtime_microseconds"]
+    for (identity, stage), sent in observed.items():
+        terminal = (identity, "terminal_response_delivered")
+        if stage == "forwarded_to_mcp" and terminal in observed:
+            delivered = observed[terminal]
+            if sent is None or delivered is None or delivered <= sent:
+                ambiguous.add(identity)
+    for event in events:
+        if event["request_identity_sha256"] in ambiguous:
+            event["request_identity_sha256"] = None
 
 
 def _journal_transport_event(
@@ -1172,6 +1204,10 @@ def _journal_transport_event(
         if response_lifecycle_signal is not None or activity is not None
         else None
     )
+    if request_identity_sha256 and invocation_id:
+        request_identity_sha256 = hashlib.sha256(
+            f"{invocation_id}:{request_identity_sha256}".encode("utf-8")
+        ).hexdigest()
     return {
         "timestamp": str(payload.get("time") or record.get("__REALTIME_TIMESTAMP") or "")[:80],
         "realtime_microseconds": realtime_microseconds,
@@ -1226,6 +1262,7 @@ def _journal_response_lifecycle_lookback_probe(unit: str, *, scope: str = "user"
         parsed.append(record)
 
     events = [_journal_transport_event(record) for record in parsed]
+    _exclude_ambiguous_request_ids(events)
     ttl_by_request: dict[str, int | None] = {}
     for event in events:
         if event["response_lifecycle_signal"] != "response_ttl_expired":
@@ -1443,6 +1480,7 @@ def _journal_transport_probe(unit: str, max_lines: int, *, scope: str = "user") 
         )
         for record in parsed
     ]
+    _exclude_ambiguous_request_ids(events)
     ttl_by_request: dict[str, int | None] = {}
     for event in events:
         if event["response_lifecycle_signal"] != "response_ttl_expired":
