@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -21,6 +22,9 @@ from urllib.parse import urlsplit
 import grabowski_transport_assertion as assertion
 
 
+# The root-owned drop-in is present during native profile trials. It only
+# controls waiting, never the trusted selector or delivery authorization.
+NATIVE_TRIAL = Path("/run/systemd/system/grabowski-operator.service.d/99-native-release-trial.conf")
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18180
 DEFAULT_UPSTREAM = "http://127.0.0.1:18181/mcp"
@@ -855,46 +859,73 @@ class TransportIngress:
             return JSONResponse({"error": "invalid_request_body"}, status_code=400)
         if declared_length is not None and len(body) != declared_length:
             return JSONResponse({"error": "content_length_mismatch"}, status_code=400)
-        headers = _forward_headers(request, self._token)
-        try:
-            headers.update(
-                signed_tool_headers(
-                    token=self._token,
-                    body=body,
-                    session_id=request.headers.get("mcp-session-id", ""),
-                    runtime_binding_sha256=route["runtime_binding_sha256"],
+        # Only the managed loopback endpoint changes during native activation.
+        # Wait on a refused connection *before* any upstream delivery. A read,
+        # write, protocol error, timeout or upstream response is never replayed.
+        deadline = time.monotonic() + 30
+        connect_timeout = None
+        delays = iter((0.25, 0.5, 1, 2, 3, 4, 4, 4, 4, 4) if self._selector_file else ())
+        while True:
+            headers = _forward_headers(request, self._token)
+            try:
+                headers.update(
+                    signed_tool_headers(
+                        token=self._token,
+                        body=body,
+                        session_id=request.headers.get("mcp-session-id", ""),
+                        runtime_binding_sha256=route["runtime_binding_sha256"],
+                    )
                 )
+            except (ValueError, assertion.TransportAssertionError) as exc:
+                return JSONResponse(
+                    {"error": "invalid_mcp_request", "detail": str(exc)},
+                    status_code=400,
+                )
+            query = request.url.query
+            url = route["upstream"] + (f"?{query}" if query else "")
+            client = httpx.AsyncClient(
+                timeout=connect_timeout,
+                follow_redirects=False, trust_env=False
             )
-        except (ValueError, assertion.TransportAssertionError) as exc:
-            return JSONResponse(
-                {"error": "invalid_mcp_request", "detail": str(exc)},
-                status_code=400,
+            outbound = client.build_request(
+                request.method,
+                url,
+                headers=headers,
+                content=body if body else None,
             )
-        query = request.url.query
-        url = route["upstream"] + (f"?{query}" if query else "")
-        client = httpx.AsyncClient(
-            timeout=None, follow_redirects=False, trust_env=False
-        )
-        outbound = client.build_request(
-            request.method,
-            url,
-            headers=headers,
-            content=body if body else None,
-        )
-        try:
-            upstream = await client.send(outbound, stream=True)
-        except (httpx.ConnectError, httpx.ConnectTimeout):
-            # A fresh, direct client failed to establish the connection. No
-            # upstream request was sent. Do not retry an MCP call implicitly.
-            await client.aclose()
-            return JSONResponse(
-                {"error": "operator_unavailable", "upstream_request_sent": False},
-                status_code=503,
-                headers={"Cache-Control": "no-store", **_failure_headers("connect", 503)},
-            )
-        except BaseException:
-            await client.aclose()
-            raise
+            try:
+                upstream = await client.send(outbound, stream=True)
+                break
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                await client.aclose()
+                delay = next(delays, None)
+                if (delay is None or isinstance(exc, httpx.ConnectTimeout)
+                        or time.monotonic() + delay >= deadline or not NATIVE_TRIAL.is_file()):
+                    return JSONResponse(
+                        {"error": "operator_unavailable", "upstream_request_sent": False},
+                        status_code=503,
+                        headers={"Cache-Control": "no-store", **_failure_headers("connect", 503)},
+                    )
+                await asyncio.sleep(delay)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or await request.is_disconnected():
+                    return JSONResponse(
+                        {"error": "operator_unavailable", "upstream_request_sent": False},
+                        status_code=503,
+                        headers={"Cache-Control": "no-store", **_failure_headers("connect", 503)},
+                    )
+                connect_timeout = httpx.Timeout(None, connect=remaining)
+                try:
+                    route = self._route()
+                except IngressConfigurationError:
+                    return JSONResponse(
+                        {"error": "routing_selector_unavailable", "upstream_request_sent": False},
+                        status_code=503,
+                        headers={"Cache-Control": "no-store", **_failure_headers("selector", 503)},
+                    )
+            except BaseException:
+                await client.aclose()
+                raise
 
         async def close_upstream() -> None:
             await upstream.aclose()

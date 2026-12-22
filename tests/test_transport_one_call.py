@@ -533,6 +533,70 @@ class TransportIngressTests(unittest.TestCase):
                 client.aclose.assert_awaited_once()
         self.assertEqual(len(refs), 2)
 
+    def test_native_release_handoff_rebinds_only_before_connect(self):
+        if importlib.util.find_spec("httpx") is None or importlib.util.find_spec("starlette") is None:
+            self.skipTest("runtime HTTP dependencies unavailable")
+        import httpx
+
+        proxy = ingress.TransportIngress(token=SECRET, upstream=ingress.DEFAULT_UPSTREAM,
+                                         runtime_binding_sha256=_runtime_sha256())
+        old = proxy._route()
+        new = {**old, "runtime_binding_sha256": "c" * 64}
+        proxy._selector_file = Path("test-selector")
+        for error, attempts in ((httpx.ConnectError, 2), (httpx.ReadError, 1),
+                                (httpx.WriteError, 1), (httpx.RemoteProtocolError, 1)):
+            request = self.FakeRequest([_tool_body()])
+            request.method = "POST"
+            request.is_disconnected = mock.AsyncMock(return_value=False)
+            sent = []
+
+            async def send(client, outbound, **kwargs):
+                sent.append(outbound.headers[ingress.RUNTIME_BINDING_SHA256_HEADER])
+                if len(sent) == 1:
+                    raise error("fixture")
+                return httpx.Response(200, content=b"ok")
+
+            with (mock.patch.object(ingress, "NATIVE_TRIAL", Path(__file__)),
+                  mock.patch.object(proxy, "_route", side_effect=[old, new]),
+                  mock.patch.object(httpx.AsyncClient, "send", send),
+                  mock.patch("asyncio.sleep", new_callable=mock.AsyncMock)):
+                if attempts == 1:
+                    with self.assertRaises(error):
+                        asyncio.run(proxy.proxy(request))
+                else:
+                    response = asyncio.run(proxy.proxy(request))
+                    self.assertEqual(response.status_code, 200)
+                    asyncio.run(response.background())
+            self.assertEqual(sent, [_runtime_sha256(), "c" * 64][:attempts])
+
+    def test_native_release_handoff_stops_on_timeout_or_exhaustion(self):
+        if importlib.util.find_spec("httpx") is None or importlib.util.find_spec("starlette") is None:
+            self.skipTest("runtime HTTP dependencies unavailable")
+        import httpx
+
+        proxy = ingress.TransportIngress(token=SECRET, upstream=ingress.DEFAULT_UPSTREAM,
+                                         runtime_binding_sha256=_runtime_sha256())
+        route = proxy._route()
+        proxy._selector_file = Path("test-selector")
+        for error, trial, disconnected, expected in (
+            (httpx.ConnectTimeout, True, False, 1),
+            (httpx.ConnectError, False, False, 1),
+            (httpx.ConnectError, True, True, 1),
+            (httpx.ConnectError, True, False, 11),
+        ):
+            request = self.FakeRequest([_tool_body()])
+            request.method = "POST"
+            request.is_disconnected = mock.AsyncMock(return_value=disconnected)
+            with (mock.patch.object(ingress, "NATIVE_TRIAL", Path(__file__) if trial else Path(__file__).parent),
+                  mock.patch.object(proxy, "_route", return_value=route),
+                  mock.patch.object(httpx.AsyncClient, "send", side_effect=error("fixture")) as send,
+                  mock.patch("asyncio.sleep", new_callable=mock.AsyncMock) as sleep):
+                response = asyncio.run(proxy.proxy(request))
+            self.assertEqual(response.status_code, 503)
+            self.assertIs(json.loads(response.body)["upstream_request_sent"], False)
+            self.assertEqual(send.await_count, expected)
+            self.assertLessEqual(sum(call.args[0] for call in sleep.await_args_list), 30)
+
     def test_real_unavailable_upstream_returns_json_503(self) -> None:
         if (importlib.util.find_spec("httpx") is None
                 or importlib.util.find_spec("starlette") is None):

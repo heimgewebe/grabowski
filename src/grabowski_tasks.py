@@ -71,6 +71,13 @@ TASK_LIST_SCAN_BATCH = 100
 TASK_RECONCILE_BATCH_LIMIT = 500
 DEFAULT_TASK_RECONCILE_BATCH_SIZE = 100
 TASK_RECONCILE_ACTIVE_REFRESH_MAX = 20
+# The submitting operator is replaced by these exact local activations.
+_NATIVE_ACTIVATIONS = tuple(
+    ["sudo", "-n", "/run/current-system/sw/bin/systemctl", "start",
+     f"grabowski-operator-release@{mode}.service"]
+    for mode in ("update", "update-auto")
+)
+_NATIVE_ACTIVATION_DIGESTS = tuple(command_identity.argv_sha256(cmd) for cmd in _NATIVE_ACTIVATIONS)
 TASK_RECONCILE_ACTIVE_CURSOR_METADATA_KEY = "task_reconcile_active_refresh_cursor_v1"
 DEFAULT_TASK_RECONCILE_CHECK_LIMIT = 50
 TASK_RECONCILE_CHECK_LIMIT = 200
@@ -7224,6 +7231,14 @@ def _launch_argv(
         persisted_command = json.loads(record["argv_json"])
     except (KeyError, TypeError, json.JSONDecodeError) as exc:
         raise RuntimeError("stored task argv is invalid") from exc
+    # A native activation replaces the operator that submitted it. Wake the
+    # existing refresh after ExecStopPost, regardless of outcome. Its timer
+    # still covers coalesced notifications and unavailable handlers.
+    if include_managed_runtime and record.get("host") == "heim-pc" and persisted_command in _NATIVE_ACTIVATIONS:
+        argv.extend((
+            "--property=OnSuccess=grabowski-running-task-reconcile.service",
+            "--property=OnFailure=grabowski-running-task-reconcile.service",
+        ))
     if (
         isinstance(persisted_command, list)
         and all(isinstance(item, str) for item in persisted_command)
@@ -12364,6 +12379,7 @@ def _reconcile_active_refresh_page(limit: int) -> dict[str, Any]:
             *active_states,
             now - TASK_ACTIVE_OBSERVATION_MAX_AGE_SECONDS,
             now,
+            *_NATIVE_ACTIVATION_DIGESTS,
         ]
         cursor_clause = ""
         if cursor_before is not None:
@@ -12385,7 +12401,11 @@ def _reconcile_active_refresh_page(limit: int) -> dict[str, Any]:
         parameters.append(bounded_limit + 1)
         examined_rows = connection.execute(
             f"SELECT * FROM tasks WHERE state IN ({placeholders}) "
-            "AND (updated_at_unix <= ? OR created_at_unix + runtime_seconds <= ?)"
+            # OnSuccess and OnFailure may be coalesced without MONITOR_UNIT.
+            # A fresh running observation can predate the wakeup. Select for
+            # independent observation only, never infer success from the hook.
+            "AND (updated_at_unix <= ? OR created_at_unix + runtime_seconds <= ? "
+            "OR (host='heim-pc' AND argv_sha256 IN (?, ?)))"
             f"{cursor_clause} "
             "ORDER BY updated_at_unix, created_at_unix, task_id LIMIT ?",
             parameters,
@@ -12395,7 +12415,8 @@ def _reconcile_active_refresh_page(limit: int) -> dict[str, Any]:
     selected = [
         dict(row)
         for row in examined_rows
-        if not _task_has_fresh_active_observation(dict(row), now=now)
+        if (row["host"] == "heim-pc" and row["argv_sha256"] in _NATIVE_ACTIVATION_DIGESTS)
+        or not _task_has_fresh_active_observation(dict(row), now=now)
     ]
     cursor_after = (
         (
