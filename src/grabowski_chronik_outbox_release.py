@@ -786,17 +786,67 @@ def has_commit(revision: str) -> bool:
         return False
 
 
-def ensure_source(target: str, *, fetch: bool) -> None:
+def missing_source_refs(target: str) -> list[tuple[str, str]]:
+    """Refspecs source() needs locally: protected main and, for a squash merge
+    whose required checks exist only on the reviewed PR head, that head."""
+    wanted = []
+    if not has_commit(target):
+        wanted.append(("+refs/heads/main:refs/remotes/origin/main", target))
+    for pr in gh(f"repos/heimgewebe/chronik/commits/{target}/pulls"):
+        head = (pr.get("head") or {}).get("sha")
+        number = pr.get("number")
+        if (pr.get("merge_commit_sha") == target and pr.get("merged_at")
+                and (pr.get("base") or {}).get("ref") == "main"
+                and ((pr.get("head") or {}).get("repo") or {}).get("full_name") == "heimgewebe/chronik"
+                and isinstance(head, str) and SHA40.fullmatch(head)
+                and type(number) is int and number > 0 and not has_commit(head)):
+            wanted.append((f"+refs/pull/{number}/head:refs/remotes/origin/pr/{number}", head))
+    return wanted
+
+
+def ensure_source(target: str, *, fetch: bool, gate: Any = None) -> None:
     if git("status", "--porcelain").strip():
         raise Deferred("source_dirty")
-    if has_commit(target):
+    wanted = missing_source_refs(target)
+    if not wanted:
         return
     if not fetch:
         raise Deferred("source_fetch_required")
-    # Only the remote-tracking ref and objects change; never the worktree.
-    command("git", "-C", str(REPO), "fetch", "--quiet", "--no-tags", "origin",
-            "+refs/heads/main:refs/remotes/origin/main", timeout=120)
-    require(has_commit(target), "fetched Chronik main does not contain protected main")
+    if gate is not None:
+        try:
+            gate()
+        except PermissionError as exc:
+            # An explicit repository/path blockade stops the automatic fetch.
+            raise Deferred("repository_blocked") from exc
+    # Only remote-tracking refs and objects change; never the worktree.
+    for refspec, _ in wanted:
+        command("git", "-C", str(REPO), "fetch", "--quiet", "--no-tags", "origin",
+                refspec, timeout=120)
+    require(all(has_commit(revision) for _, revision in wanted),
+            "fetched Chronik refs do not contain the reviewed revisions")
+
+
+def cancelled_after(tasks: Any, identity_value: dict[str, Any],
+                    prior: dict[str, Any] | None) -> str | None:
+    """A cancelled task for this identity newer than ``prior`` is a stop.
+
+    The TaskStore identity lookup ignores cancelled tasks; without this check a
+    cancelled automatic task would simply be started again on the next tick.
+    """
+    normalized = tasks._normalize_task_operation_identity(identity_value, cwd=str(HOME))
+    with tasks._database_connection() as connection:
+        row = connection.execute(
+            "SELECT task_id,created_at_unix FROM tasks WHERE launcher_json IS NOT NULL "
+            "AND json_valid(launcher_json) "
+            "AND json_extract(launcher_json, '$.operation_identity.operation_identity_sha256')=? "
+            "AND state='cancelled' ORDER BY created_at_unix DESC, rowid DESC LIMIT 1",
+            (normalized["operation_identity_sha256"],),
+        ).fetchone()
+    if row is None:
+        return None
+    if prior is not None and int(row[1]) < int(prior["created_at_unix"]):
+        return None
+    return str(row[0])
 
 
 def converge_alert(status: str, target: str, task_id: str | None) -> bool:
@@ -863,7 +913,8 @@ def converge(operator: Any, parameters: dict[str, str] | None = None,
         busy = held_leases()
         if busy:
             raise Deferred("resources_busy", resource_keys=busy)
-        ensure_source(target, fetch=not dry_run)
+        ensure_source(target, fetch=not dry_run, gate=lambda: operator._require_operator_mutation(
+            "terminal_execute", host="heim-pc", path=str(REPO), repo=str(REPO)))
         try:
             source({"target_revision": target, "compatible_revision": target})
         except ReleaseError as exc:
@@ -882,6 +933,9 @@ def converge(operator: Any, parameters: dict[str, str] | None = None,
     prior = tasks._latest_task_for_operation_identity(normalized["operation_identity_sha256"])
 
     def dispatch_compatibility(reason: str) -> dict[str, Any]:
+        cancelled = cancelled_after(tasks, compat_identity, prior)
+        if cancelled is not None:
+            return result("deferred", reason_code="compatibility_cancelled", task_id=cancelled)
         if dry_run:
             return result("compatibility-dispatched", would_start=True, reason=reason)
         started = tasks.grabowski_task_start(
@@ -919,6 +973,12 @@ def converge(operator: Any, parameters: dict[str, str] | None = None,
             return dispatch_compatibility("stale-evidence")
         return failed("compatibility-failed", task_id, task_state=state,
                       reason_code="compatibility_evidence_invalid")
+    release_identity = tasks._normalize_task_operation_identity(identity(p), cwd=str(HOME))
+    cancelled = cancelled_after(tasks, identity(p), tasks._latest_task_for_operation_identity(
+        release_identity["operation_identity_sha256"]))
+    if cancelled is not None:
+        # A cancelled release for this exact old->new transition stays stopped.
+        return result("deferred", reason_code="release_cancelled", task_id=cancelled)
     if dry_run:
         return result("release-dispatched", would_start=True, compatibility_task_id=task_id)
     try:

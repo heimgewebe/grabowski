@@ -696,17 +696,34 @@ class FakeTasks:
         "terminal": ("completed", "failed", "cancelled", "timed_out", "signalled"),
     }
 
-    def __init__(self, prior=None, started_id="c" * 24):
+    def __init__(self, prior=None, started_id="c" * 24, cancelled=None, release_prior=None):
         self.prior = prior
         self.started = []
         self.started_id = started_id
+        # identity sha256 -> (task_id, created_at_unix) of a cancelled task
+        self.cancelled = cancelled or {}
+        self.release_prior = release_prior
+        self.compat_sha = None
+
+    def _database_connection(self):
+        fake = self
+
+        class Connection:
+            def execute(self, sql, args):
+                assert "state='cancelled'" in sql
+                return SimpleNamespace(fetchone=lambda: fake.cancelled.get(args[0]))
+
+        return nullcontext(Connection())
 
     def _normalize_task_operation_identity(self, identity, cwd):
         assert cwd == str(release.HOME)
         return {"operation_identity_sha256": release.digest(identity)}
 
     def _latest_task_for_operation_identity(self, sha256):
-        return self.prior
+        if self.compat_sha is None:
+            self.compat_sha = sha256
+            return self.prior
+        return self.prior if sha256 == self.compat_sha else self.release_prior
 
     def grabowski_task_start(self, **kwargs):
         self.started.append(kwargs)
@@ -725,7 +742,7 @@ class ChronikConvergeTests(unittest.TestCase):
             "current": lambda: {"target": "releases/" + OLD},
             "protected_main": lambda: NEW,
             "held_leases": lambda: [],
-            "ensure_source": lambda target, fetch: None,
+            "ensure_source": lambda target, fetch, gate=None: None,
             "source": lambda p: {"target": p["target_revision"]},
             "archive": lambda revision: (b"export-" + revision.encode(), {}),
             "interpreter": lambda: {"binary_sha256": "f" * 64},
@@ -744,7 +761,7 @@ class ChronikConvergeTests(unittest.TestCase):
             return release.converge(self.operator, None, **kw)
 
     def completed(self, **changes):
-        return {"task_id": "b" * 24, "state": "completed",
+        return {"task_id": "b" * 24, "state": "completed", "created_at_unix": 100,
                 "lifecycle_receipt_sha256": "a" * 64, **changes}
 
     def test_plan_is_parameterless(self):
@@ -838,7 +855,7 @@ class ChronikConvergeTests(unittest.TestCase):
             assert out["reason_code"] == "compatibility_reuse_window"
 
     def test_busy_dirty_or_unready_source_defers_without_effect(self):
-        def dirty(target, fetch):
+        def dirty(target, fetch, gate=None):
             raise release.Deferred("source_dirty")
         def unready(p):
             raise release.ReleaseError("present required check is not successful")
@@ -856,7 +873,7 @@ class ChronikConvergeTests(unittest.TestCase):
 
     def test_dry_run_never_fetches_starts_or_releases(self):
         fetches = []
-        with patch.object(release, "ensure_source", lambda target, fetch: fetches.append(fetch)):
+        with patch.object(release, "ensure_source", lambda target, fetch, gate=None: fetches.append(fetch)):
             tasks = FakeTasks()
             assert self.tick(tasks, dry_run=True)["status"] == "compatibility-dispatched"
             assert tasks.started == [] and fetches == [False]
@@ -866,17 +883,51 @@ class ChronikConvergeTests(unittest.TestCase):
             assert failed["status"] == "compatibility-failed" and failed["alert_enqueued"] is False
         assert self.runs == [] and self.alerts == []
 
-    def test_ensure_source_fetches_only_remote_tracking_main(self):
-        calls = []
-        present = iter([False, True])
+    def test_ensure_source_fetches_only_remote_tracking_refs_after_repo_gate(self):
+        calls, gates = [], []
+        present = {NEW: False, "3" * 40: False}
+        squash = [{"number": 7, "merge_commit_sha": NEW, "merged_at": "x",
+                   "base": {"ref": "main"},
+                   "head": {"sha": "3" * 40, "repo": {"full_name": "heimgewebe/chronik"}}},
+                  {"number": 8, "merge_commit_sha": "4" * 40, "merged_at": "x",
+                   "base": {"ref": "main"},
+                   "head": {"sha": "5" * 40, "repo": {"full_name": "heimgewebe/chronik"}}}]
+        def fetch(*argv, **kw):
+            calls.append(argv)
+            present.update({NEW: True, "3" * 40: True})
+            return b""
         with (
-            patch.object(release, "git", lambda *argv: calls.append(("git",) + argv) or b""),
-            patch.object(release, "has_commit", lambda revision: next(present)),
-            patch.object(release, "command", lambda *argv, **kw: calls.append(argv) or b""),
+            patch.object(release, "git", lambda *argv: b""),
+            patch.object(release, "gh", lambda path: squash),
+            patch.object(release, "has_commit", lambda revision: present.get(revision, True)),
+            patch.object(release, "command", fetch),
         ):
-            REAL_ENSURE_SOURCE(NEW, fetch=True)
-        assert calls[-1] == ("git", "-C", str(release.REPO), "fetch", "--quiet", "--no-tags",
-                             "origin", "+refs/heads/main:refs/remotes/origin/main")
+            REAL_ENSURE_SOURCE(NEW, fetch=True, gate=lambda: gates.append("repo"))
+        assert gates == ["repo"]
+        prefix = ("git", "-C", str(release.REPO), "fetch", "--quiet", "--no-tags", "origin")
+        assert calls == [prefix + ("+refs/heads/main:refs/remotes/origin/main",),
+                         prefix + ("+refs/pull/7/head:refs/remotes/origin/pr/7",)]
+        # Present refs: no gate, no fetch.
+        calls.clear(); gates.clear()
+        with (
+            patch.object(release, "git", lambda *argv: b""),
+            patch.object(release, "gh", lambda path: squash),
+            patch.object(release, "has_commit", lambda revision: True),
+            patch.object(release, "command", fetch),
+        ):
+            REAL_ENSURE_SOURCE(NEW, fetch=True, gate=lambda: gates.append("repo"))
+        assert calls == [] and gates == []
+        def blocked():
+            raise PermissionError("repository blockade")
+        with (
+            patch.object(release, "git", lambda *argv: b""),
+            patch.object(release, "gh", lambda path: []),
+            patch.object(release, "has_commit", lambda revision: False),
+            patch.object(release, "command", fetch),
+            self.assertRaises(release.Deferred) as raised,
+        ):
+            REAL_ENSURE_SOURCE(NEW, fetch=True, gate=blocked)
+        assert raised.exception.reason_code == "repository_blocked" and calls == []
         with (
             patch.object(release, "git", lambda *argv: b" M dirty\n"),
             self.assertRaises(release.Deferred),
@@ -884,11 +935,36 @@ class ChronikConvergeTests(unittest.TestCase):
             REAL_ENSURE_SOURCE(NEW, fetch=True)
         with (
             patch.object(release, "git", lambda *argv: b""),
+            patch.object(release, "gh", lambda path: []),
             patch.object(release, "has_commit", lambda revision: False),
             self.assertRaises(release.Deferred) as raised,
         ):
             REAL_ENSURE_SOURCE(NEW, fetch=False)
         assert raised.exception.reason_code == "source_fetch_required"
+
+    def test_cancelled_tasks_stop_automatic_restart_until_main_changes(self):
+        export = release.sha(b"export-" + NEW.encode())
+        compat = release.digest(release.compatibility_identity(
+            NEW, export, {"binary_sha256": "f" * 64}))
+        tasks = FakeTasks(cancelled={compat: ("9" * 24, 50)})
+        out = self.tick(tasks)
+        assert out["status"] == "deferred" and out["reason_code"] == "compatibility_cancelled"
+        assert tasks.started == []
+        # A cancellation older than a later completed re-test is not a stop.
+        def stale(p):
+            raise release.ReleaseError("drift")
+        with patch.object(release, "compatibility_binding", stale):
+            older = FakeTasks(self.completed(created_at_unix=100), cancelled={compat: ("9" * 24, 50)})
+            assert self.tick(older)["status"] == "compatibility-dispatched"
+            newer = FakeTasks(self.completed(created_at_unix=100), cancelled={compat: ("9" * 24, 150)})
+            assert self.tick(newer)["reason_code"] == "compatibility_cancelled"
+        params_ = {"expected_current": OLD, "target_revision": NEW}
+        rel = release.digest(release.identity({**params_, "compatible_revision": NEW,
+                                               "compatibility_evidence_sha256": "a" * 64,
+                                               "compatibility_task_id": "b" * 24}))
+        out = self.tick(FakeTasks(self.completed(), cancelled={rel: ("8" * 24, 300)}))
+        assert out["status"] == "deferred" and out["reason_code"] == "release_cancelled"
+        assert self.runs == []
 
     def test_alert_uses_existing_outbox_with_deterministic_dedup(self):
         calls = []
