@@ -292,7 +292,9 @@ def report_job_incidents(
     The alert identity is bound to the incident start, which is saved
     before anything is enqueued. A crash between enqueue and the final save
     therefore replays the same receipt instead of creating a duplicate.
-    Returns the events enqueued in this run.
+    The alert attempt is saved before its enqueue as well, so a recovery
+    after such a crash still sends the all-clear for the alert that may
+    have gone out. Returns the events enqueued in this run.
     """
     events = []
     incidents = state.setdefault("incidents", {})
@@ -309,7 +311,7 @@ def report_job_incidents(
         incident = incidents.get(name)
         if ok:
             if incident is not None:
-                if incident.get("alerted"):
+                if incident.get("alerted") or incident.get("alerting"):
                     enqueue_alert(
                         event_class="recovery", producer="maulwurf_readiness",
                         subject=JOB_SUBJECT,
@@ -321,6 +323,8 @@ def report_job_incidents(
                 del incidents[name]
             continue
         if not incident["alerted"] and now - incident["since"] >= JOB_GRACE_SECONDS.get(name, 0):
+            incident["alerting"] = True
+            save(state)
             enqueue_alert(
                 event_class="service_failure", producer="maulwurf_readiness",
                 subject=JOB_SUBJECT,

@@ -317,6 +317,22 @@ class JobFreshnessTests(unittest.TestCase):
             self.assertEqual(len(probe.list_alerts(state="all", limit=10)["alerts"]), 1)
             self.assertTrue(state["incidents"]["backup-veraltet"]["alerted"])
 
+    def test_crash_before_final_save_still_pairs_recovery(self):
+        with tempfile.TemporaryDirectory() as root, \
+             mock.patch.dict(os.environ, {"GRABOWSKI_ALERT_OUTBOX_ROOT": root + "/outbox"}):
+            path = Path(root) / "state.json"
+            save = lambda value: probe._save_job_state(path, value)
+            probe.report_job_incidents({"backup-veraltet": False}, {}, self.NOW, save=save)
+            # The process died before the final save; the next run is healthy.
+            state = probe._load_job_state(path)
+            self.assertEqual(
+                probe.report_job_incidents({"backup-veraltet": True}, state, self.NOW + 300, save=save),
+                ["recovery:backup-veraltet"])
+            self.assertEqual(state["incidents"], {})
+            alerts = probe.list_alerts(state="all", limit=10)["alerts"]
+            self.assertEqual(sorted(a["event_class"] for a in alerts),
+                             ["recovery", "service_failure"])
+
     def test_rejected_backup_record_is_not_cleared_by_old_cache(self):
         state = {"_last_backup_snapshot": self.NOW - 3600}
         self.assertFalse(probe.heim_pc_jobs(self.evidence(backup="garbage"), state)["backup-veraltet"])
