@@ -1766,7 +1766,7 @@
     },
     {
       "category": "recovery",
-      "description": "Produce fresh server recovery evidence, or recover from one audit-bound Grabowski test kill switch.",
+      "description": "Refresh recovery or clear an eligible test switch. With resume_root_sha256 only republish that exact completed NixOS proof.",
       "effects": [
         "recovery-marker-write"
       ],
@@ -3952,7 +3952,7 @@
       "src/grabowski_provenance_recovery.py": "b507add38c5fdaf9ad4248f0e2cc5bf7570f1a62415a06e1bf171d44f26e0730",
       "src/grabowski_read_surface.py": "fb4f7854595d4d30744795b7781ee427f6d87ce3e76f1dd6618b9ea7464bc74c",
       "src/grabowski_recall.py": "386afec03e078b6a7934b0744eb17edb1ae97b0addde982c34c544d0c1b74413",
-      "src/grabowski_recovery.py": "0ed22cef9bc1f41b18e4f40b4cedf0492a78469b9d02ffd2747481c337b43013",
+      "src/grabowski_recovery.py": "b6f47868560ddf06fb80f63e86a6640896cb6f911ca3129181206baa30a6a5d4",
       "src/grabowski_redaction.py": "d1f394aa11e3feb6c8b37e39dfad3b445a2b6fee343f1ff60dd6ac48ca854e84",
       "src/grabowski_release_admission.py": "d4a656c3d59c99f80fb74904bd7d0583dc64a47bf079059132f1bda3fc1402f2",
       "src/grabowski_repobrief.py": "1e842a9f310c967012914afbaf2dbbc4af3a29c222734f14f902421773713ded",

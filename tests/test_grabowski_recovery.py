@@ -428,7 +428,7 @@ class NativeNixOSResticProofTests(unittest.TestCase):
             return_value=self._current_full_backup(),
         ):
             mode, observed, start = recovery._nixos_existing_root_proof(
-                now=self.now, expected_backup_uuid=self.target["backup_uuid"]
+                now=self.now, expected_backup_uuid=self.target["backup_uuid"], expected_sha256="b" * 64
             )
         self.assertEqual(mode, "reuse")
         self.assertEqual(observed, proof)
@@ -439,7 +439,7 @@ class NativeNixOSResticProofTests(unittest.TestCase):
             not_before_mtime_ns=1,
             now=self.now,
             expected_backup_uuid=self.target["backup_uuid"],
-            completed_reuse=True,
+            completed_reuse=True, expected_sha256="b" * 64,
         )
 
     def test_old_or_wrong_root_receipt_requires_new_broker_proof(self) -> None:
@@ -801,6 +801,46 @@ class NativeNixOSResticProofTests(unittest.TestCase):
                     proof_payload,
                 )
 
+                with self.assertRaisesRegex(RuntimeError, "continuation proof changed"):
+                    recovery._nixos_root_proof_read(
+                        not_before_mtime_ns=1, not_before_unix=self.now - 5,
+                        now=self.now, expected_backup_uuid=self.target["backup_uuid"],
+                        expected_sha256="0" * 64,
+                    )
+
+    def test_continuation_never_joins_starts_or_switches_target(self) -> None:
+        from contextlib import nullcontext
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            recovery.operator, "STATE_DIR", Path(tmp)
+        ), patch.object(recovery.base, "_require_capability"), patch.object(
+            recovery.base, "_kill_switch_state", return_value={"engaged": False}
+        ) as switch, patch.object(recovery, "_NIXOS_OS_PRESENT", True), patch.object(
+            recovery, "_NIXOS_RESTIC_TIMER_PRESENT", True
+        ), patch.object(recovery, "_local_recovery_repository_operation_lock", nullcontext), patch.object(
+            recovery, "_configured_recovery_target_info", return_value=dict(self.target, valid=True)
+        ) as target, patch.object(recovery, "_nixos_existing_root_proof") as existing, patch.object(
+            recovery.privileged, "start_nixos_root_restic_unit_reference"
+        ) as start, patch.object(recovery, "_await_nixos_root_proof") as join, patch.object(
+            recovery, "_write_server_marker"
+        ) as write, patch.object(recovery, "server_recovery_probe") as ordinary:
+            probe = recovery.grabowski_recovery_server_probe
+            with self.assertRaises(ValueError):
+                probe(resume_root_sha256="")
+            for mode in ("new", "join", "reuse"):
+                existing.return_value = (mode, None, None)
+                with self.assertRaisesRegex(RuntimeError, "refusing redispatch"):
+                    probe(resume_root_sha256="b" * 64)
+                self.assertEqual(existing.call_args.kwargs["expected_sha256"], "b" * 64)
+            target.return_value = {"valid": True, "kind": "remote"}
+            with self.assertRaises(RuntimeError):
+                probe(resume_root_sha256="b" * 64)
+            switch.return_value = {"engaged": True}
+            with self.assertRaises(PermissionError):
+                probe(resume_root_sha256="b" * 64)
+            for effect in (start, join, write, ordinary):
+                effect.assert_not_called()
+
     def test_root_proof_read_rejects_owner_modes_symlinks_and_size(self) -> None:
         import os
         import stat
@@ -1043,7 +1083,9 @@ class NativeNixOSResticProofTests(unittest.TestCase):
             ), patch.object(
                 recovery, "_server_source_marker", return_value={"valid": True}
             ), patch.object(recovery.base, "_append_audit") as audit:
-                result = recovery._nixos_local_recovery_probe_locked(self.target)
+                result = recovery._nixos_local_recovery_probe_locked(
+                    self.target, resume_root_sha256="b" * 64 if previous == matching else None,
+                )
             self.assertEqual(result["root_proof"]["mode"], "reuse")
             broker_start.assert_not_called()
             await_proof.assert_not_called()

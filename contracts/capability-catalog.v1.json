@@ -1707,7 +1707,7 @@
     },
     {
       "category": "recovery",
-      "description": "Produce fresh server recovery evidence, or recover from one audit-bound Grabowski test kill switch.",
+      "description": "Refresh recovery or clear an eligible test switch. With resume_root_sha256 only republish that exact completed NixOS proof.",
       "effects": [
         "recovery-marker-write"
       ],
