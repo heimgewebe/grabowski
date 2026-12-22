@@ -5432,7 +5432,21 @@ def _synchronous_call_shape_receipt(
         raise ValueError("surface must be a non-empty string")
     reason_codes: list[str] = []
     executable = Path(argv[0]).name if argv else ""
-    if executable in SYNCHRONOUS_INDIRECT_EXECUTABLES:
+    # Only the Maulwurf fleet entry checks the deployed diagnostic locator
+    # and enforces a local destination plus a separate fleet grant. Never
+    # classify SSH generally as a direct command, even for this account.
+    pikvm_status = (
+        surface == "grabowski_fleet_run"
+        and tuple(argv) == (
+            "/usr/bin/ssh", "-nT", "-F", "/dev/null", "-o", "BatchMode=yes",
+            "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
+            "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
+            "-o", "ConnectTimeout=5", "-i", "~/.ssh/pikvm_via_heimberry_ed25519",
+            "alex@heimberry", "status",
+        )
+        and _maulwurf_runtime_active()
+    )
+    if executable in SYNCHRONOUS_INDIRECT_EXECUTABLES and not pikvm_status:
         reason_codes.append("indirect_execution_requires_durable_task")
     if _uses_shell_composition(argv):
         reason_codes.append("shell_composition_requires_durable_task")
