@@ -9,9 +9,9 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
-import os
 from pathlib import Path
 import re
+import sys
 import time
 from typing import Any, Callable
 
@@ -30,8 +30,7 @@ KNOWLEDGE_LIMIT = 20
 # A knowledge ledger normally grows by dozens of records a day. A newest record
 # older than this most likely means a stalled import or an outdated copy.
 KNOWLEDGE_STALE_AFTER_HOURS = 24
-USAGE_LOG_ENV = "GRABOWSKI_CHRONIK_USAGE_LOG"
-USAGE_LOG_MAX_BYTES = 2 * 1024 * 1024
+USAGE_LINE_PREFIX = "grabowski-chronik-search-usage "
 KNOWLEDGE_SELECTORS = (
     "repo", "host", "keyword", "knowledge_type", "component",
     "epistemic_status", "since", "until", "current_only", "event_id",
@@ -257,18 +256,14 @@ def query(
     }
 
 
-def _usage_log_path() -> Path:
-    override = os.environ.get(USAGE_LOG_ENV)
-    if override:
-        return Path(override)
-    return Path.home() / ".local/state/grabowski/chronik-search-usage.jsonl"
+def record_usage(result: Any, *, ledger: str, caller: str, selectors: dict[str, Any],
+                 stream: Any = None) -> None:
+    """Emit one journal line per Chronik search so actual recall use can be counted.
 
-
-def record_usage(result: Any, *, ledger: str, caller: str, selectors: dict[str, Any]) -> None:
-    """Append one line per Chronik search so actual recall use can be counted.
-
-    Records selector names, never their values. Best effort: a usage log can
-    never change or fail the search result itself.
+    Writes no host file: the line goes to the process stderr, which systemd
+    already captures (`journalctl ... | grep grabowski-chronik-search-usage`).
+    Records selector names, never their values. A usage line can never
+    change or fail the search result itself.
     """
     try:
         data = result if isinstance(result, dict) else {}
@@ -286,18 +281,9 @@ def record_usage(result: Any, *, ledger: str, caller: str, selectors: dict[str, 
             "related_hints": len(related.get("hints") or []),
             "stale": (data.get("snapshot_freshness") or {}).get("stale"),
         }
-        path = _usage_log_path()
-        if path.parent.is_dir():
-            try:
-                if path.stat().st_size > USAGE_LOG_MAX_BYTES:
-                    os.replace(path, path.with_name(path.name + ".1"))
-            except FileNotFoundError:
-                pass
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            try:
-                os.write(fd, (json.dumps(line, sort_keys=True) + "\n").encode("utf-8"))
-            finally:
-                os.close(fd)
+        out = sys.stderr if stream is None else stream
+        out.write(USAGE_LINE_PREFIX + json.dumps(line, sort_keys=True) + "\n")
+        out.flush()
     except Exception:  # noqa: BLE001 - telemetry must never break a read
         return
 

@@ -409,27 +409,28 @@ class KnowledgeQueryTests(unittest.TestCase):
         del self.payload["ledger_snapshot"]["latest_event_ts"]
         self.assertNotIn("snapshot_freshness", self.run_query())
 
-    def test_usage_log_records_selector_names_only_and_never_fails(self):
-        import os
-        from unittest.mock import patch
+    def test_usage_line_records_selector_names_only_and_writes_no_file(self):
+        import io
 
-        log = Path(self.tmp.name) / "usage.jsonl"
         result = self.run_query(keyword="secret phrase")
-        with patch.dict(os.environ, {search.USAGE_LOG_ENV: str(log)}):
-            search.record_usage(result, ledger="knowledge.ledger", caller="mcp_tool",
-                                selectors={"keyword": "secret phrase", "repo": "",
-                                           "current_only": False})
-            line = json.loads(log.read_text(encoding="utf-8"))
-            self.assertEqual(line["selectors"], ["keyword"])
-            self.assertEqual(line["returned"], 1)
-            self.assertTrue(line["available"])
-            self.assertNotIn("secret", log.read_text(encoding="utf-8"))
-            log.write_bytes(b"x" * (search.USAGE_LOG_MAX_BYTES + 1))
-            search.record_usage(result, ledger="agent.ledger", caller="mcp_tool", selectors={})
-            self.assertTrue(log.with_name(log.name + ".1").exists())
-            self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()), 1)
-        with patch.dict(os.environ, {search.USAGE_LOG_ENV: "/nonexistent/dir/usage.jsonl"}):
-            search.record_usage(object(), ledger="x", caller="y", selectors={})
+        stream = io.StringIO()
+        before = sorted(Path(self.tmp.name).rglob("*"))
+        search.record_usage(result, ledger="knowledge.ledger", caller="mcp_tool",
+                            selectors={"keyword": "secret phrase", "repo": "",
+                                       "current_only": False}, stream=stream)
+        text = stream.getvalue()
+        self.assertTrue(text.startswith(search.USAGE_LINE_PREFIX))
+        line = json.loads(text[len(search.USAGE_LINE_PREFIX):])
+        self.assertEqual(line["selectors"], ["keyword"])
+        self.assertEqual(line["returned"], 1)
+        self.assertTrue(line["available"])
+        self.assertNotIn("secret", text)
+        self.assertEqual(sorted(Path(self.tmp.name).rglob("*")), before)
+
+        class Broken:
+            def write(self, _):
+                raise OSError("closed")
+        search.record_usage(object(), ledger="x", caller="y", selectors={}, stream=Broken())
 
     def test_sandbox_admits_only_the_two_read_only_clis(self):
         repo = Path(self.config["repository"])
