@@ -29,16 +29,22 @@ class MagicFirstPartyOriginTests(unittest.TestCase):
                 self.assertIsNone(producer.SUPPORTED_REPO.fullmatch(name))
 
     def test_geistreiche_exact_managed_origin(self) -> None:
-        slug = "alexdermohr/geistreiche"
+        self._assert_exact_product_origin("geistreiche")
+
+    def test_commonthing_exact_managed_origin(self) -> None:
+        self._assert_exact_product_origin("commonthing")
+
+    def _assert_exact_product_origin(self, name: str) -> None:
+        slug = f"alexdermohr/{name}"
         self.assertIsNotNone(review.FIRST_PARTY_ALLOWED_REPO.fullmatch(slug))
         self.assertIsNotNone(producer.SUPPORTED_REPO.fullmatch(slug))
-        for wrong in ("unrelated/geistreiche", "alexdermohr/geistreiche-copy",
-                      "alexdermohr/Geistreiche", "alexdermohr/geistreiche/extra"):
+        for wrong in (f"unrelated/{name}", f"alexdermohr/{name}-copy",
+                      f"alexdermohr/{name.title()}", f"alexdermohr/{name}/extra"):
             self.assertIsNone(review.FIRST_PARTY_ALLOWED_REPO.fullmatch(wrong))
             self.assertIsNone(producer.SUPPORTED_REPO.fullmatch(wrong))
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch) / "repos"
-            repo = root / "geistreiche"
+            repo = root / name
             repo.mkdir(parents=True)
             def git(*args: str) -> None:
                 subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
@@ -47,7 +53,7 @@ class MagicFirstPartyOriginTests(unittest.TestCase):
             with mock.patch.object(producer, "MANAGED_REPOS_ROOT", root):
                 self.assertEqual(producer._managed_repository_identity(repo, expected_repo=slug),
                                  (repo.resolve(), slug))
-                git("remote", "set-url", "origin", "git@github.com:unrelated/geistreiche.git")
+                git("remote", "set-url", "origin", f"git@github.com:unrelated/{name}.git")
                 with self.assertRaisesRegex(review.ReviewExecutionRejected, "origin invalid"):
                     producer._managed_repository_identity(repo)
                 git("remote", "set-url", "origin", "git@github.com:alexdermohr/magic.git")
