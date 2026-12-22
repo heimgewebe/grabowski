@@ -44,6 +44,7 @@ NATIVE_DAY2_OBSERVE_OPERATION = "native-nix-day2-observe"
 NATIVE_DAY2_PROMOTE_OPERATION = "native-nix-day2-promote"
 NATIVE_APP_RELEASE_OPERATION = "native-nix-app-release"
 NATIVE_CHRONIK_RELEASE_OPERATION = "native-chronik-outbox-release"
+NATIVE_CHRONIK_CONVERGE_OPERATION = "native-chronik-outbox-converge"
 MUSE_ENROLLMENT_OPERATION = "muse-operator-enroll"
 MUSE_READ_WRITE_ENROLLMENT_OPERATION = "muse-operator-enroll-read-write"
 MUSE_REVOCATION_OPERATION = "muse-operator-revoke"
@@ -124,6 +125,7 @@ RESERVED_TYPED_OPERATIONS = frozenset(
         NATIVE_DAY2_PROMOTE_OPERATION,
         NATIVE_APP_RELEASE_OPERATION,
         NATIVE_CHRONIK_RELEASE_OPERATION,
+        NATIVE_CHRONIK_CONVERGE_OPERATION,
         *_MUSE_CONFIRMATIONS,
         BLOCKADE_AUTHORITY_HARDEN_OPERATION,
         ROOTBROKER_AUTHORITY_REFRESH_OPERATION,
@@ -2073,6 +2075,13 @@ def grabowski_operation_list() -> dict[str, Any]:
         "step_count": len(release_plan["steps"]), "typed_builtin": True,
         "effect": release_plan["effect"],
     }
+    converge_plan = chronik_release.converge_plan(None)
+    operations[NATIVE_CHRONIK_CONVERGE_OPERATION] = {
+        "description": converge_plan["description"],
+        "parameters": converge_plan["parameter_names"],
+        "step_count": len(converge_plan["steps"]), "typed_builtin": True,
+        "effect": converge_plan["effect"],
+    }
     for name in _MUSE_CONFIRMATIONS:
         muse_plan = _muse_lifecycle_plan(name, None)
         operations[name] = {"description": muse_plan["description"],
@@ -2174,6 +2183,9 @@ def grabowski_operation_plan(operation: str,
     if operation == NATIVE_CHRONIK_RELEASE_OPERATION:
         import grabowski_chronik_outbox_release as chronik_release
         return chronik_release.plan(parameters)
+    if operation == NATIVE_CHRONIK_CONVERGE_OPERATION:
+        import grabowski_chronik_outbox_release as chronik_release
+        return chronik_release.converge_plan(parameters)
     if operation in _MUSE_CONFIRMATIONS:
         return _muse_lifecycle_plan(operation, parameters)
     if operation == FLEET_MUTATION_OPERATION:
@@ -2213,6 +2225,19 @@ def _require_native_promotion_admission(ctx: base.Context | None) -> dict[str, A
     return authorization
 
 
+def _require_chronik_release_admission(ctx: base.Context | None, operation: str,
+                                       parameters: dict[str, str]) -> None:
+    authorization = base._transport_authorize_connector_tool(
+        ctx, "grabowski_operation_run", {"operation": operation, "parameters": parameters})
+    if (not isinstance(authorization, dict)
+            or authorization.get("connector_id") != "primary"
+            or authorization.get("read_only_only") is not False
+            or authorization.get("policy_enforced") is not True
+            or authorization.get("policy_mode") not in {"unrestricted", "allowlist"}
+            or operator._trusted_owner_mode() is not True):
+        raise PermissionError("Chronik release requires authenticated primary operator")
+
+
 @mcp.tool(name="grabowski_operation_run", annotations=MUTATING)
 def grabowski_operation_run(operation: str,
                              parameters: dict[str, str] | None = None,
@@ -2249,16 +2274,15 @@ def grabowski_operation_run(operation: str,
     if operation == NATIVE_CHRONIK_RELEASE_OPERATION:
         import grabowski_chronik_outbox_release as chronik_release
         checked = chronik_release.parameters_checked(parameters)
-        authorization = base._transport_authorize_connector_tool(
-            ctx, "grabowski_operation_run", {"operation": operation, "parameters": checked})
-        if (not isinstance(authorization, dict)
-                or authorization.get("connector_id") != "primary"
-                or authorization.get("read_only_only") is not False
-                or authorization.get("policy_enforced") is not True
-                or authorization.get("policy_mode") not in {"unrestricted", "allowlist"}
-                or operator._trusted_owner_mode() is not True):
-            raise PermissionError("Chronik release requires authenticated primary operator")
+        _require_chronik_release_admission(ctx, operation, checked)
         return chronik_release.run(operator, checked)
+    if operation == NATIVE_CHRONIK_CONVERGE_OPERATION:
+        import grabowski_chronik_outbox_release as chronik_release
+        chronik_release.converge_plan(parameters)
+        # Same primary-operator admission as the manual release; the heim-pc
+        # timer reaches it through the existing primary transport roundtrip.
+        _require_chronik_release_admission(ctx, operation, {})
+        return chronik_release.converge(operator)
     if operation in _MUSE_CONFIRMATIONS:
         return _run_muse_lifecycle(operation, parameters, ctx)
     if operation == FLEET_MUTATION_OPERATION:

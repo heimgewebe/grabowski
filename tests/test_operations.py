@@ -365,6 +365,44 @@ class NativeChronikReleaseAdmissionTests(unittest.TestCase):
                                          {"operation": release.OPERATION, "parameters": p})
             run.assert_called_once_with(operations.operator, p)
 
+    def test_converge_tick_is_parameterless_and_primary_only(self):
+        import grabowski_chronik_outbox_release as release
+        operation = operations.NATIVE_CHRONIK_CONVERGE_OPERATION
+        self.assertEqual(operation, release.CONVERGE_OPERATION)
+        self.assertIn(operation, operations.RESERVED_TYPED_OPERATIONS)
+        ctx = object()
+        good = {"connector_id": "primary", "read_only_only": False,
+                "policy_mode": "unrestricted", "policy_enforced": True}
+        for principal in (None, {**good, "connector_id": "secondary"},
+                          {**good, "read_only_only": True}):
+            with (
+                self.subTest(principal=principal),
+                patch.object(operations.base, "_transport_authorize_connector_tool", return_value=principal),
+                patch.object(operations.operator, "_trusted_owner_mode", return_value=True),
+                patch.object(release, "converge") as converge,
+            ):
+                with self.assertRaises(PermissionError):
+                    operations.grabowski_operation_run(operation, {}, ctx)
+                converge.assert_not_called()
+        with (
+            patch.object(operations.base, "_transport_authorize_connector_tool", return_value=good),
+            patch.object(operations.operator, "_trusted_owner_mode", return_value=True),
+            patch.object(release, "converge") as converge,
+        ):
+            with self.assertRaises(release.ReleaseError):
+                operations.grabowski_operation_run(operation, {"target_revision": "2" * 40}, ctx)
+            converge.assert_not_called()
+        with (
+            patch.object(operations.base, "_transport_authorize_connector_tool", return_value=good) as admit,
+            patch.object(operations.operator, "_trusted_owner_mode", return_value=True),
+            patch.object(release, "converge", return_value={"status": "no-change"}) as converge,
+        ):
+            self.assertEqual(operations.grabowski_operation_run(operation, None, ctx),
+                             {"status": "no-change"})
+            admit.assert_called_once_with(ctx, "grabowski_operation_run",
+                                         {"operation": operation, "parameters": {}})
+            converge.assert_called_once_with(operations.operator)
+
 
 class NativePromotionAdmissionTests(unittest.TestCase):
     def test_primary_admission_uses_actual_context_and_existing_policy(self):
@@ -815,6 +853,7 @@ class BackupNtfsOperationTests(unittest.TestCase):
                         operations.NATIVE_DAY2_PROMOTE_OPERATION,
                         operations.NATIVE_APP_RELEASE_OPERATION,
                         operations.NATIVE_CHRONIK_RELEASE_OPERATION,
+                        operations.NATIVE_CHRONIK_CONVERGE_OPERATION,
                         operations.MUSE_ENROLLMENT_OPERATION,
                         operations.MUSE_READ_WRITE_ENROLLMENT_OPERATION,
                         operations.MUSE_REVOCATION_OPERATION,
