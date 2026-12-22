@@ -93,6 +93,14 @@ class FleetTransportGateTests(unittest.TestCase):
         locator = json.loads((ROOT / "config/commonserver-operator-entry.v1.json").read_text())[
             "capabilityLocators"
         ]["nativeDiagnostics"]
+        pikvm = locator["diagnosticArgv"]["pikvmStatus"]
+        self.assertEqual(pikvm, [
+            "/usr/bin/ssh", "-nT", "-F", "/dev/null", "-o", "BatchMode=yes",
+            "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
+            "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
+            "-o", "ConnectTimeout=5", "-i", "~/.ssh/pikvm_via_heimberry_ed25519",
+            "alex@heimberry", "status",
+        ])
         vectors = [*locator["diagnosticArgv"].values(), locator["readinessArgv"]]
         resolved = {
             "status": "resolved", "matching": {"locator_id": "nativeDiagnostics"},
@@ -112,6 +120,9 @@ class FleetTransportGateTests(unittest.TestCase):
                         self.assertEqual(argv, fake._run.call_args.args[0])
                     fake._run.reset_mock()
                     for host, argv in (
+                        ("commonserver", [*pikvm[:-1], "on"]),
+                        ("commonserver", [*pikvm[:-2], "other", "status"]),
+                        ("commonserver", [*pikvm, "extra"]),
                         ("other", vectors[0]),
                         ("commonserver", [*vectors[0], "extra"]),
                         ("commonserver", ["/usr/bin/pidstat", "-e", "/usr/bin/true"]),
