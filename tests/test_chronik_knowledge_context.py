@@ -373,6 +373,65 @@ class KnowledgeQueryTests(unittest.TestCase):
             search.knowledge_query(selectors={"repo": ""}, configuration=self.config,
                                    executor=self.execute)
 
+    def test_invalid_selector_is_reported_with_allowed_values(self):
+        message = ("unsupported knowledge type 'cause'; expected one of: decision, "
+                   "observation, open_problem")
+        self.execute = lambda argv, cwd: {
+            "returncode": 2, "stdout": "", "timed_out": False, "stdout_truncated": False,
+            "stderr_truncated": False,
+            "stderr": "chronik-knowledge: ValueError: " + message + "\n"}
+        result = self.run_query(knowledge_type="cause")
+        self.assertFalse(result["available"])
+        self.assertEqual(result["failure_code"], "chronik_knowledge_invalid_selector")
+        self.assertEqual(result["detail"], message)
+        # Truncated or unrelated stderr stays an opaque reader failure.
+        self.execute = lambda argv, cwd: {
+            "returncode": 2, "stdout": "", "stderr_truncated": True,
+            "stderr": "chronik-knowledge: ValueError: unsupported x"}
+        self.assertEqual(self.run_query()["failure_code"], "chronik_knowledge_cli_failed")
+
+    def test_ranking_details_and_snapshot_age_are_exposed(self):
+        self.payload["keyword_match"] = {"mode": "partial_terms", "terms": ["a", "b"],
+                                         "required_terms": 1}
+        self.payload["hidden_routine"] = 3
+        self.payload["ledger_snapshot"]["latest_event_ts"] = "2000-01-01T00:00:00Z"
+        result = self.run_query(keyword="a b")
+        self.assertEqual(result["keyword_match"]["mode"], "partial_terms")
+        self.assertEqual(result["hidden_routine"], 3)
+        self.assertTrue(result["snapshot_freshness"]["stale"])
+        self.assertIn("next_action", result["snapshot_freshness"])
+        fresh = search.snapshot_freshness(
+            {"latest_event_ts": "2026-12-22T10:00:00Z"},
+            now=search.datetime(2026, 12, 22, 12, tzinfo=search.timezone.utc).timestamp())
+        self.assertEqual(fresh, {"latest_event_ts": "2026-12-22T10:00:00Z",
+                                 "age_hours": 2.0, "stale": False})
+        self.assertIsNone(search.snapshot_freshness({"latest_event_ts": "2026-12-22T10:00:00"}))
+        del self.payload["ledger_snapshot"]["latest_event_ts"]
+        self.assertNotIn("snapshot_freshness", self.run_query())
+
+    def test_usage_line_records_selector_names_only_and_writes_no_file(self):
+        import io
+
+        result = self.run_query(keyword="secret phrase")
+        stream = io.StringIO()
+        before = sorted(Path(self.tmp.name).rglob("*"))
+        search.record_usage(result, ledger="knowledge.ledger", caller="mcp_tool",
+                            selectors={"keyword": "secret phrase", "repo": "",
+                                       "current_only": False}, stream=stream)
+        text = stream.getvalue()
+        self.assertTrue(text.startswith(search.USAGE_LINE_PREFIX))
+        line = json.loads(text[len(search.USAGE_LINE_PREFIX):])
+        self.assertEqual(line["selectors"], ["keyword"])
+        self.assertEqual(line["returned"], 1)
+        self.assertTrue(line["available"])
+        self.assertNotIn("secret", text)
+        self.assertEqual(sorted(Path(self.tmp.name).rglob("*")), before)
+
+        class Broken:
+            def write(self, _):
+                raise OSError("closed")
+        search.record_usage(object(), ledger="x", caller="y", selectors={}, stream=Broken())
+
     def test_sandbox_admits_only_the_two_read_only_clis(self):
         repo = Path(self.config["repository"])
         data = Path(self.config["data_dir"])
@@ -543,6 +602,39 @@ class BootstrapKnowledgeContextTests(unittest.TestCase):
         self.assertTrue(section["has_more"])
         self.assertEqual(section["context_gap"], "bounded_candidate_page_only")
         self.assertNotIn("MUST_NOT_LEAK", json.dumps(section))
+
+    def test_stale_snapshot_warning_reaches_bootstrap_context(self):
+        module = self.load_module()
+        freshness = {"latest_event_ts": "2026-12-08T00:00:00Z", "age_hours": 336.0,
+                     "stale": True, "next_action": "check import"}
+
+        def knowledge(**kwargs):
+            return {
+                "available": True, "historical_only": True, "matching_count": 0,
+                "has_more": False, "events": [], "snapshot_freshness": freshness,
+                "ledger_snapshot": {"integrity_valid": True, "sha256": "e" * 64},
+            }
+
+        section = module._chronik_first_context(
+            host="heim-pc", search_fn=self.run_events, knowledge_search_fn=knowledge)["knowledge"]
+        self.assertEqual(section["status"], "available")
+        self.assertEqual(section["context_gap"], "stale_knowledge_snapshot")
+        self.assertEqual(section["snapshot_freshness"], freshness)
+
+    def test_bootstrap_run_searches_are_marked_as_bootstrap_usage(self):
+        module = self.load_module()
+        seen = []
+
+        def run_events(**kwargs):
+            seen.append(search.USAGE_CALLER.get())
+            return self.run_events(**kwargs)
+
+        module._chronik_first_context(
+            host="heim-pc", search_fn=run_events,
+            knowledge_search_fn=lambda **kwargs: {"available": False})
+        self.assertTrue(seen)
+        self.assertEqual(set(seen), {"agent_bootstrap"})
+        self.assertEqual(search.USAGE_CALLER.get(), "mcp_tool")
 
     def test_knowledge_outage_never_changes_run_event_status(self):
         module = self.load_module()

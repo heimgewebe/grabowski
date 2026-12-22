@@ -3,7 +3,9 @@
 The task argv preserves the non-secret reviewed launch preimage; its private
 managed stdout preserves the actual switch-time observations and outcomes.
 Neither a started/completed task nor this module grants final Bureau acceptance.
-No separate receipts, scheduler, service installation or ledger writes.
+No separate receipts, service installation or ledger writes. The parameterless
+convergence tick (``converge``) is only a wake-up for the same two native
+transitions; an external timer (heim-pc) invokes it periodically.
 """
 from __future__ import annotations
 
@@ -715,6 +717,286 @@ def run(operator: Any, parameters: dict[str, str]) -> dict[str, Any]:
     return {"operation": OPERATION, "status": "task-dispatched",
             "launch_preimage_sha256": digest(image), "task": result["task"],
             "does_not_establish": ["activation completion", "production acceptance"]}
+
+
+# --- Automatic convergence tick -------------------------------------------
+# One parameterless, idempotent step from "protected main moved" towards the
+# existing release path above. It only chains the two native transitions that
+# agents used to trigger by hand (isolated compatibility task, then run()).
+# Grant, admission, leases, rollback and the release worker stay unchanged.
+CONVERGE_OPERATION = "native-chronik-outbox-converge"
+COMPATIBILITY_RUNTIME_SECONDS = 480
+ALERT_PRODUCER = "chronik-release"
+
+
+class Deferred(Exception):
+    def __init__(self, reason_code: str, **facts: Any) -> None:
+        super().__init__(reason_code)
+        self.reason_code = reason_code
+        self.facts = facts
+
+
+def converge_plan(parameters: dict[str, str] | None) -> dict[str, Any]:
+    require(not parameters, "Chronik convergence accepts no parameters")
+    return {
+        "operation": CONVERGE_OPERATION,
+        "description": "One automatic tick: when protected main differs from the active "
+        "Chronik outbox release, dispatch the isolated compatibility task or, once it "
+        "passed, the existing native release operation.",
+        "parameter_names": [], "typed_builtin": True, "effect": "application_release",
+        "steps": ["read protected main and the active release; equal -> no-change",
+                  "defer on held Chronik leases or a dirty source checkout",
+                  "fetch protected main into the source checkout if absent and verify checks",
+                  "find or start the native compatibility task for the exact export/interpreter",
+                  "after a captured passed compatibility receipt, call the existing release run()"],
+        "statuses": ["no-change", "deferred", "compatibility-dispatched", "compatibility-pending",
+                     "compatibility-failed", "release-dispatched", "existing-task",
+                     "release-failed", "release-blocked"],
+        "rollback": "Unchanged: the existing release task restores the prior release on failure. "
+                    "A failed compatibility or release task is never retried until main changes.",
+        "does_not_establish": ["production import acceptance", "retry authority",
+                               "new authorization"],
+    }
+
+
+def protected_main() -> str:
+    branch = gh("repos/heimgewebe/chronik/branches/main")
+    target = (branch.get("commit") or {}).get("sha")
+    require(branch.get("protected") is True and isinstance(target, str)
+            and SHA40.fullmatch(target), "protected Chronik main unavailable")
+    return target
+
+
+def held_leases() -> list[str]:
+    """Read-only probe: Chronik release resources currently leased by anyone."""
+    path = STATE / "grabowski/resources.sqlite3"
+    if not path.exists():
+        return []
+    wanted = set(keys())
+    with db(path) as c:
+        rows = c.execute("SELECT resource_key FROM leases WHERE expires_at_unix>?",
+                         (time.time(),)).fetchall()
+    return sorted({row["resource_key"] for row in rows} & wanted)
+
+
+def has_commit(revision: str) -> bool:
+    try:
+        return git("cat-file", "-t", revision).strip() == b"commit"
+    except ReleaseError:
+        return False
+
+
+def missing_source_refs(target: str) -> list[tuple[str, str]]:
+    """Refspecs source() needs locally: protected main and, for a squash merge
+    whose required checks exist only on the reviewed PR head, that head."""
+    wanted = []
+    if not has_commit(target):
+        wanted.append(("+refs/heads/main:refs/remotes/origin/main", target))
+    for pr in gh(f"repos/heimgewebe/chronik/commits/{target}/pulls"):
+        head = (pr.get("head") or {}).get("sha")
+        number = pr.get("number")
+        if (pr.get("merge_commit_sha") == target and pr.get("merged_at")
+                and (pr.get("base") or {}).get("ref") == "main"
+                and ((pr.get("head") or {}).get("repo") or {}).get("full_name") == "heimgewebe/chronik"
+                and isinstance(head, str) and SHA40.fullmatch(head)
+                and type(number) is int and number > 0 and not has_commit(head)):
+            wanted.append((f"+refs/pull/{number}/head:refs/remotes/origin/pr/{number}", head))
+    return wanted
+
+
+def ensure_source(target: str, *, fetch: bool, gate: Any = None) -> None:
+    if git("status", "--porcelain").strip():
+        raise Deferred("source_dirty")
+    wanted = missing_source_refs(target)
+    if not wanted:
+        return
+    if not fetch:
+        raise Deferred("source_fetch_required")
+    if gate is not None:
+        try:
+            gate()
+        except PermissionError as exc:
+            # An explicit repository/path blockade stops the automatic fetch.
+            raise Deferred("repository_blocked") from exc
+    # Only remote-tracking refs and objects change; never the worktree.
+    for refspec, _ in wanted:
+        command("git", "-C", str(REPO), "fetch", "--quiet", "--no-tags", "origin",
+                refspec, timeout=120)
+    require(all(has_commit(revision) for _, revision in wanted),
+            "fetched Chronik refs do not contain the reviewed revisions")
+
+
+def cancelled_after(tasks: Any, identity_value: dict[str, Any],
+                    prior: dict[str, Any] | None) -> str | None:
+    """A cancelled task for this identity newer than ``prior`` is a stop.
+
+    The TaskStore identity lookup ignores cancelled tasks; without this check a
+    cancelled automatic task would simply be started again on the next tick.
+    """
+    normalized = tasks._normalize_task_operation_identity(identity_value, cwd=str(HOME))
+    with tasks._database_connection() as connection:
+        row = connection.execute(
+            "SELECT task_id,created_at_unix FROM tasks WHERE launcher_json IS NOT NULL "
+            "AND json_valid(launcher_json) "
+            "AND json_extract(launcher_json, '$.operation_identity.operation_identity_sha256')=? "
+            "AND state='cancelled' ORDER BY created_at_unix DESC, rowid DESC LIMIT 1",
+            (normalized["operation_identity_sha256"],),
+        ).fetchone()
+    if row is None:
+        return None
+    if prior is not None and int(row[1]) < int(prior["created_at_unix"]):
+        return None
+    return str(row[0])
+
+
+def converge_alert(status: str, target: str, task_id: str | None) -> bool:
+    """One deduplicated ntfy alert per (status, target, task) via the existing outbox."""
+    try:
+        import grabowski_alert_outbox as alert_outbox
+        alert_outbox.enqueue_and_schedule(
+            event_class="blocked_operation", producer=ALERT_PRODUCER,
+            correlation_key=CONVERGE_OPERATION + ":" + target,
+            deduplication_key=":".join((status, target, task_id or "-")),
+            subject="chronik-release",
+            fields={"outcome": status, "target": target[:12], "task": task_id or "none"},
+        )
+        return True
+    except Exception:
+        # Alerting must never change the convergence result.
+        return False
+
+
+def _task_state(task: Any) -> str | None:
+    if isinstance(task, dict):
+        state = task.get("state")
+        if isinstance(state, str):
+            return state
+        return _task_state(task.get("task"))
+    return None
+
+
+def prior_worker(record: dict[str, Any]) -> Path | None:
+    try:
+        argv = json.loads(record.get("argv_json") or "[]")
+        return Path(argv[3]).resolve()
+    except (ValueError, TypeError, IndexError, OSError):
+        return None
+
+
+def converge(operator: Any, parameters: dict[str, str] | None = None,
+             *, dry_run: bool = False) -> dict[str, Any]:
+    """Only invoked after the native operation ingress has admitted the owner.
+
+    ``dry_run`` is a local diagnostic: it never fetches, starts a task or
+    calls run(); it reports the transition a real tick would take.
+    """
+    converge_plan(parameters)
+    grant()
+    operator._require_operator_mutation("terminal_execute", host="heim-pc", path=str(HOME))
+    require(command("hostname").strip() == b"heim-pc", "wrong Chronik host")
+    active = current()["target"].split("/", 1)[1]
+    target = protected_main()
+    base = {"operation": CONVERGE_OPERATION, "current_revision": active,
+            "target_revision": target, "dry_run": dry_run,
+            "does_not_establish": ["production import acceptance", "retry authority"]}
+
+    def result(status: str, **facts: Any) -> dict[str, Any]:
+        return {**base, "status": status, **facts}
+
+    def failed(status: str, task_id: str | None, **facts: Any) -> dict[str, Any]:
+        alerted = False if dry_run else converge_alert(status, target, task_id)
+        return result(status, task_id=task_id, alert_enqueued=alerted, **facts)
+
+    if active == target:
+        return result("no-change")
+    try:
+        busy = held_leases()
+        if busy:
+            raise Deferred("resources_busy", resource_keys=busy)
+        ensure_source(target, fetch=not dry_run, gate=lambda: operator._require_operator_mutation(
+            "terminal_execute", host="heim-pc", path=str(REPO), repo=str(REPO)))
+        try:
+            source({"target_revision": target, "compatible_revision": target})
+        except ReleaseError as exc:
+            # Typically required checks on the fresh merge commit still run.
+            raise Deferred("source_not_ready", detail=str(exc)) from exc
+    except Deferred as exc:
+        return result("deferred", reason_code=exc.reason_code, **exc.facts)
+
+    raw, _ = archive(target)
+    build = interpreter()
+    export_sha256 = sha(raw)
+    compat_identity = compatibility_identity(target, export_sha256, build)
+    operator._require_operator_mutation("durable_job", host="heim-pc", path=str(HOME))
+    import grabowski_tasks as tasks
+    normalized = tasks._normalize_task_operation_identity(compat_identity, cwd=str(HOME))
+    prior = tasks._latest_task_for_operation_identity(normalized["operation_identity_sha256"])
+
+    def dispatch_compatibility(reason: str) -> dict[str, Any]:
+        cancelled = cancelled_after(tasks, compat_identity, prior)
+        if cancelled is not None:
+            return result("deferred", reason_code="compatibility_cancelled", task_id=cancelled)
+        if dry_run:
+            return result("compatibility-dispatched", would_start=True, reason=reason)
+        started = tasks.grabowski_task_start(
+            host="heim-pc", cwd=str(HOME),
+            argv=compatibility_argv(target, export_sha256, digest(build)),
+            runtime_seconds=COMPATIBILITY_RUNTIME_SECONDS, resume_policy="never",
+            resource_keys=[], operation_identity=compat_identity,
+        )
+        task = started.get("task") if isinstance(started, dict) else None
+        task_id = task.get("task_id") if isinstance(task, dict) else None
+        if prior is not None and task_id == prior["task_id"]:
+            # Still inside the TaskStore reuse window of a stale success.
+            return result("deferred", reason_code="compatibility_reuse_window", task_id=task_id)
+        return result("compatibility-dispatched", task_id=task_id, reason=reason)
+
+    if prior is None:
+        return dispatch_compatibility("absent")
+    task_id = str(prior["task_id"])
+    state = str(prior["state"])
+    if state in tasks.TASK_STATE_PROJECTIONS["active"]:
+        return result("compatibility-pending", task_id=task_id, task_state=state)
+    if state != "completed":
+        # No retry: resume_policy=never and the identity changes with main.
+        return failed("compatibility-failed", task_id, task_state=state)
+    p = {"expected_current": active, "target_revision": target, "compatible_revision": target,
+         "compatibility_evidence_sha256": str(prior.get("lifecycle_receipt_sha256") or ""),
+         "compatibility_task_id": task_id}
+    try:
+        parameters_checked(p)
+        compatibility_binding(p)
+    except ReleaseError:
+        # Re-test only when the Grabowski release worker changed since the test
+        # passed; any other invalid evidence would loop and needs a human.
+        if prior_worker(prior) != Path(__file__).resolve():
+            return dispatch_compatibility("stale-evidence")
+        return failed("compatibility-failed", task_id, task_state=state,
+                      reason_code="compatibility_evidence_invalid")
+    release_identity = tasks._normalize_task_operation_identity(identity(p), cwd=str(HOME))
+    cancelled = cancelled_after(tasks, identity(p), tasks._latest_task_for_operation_identity(
+        release_identity["operation_identity_sha256"]))
+    if cancelled is not None:
+        # A cancelled release for this exact old->new transition stays stopped.
+        return result("deferred", reason_code="release_cancelled", task_id=cancelled)
+    if dry_run:
+        return result("release-dispatched", would_start=True, compatibility_task_id=task_id)
+    try:
+        released = run(operator, p)
+    except ReleaseError as exc:
+        return failed("release-blocked", task_id, detail=str(exc))
+    if released.get("status") == "task-dispatched":
+        task = released.get("task") or {}
+        return result("release-dispatched", compatibility_task_id=task_id,
+                      task_id=task.get("task_id") if isinstance(task, dict) else None)
+    if released.get("status") == "existing-task":
+        task = released.get("task") or {}
+        release_task = task.get("task_id") if isinstance(task, dict) else None
+        release_state = _task_state(task)
+        if release_state in tasks.TASK_STATE_PROJECTIONS["attention"]:
+            return failed("release-failed", release_task, task_state=release_state)
+        return result("existing-task", task_id=release_task, task_state=release_state)
+    return result(str(released.get("status") or "unknown"))
 
 
 def task_binding(image: dict[str, Any]) -> dict[str, Any]:
