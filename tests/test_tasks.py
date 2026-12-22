@@ -15144,6 +15144,46 @@ class TaskTests(unittest.TestCase):
         ), self.assertRaisesRegex(RuntimeError, "unresolved retry successor"):
             tasks._guard_unchanged_terminal_retry(identity, context)
 
+    def test_batch_named_retry_lookup_preserves_source_and_blocks_ambiguity(self) -> None:
+        first, second, third = ("1" * 24, "2" * 24, "3" * 24)
+        sources = [{"task_id": key, "state": "failed"} for key in (first, second)]
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.row_factory = sqlite3.Row
+            db.execute("CREATE TABLE tasks(task_id TEXT, state TEXT, launcher_json TEXT, created_at_unix INT)")
+
+            def add(key, parent, state="completed"):
+                db.execute("INSERT INTO tasks VALUES (?, ?, ?, 1)", (
+                    key, state, json.dumps({"retry_binding": {"source_task_id": parent}}),
+                ))
+
+            add("4" * 24, first)
+            add("5" * 24, second)
+            add("6" * 24, third)
+            add("7" * 24, first, "cancelled")
+            add(first, first)
+            queries = []
+            db.set_trace_callback(queries.append)
+            with (
+                patch.object(tasks, "_database_connection", return_value=db),
+                patch.object(tasks, "_latest_matching_execution_record", return_value=None),
+                patch.object(tasks, "_matching_attention_execution_records", return_value=sources),
+                patch.object(tasks, "_persisted_retry_binding_or_raise",
+                             side_effect=lambda r: json.loads(r["launcher_json"])["retry_binding"]),
+            ):
+                self.assertIsNone(tasks._guard_unchanged_terminal_retry({}, None))
+                self.assertEqual(1, sum("FROM tasks" in q for q in queries))
+                add("8" * 24, second)
+                with self.assertRaisesRegex(RuntimeError, "multiple retained successors"):
+                    tasks._guard_unchanged_terminal_retry({}, None)
+                db.execute("UPDATE tasks SET state='cancelled' WHERE task_id IN (?, ?)",
+                           ("8" * 24, "5" * 24))
+                with self.assertRaisesRegex(RuntimeError, "unchanged terminal task retry blocked"):
+                    tasks._guard_unchanged_terminal_retry({}, None)
+                db.execute("INSERT INTO tasks VALUES (?, 'completed', ?, 2)",
+                           ("9" * 24, '{"retry_binding":'))
+                with self.assertRaises(RuntimeError):
+                    tasks._guard_unchanged_terminal_retry({}, None)
+
     def test_retained_retry_successor_search_is_bound_to_exact_source(self) -> None:
         source = self._start()["task"]
         relevant = self._start()["task"]
