@@ -396,13 +396,18 @@ def _chronik_knowledge_context(
     ordered = (sorted(current, key=low_significance)
                + sorted(superseded, key=low_significance))[:KNOWLEDGE_CONTEXT_LIMIT]
     has_more = result.get("has_more") is True or len(compact) > KNOWLEDGE_CONTEXT_LIMIT
+    freshness = result.get("snapshot_freshness")
+    stale = isinstance(freshness, dict) and freshness.get("stale") is True
+    context_gap = ("stale_knowledge_snapshot" if stale
+                   else "bounded_candidate_page_only" if has_more else None)
     return {
         **base, "status": "available", "query": selectors,
         "events": ordered, "selected_event_count": len(ordered),
         "provider_matching_count": result.get("matching_count"),
         "discarded_by_target_constraints": discarded,
         "has_more": has_more,
-        "context_gap": "bounded_candidate_page_only" if has_more else None,
+        "context_gap": context_gap,
+        **({"snapshot_freshness": freshness} if isinstance(freshness, dict) else {}),
         "snapshot_sha256": snapshot.get("sha256"),
         "result_sha256": result.get("result_sha256"),
         "next_cursor": result.get("next_cursor") if len(compact) <= KNOWLEDGE_CONTEXT_LIMIT else None,

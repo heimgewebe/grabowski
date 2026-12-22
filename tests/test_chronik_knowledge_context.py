@@ -603,6 +603,24 @@ class BootstrapKnowledgeContextTests(unittest.TestCase):
         self.assertEqual(section["context_gap"], "bounded_candidate_page_only")
         self.assertNotIn("MUST_NOT_LEAK", json.dumps(section))
 
+    def test_stale_snapshot_warning_reaches_bootstrap_context(self):
+        module = self.load_module()
+        freshness = {"latest_event_ts": "2026-12-08T00:00:00Z", "age_hours": 336.0,
+                     "stale": True, "next_action": "check import"}
+
+        def knowledge(**kwargs):
+            return {
+                "available": True, "historical_only": True, "matching_count": 0,
+                "has_more": False, "events": [], "snapshot_freshness": freshness,
+                "ledger_snapshot": {"integrity_valid": True, "sha256": "e" * 64},
+            }
+
+        section = module._chronik_first_context(
+            host="heim-pc", search_fn=self.run_events, knowledge_search_fn=knowledge)["knowledge"]
+        self.assertEqual(section["status"], "available")
+        self.assertEqual(section["context_gap"], "stale_knowledge_snapshot")
+        self.assertEqual(section["snapshot_freshness"], freshness)
+
     def test_knowledge_outage_never_changes_run_event_status(self):
         module = self.load_module()
 
