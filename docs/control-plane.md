@@ -12,8 +12,24 @@ operation `native-chronik-outbox-release`. Its exact input is the expected
 active commit, target protected-main commit, compatible tested revision,
 existing native compatibility task ID and its lifecycle receipt digest. The
 existing revocable grant is read from the authoritative Bureau TaskSpec.
-There is no new approval store, task registry, receipt store or scheduler.
+There is no new approval store, task registry or receipt store.
 Never replay a historical rollout to manufacture evidence.
+
+The parameterless `native-chronik-outbox-converge` operation chains the two
+steps below automatically (issue #2124); the heim-pc timer
+`grabowski-chronik-release-converge` calls it periodically through the primary
+transport roundtrip. One tick: protected main equal to the active release ends
+with `no-change`; held Chronik leases, a dirty source checkout or not yet
+successful required checks end with `deferred` and a `reason_code`; otherwise
+it fetches protected main into the source checkout's remote-tracking ref if
+absent, then finds or starts the native compatibility task
+(`compatibility-dispatched`/`compatibility-pending`) and, after a captured
+passed receipt, calls the existing release `run()` (`release-dispatched` or
+`existing-task`). A failed compatibility or release task is never retried
+until main changes (`compatibility-failed`, `release-failed`,
+`release-blocked`); each such failure enqueues one deduplicated ntfy alert
+through the existing alert outbox. A compatibility proof made by an older
+Grabowski worker is re-tested once with the current worker.
 
 For a genuinely necessary new release, use the fixed immutable worker's
 `--compatibility <revision> <export-sha256> <interpreter-build-sha256>`
