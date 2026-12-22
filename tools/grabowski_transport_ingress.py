@@ -22,6 +22,9 @@ from urllib.parse import urlsplit
 import grabowski_transport_assertion as assertion
 
 
+# The root-owned drop-in is present during native profile trials. It only
+# controls waiting, never the trusted selector or delivery authorization.
+NATIVE_TRIAL = Path("/run/systemd/system/grabowski-operator.service.d/99-native-release-trial.conf")
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18180
 DEFAULT_UPSTREAM = "http://127.0.0.1:18181/mcp"
@@ -860,6 +863,7 @@ class TransportIngress:
         # Wait on a refused connection *before* any upstream delivery. A read,
         # write, protocol error, timeout or upstream response is never replayed.
         deadline = time.monotonic() + 30
+        connect_timeout = None
         delays = iter((0.25, 0.5, 1, 2, 3, 4, 4, 4, 4, 4) if self._selector_file else ())
         while True:
             headers = _forward_headers(request, self._token)
@@ -880,7 +884,7 @@ class TransportIngress:
             query = request.url.query
             url = route["upstream"] + (f"?{query}" if query else "")
             client = httpx.AsyncClient(
-                timeout=httpx.Timeout(None, connect=2) if self._selector_file else None,
+                timeout=connect_timeout,
                 follow_redirects=False, trust_env=False
             )
             outbound = client.build_request(
@@ -896,18 +900,27 @@ class TransportIngress:
                 await client.aclose()
                 delay = next(delays, None)
                 if (delay is None or isinstance(exc, httpx.ConnectTimeout)
-                        or time.monotonic() + delay >= deadline):
+                        or time.monotonic() + delay >= deadline or not NATIVE_TRIAL.is_file()):
                     return JSONResponse(
                         {"error": "operator_unavailable", "upstream_request_sent": False},
                         status_code=503,
                         headers={"Cache-Control": "no-store", **_failure_headers("connect", 503)},
                     )
                 await asyncio.sleep(delay)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or await request.is_disconnected():
+                    return JSONResponse(
+                        {"error": "operator_unavailable", "upstream_request_sent": False},
+                        status_code=503,
+                        headers={"Cache-Control": "no-store", **_failure_headers("connect", 503)},
+                    )
+                connect_timeout = httpx.Timeout(None, connect=remaining)
                 try:
                     route = self._route()
                 except IngressConfigurationError:
                     return JSONResponse(
-                        {"error": "routing_selector_unavailable"}, status_code=503,
+                        {"error": "routing_selector_unavailable", "upstream_request_sent": False},
+                        status_code=503,
                         headers={"Cache-Control": "no-store", **_failure_headers("selector", 503)},
                     )
             except BaseException:

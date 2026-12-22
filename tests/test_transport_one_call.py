@@ -547,6 +547,7 @@ class TransportIngressTests(unittest.TestCase):
                                 (httpx.WriteError, 1), (httpx.RemoteProtocolError, 1)):
             request = self.FakeRequest([_tool_body()])
             request.method = "POST"
+            request.is_disconnected = mock.AsyncMock(return_value=False)
             sent = []
 
             async def send(client, outbound, **kwargs):
@@ -555,7 +556,8 @@ class TransportIngressTests(unittest.TestCase):
                     raise error("fixture")
                 return httpx.Response(200, content=b"ok")
 
-            with (mock.patch.object(proxy, "_route", side_effect=[old, new]),
+            with (mock.patch.object(ingress, "NATIVE_TRIAL", Path(__file__)),
+                  mock.patch.object(proxy, "_route", side_effect=[old, new]),
                   mock.patch.object(httpx.AsyncClient, "send", send),
                   mock.patch("asyncio.sleep", new_callable=mock.AsyncMock)):
                 if attempts == 1:
@@ -576,16 +578,23 @@ class TransportIngressTests(unittest.TestCase):
                                          runtime_binding_sha256=_runtime_sha256())
         route = proxy._route()
         proxy._selector_file = Path("test-selector")
-        for error in (httpx.ConnectTimeout, httpx.ConnectError):
+        for error, trial, disconnected, expected in (
+            (httpx.ConnectTimeout, True, False, 1),
+            (httpx.ConnectError, False, False, 1),
+            (httpx.ConnectError, True, True, 1),
+            (httpx.ConnectError, True, False, 11),
+        ):
             request = self.FakeRequest([_tool_body()])
             request.method = "POST"
-            with (mock.patch.object(proxy, "_route", return_value=route),
+            request.is_disconnected = mock.AsyncMock(return_value=disconnected)
+            with (mock.patch.object(ingress, "NATIVE_TRIAL", Path(__file__) if trial else Path(__file__).parent),
+                  mock.patch.object(proxy, "_route", return_value=route),
                   mock.patch.object(httpx.AsyncClient, "send", side_effect=error("fixture")) as send,
                   mock.patch("asyncio.sleep", new_callable=mock.AsyncMock) as sleep):
                 response = asyncio.run(proxy.proxy(request))
             self.assertEqual(response.status_code, 503)
             self.assertIs(json.loads(response.body)["upstream_request_sent"], False)
-            self.assertEqual(send.await_count, 1 if error is httpx.ConnectTimeout else 11)
+            self.assertEqual(send.await_count, expected)
             self.assertLessEqual(sum(call.args[0] for call in sleep.await_args_list), 30)
 
     def test_real_unavailable_upstream_returns_json_503(self) -> None:
