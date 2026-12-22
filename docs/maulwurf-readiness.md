@@ -24,7 +24,38 @@ outbox identity. A healthy run also schedules retry of queued alerts, respecting
 the existing delivery hold; old receipts are not rewritten. A missing ntfy
 configuration remains visible in the journal and does not cause a network
 send. HTTP acknowledgement is still owned by the native dispatcher.
-There is no new incident-state database or automatic restart policy.
+The five fallback checks above keep no incident state and no automatic
+restart policy.
+
+## Missed or stale recurring jobs
+
+The same run also checks that recurring jobs still produce fresh results.
+It judges the result, not merely whether a process ran:
+
+| Check | Evidence | Stale after |
+|-------|----------|-------------|
+| `lesekopie-bureau-ausgeblieben` | last start of `maulwurf-bureau-refresh.service` (local user manager) | 20 min |
+| `lesekopie-chronik-ausgeblieben` | last start of `maulwurf-chronik-refresh.service` | 135 min |
+| `backup-veraltet` | `snapshot_time_unix` of the verified Restic recovery record on the Heim-PC (`restore_probe_valid` and `repository_check_valid` must be true) | 30 h |
+| `chronik-import-veraltet` | `Result` and `ExecMainExitTimestamp` of the Heim-PC `chronik-outbox-import.service` | 15 min, after two bad runs |
+
+A failed refresh run is already reported by the installed refresh-alert hook
+(one alert per failure streak, one all-clear). These checks add what that
+hook cannot see: a timer that stops firing, and stale results on the Heim-PC.
+Heim-PC evidence is read in one bounded call over the existing agentless
+`alex@heim-pc` route that the read-only refresh already uses; nothing is
+written there. When the Heim-PC cannot be reached, the import check is
+unknown (no alert, no all-clear) while the backup age keeps counting from
+the last snapshot time seen, so an absence longer than the backup window
+is still reported. The import check is also unknown during the first 15
+minutes after a Heim-PC boot.
+
+Each job incident sends exactly one `service_failure` alert (subject `jobs`)
+and, when the result is fresh again, exactly one `recovery` alert. The alert
+identity is bound to the incident start, so a crash between enqueueing and
+saving `~/.local/state/maulwurf-readiness/job-incidents.json` replays the
+same receipt rather than duplicating it. `--check-only` neither enqueues
+nor writes this state. Thresholds are constants in the tool.
 
 ## Installation and verification
 

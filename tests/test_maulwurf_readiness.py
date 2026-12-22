@@ -159,14 +159,195 @@ class ReadinessTests(unittest.TestCase):
                 probe.report_failures({"notification_config": True})
 
     def test_check_only_never_publishes_and_exit_status_is_honest(self):
-        for checks, expected in [({"operator": True}, 0), ({"operator": False}, 1)]:
-            with mock.patch.object(probe, "observe", return_value=checks), \
+        for checks, jobs, expected in [
+            ({"operator": True}, {"backup-veraltet": True}, 0),
+            ({"operator": True}, {"backup-veraltet": None}, 0),
+            ({"operator": False}, {"backup-veraltet": True}, 1),
+            ({"operator": True}, {"backup-veraltet": False}, 1),
+        ]:
+            with tempfile.TemporaryDirectory() as root, \
+                 mock.patch.object(probe, "observe", return_value=checks), \
+                 mock.patch.object(probe, "observe_jobs", return_value=jobs), \
                  mock.patch.object(probe, "report_failures") as report, \
+                 mock.patch.object(probe, "enqueue_alert") as enqueue, \
                  contextlib.redirect_stdout(io.StringIO()) as output:
-                self.assertEqual(probe.main(["--check-only"]), expected)
+                state = Path(root) / "state.json"
+                self.assertEqual(
+                    probe.main(["--check-only", "--job-state", str(state)]), expected
+                )
                 report.assert_not_called()
-                self.assertEqual(json.loads(output.getvalue())["checks"], checks)
-                self.assertIsNone(json.loads(output.getvalue())["outbox_scheduling_ok"])
+                enqueue.assert_not_called()
+                self.assertFalse(state.exists())
+                printed = json.loads(output.getvalue())
+                self.assertEqual(printed["checks"], checks)
+                self.assertEqual(printed["jobs"], jobs)
+                self.assertIsNone(printed["outbox_scheduling_ok"])
+
+
+class JobFreshnessTests(unittest.TestCase):
+    NOW = 1_800_000_000
+
+    def evidence(self, **change):
+        record = {"snapshot_time_unix": self.NOW - 3600, "restore_probe_valid": True,
+                  "repository_check_valid": True, "snapshot_id": "fd817aeb"}
+        value = {"now": str(self.NOW), "uptime": "18000", "Result": "success",
+                 "ExecMainExitTimestamp": f"@{self.NOW - 60}",
+                 "backup": json.dumps(record)}
+        value.update(change)
+        return value
+
+    def test_remote_evidence_command_is_read_only_and_parseable(self):
+        command = probe.HEIM_PC_JOB_EVIDENCE
+        for forbidden in ("rm ", "mv ", ">", "start", "restart", "touch"):
+            self.assertNotIn(forbidden, command)
+        self.assertEqual(probe.HEIM_PC_SSH[-1], "alex@heim-pc")
+        self.assertIn("StrictHostKeyChecking=yes", probe.HEIM_PC_SSH)
+        output = (f"now={self.NOW}\nuptime=99\nResult=success\n"
+                  f"ExecMainExitTimestamp=@{self.NOW}\nbackup={{\"a\": 1}}\n")
+        response = subprocess.CompletedProcess([], 0, output, "")
+        with mock.patch.object(probe.subprocess, "run", return_value=response):
+            evidence = probe.heim_pc_job_evidence()
+        self.assertEqual(evidence["backup"], '{"a": 1}')
+        self.assertEqual(evidence["ExecMainExitTimestamp"], f"@{self.NOW}")
+        for bad in [subprocess.CompletedProcess([], 255, "", "x"),
+                    subprocess.CompletedProcess([], 0, "garbage", "")]:
+            with mock.patch.object(probe.subprocess, "run", return_value=bad):
+                self.assertIsNone(probe.heim_pc_job_evidence())
+        with mock.patch.object(probe.subprocess, "run", side_effect=subprocess.TimeoutExpired("ssh", 25)):
+            self.assertIsNone(probe.heim_pc_job_evidence())
+
+    def test_backup_is_judged_by_verified_snapshot_age(self):
+        state = {}
+        self.assertEqual(probe.heim_pc_jobs(self.evidence(), state),
+                         {"backup-veraltet": True, "chronik-import-veraltet": True})
+        self.assertEqual(state["_last_backup_snapshot"], self.NOW - 3600)
+        old = json.dumps({"snapshot_time_unix": self.NOW - 31 * 3600,
+                          "restore_probe_valid": True, "repository_check_valid": True})
+        self.assertFalse(probe.heim_pc_jobs(self.evidence(backup=old), {})["backup-veraltet"])
+        for bad in ["", "not json", json.dumps({"snapshot_time_unix": self.NOW}),
+                    json.dumps({"snapshot_time_unix": "1", "restore_probe_valid": True,
+                                "repository_check_valid": True})]:
+            self.assertFalse(probe.heim_pc_jobs(self.evidence(backup=bad), {})["backup-veraltet"])
+
+    def test_unreachable_heim_pc_keeps_import_unknown_but_ages_backup(self):
+        self.assertEqual(probe.heim_pc_jobs(None, {}),
+                         {"backup-veraltet": None, "chronik-import-veraltet": None})
+        with mock.patch.object(probe.time, "time", return_value=self.NOW):
+            fresh = {"_last_backup_snapshot": self.NOW - 3600}
+            self.assertEqual(probe.heim_pc_jobs(None, fresh)["backup-veraltet"], True)
+            stale = {"_last_backup_snapshot": self.NOW - 31 * 3600}
+            self.assertEqual(probe.heim_pc_jobs(None, stale),
+                             {"backup-veraltet": False, "chronik-import-veraltet": None})
+
+    def test_import_needs_recent_successful_run_after_boot_grace(self):
+        jobs = probe.heim_pc_jobs
+        self.assertFalse(jobs(self.evidence(Result="exit-code"), {})["chronik-import-veraltet"])
+        self.assertFalse(jobs(self.evidence(ExecMainExitTimestamp=f"@{self.NOW - 1000}"), {})
+                         ["chronik-import-veraltet"])
+        self.assertFalse(jobs(self.evidence(ExecMainExitTimestamp=""), {})["chronik-import-veraltet"])
+        self.assertIsNone(jobs(self.evidence(uptime="300", Result="exit-code"), {})
+                          ["chronik-import-veraltet"])
+
+    def test_stopped_refresh_timer_is_detected_from_last_start(self):
+        def show(argv, **_kwargs):
+            unit = argv[3]
+            age = 30 * 60 if unit == "maulwurf-bureau-refresh.service" else 30 * 60
+            return subprocess.CompletedProcess(
+                argv, 0, f"ExecMainStartTimestamp=@{self.NOW - age}\nActiveEnterTimestamp=\n", "")
+        with mock.patch.object(probe.subprocess, "run", side_effect=show):
+            self.assertEqual(probe.local_refresh_runs(self.NOW), {
+                "lesekopie-bureau-ausgeblieben": False,
+                "lesekopie-chronik-ausgeblieben": True,
+            })
+        never = subprocess.CompletedProcess([], 0, "ExecMainStartTimestamp=\n", "")
+        with mock.patch.object(probe.subprocess, "run", return_value=never):
+            self.assertEqual(set(probe.local_refresh_runs(self.NOW).values()), {False})
+
+    def test_incident_alerts_once_and_sends_one_all_clear(self):
+        with tempfile.TemporaryDirectory() as root, \
+             mock.patch.dict(os.environ, {"GRABOWSKI_ALERT_OUTBOX_ROOT": root}):
+            state = {}
+            name = "backup-veraltet"
+            self.assertEqual(probe.report_job_incidents({name: False}, state, self.NOW),
+                             [f"alert:{name}"])
+            # Repeated stale observations and unknown observations are silent.
+            for offset, value in [(300, False), (600, None), (900, False)]:
+                self.assertEqual(
+                    probe.report_job_incidents({name: value}, state, self.NOW + offset), [])
+            self.assertEqual(probe.report_job_incidents({name: True}, state, self.NOW + 1200),
+                             [f"recovery:{name}"])
+            self.assertEqual(probe.report_job_incidents({name: True}, state, self.NOW + 1500), [])
+            self.assertEqual(state["incidents"], {})
+            alerts = probe.list_alerts(state="all", limit=10)["alerts"]
+            self.assertEqual(sorted(a["event_class"] for a in alerts),
+                             ["recovery", "service_failure"])
+            bodies = sorted(render_notification(_alert_render_row(a))["body"] for a in alerts)
+            self.assertIn(f"Service jobs failed: {name}", bodies)
+            self.assertTrue(any(body.endswith(f": {name}") and body.startswith("Recovery")
+                                for body in bodies))
+            # A later incident is a new alert, not a replay of the first one.
+            self.assertEqual(probe.report_job_incidents({name: False}, state, self.NOW + 9000),
+                             [f"alert:{name}"])
+            self.assertEqual(len(probe.list_alerts(state="all", limit=10)["alerts"]), 3)
+
+    def test_grace_suppresses_single_bad_import_observation(self):
+        with mock.patch.object(probe, "enqueue_alert") as enqueue:
+            state = {}
+            name = "chronik-import-veraltet"
+            self.assertEqual(probe.report_job_incidents({name: False}, state, self.NOW), [])
+            self.assertEqual(probe.report_job_incidents({name: True}, state, self.NOW + 300), [])
+            enqueue.assert_not_called()
+            probe.report_job_incidents({name: False}, state, self.NOW + 600)
+            probe.report_job_incidents({name: False}, state, self.NOW + 1200)
+            self.assertEqual(enqueue.call_count, 1)
+            self.assertEqual(enqueue.call_args.kwargs["event_class"], "service_failure")
+
+    def test_crash_before_final_save_replays_the_same_receipt(self):
+        with tempfile.TemporaryDirectory() as root, \
+             mock.patch.dict(os.environ, {"GRABOWSKI_ALERT_OUTBOX_ROOT": root + "/outbox"}):
+            path = Path(root) / "state.json"
+            save = lambda value: probe._save_job_state(path, value)
+            # First run: incident start is saved, alert enqueued, then the
+            # process dies before the final save (alerted=True is lost).
+            probe.report_job_incidents({"backup-veraltet": False}, {}, self.NOW, save=save)
+            self.assertFalse(json.loads(path.read_text())["incidents"]["backup-veraltet"]["alerted"])
+            # Next timer run, later: same incident start, same receipt.
+            state = probe._load_job_state(path)
+            probe.report_job_incidents({"backup-veraltet": False}, state, self.NOW + 300, save=save)
+            self.assertEqual(len(probe.list_alerts(state="all", limit=10)["alerts"]), 1)
+            self.assertTrue(state["incidents"]["backup-veraltet"]["alerted"])
+
+    def test_rejected_backup_record_is_not_cleared_by_old_cache(self):
+        state = {"_last_backup_snapshot": self.NOW - 3600}
+        self.assertFalse(probe.heim_pc_jobs(self.evidence(backup="garbage"), state)["backup-veraltet"])
+        with mock.patch.object(probe.time, "time", return_value=self.NOW):
+            self.assertIsNone(probe.heim_pc_jobs(None, state)["backup-veraltet"])
+
+    def test_job_state_failure_does_not_suppress_fallback_reporting(self):
+        with tempfile.TemporaryDirectory() as root, \
+             mock.patch.object(probe, "observe", return_value={"operator": False}), \
+             mock.patch.object(probe, "observe_jobs", return_value={"backup-veraltet": False}), \
+             mock.patch.object(probe, "_save_job_state", side_effect=OSError("read-only")), \
+             mock.patch.object(probe, "enqueue_alert"), \
+             mock.patch.object(probe, "report_failures") as report, \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(probe.main(["--job-state", str(Path(root) / "s.json")]), 1)
+            report.assert_called_once_with({"operator": False})
+            self.assertFalse(json.loads(output.getvalue())["outbox_scheduling_ok"])
+
+    def test_main_persists_incident_state_privately(self):
+        with tempfile.TemporaryDirectory() as root, \
+             mock.patch.dict(os.environ, {"GRABOWSKI_ALERT_OUTBOX_ROOT": root + "/outbox"}), \
+             mock.patch.object(probe, "observe", return_value={"notification_config": True}), \
+             mock.patch.object(probe, "observe_jobs", return_value={"backup-veraltet": False}), \
+             mock.patch.object(probe, "schedule_dispatch", return_value=True), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            state = Path(root) / "jobs" / "state.json"
+            self.assertEqual(probe.main(["--job-state", str(state)]), 1)
+            self.assertEqual(json.loads(output.getvalue())["job_events"], ["alert:backup-veraltet"])
+            self.assertTrue(json.loads(state.read_text())["incidents"]["backup-veraltet"]["alerted"])
+            self.assertEqual(state.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(state.stat().st_mode & 0o077, 0)
 
 
 if __name__ == "__main__":
