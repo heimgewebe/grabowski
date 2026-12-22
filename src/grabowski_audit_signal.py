@@ -1306,6 +1306,19 @@ def build_projection(
     uncertain_refs = [
         ref for record, _timestamp_unix in uncertain_records if (ref := _audit_record_ref(record))
     ]
+    # Keep historical signal references intact. Bound the actionable subset
+    # independently so resolved records cannot crowd it out before truncation.
+    unresolved_refs, unresolved_truncated = _audit_signal_refs([
+        ref for record in unresolved_records if (ref := _audit_record_ref(record))
+    ])
+    # The cache contains at most AUDIT_KNOWLEDGE_READBACK_LIMIT bound pairs.
+    # Multiple attempts may refer to the same pair. Never expose provider payloads.
+    conflicts = [
+        {"event_id": event_id, "knowledge_record_sha256": digest,
+         "ledger_sha256": observation["ledger_sha256"]}
+        for (event_id, digest), observation in publication_cache.items()
+        if observation["status"] == "conflict"
+    ]
     unresolved_count = len(unresolved_records)
     resolution_details = [
         {
@@ -1352,6 +1365,10 @@ def build_projection(
             )
         ),
         recommended_action=(
+            "Chronik returned different content for the same event ID. Compare the "
+            "original digest with the ledger entry. Do not republish on ID alone. "
+            "Read the exact target state and recovery evidence before any retry."
+            if conflicts else
             "read the exact target state and recovery evidence before any retry"
             if unresolved_count
             else (
@@ -1366,6 +1383,9 @@ def build_projection(
             "historical_observed_count": len(uncertain_records),
             "terminally_resolved_count": len(terminal_resolutions) + len(publication_resolutions),
             "unresolved_current_count": unresolved_count,
+            "unresolved_evidence_refs": unresolved_refs,
+            "unresolved_evidence_refs_truncated": unresolved_truncated,
+            "knowledge_publication_conflicts": conflicts,
             "terminal_resolutions": resolution_details,
             "knowledge_publication_status": dict(publication_status),
             "knowledge_publication_readbacks": len(publication_cache),
