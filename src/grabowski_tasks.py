@@ -5489,32 +5489,59 @@ def _persisted_interrupted_recovery_binding_or_raise(
 def _retained_retry_successor_for_source(
     source_task_id: str,
 ) -> dict[str, Any] | None:
-    if (
-        not isinstance(source_task_id, str)
-        or terminal_convergence.TASK_ID_RE.fullmatch(source_task_id) is None
-    ):
+    if not isinstance(source_task_id, str):
         raise ValueError("retry successor source task id is invalid")
+    return _retained_retry_successors({source_task_id}).get(source_task_id)
+
+
+def _retained_retry_successors(source_ids: set[str]) -> dict[str, dict[str, Any]]:
+    if any(terminal_convergence.TASK_ID_RE.fullmatch(key) is None for key in source_ids):
+        raise ValueError("retry successor source task id is invalid")
+    retained: dict[str, dict[str, Any]] = {}
     with _database_connection() as connection:
         rows = connection.execute(
-            "SELECT * FROM tasks WHERE task_id<>? AND state<>'cancelled' "
-            "AND launcher_json IS NOT NULL AND ("
+            "SELECT *, CASE WHEN json_valid(launcher_json) THEN "
+            "json_extract(launcher_json, '$.retry_binding.source_task_id') END AS matched_source "
+            "FROM tasks WHERE state<>'cancelled' AND launcher_json IS NOT NULL AND ("
             "(json_valid(launcher_json) "
             "AND json_type(launcher_json, '$.retry_binding.source_task_id') = 'text' "
-            "AND json_extract(launcher_json, '$.retry_binding.source_task_id')=?) "
-            "OR (NOT json_valid(launcher_json) AND instr(launcher_json, ?) > 0)"
-            ") ORDER BY created_at_unix DESC, rowid DESC LIMIT 2",
-            (source_task_id, source_task_id, '"retry_binding"'),
-        ).fetchall()
-    if not rows:
-        return None
-    records = [dict(row) for row in rows]
-    for record in records:
-        binding = _persisted_retry_binding_or_raise(record)
-        if binding is None or str(binding.get("source_task_id")) != source_task_id:
-            raise RuntimeError("stored retry admission evidence is invalid")
-    if len(records) > 1:
-        raise RuntimeError("named retry source has multiple retained successors")
-    return records[0]
+            "AND matched_source IN (SELECT value FROM json_each(?))) "
+            "OR (NOT json_valid(launcher_json) AND instr(launcher_json, ?) > 0))",
+            (_canonical_json(sorted(source_ids)), '"retry_binding"'),
+        )
+        for row in rows:
+            record = dict(row)
+            key = record.pop("matched_source")
+            # A row cannot succeed itself. Malformed evidence still blocks
+            # every other source, as in the single-source lookup.
+            if (key is not None and key == record["task_id"]) or source_ids == {record["task_id"]}:
+                continue
+            binding = _persisted_retry_binding_or_raise(record) if key in source_ids else None
+            if binding is None or binding.get("source_task_id") != key:
+                raise RuntimeError("stored retry admission evidence is invalid")
+            if key in retained:
+                raise RuntimeError("named retry source has multiple retained successors")
+            retained[key] = record
+    return retained
+
+
+def _unlinked_retry_sources(
+    records: list[dict[str, Any]], latest_task_id: str | None,
+) -> Iterator[dict[str, Any]]:
+    # Under the task mutation lock, scan once per bounded group, not once
+    # per historical failure. Keep the latest-task guard separate.
+    for offset in range(0, len(records), TASK_LIST_SCAN_BATCH):
+        batch = records[offset:offset + TASK_LIST_SCAN_BATCH]
+        ids = {str(r["task_id"]) for r in batch} - {latest_task_id}
+        if not ids:
+            continue
+        if len(ids) == 1:
+            key = next(iter(ids))
+            if _retained_retry_successor_for_source(key) is not None:
+                continue
+        else:
+            ids.difference_update(_retained_retry_successors(ids))
+        yield from (r for r in batch if str(r["task_id"]) in ids)
 
 
 def _guard_linked_retry_successor(
@@ -5925,15 +5952,12 @@ def _guard_unprepared_managed_cargo_retry(
         )
         _guard_direct_terminal_retry_record(latest)
         latest_task_id = str(latest["task_id"]) if latest is not None else None
-        for source in _matching_attention_unprepared_managed_cargo_records(
+        attention = _matching_attention_unprepared_managed_cargo_records(
             identity,
             command,
             unbound_only=unbound_only,
-        ):
-            if str(source["task_id"]) == latest_task_id:
-                continue
-            if _retained_retry_successor_for_source(str(source["task_id"])) is not None:
-                continue
+        )
+        for source in _unlinked_retry_sources(attention, latest_task_id):
             _guard_direct_terminal_retry_record(source)
         return True
     source_task_id = retry_context.get("source_task_id")
@@ -5998,11 +6022,8 @@ def _guard_unchanged_terminal_retry(
     if not _different_native_release(latest, native_target):
         _guard_direct_terminal_retry_record(latest)
     latest_task_id = str(latest["task_id"]) if latest is not None else None
-    for source in _matching_attention_execution_records(identity):
-        if str(source["task_id"]) == latest_task_id:
-            continue
-        if _retained_retry_successor_for_source(str(source["task_id"])) is not None:
-            continue
+    attention = _matching_attention_execution_records(identity)
+    for source in _unlinked_retry_sources(attention, latest_task_id):
         if _different_native_release(source, native_target):
             continue
         if _completed_operation_retry_chain(source):
