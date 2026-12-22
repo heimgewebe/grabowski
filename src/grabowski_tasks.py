@@ -16329,7 +16329,7 @@ def grabowski_chronik_full_search(
             event_id=event_id, since=since, until=until,
             epistemic_status=epistemic_status, current_only=current_only,
             pr_number=pr_number, task_id=task_id, service=service, cursor=cursor,
-            limit=limit,
+            limit=limit, _caller="mcp_tool",
         )
     if ledger != "agent.ledger":
         raise ValueError("ledger must be agent.ledger or knowledge.ledger")
@@ -16363,13 +16363,16 @@ def grabowski_chronik_full_search(
             max_output_bytes=CHRONIK_CLI_MAX_OUTPUT_BYTES,
         )
 
-    return full_search.query(
+    result = full_search.query(
         selectors=selectors,
         limit=limit,
         cursor=cursor or None,
         configuration=configuration,
         executor=read_only_executor,
     )
+    full_search.record_usage(result, ledger="agent.ledger", caller="mcp_tool",
+                             selectors={**selectors, "cursor": cursor})
+    return result
 
 
 def _chronik_read_only_executor(configuration: dict[str, Any]):
@@ -16397,6 +16400,7 @@ def chronik_knowledge_search(
     event_id: str = "", since: str = "", until: str = "",
     epistemic_status: str = "", current_only: bool = False,
     pr_number: int | None = None, task_id: str = "", service: str = "", cursor: str = "",
+    _caller: str = "agent_bootstrap",
 ) -> dict[str, Any]:
     """Internal read-only knowledge.ledger search for the agent bootstrap.
 
@@ -16409,18 +16413,22 @@ def chronik_knowledge_search(
         {"snapshot_only": True} if operator._maulwurf_runtime_active()
         else chronik.coding_memory_configuration()
     )
-    return full_search.knowledge_query(
-        selectors={
-            "repo": repo, "host": host, "keyword": keyword,
-            "knowledge_type": knowledge_type, "component": component,
-            "event_id": event_id, "since": since, "until": until,
-            "pr_number": pr_number, "task_id": task_id, "service": service, "cursor": cursor,
-            "epistemic_status": epistemic_status, "current_only": current_only,
-        },
+    selectors = {
+        "repo": repo, "host": host, "keyword": keyword,
+        "knowledge_type": knowledge_type, "component": component,
+        "event_id": event_id, "since": since, "until": until,
+        "pr_number": pr_number, "task_id": task_id, "service": service, "cursor": cursor,
+        "epistemic_status": epistemic_status, "current_only": current_only,
+    }
+    result = full_search.knowledge_query(
+        selectors=selectors,
         limit=limit,
         configuration=configuration,
         executor=_chronik_read_only_executor(configuration),
     )
+    full_search.record_usage(result, ledger="knowledge.ledger", caller=_caller,
+                             selectors=selectors)
+    return result
 
 
 @mcp.tool(name="grabowski_chronik_history", annotations=READ_ONLY)

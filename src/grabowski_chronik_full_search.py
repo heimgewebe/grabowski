@@ -6,11 +6,13 @@ authoritative. Callers must not treat historical evidence as live system truth.
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import time
 from typing import Any, Callable
 
 FILTER_NAMES = (
@@ -25,6 +27,11 @@ Executor = Callable[[list[str], Path], dict[str, Any]]
 # Only these Chronik CLIs may run in the read-only search sandbox.
 READ_ONLY_CLIS = ("chronik_search.py", "knowledge_ledger.py")
 KNOWLEDGE_LIMIT = 20
+# A knowledge ledger normally grows by dozens of records a day. A newest record
+# older than this most likely means a stalled import or an outdated copy.
+KNOWLEDGE_STALE_AFTER_HOURS = 24
+USAGE_LOG_ENV = "GRABOWSKI_CHRONIK_USAGE_LOG"
+USAGE_LOG_MAX_BYTES = 2 * 1024 * 1024
 KNOWLEDGE_SELECTORS = (
     "repo", "host", "keyword", "knowledge_type", "component",
     "epistemic_status", "since", "until", "current_only", "event_id",
@@ -250,6 +257,73 @@ def query(
     }
 
 
+def _usage_log_path() -> Path:
+    override = os.environ.get(USAGE_LOG_ENV)
+    if override:
+        return Path(override)
+    return Path.home() / ".local/state/grabowski/chronik-search-usage.jsonl"
+
+
+def record_usage(result: Any, *, ledger: str, caller: str, selectors: dict[str, Any]) -> None:
+    """Append one line per Chronik search so actual recall use can be counted.
+
+    Records selector names, never their values. Best effort: a usage log can
+    never change or fail the search result itself.
+    """
+    try:
+        data = result if isinstance(result, dict) else {}
+        related = data.get("related_search") or {}
+        line = {
+            "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "ledger": ledger, "caller": caller,
+            "selectors": sorted(k for k, v in selectors.items()
+                                if v not in (None, "", False)),
+            "available": data.get("available") is True,
+            "failure_code": data.get("failure_code"),
+            "returned": data.get("returned"),
+            "matching_count": data.get("matching_count"),
+            "keyword_mode": (data.get("keyword_match") or {}).get("mode"),
+            "related_hints": len(related.get("hints") or []),
+            "stale": (data.get("snapshot_freshness") or {}).get("stale"),
+        }
+        path = _usage_log_path()
+        if path.parent.is_dir():
+            try:
+                if path.stat().st_size > USAGE_LOG_MAX_BYTES:
+                    os.replace(path, path.with_name(path.name + ".1"))
+            except FileNotFoundError:
+                pass
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, (json.dumps(line, sort_keys=True) + "\n").encode("utf-8"))
+            finally:
+                os.close(fd)
+    except Exception:  # noqa: BLE001 - telemetry must never break a read
+        return
+
+
+def snapshot_freshness(snapshot: dict[str, Any], *, now: float | None = None) -> dict[str, Any] | None:
+    """Age of the newest knowledge record, when the Chronik reader reports it."""
+    latest = snapshot.get("latest_event_ts") if isinstance(snapshot, dict) else None
+    if not isinstance(latest, str):
+        return None
+    try:
+        at = datetime.fromisoformat(latest.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if at.tzinfo is None:
+        return None
+    age = max(0.0, ((time.time() if now is None else now) - at.timestamp()) / 3600)
+    result = {"latest_event_ts": latest, "age_hours": round(age, 1),
+              "stale": age > KNOWLEDGE_STALE_AFTER_HOURS}
+    if result["stale"]:
+        result["next_action"] = (
+            "Treat this knowledge snapshot as outdated: check the Chronik import "
+            "or the snapshot refresh before relying on missing recent records."
+        )
+    return result
+
+
 def _knowledge_failure(code: str) -> dict[str, Any]:
     return {
         "kind": "grabowski_chronik_knowledge_search", "schema_version": 1,
@@ -446,8 +520,6 @@ if 'event_id' in options:
 try:
     result = ledger.search(**options)
 except ValueError as exc:
-    if str(exc) not in ("invalid or stale knowledge cursor", "knowledge cursor past end"):
-        raise
     print("chronik-knowledge: ValueError: " + str(exc), file=sys.stderr)
     sys.exit(2)
 print(json.dumps(result))
@@ -592,6 +664,15 @@ def _knowledge_query(
                 **_knowledge_failure("chronik_knowledge_cursor_rejected"),
                 "next_action": "Discard earlier pages and restart the intended search without cursor.",
             }
+        stderr = result.get("stderr") if isinstance(result, dict) else None
+        prefix = "chronik-knowledge: ValueError: unsupported "
+        if (type(rc) is int and rc == 2 and isinstance(stderr, str)
+                and stderr.startswith(prefix) and result.get("stderr_truncated") is False):
+            # Caller input error (e.g. unknown knowledge_type), not a reader outage.
+            return {
+                **_knowledge_failure("chronik_knowledge_invalid_selector"),
+                "detail": stderr[len("chronik-knowledge: ValueError: "):].strip()[:300],
+            }
         return _knowledge_failure("chronik_knowledge_cli_failed")
     try:
         raw = result.get("stdout")
@@ -629,6 +710,12 @@ def _knowledge_query(
         "returned": data["returned"], "matching_count": data["matching_count"],
         "has_more": data["has_more"], "events": data["events"],
         "ledger_snapshot": data["ledger_snapshot"],
+        **({"keyword_match": data["keyword_match"]}
+           if isinstance(data.get("keyword_match"), dict) else {}),
+        **({"hidden_routine": data["hidden_routine"]}
+           if type(data.get("hidden_routine")) is int and data["hidden_routine"] else {}),
+        **({"snapshot_freshness": freshness}
+           if (freshness := snapshot_freshness(data["ledger_snapshot"])) else {}),
         "does_not_establish": [
             "current runtime state", "successful deployment", "unrecorded knowledge",
         ],

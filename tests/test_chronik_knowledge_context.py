@@ -373,6 +373,64 @@ class KnowledgeQueryTests(unittest.TestCase):
             search.knowledge_query(selectors={"repo": ""}, configuration=self.config,
                                    executor=self.execute)
 
+    def test_invalid_selector_is_reported_with_allowed_values(self):
+        message = ("unsupported knowledge type 'cause'; expected one of: decision, "
+                   "observation, open_problem")
+        self.execute = lambda argv, cwd: {
+            "returncode": 2, "stdout": "", "timed_out": False, "stdout_truncated": False,
+            "stderr_truncated": False,
+            "stderr": "chronik-knowledge: ValueError: " + message + "\n"}
+        result = self.run_query(knowledge_type="cause")
+        self.assertFalse(result["available"])
+        self.assertEqual(result["failure_code"], "chronik_knowledge_invalid_selector")
+        self.assertEqual(result["detail"], message)
+        # Truncated or unrelated stderr stays an opaque reader failure.
+        self.execute = lambda argv, cwd: {
+            "returncode": 2, "stdout": "", "stderr_truncated": True,
+            "stderr": "chronik-knowledge: ValueError: unsupported x"}
+        self.assertEqual(self.run_query()["failure_code"], "chronik_knowledge_cli_failed")
+
+    def test_ranking_details_and_snapshot_age_are_exposed(self):
+        self.payload["keyword_match"] = {"mode": "partial_terms", "terms": ["a", "b"],
+                                         "required_terms": 1}
+        self.payload["hidden_routine"] = 3
+        self.payload["ledger_snapshot"]["latest_event_ts"] = "2000-01-01T00:00:00Z"
+        result = self.run_query(keyword="a b")
+        self.assertEqual(result["keyword_match"]["mode"], "partial_terms")
+        self.assertEqual(result["hidden_routine"], 3)
+        self.assertTrue(result["snapshot_freshness"]["stale"])
+        self.assertIn("next_action", result["snapshot_freshness"])
+        fresh = search.snapshot_freshness(
+            {"latest_event_ts": "2026-12-22T10:00:00Z"},
+            now=search.datetime(2026, 12, 22, 12, tzinfo=search.timezone.utc).timestamp())
+        self.assertEqual(fresh, {"latest_event_ts": "2026-12-22T10:00:00Z",
+                                 "age_hours": 2.0, "stale": False})
+        self.assertIsNone(search.snapshot_freshness({"latest_event_ts": "2026-12-22T10:00:00"}))
+        del self.payload["ledger_snapshot"]["latest_event_ts"]
+        self.assertNotIn("snapshot_freshness", self.run_query())
+
+    def test_usage_log_records_selector_names_only_and_never_fails(self):
+        import os
+        from unittest.mock import patch
+
+        log = Path(self.tmp.name) / "usage.jsonl"
+        result = self.run_query(keyword="secret phrase")
+        with patch.dict(os.environ, {search.USAGE_LOG_ENV: str(log)}):
+            search.record_usage(result, ledger="knowledge.ledger", caller="mcp_tool",
+                                selectors={"keyword": "secret phrase", "repo": "",
+                                           "current_only": False})
+            line = json.loads(log.read_text(encoding="utf-8"))
+            self.assertEqual(line["selectors"], ["keyword"])
+            self.assertEqual(line["returned"], 1)
+            self.assertTrue(line["available"])
+            self.assertNotIn("secret", log.read_text(encoding="utf-8"))
+            log.write_bytes(b"x" * (search.USAGE_LOG_MAX_BYTES + 1))
+            search.record_usage(result, ledger="agent.ledger", caller="mcp_tool", selectors={})
+            self.assertTrue(log.with_name(log.name + ".1").exists())
+            self.assertEqual(len(log.read_text(encoding="utf-8").splitlines()), 1)
+        with patch.dict(os.environ, {search.USAGE_LOG_ENV: "/nonexistent/dir/usage.jsonl"}):
+            search.record_usage(object(), ledger="x", caller="y", selectors={})
+
     def test_sandbox_admits_only_the_two_read_only_clis(self):
         repo = Path(self.config["repository"])
         data = Path(self.config["data_dir"])

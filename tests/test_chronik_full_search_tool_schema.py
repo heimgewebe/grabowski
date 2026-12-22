@@ -88,7 +88,7 @@ class ChronikFullSearchToolSchemaTests(unittest.TestCase):
         read.assert_called_once_with(
             repo="", host="", keyword="libgit2", knowledge_type="",
             component="", limit=3, event_id="", since="", until="",
-            epistemic_status="", current_only=False, pr_number=None, task_id="", service="", cursor="",
+            epistemic_status="", current_only=False, pr_number=None, task_id="", service="", cursor="", _caller="mcp_tool",
         )
 
     @unittest.skipUnless(
@@ -199,7 +199,7 @@ class ChronikFullSearchToolSchemaTests(unittest.TestCase):
             repo="", host="heim-pc", keyword="",
             knowledge_type="root_cause", component="nixos-release",
             limit=20, event_id="", since="", until="", epistemic_status="", current_only=False,
-            pr_number=None, task_id="", service="", cursor="",
+            pr_number=None, task_id="", service="", cursor="", _caller="mcp_tool",
         )
 
 
