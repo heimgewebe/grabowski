@@ -16249,6 +16249,64 @@ class TaskTests(unittest.TestCase):
         rows = tasks.grabowski_task_list(limit=20, view="evidence")
         self.assertEqual(1, rows["total_matching"])
 
+    def test_unbound_completed_test_requires_source_identity_without_redispatch(self) -> None:
+        command = ["/bin/python3", "-B", "-m", "unittest", "tests.test_tasks"]
+        source = self.root / "example.py"
+        source.write_text("answer = 1\n")
+        with (
+            patch.object(tasks.fleet, "fleet_host", return_value=LOCAL_HOST),
+            patch.object(tasks, "_dispatch", return_value=_launcher()) as dispatch,
+            patch.object(tasks.base, "_append_audit"),
+            patch.object(
+                tasks, "_require_recovery_gate", return_value={"checked_at_unix": 123}
+            ),
+        ):
+            def start(**kwargs):
+                return tasks.grabowski_task_start(
+                    "local", command, cwd=str(self.root), runtime_seconds=60, **kwargs
+                )
+
+            original = start()["task"]["task_id"]
+            tasks._set_state(
+                original, "running",
+                observation={
+                    "state": "running",
+                    "observed_at_unix": tasks._now(),
+                    "properties": {"ActiveState": "active", "SubState": "running"},
+                },
+            )
+            self.assertEqual(start()["task"]["task_id"], original)
+            tasks._set_state(
+                original, "completed",
+                observation={"state": "completed", "observed_at_unix": tasks._now()},
+            )
+            source.write_text("answer = 2\n")
+            with self.assertRaisesRegex(ValueError, f"{original}.*operation_identity"):
+                start()
+            self.assertEqual(dispatch.call_count, 1)
+            identity = self._operation_identity_fixture()
+            current = start(operation_identity=identity)["task"]["task_id"]
+            self.assertNotEqual(current, original)
+            tasks._set_state(
+                current, "completed",
+                observation={"state": "completed", "observed_at_unix": tasks._now()},
+            )
+            self.assertEqual(start(operation_identity=identity)["task"]["task_id"], current)
+            self.assertEqual(dispatch.call_count, 2)
+
+    def test_direct_python_test_command_boundaries(self) -> None:
+        for argv in (
+            ["pytest"], ["/bin/py.test", "-q"], ["python", "-m", "pytest"],
+            ["/bin/python3.12", "-IB", "-m", "unittest", "discover"],
+        ):
+            self.assertTrue(tasks._direct_python_test_command(argv), argv)
+        for argv in (
+            ["python3", "-c", "pass", "-m", "pytest"],
+            ["python3", "script.py", "-m", "unittest"], ["python", "-m"],
+            ["python3", "-m", "app", "pytest"], ["echo", "pytest"],
+        ):
+            self.assertFalse(tasks._direct_python_test_command(argv), argv)
+
     def test_recent_completed_execution_identity_reuses_default_equivalent_start(
         self,
     ) -> None:
