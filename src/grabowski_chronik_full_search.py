@@ -443,7 +443,14 @@ if 'event_id' in options:
     result = ledger.get(options['event_id'])
     print(json.dumps(result))
     sys.exit(0 if result['found'] else 3)
-print(json.dumps(ledger.search(**options)))
+try:
+    result = ledger.search(**options)
+except ValueError as exc:
+    if str(exc) not in ("invalid or stale knowledge cursor", "knowledge cursor past end"):
+        raise
+    print("chronik-knowledge: ValueError: " + str(exc), file=sys.stderr)
+    sys.exit(2)
+print(json.dumps(result))
 """
 
 
@@ -571,6 +578,20 @@ def _knowledge_query(
     if (type(rc) is not int or not (rc == 0 or (event_id and rc == 3))
         or result.get("timed_out") is True
         or result.get("stdout_truncated") is True):
+        # A page is bound to the exact filters and ledger snapshot. Never splice
+        # records from a fresh search into an earlier result set.
+        if (filters.get("cursor") and type(rc) is int and rc == 2
+            and result.get("stdout") == "" and result.get("timed_out") is False
+            and result.get("stdout_truncated") is False
+            and result.get("stderr_truncated") is False
+            and result.get("stderr") in (
+                "chronik-knowledge: ValueError: invalid or stale knowledge cursor\n",
+                "chronik-knowledge: ValueError: knowledge cursor past end\n",
+            )):
+            return {
+                **_knowledge_failure("chronik_knowledge_cursor_rejected"),
+                "next_action": "Discard earlier pages and restart the intended search without cursor.",
+            }
         return _knowledge_failure("chronik_knowledge_cli_failed")
     try:
         raw = result.get("stdout")

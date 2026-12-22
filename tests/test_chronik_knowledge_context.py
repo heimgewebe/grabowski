@@ -66,6 +66,41 @@ class KnowledgeQueryTests(unittest.TestCase):
             selectors=selectors or {"repo": "heimgewebe/grabowski"},
             limit=5, configuration=self.config, executor=self.execute)
 
+    def test_rejected_knowledge_cursor_requires_unambiguous_reader_error(self):
+        from unittest.mock import Mock
+
+        message = "chronik-knowledge: ValueError: invalid or stale knowledge cursor\n"
+        cursor = "a" * 64 + ":10"
+        result = dict(returncode=2, stdout="", stderr=message, timed_out=False,
+                      stdout_truncated=False, stderr_truncated=False)
+        for snapshot in (False, True):
+            self.config["snapshot_only"] = snapshot
+            for change, marker, exact in (
+                ({}, cursor, True),
+                ({"stderr": "chronik-knowledge: ValueError: knowledge cursor past end\n"}, cursor, True),
+                ({}, "", False),
+                ({"returncode": 1}, cursor, False),
+                ({"timed_out": True}, cursor, False),
+                ({"stdout_truncated": True}, cursor, False),
+                ({"stderr_truncated": True}, cursor, False),
+                ({"stdout": "partial"}, cursor, False),
+                ({"stderr": message + "private-marker"}, cursor, False),
+            ):
+                with self.subTest(snapshot=snapshot, change=change, marker=marker):
+                    execute = Mock(return_value={**result, **change})
+                    page = search.knowledge_query(
+                        selectors={"repo": "heimgewebe/grabowski", "cursor": marker},
+                        limit=5, configuration=self.config, executor=execute,
+                    )
+                    execute.assert_called_once()
+                    self.assertFalse(page["available"])
+                    self.assertEqual(page["events"], [])
+                    self.assertEqual(page["failure_code"], "chronik_knowledge_cursor_rejected"
+                                     if exact else "chronik_knowledge_cli_failed")
+                    self.assertEqual("next_action" in page, exact)
+                    self.assertNotIn("private-marker", json.dumps(page))
+                    self.assertNotIn(cursor, json.dumps(page))
+
     def test_snapshot_uses_validated_selectors_and_same_contract(self):
         self.config = {"snapshot_only": True}
         result = self.run_query(keyword="--help")
