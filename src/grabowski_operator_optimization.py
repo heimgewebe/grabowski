@@ -774,7 +774,13 @@ def _observed_audit_signal_finding(
         if isinstance(limits_value, list)
         else fallback_limits
     )
+    details = signal.get("details")
     refs_value = signal.get("evidence_refs")
+    refs_truncated = signal.get("evidence_refs_truncated")
+    if signal_id == "uncertain_outcome" and isinstance(details, dict):
+        if isinstance(details.get("unresolved_evidence_refs"), list):
+            refs_value = details["unresolved_evidence_refs"]
+            refs_truncated = details.get("unresolved_evidence_refs_truncated")
     refs = (
         [item for item in refs_value if isinstance(item, str)]
         if isinstance(refs_value, list)
@@ -793,10 +799,12 @@ def _observed_audit_signal_finding(
         recommended_action=action,
         does_not_establish=limits,
     )
-    refs_truncated = signal.get("evidence_refs_truncated")
     if isinstance(refs_truncated, bool):
         finding["evidence_refs_truncated"] = refs_truncated
-    details = signal.get("details")
+    if signal_id == "uncertain_outcome" and isinstance(details, dict):
+        conflicts = details.get("knowledge_publication_conflicts")
+        if isinstance(conflicts, list) and conflicts:
+            finding["knowledge_publication_conflicts"] = conflicts
     if isinstance(details, dict):
         count_semantics = details.get("count_semantics")
         if isinstance(count_semantics, str) and count_semantics:

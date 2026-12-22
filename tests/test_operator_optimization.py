@@ -325,6 +325,76 @@ class OperatorOptimizationReportTests(unittest.TestCase):
             "trace each unmatched intent and read the exact target state before retry",
         )
 
+    def test_only_unresolved_evidence_and_bound_conflicts_reach_report(self) -> None:
+        import grabowski_audit_signal as signals
+        from grabowski_chronik import _canonical_bytes, _sha256_bytes
+
+        def record(index: int) -> dict:
+            event_id = "sha256:" + format(index, "064x")
+            receipt = {
+                "kind": "grabowski_chronik_knowledge_publication", "schema_version": 1,
+                "ledger_verified": False, "queued": False, "outcome_unknown": True,
+                "historical_only": True, "event_id": event_id,
+                "record_sha256": "b" * 64, "status": "capture_outcome_unknown",
+            }
+            return {
+                "operation": "chronik-knowledge-publication", "event_id": event_id,
+                "knowledge_record_sha256": "b" * 64, "record_sha256": str(index) * 64,
+                "status": "capture_outcome_unknown", "outcome_unknown": True,
+                "ledger_verified": False, "queued": False,
+                "receipt_sha256": _sha256_bytes(_canonical_bytes(receipt)),
+            }
+
+        resolved, pending = record(1), record(2)
+        now = 1_785_220_000
+        for status in ("conflict", "absent", "mismatch"):
+            def observe(event_id, digest):
+                first = event_id == resolved["event_id"]
+                return {
+                    "status": "verified" if first else (
+                        "conflict" if status == "mismatch" else status
+                    ),
+                    "event_id": event_id,
+                    "knowledge_record_sha256": (
+                        "f" * 64 if not first and status == "mismatch" else digest
+                    ),
+                    "ledger_sha256": "c" * 64,
+                    "private": "do not forward",
+                }
+
+            provider = Mock(side_effect=observe)
+            with self.subTest(status=status), patch.object(
+                signals, "_audit_friction_signal_source", return_value={}
+            ):
+                audit = audit_provider()
+                audit["signal_projection"] = signals.build_projection(
+                    [(item, now - 1) for item in (resolved, pending, pending)],
+                    as_of_unix=now, audit_source_binding={"snapshot_sha256": "a" * 64},
+                    knowledge_publication_provider=provider,
+                )
+                report = optimization.build_operator_optimization_report(
+                    [REPOSITORY], now_unix=now, health_provider=health_provider,
+                    audit_provider=lambda **kw: audit, friction_provider=friction_provider,
+                    outcome_provider=outcome_provider, current_work_provider=current_work_provider,
+                )
+                item = next(f for f in report["findings"] if f["id"] == "uncertain_outcome")
+                self.assertEqual(provider.call_count, 2)
+                self.assertEqual(item["severity"], "critical")
+                self.assertEqual(item["evidence_count"], 2)
+                self.assertIn("safe_retry", item["does_not_establish"])
+                self.assertEqual(item["evidence_refs"], ["audit-record-sha256:" + "2" * 64])
+                self.assertNotIn("do not forward", str(report))
+                if status == "conflict":
+                    self.assertEqual(item["knowledge_publication_conflicts"], [{
+                        "event_id": pending["event_id"],
+                        "knowledge_record_sha256": "b" * 64,
+                        "ledger_sha256": "c" * 64,
+                    }])
+                    self.assertIn("Chronik", report["recommended_next_action"])
+                else:
+                    self.assertNotIn("knowledge_publication_conflicts", item)
+                    self.assertNotIn("Chronik", item["recommended_action"])
+
     def test_observed_signal_severity_cannot_fall_below_fail_safe_floor(self) -> None:
         def contradictory_severity_audit_provider(**_kwargs) -> dict:
             payload = audit_provider()
