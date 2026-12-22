@@ -93,6 +93,28 @@ class FleetTransportGateTests(unittest.TestCase):
         locator = json.loads((ROOT / "config/commonserver-operator-entry.v1.json").read_text())[
             "capabilityLocators"
         ]["nativeDiagnostics"]
+        pikvm = locator["diagnosticArgv"]["pikvmStatus"]
+        self.assertEqual(pikvm, [
+            "/usr/bin/ssh", "-nT", "-F", "/dev/null", "-o", "BatchMode=yes",
+            "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
+            "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
+            "-o", "ConnectTimeout=5", "-i", "~/.ssh/pikvm_via_heimberry_ed25519",
+            "alex@heimberry", "status",
+        ])
+        import grabowski_operator as real
+        gate = real._enforce_synchronous_call_shape
+        limits = dict(timeout_seconds=30, max_output_bytes=65536)
+        with patch.object(real, "_maulwurf_runtime_active", return_value=False):
+            with self.assertRaises(real.SynchronousCallShapeDenied):
+                gate(pikvm, surface="grabowski_fleet_run", **limits)
+        with patch.object(real, "_maulwurf_runtime_active", return_value=True):
+            with self.assertRaises(real.SynchronousCallShapeDenied):
+                gate(pikvm, surface="grabowski_terminal_run", **limits)
+            for changed in ([*pikvm, "extra"], [*pikvm[:-1], "on"], ["ssh", "heimberry"]):
+                with self.assertRaises(real.SynchronousCallShapeDenied):
+                    gate(changed, surface="grabowski_fleet_run", **limits)
+            with self.assertRaises(real.SynchronousCallShapeDenied):
+                gate(pikvm, surface="grabowski_fleet_run", timeout_seconds=31, max_output_bytes=65536)
         vectors = [*locator["diagnosticArgv"].values(), locator["readinessArgv"]]
         resolved = {
             "status": "resolved", "matching": {"locator_id": "nativeDiagnostics"},
@@ -102,6 +124,10 @@ class FleetTransportGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             module, fake = _load_fleet_module(Path(tmp))
             fake._maulwurf_runtime_active = lambda: True
+            fake._enforce_synchronous_call_shape = gate
+            runtime = patch.object(real, "_maulwurf_runtime_active", return_value=True)
+            runtime.start()
+            self.addCleanup(runtime.stop)
             local = {"transport": "local", "roles": ["production"], "command_allowlist": vectors}
             remote = {**local, "transport": "ssh", "target": "other-host"}
             with patch.object(extensions, "resolve_host_capability", return_value=resolved):
@@ -112,6 +138,9 @@ class FleetTransportGateTests(unittest.TestCase):
                         self.assertEqual(argv, fake._run.call_args.args[0])
                     fake._run.reset_mock()
                     for host, argv in (
+                        ("commonserver", [*pikvm[:-1], "on"]),
+                        ("commonserver", [*pikvm[:-2], "other", "status"]),
+                        ("commonserver", [*pikvm, "extra"]),
                         ("other", vectors[0]),
                         ("commonserver", [*vectors[0], "extra"]),
                         ("commonserver", ["/usr/bin/pidstat", "-e", "/usr/bin/true"]),

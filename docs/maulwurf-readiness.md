@@ -56,3 +56,24 @@ alone is not evidence that the probes work. Confirm a subsequent natural
 timer run. Rollback: disable and stop only this timer and service, then remove
 or restore the three exact installed files and reload the user manager.
 Retain existing outbox receipts and acknowledgements. No operator restart.
+
+## On-demand PiKVM observation
+
+When the Heim-PC is unreachable, check `heim-pc-power-status` first. Compare
+the intended state with LAN SSH, Tailnet SSH and the operator transport.
+For an independent observation resolve `host.diagnostics` on Commonserver
+and pass the exact `diagnosticArgv.pikvmStatus` array to `grabowski_fleet_run`
+with host `commonserver`. Keep this query out of the periodic readiness check.
+
+Provision only that complete vector in the local fleet allowlist. Verify
+the Heimberry host key independently and keep the dedicated key local to
+the Maulwurf account. Both SSH hops require source-bound restricted keys
+with forced commands. Heimberry must force the pinned PiKVM status call
+and PiKVM must allow only the fixed ATX, HID and streamer reads. Remove the
+exact vector and these dedicated grants to retire the path.
+
+The response contains three consecutive JSON documents in that order.
+Check each success flag. A missing stream can mean there is no viewer.
+An unverified ATX LED cannot establish power state. A failed hop leaves
+the host state unknown. Verify the actual screen through the trusted
+personal KVM session. Preserve exclusive recovery authority for changes.

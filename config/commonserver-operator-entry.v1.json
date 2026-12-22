@@ -30,7 +30,7 @@
       ],
       "authority": "commonserver_native_diagnostics",
       "authorityKind": "capability_locator_only",
-      "purpose": "Current bounded host-local resource and device observations using existing Debian tools. Commands are complete argv vectors; no implicit arguments or execution authority.",
+      "purpose": "Bounded local system observations and an explicit PiKVM status query via Heimberry. Commands are complete argv vectors; no implicit arguments or execution authority.",
       "entryKind": "argv",
       "entryArgvPrefix": [
         "/usr/bin/iostat",
@@ -80,6 +80,28 @@
         ],
         "load": [
           "/usr/bin/uptime"
+        ],
+        "pikvmStatus": [
+          "/usr/bin/ssh",
+          "-nT",
+          "-F",
+          "/dev/null",
+          "-o",
+          "BatchMode=yes",
+          "-o",
+          "IdentitiesOnly=yes",
+          "-o",
+          "IdentityAgent=none",
+          "-o",
+          "StrictHostKeyChecking=yes",
+          "-o",
+          "UpdateHostKeys=no",
+          "-o",
+          "ConnectTimeout=5",
+          "-i",
+          "~/.ssh/pikvm_via_heimberry_ed25519",
+          "alex@heimberry",
+          "status"
         ]
       },
       "readinessArgv": [
