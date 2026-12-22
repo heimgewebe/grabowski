@@ -5063,6 +5063,21 @@ def _resolve_recent_completed_record_reuse(
     return latest
 
 
+def _direct_python_test_command(command: list[str]) -> bool:
+    """Recognize direct runners only. Do not interpret shell or script arguments."""
+    executable = Path(command[0]).name
+    if executable in {"pytest", "py.test"}:
+        return True
+    if not re.fullmatch(r"python(?:[23](?:\.\d+)?)?t?", executable):
+        return False
+    for index, option in enumerate(command[1:], 1):
+        if option == "-m":
+            return command[index + 1:index + 2] in (["unittest"], ["pytest"])
+        if not re.fullmatch(r"-[bBdEiIOPqsSuvx]+", option):
+            break
+    return False
+
+
 def _resolve_recent_completed_execution_reuse(
     identity: dict[str, Any],
     *,
@@ -10347,6 +10362,16 @@ def grabowski_task_start(
                     resume_policy=policy,
                 )
                 if execution_reuse is not None:
+                    if _direct_python_test_command(command):
+                        # An argv match identifies the old run, not the current
+                        # source bytes. Never turn ambiguous reuse into a start.
+                        raise ValueError(
+                            f"Unbound completed test task {execution_reuse['task_id']} "
+                            "cannot verify current sources. No new task started. "
+                            "Read the original task for recovery. For new test inputs "
+                            "supply operation_identity with repository_head, "
+                            "source_fingerprint_sha256, purpose and scope_sha256."
+                        )
                     execution_reuse_reason = "recent_completed_execution_identity"
     if execution_reuse is not None:
         if execution_reuse_reason is None:
