@@ -1620,6 +1620,7 @@ def _validated_nixos_root_proof(
 def _nixos_root_proof_read(
     *, not_before_unix: int, not_before_mtime_ns: int, now: int,
     expected_backup_uuid: str, completed_reuse: bool = False,
+    expected_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Read bounded root-owned evidence without following an attacker symlink."""
     proof = NIXOS_RESTIC_ROOT_PROOF_PATH
@@ -1647,6 +1648,8 @@ def _nixos_root_proof_read(
             content = os.read(fd, 8193)
             if len(content) != file_stat.st_size:
                 raise RuntimeError("NixOS root Restic proof file size changed")
+            if expected_sha256 is not None and hashlib.sha256(content).hexdigest() != expected_sha256:
+                raise RuntimeError("NixOS recovery continuation proof changed")
         finally:
             os.close(fd)
         payload = json.loads(content)
@@ -1716,7 +1719,8 @@ def _await_nixos_root_proof(
         time.sleep(2)
 
 
-def _nixos_existing_root_proof(*, now: int, expected_backup_uuid: str
+def _nixos_existing_root_proof(*, now: int, expected_backup_uuid: str,
+                               expected_sha256: str | None = None,
                               ) -> tuple[str, dict[str, Any] | None, int | None]:
     """Reuse only a fresh root-owned proof, or join one in-flight fixed unit.
 
@@ -1762,7 +1766,7 @@ def _nixos_existing_root_proof(*, now: int, expected_backup_uuid: str
             proof = _nixos_root_proof_read(
                 not_before_unix=now - MAX_AGE_SECONDS, not_before_mtime_ns=1,
                 now=now, expected_backup_uuid=expected_backup_uuid,
-                completed_reuse=True,
+                completed_reuse=True, expected_sha256=expected_sha256,
             )
             _require_current_nixos_backup_proof(proof)
         except (OSError, RuntimeError, ValueError):
@@ -1801,7 +1805,9 @@ def _require_current_nixos_backup_proof(proof: dict[str, Any]) -> None:
         raise RuntimeError("NixOS root proof differs from latest completed backup")
 
 
-def _nixos_local_recovery_probe_locked(target_info: dict[str, Any]) -> dict[str, Any]:
+def _nixos_local_recovery_probe_locked(
+    target_info: dict[str, Any], *, resume_root_sha256: str | None = None,
+) -> dict[str, Any]:
     """Delegate privileged Restic to one fixed NixOS systemd oneshot."""
     if target_info.get("kind") != "local_backup_disk":
         raise RuntimeError("NixOS recovery target is not a local disk")
@@ -1817,7 +1823,12 @@ def _nixos_local_recovery_probe_locked(target_info: dict[str, Any]) -> dict[str,
     log_path = log_dir / f"nixos-restic-recovery-{started_at}.log"
     mode, proof, existing_started_ns = _nixos_existing_root_proof(
         now=started_at, expected_backup_uuid=backup_uuid,
+        expected_sha256=resume_root_sha256,
     )
+    # A missing, stale or mismatched proof normally permits a fresh probe.
+    # After reply loss this decision must stay inside the repository lock.
+    if resume_root_sha256 is not None and (mode != "reuse" or proof is None):
+        raise RuntimeError("no matching completed recovery proof; refusing redispatch")
     if mode == "join":
         # PID 1 already runs the exact root-owned proof. Do not queue a
         # duplicate --no-block start that could never yield a fresh receipt.
@@ -2637,6 +2648,7 @@ def recovery_status() -> dict[str, Any]:
         "checks": checks, "audit": audit, "deployment": deployment,
         "local_backup": local_backup,
         "backup_timer": {"unit": BACKUP_TIMER, "enabled": timer_enabled, "active": timer_active},
+        "resume_root_sha256_supported": _NIXOS_OS_PRESENT and _NIXOS_RESTIC_TIMER_PRESENT,
         "server_recovery": server_backup,
         "server_recovery_source": server_source,
         "server_recovery_source_publication": source_publication,
@@ -2670,12 +2682,22 @@ def grabowski_recovery_status() -> dict[str, Any]:
 
 
 @mcp.tool(name="grabowski_recovery_server_probe", annotations=MUTATING)
-def grabowski_recovery_server_probe() -> dict[str, Any]:
-    """Produce fresh server recovery evidence, or recover from one audit-bound Grabowski test kill switch."""
+def grabowski_recovery_server_probe(resume_root_sha256: str | None = None) -> dict[str, Any]:
+    """Refresh recovery or clear an eligible test switch. With resume_root_sha256 only republish that exact completed NixOS proof."""
     base._require_capability("secret_use")
     base._require_capability("file_write")
     base._require_capability("terminal_execute")
     kill_switch = base._kill_switch_state()
+    if resume_root_sha256 is not None:
+        if not isinstance(resume_root_sha256, str) or not re.fullmatch(r"[a-f0-9]{64}", resume_root_sha256):
+            raise ValueError("invalid root proof digest")
+        if kill_switch.get("engaged") or not (_NIXOS_OS_PRESENT and _NIXOS_RESTIC_TIMER_PRESENT):
+            raise PermissionError("native recovery continuation unavailable")
+        target = _configured_recovery_target_info()
+        if target.get("valid") is not True or target.get("kind") != "local_backup_disk":
+            raise RuntimeError("unexpected recovery continuation target")
+        with _local_recovery_repository_operation_lock():
+            return _nixos_local_recovery_probe_locked(target, resume_root_sha256=resume_root_sha256)
     if kill_switch.get("engaged"):
         test_recovery = _test_kill_switch_recovery_status()
         if not test_recovery.get("eligible"):
