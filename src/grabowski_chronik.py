@@ -1612,9 +1612,6 @@ _KNOWLEDGE_VALIDATION_DIAGNOSTICS = {
     "pr_number must be positive integer": "subject_pr_number",
     "invalid subject component": "subject_component",
     "invalid subject reference": "subject_reference",
-    "evidence_ref must be a nonempty bounded string": "evidence_reference",
-    "evidence_ref contains a NUL character": "evidence_reference",
-    "evidence_ref contains forbidden raw or credential-like data": "evidence_reference",
     "invalid evidence reference": "evidence_reference",
     "each knowledge entry needs 1-8 distinct evidence refs": "evidence_references",
     "record_key must be a stable opaque reference": "record_key",
@@ -1629,12 +1626,19 @@ _KNOWLEDGE_VALIDATION_DIAGNOSTICS = {
     "unsupported epistemic status": "epistemic_status",
     "knowledge event exceeds size budget": "record_size",
 }
-for _subject_field in ChronikKnowledgeSubject.__annotations__:
+# Mirror only the exact, pre-write _reference_text errors for caller fields.
+# Unknown diagnostics still require readback. Never return the rejected text.
+for _label, _category in {
+    "record_key": "record_key",
+    "ts": "timestamp",
+    "evidence_ref": "evidence_reference",
+    **{f"subject.{name}": "subject_reference" for name in ChronikKnowledgeSubject.__annotations__},
+}.items():
     for _suffix in (
         "must be a nonempty bounded string", "contains a NUL character",
         "contains forbidden raw or credential-like data",
     ):
-        _KNOWLEDGE_VALIDATION_DIAGNOSTICS[f"subject.{_subject_field} {_suffix}"] = "subject_reference"
+        _KNOWLEDGE_VALIDATION_DIAGNOSTICS[f"{_label} {_suffix}"] = _category
 
 
 def _knowledge_capture_validation_error(execution: Any) -> str | None:
