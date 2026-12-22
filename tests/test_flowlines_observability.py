@@ -322,6 +322,47 @@ class FlowlinesObservabilityTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(decorated.isError)
                 self.assertEqual(decorated.content[0], result.content[0])
 
+    def test_unbound_test_reuse_navigation_is_exact_and_non_authorizing(self) -> None:
+        from mcp.types import CallToolResult, TextContent
+
+        original = "a" * 24
+        message = (
+            f"Unbound completed test task {original} cannot verify current sources. "
+            "No new task started. Read the original task for recovery. For new test inputs "
+            "supply operation_identity with repository_head, source_fingerprint_sha256, "
+            "purpose and scope_sha256."
+        )
+        tool = "grabowski_task_start"
+        for name, text, recognized in (
+            (tool, message, True),
+            (tool, f"Error executing tool {tool}: {message}", True),
+            (tool, message.replace(original, "b" * 25), False),
+            (tool, message + " untrusted suffix", False),
+            ("other_tool", message, False),
+        ):
+            with self.subTest(name=name, text=text):
+                result = CallToolResult(
+                    isError=True, content=[TextContent(type="text", text=text)]
+                )
+                response = flowlines._with_failure_navigation(
+                    result, name, {"argv": ["private-marker"]},
+                    classify=lambda event: event["kind"], manager=None,
+                )
+                nav = response.structuredContent["failure_navigation"]
+                self.assertEqual(
+                    nav["error_code"],
+                    "unbound-completed-test-reuse" if recognized else "mcp-tool-error",
+                )
+                self.assertEqual(nav["failure_class"], "fail_closed_gate" if recognized else "unknown")
+                self.assertEqual(original in nav["next_action"], recognized)
+                self.assertNotIn("private-marker", json.dumps(nav))
+                self.assertFalse(nav["retry_unchanged"])
+                self.assertFalse(nav["authority_changed"])
+                self.assertIsNone(nav["evidence_ref"])
+                self.assertIsNone(nav["alternative_tool"])
+                self.assertTrue(response.isError)
+                self.assertEqual(response.content[0], result.content[0])
+
     def test_failure_navigation_reported_errors_and_role_preflight(self) -> None:
         from mcp.types import CallToolResult, TextContent
 

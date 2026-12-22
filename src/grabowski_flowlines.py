@@ -603,6 +603,19 @@ def _failure_navigation(
             ):
                 kind, code = "fail_closed_gate", "task-secret-material-rejected"
                 action = "Do not repeat this request. Review the documented secret handling contract; do not expose secret values."
+            elif tool_name == "grabowski_task_start" and (match := re.fullmatch(
+                r"Unbound completed test task ([0-9a-f]{24}) cannot verify current "
+                r"sources\. No new task started\. Read the original task for recovery\. "
+                r"For new test inputs supply operation_identity with repository_head, "
+                r"source_fingerprint_sha256, purpose and scope_sha256\.",
+                message,
+            )):
+                kind, code = "fail_closed_gate", "unbound-completed-test-reuse"
+                action = (
+                    f"Read the original test task {match[1]} for recovery. "
+                    "For changed inputs bind operation_identity to the current source "
+                    "and test scope. Do not retry unchanged."
+                )
             elif message.startswith("unchanged terminal task retry blocked;"):
                 kind, code = "fail_closed_gate", "unchanged-terminal-task-retry-blocked"
                 action = "Bind the retry to the changed source or state and the previous terminal receipt; do not repeat unchanged."
