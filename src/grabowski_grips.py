@@ -1414,8 +1414,8 @@ GRIP_CONDITIONAL_PRECONDITIONS = {
         "provider write after the final pre-write read remains outside this grip's guarantee",
     ),
     "browser-semantic-observe": (
-        "the operation is fixed to observe; only worker_id and optional timeout_seconds are forwarded "
-        "to the canonical browser_semantic_gateway",
+        "the operation is fixed to observe; only worker_id and optional timeout_seconds, observation_filter "
+        "and include_catalog are forwarded to the canonical browser_semantic_gateway",
     ),
     "browser-semantic-act": (
         "the operation is fixed to act; effect_class remains server-owned and cannot be supplied by the caller",
@@ -4620,7 +4620,9 @@ def _run_bureau_pickup_orphan_reconcile(
     return {**output, "receipt_status": "passed"}
 
 
-_BROWSER_SEMANTIC_OBSERVE_FIELDS = frozenset({"worker_id", "timeout_seconds", "observation_filter"})
+_BROWSER_SEMANTIC_OBSERVE_FIELDS = frozenset(
+    {"worker_id", "timeout_seconds", "observation_filter", "include_catalog"}
+)
 _BROWSER_SEMANTIC_ACT_FIELDS = frozenset(
     {
         "worker_id",
@@ -4654,6 +4656,8 @@ def _browser_semantic_gateway_call(
         kwargs["timeout_seconds"] = parameters["timeout_seconds"]
     if "observation_filter" in parameters:
         kwargs["observation_filter"] = parameters["observation_filter"]
+    if operation == "observe" and "include_catalog" in parameters:
+        kwargs["include_catalog"] = parameters["include_catalog"]
     if operation == "act":
         if "snapshot_id" in parameters:
             kwargs["snapshot_id"] = parameters["snapshot_id"]

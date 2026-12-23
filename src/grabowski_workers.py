@@ -8419,6 +8419,24 @@ def _browser_semantic_catalog() -> dict[str, Any]:
     }
 
 
+
+def _browser_semantic_catalog_reference(catalog: dict[str, Any]) -> dict[str, Any]:
+    """Return a compact, stateless pointer to the full semantic catalog.
+
+    The catalog is static per release, so repeating it in every observation
+    only costs transfer and context. The digest lets a client detect whether
+    a copy it already holds still matches; intent names stay inline so the
+    available actions remain visible without requesting the full catalog.
+    Authority is unchanged: every act is revalidated server-side.
+    """
+    canonical = json.dumps(catalog, sort_keys=True, separators=(",", ":"))
+    return {
+        "schema_version": catalog["schema_version"],
+        "sha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+        "intents": sorted(catalog["intents"]),
+        "full_catalog": "observe with include_catalog=true",
+    }
+
 def _browser_retry_readback_contract(
     *, effect_state: str, readback_state: str
 ) -> dict[str, Any]:
@@ -8592,11 +8610,16 @@ def browser_semantic_gateway(
     text_value: str | None = None,
     timeout_seconds: int = 10,
     observation_filter: dict[str, str] | None = None,
+    include_catalog: bool = False,
 ) -> dict[str, Any]:
     """Dispatch one bounded semantic operation with content-free audit records."""
     identifier = _validate_worker_id(worker_id)
     if operation not in BROWSER_SEMANTIC_GATEWAY_OPERATIONS:
         raise ValueError("unsupported browser semantic operation")
+    if type(include_catalog) is not bool:
+        raise ValueError("include_catalog must be a boolean")
+    if include_catalog and operation != "observe":
+        raise ValueError("include_catalog is only accepted with observe")
     timeout_seconds = _validate_browser_semantic_timeout(timeout_seconds)
     operator._require_operator_capability("browser_worker")
 
@@ -8674,7 +8697,10 @@ def browser_semantic_gateway(
                 post_action_snapshot_id=None,
                 observation=observation,
             )
-            result["semantic_catalog"] = _browser_semantic_catalog()
+            catalog = _browser_semantic_catalog()
+            result["semantic_catalog_ref"] = _browser_semantic_catalog_reference(catalog)
+            if include_catalog:
+                result["semantic_catalog"] = catalog
         result["audit"] = {
             "intent": {
                 "recorded": False,
@@ -9963,6 +9989,7 @@ def grabowski_browser_worker_semantic(
     text_value: str | None = None,
     timeout_seconds: int = 10,
     observation_filter: dict[str, str] | None = None,
+    include_catalog: bool = False,
 ) -> dict[str, Any]:
     """Observe or act through semantic snapshot and element handles only.
 
@@ -9972,6 +9999,10 @@ def grabowski_browser_worker_semantic(
     into the outcome or audit. Origins, titles, selectors, browser backend
     identifiers and protocol method names stay private. Effect class and
     retry/readback authority come from the server-owned semantic catalog.
+    Observe returns semantic_catalog_ref (digest and intent names); pass
+    include_catalog=true on observe only when the full catalog is needed.
+    A successful act already returns the post-action observation; reuse its
+    snapshot instead of a separate observe.
     Optional CDP observation_filter selects by role and/or bounded name_contains;
     pass the same filter on act to revalidate the scoped snapshot. It never
     accepts raw selectors, DOM values or protocol requests. Explicit observe
@@ -9990,6 +10021,7 @@ def grabowski_browser_worker_semantic(
         text_value=text_value,
         timeout_seconds=timeout_seconds,
         observation_filter=observation_filter,
+        include_catalog=include_catalog,
     )
 
 
