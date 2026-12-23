@@ -248,6 +248,19 @@ class JobFreshnessTests(unittest.TestCase):
         self.assertIsNone(jobs(self.evidence(uptime="300", Result="exit-code"), {})
                           ["chronik-import-veraltet"])
 
+    def test_import_run_in_progress_is_unknown_until_it_hangs(self):
+        jobs = probe.heim_pc_jobs
+        # Observed 23.12.: the watcher read the unit mid-run (exit time cleared).
+        running = dict(ActiveState="activating", ExecMainExitTimestamp="",
+                       ExecMainStartTimestamp=f"@{self.NOW - 5}")
+        self.assertIsNone(jobs(self.evidence(**running), {})["chronik-import-veraltet"])
+        hanging = dict(running, ExecMainStartTimestamp=f"@{self.NOW - probe.IMPORT_MAX_AGE - 1}")
+        self.assertFalse(jobs(self.evidence(**hanging), {})["chronik-import-veraltet"])
+        self.assertFalse(jobs(self.evidence(**dict(running, ExecMainStartTimestamp="")), {})
+                         ["chronik-import-veraltet"])
+        self.assertTrue(jobs(self.evidence(ActiveState="inactive"), {})["chronik-import-veraltet"])
+        self.assertIn("-p ActiveState -p ExecMainStartTimestamp", probe.HEIM_PC_JOB_EVIDENCE)
+
     def test_stopped_refresh_timer_is_detected_from_last_start(self):
         def show(argv, **_kwargs):
             unit = argv[3]

@@ -37,7 +37,7 @@ It judges the result, not merely whether a process ran:
 | `lesekopie-bureau-ausgeblieben` | last start of `maulwurf-bureau-refresh.service` (local user manager) | 20 min |
 | `lesekopie-chronik-ausgeblieben` | last start of `maulwurf-chronik-refresh.service` | 135 min |
 | `backup-veraltet` | `snapshot_time_unix` of the verified Restic recovery record on the Heim-PC (`restore_probe_valid` and `repository_check_valid` must be true) | 30 h |
-| `chronik-import-veraltet` | `Result` and `ExecMainExitTimestamp` of the Heim-PC `chronik-outbox-import.service` | 15 min, after two bad runs |
+| `chronik-import-veraltet` | `Result` and `ExecMainExitTimestamp` of the Heim-PC `chronik-outbox-import.service`; a run in progress is unknown while it started within the window, stale once it hangs longer | 15 min, after two bad runs |
 
 A failed refresh run is already reported by the installed refresh-alert hook
 (one alert per failure streak, one all-clear). These checks add what that
