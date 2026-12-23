@@ -351,6 +351,39 @@ class JobFreshnessTests(unittest.TestCase):
             report.assert_called_once_with({"operator": False})
             self.assertFalse(json.loads(output.getvalue())["outbox_scheduling_ok"])
 
+    def test_effective_exit_status_separates_findings_from_watcher_failure(self):
+        cases = [
+            ({"notification_config": True}, {"backup-veraltet": True}, None, None, 0),
+            ({"notification_config": True}, {"backup-veraltet": None}, None, None, 0),
+            ({"notification_config": True, "operator": False}, {"backup-veraltet": True},
+             None, None, probe.FINDINGS_REPORTED),
+            ({"notification_config": True}, {"backup-veraltet": False}, None, None,
+             probe.FINDINGS_REPORTED),
+            # Watcher cannot report: these must not look like a working run.
+            ({"notification_config": False}, {"backup-veraltet": True}, None, None, 1),
+            ({"notification_config": True}, {"backup-veraltet": True},
+             RuntimeError("outbox"), None, 1),
+            ({"notification_config": True}, {"backup-veraltet": True},
+             None, ValueError("state"), 1),
+        ]
+        for checks, jobs, report_error, load_error, expected in cases:
+            with self.subTest(checks=checks, jobs=jobs, report=report_error, load=load_error), \
+                 tempfile.TemporaryDirectory() as root, \
+                 mock.patch.object(probe, "observe", return_value=checks), \
+                 mock.patch.object(probe, "observe_jobs", return_value=jobs), \
+                 mock.patch.object(probe, "report_job_incidents", return_value=[]), \
+                 mock.patch.object(probe, "report_failures", side_effect=report_error), \
+                 mock.patch.object(probe, "_load_job_state",
+                                   side_effect=load_error, return_value={}), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    probe.main(["--job-state", str(Path(root) / "s.json")]), expected)
+
+    def test_unit_counts_reported_findings_as_success(self):
+        unit = (Path(__file__).resolve().parents[1]
+                / "systemd" / "maulwurf-readiness.service.example").read_text()
+        self.assertIn(f"SuccessExitStatus={probe.FINDINGS_REPORTED}\n", unit)
+
     def test_main_persists_incident_state_privately(self):
         with tempfile.TemporaryDirectory() as root, \
              mock.patch.dict(os.environ, {"GRABOWSKI_ALERT_OUTBOX_ROOT": root + "/outbox"}), \
@@ -359,7 +392,7 @@ class JobFreshnessTests(unittest.TestCase):
              mock.patch.object(probe, "schedule_dispatch", return_value=True), \
              contextlib.redirect_stdout(io.StringIO()) as output:
             state = Path(root) / "jobs" / "state.json"
-            self.assertEqual(probe.main(["--job-state", str(state)]), 1)
+            self.assertEqual(probe.main(["--job-state", str(state)]), probe.FINDINGS_REPORTED)
             self.assertEqual(json.loads(output.getvalue())["job_events"], ["alert:backup-veraltet"])
             self.assertTrue(json.loads(state.read_text())["incidents"]["backup-veraltet"]["alerted"])
             self.assertEqual(state.parent.stat().st_mode & 0o777, 0o700)

@@ -5,5 +5,7 @@ Description=Maulwurf functional fallback readiness (read-only)
 Type=oneshot
 ExecStart=%h/.local/share/grabowski-mcp/.venv/bin/python -I %h/.local/libexec/grabowski/maulwurf_readiness.py
 TimeoutStartSec=90s
+# 3 = problems found and queued for ntfy: the watcher worked (see tool main()).
+SuccessExitStatus=3
 UMask=0077
 # User namespace isolation would break the existing noninteractive sudo status path.

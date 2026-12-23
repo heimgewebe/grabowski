@@ -31,6 +31,8 @@ from grabowski_alert_outbox import enqueue_alert, list_alerts, schedule_dispatch
 from grabowski_ntfy_dispatch import load_topic
 
 MAX_RESPONSE = 65536
+# Exit status of an effective run that found and queued problems (see main).
+FINDINGS_REPORTED = 3
 # Same upper bound as the existing component watchdog's tunnel metrics reader.
 MAX_METRICS_RESPONSE = 2 * 1024 * 1024
 METRIC = re.compile(
@@ -410,7 +412,16 @@ def main(argv: list[str] | None = None) -> int:
     print(json.dumps({"checks": checks, "jobs": jobs, "job_events": job_events,
                       "outbox_scheduling_ok": delivery}, sort_keys=True))
     healthy = all(checks.values()) and all(value is not False for value in jobs.values())
-    return 0 if healthy and delivery is not False else 1
+    if args.check_only:
+        return 0 if healthy else 1
+    # The unit's exit status answers "did the watcher do its job?", so that the
+    # Heim-PC deadman can tell a working watcher from a crashing one:
+    # 0 everything fresh; FINDINGS_REPORTED findings were queued for delivery
+    # (SuccessExitStatus in the unit); 1 the watcher could not report (job
+    # state unusable, outbox scheduling failed, no ntfy configuration) or crashed.
+    if job_state is None or delivery is False or not checks.get("notification_config"):
+        return 1
+    return 0 if healthy else FINDINGS_REPORTED
 
 
 if __name__ == "__main__":

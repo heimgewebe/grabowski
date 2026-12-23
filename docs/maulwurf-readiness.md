@@ -57,6 +57,20 @@ saving `~/.local/state/maulwurf-readiness/job-incidents.json` replays the
 same receipt rather than duplicating it. `--check-only` neither enqueues
 nor writes this state. Thresholds are constants in the tool.
 
+## Exit status
+
+An effective run (without `--check-only`) exits with `0` when everything is
+fresh and with `3` when it found problems and queued their alerts; the unit
+declares `SuccessExitStatus=3`, so both count as a successful run. It exits
+with `1` (or crashes, times out) when it could not report: unusable job
+state, failed outbox scheduling, or no ntfy configuration. The Heim-PC
+deadman (`heim-pc`, `commonserver-watch-deadman`) therefore treats only a
+recent *successful* run as a working watcher. `--check-only` keeps the plain
+`0` healthy / `1` findings meaning for manual probes.
+
+Install the tool and the unit together: a new tool with an old unit would
+mark every run with findings as failed.
+
 ## Installation and verification
 
 Install the three files from a reviewed, exact merged source revision into
