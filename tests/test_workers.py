@@ -6649,6 +6649,66 @@ globalThis.fetch = async url => ({
         run.assert_called_once()
         self.assertEqual(run.call_args.args[1]["op"], "read_state")
 
+    def test_browser_semantic_observe_returns_catalog_reference_unless_requested(self) -> None:
+        worker = self._running_browser(port=9371)
+        payload = self._semantic_state_payload(
+            origin="https://example.invalid/",
+            title="Form",
+            elements=[{"backend_node_id": "101", "role": "button", "name": "Save"}],
+        )
+        with patch.object(
+            workers.operator, "_require_operator_capability"
+        ), patch.object(
+            workers, "_observe", return_value=self._running_observation()
+        ), patch.object(
+            workers, "_run_node_browser_semantic", return_value=payload
+        ), patch.object(
+            workers.base, "_append_audit_with_digest", return_value="a" * 64
+        ):
+            compact = workers.grabowski_browser_worker_semantic(
+                worker["worker_id"], "observe"
+            )
+            full = workers.grabowski_browser_worker_semantic(
+                worker["worker_id"], "observe", include_catalog=True
+            )
+
+        catalog = workers._browser_semantic_catalog()
+        self.assertTrue(compact["ok"])
+        self.assertNotIn("semantic_catalog", compact)
+        reference = compact["semantic_catalog_ref"]
+        self.assertEqual(reference["intents"], sorted(catalog["intents"]))
+        self.assertEqual(reference["schema_version"], catalog["schema_version"])
+        self.assertEqual(reference, full["semantic_catalog_ref"])
+        self.assertEqual(full["semantic_catalog"], catalog)
+        self.assertEqual(
+            reference["sha256"],
+            workers.hashlib.sha256(
+                workers.json.dumps(
+                    catalog, sort_keys=True, separators=(",", ":")
+                ).encode("utf-8")
+            ).hexdigest(),
+        )
+        # Retry/readback and effect contracts stay on every result.
+        self.assertIn("retry_readback", compact)
+        self.assertIn("effect_contract", compact)
+        self.assertLess(
+            len(workers.json.dumps(compact)),
+            len(workers.json.dumps(full)) - 8000,
+        )
+
+    def test_browser_semantic_include_catalog_is_observe_only_and_boolean(self) -> None:
+        worker = self._running_browser(port=9372)
+        with patch.object(workers.operator, "_require_operator_capability"):
+            with self.assertRaisesRegex(ValueError, "only accepted with observe"):
+                workers.browser_semantic_gateway(
+                    worker["worker_id"], "act", action_kind="read_state",
+                    snapshot_id="s", include_catalog=True,
+                )
+            with self.assertRaisesRegex(ValueError, "must be a boolean"):
+                workers.browser_semantic_gateway(
+                    worker["worker_id"], "observe", include_catalog="yes",
+                )
+
     def test_browser_semantic_gateway_observe_exposes_bounded_name_but_audit_does_not(self) -> None:
         worker = self._running_browser(port=9370)
         accessibility_name = "Transfer all funds " + "x" * 200
@@ -6676,12 +6736,18 @@ globalThis.fetch = async url => ({
             workers.base, "_append_audit_with_digest", return_value="a" * 64
         ) as append_audit:
             result_payload = workers.grabowski_browser_worker_semantic(
-                worker["worker_id"], "observe"
+                worker["worker_id"], "observe", include_catalog=True
             )
 
         self.assertTrue(result_payload["ok"])
         self.assertEqual(result_payload["operation"], "observe")
         self.assertEqual(result_payload["effect_class"], "read")
+        self.assertEqual(
+            result_payload["semantic_catalog_ref"],
+            workers._browser_semantic_catalog_reference(
+                result_payload["semantic_catalog"]
+            ),
+        )
         self.assertFalse(result_payload["retry_readback"]["retry_authorized"])
         self.assertEqual(
             result_payload["retry_readback"]["authoritative_readback_state"],
