@@ -116,3 +116,44 @@ class PeerFileLeaseTests(unittest.TestCase):
         self.assertEqual(prefix[-4:], ["--ro-bind", str(self.path), str(self.path), "--"])
         self.clock.return_value += 60
         self.assertEqual(resources.peer_command_prefix(), [])
+
+
+class PeerDispatchTests(unittest.TestCase):
+    def test_worker_preserves_connector_for_one_call_only(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from contextvars import ContextVar
+        from types import SimpleNamespace
+        import grabowski_operator as dispatcher
+
+        # FastMCP.get_context() reads a context variable in the calling thread.
+        current = ContextVar("peer_test_request", default=None)
+        enrolled = [("primary", "a" * 48), ("claude-code-cloud", "b" * 48)]
+
+        async def observed(*args, **kwargs):
+            return resources._path_connector()
+
+        def dispatch():
+            return dispatcher._submit_sync_tool_call(
+                dispatcher._run_sync_tool_call, observed, (), {},
+                tool_name="grabowski_resource_acquire",
+            ).result(timeout=5)
+
+        with (
+            ThreadPoolExecutor(max_workers=1) as pool,
+            patch.object(dispatcher, "_SYNC_TOOL_EXECUTOR", pool),
+            patch.object(resources.base.mcp, "get_context", current.get, create=True),
+            patch.object(resources.base, "_transport_enrolled_connector_capabilities",
+                         return_value=enrolled),
+        ):
+            self.assertIsNone(dispatch())
+            for expected, capability in enrolled:
+                request = SimpleNamespace(headers={
+                    resources.base._TRANSPORT_CONNECTOR_CAPABILITY_HEADER: capability,
+                })
+                token = current.set(SimpleNamespace(request_context=SimpleNamespace(request=request)))
+                try:
+                    self.assertEqual(dispatch(), expected)
+                finally:
+                    current.reset(token)
+                self.assertIsNone(dispatch())
+                self.assertIsNone(pool.submit(current.get).result(timeout=5))
