@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import inspect
 import json
@@ -3825,7 +3826,7 @@ globalThis.fetch = async url => ({
             workers.operator, "_run", return_value=result()
         ):
             workers.browser_start(str(self.binary), port=9323, runtime_seconds=60)
-        with sqlite3.connect(workers.WORKER_DB) as connection:
+        with closing(sqlite3.connect(workers.WORKER_DB)) as connection:
             before = connection.execute(
                 "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
             ).fetchall()
@@ -3841,7 +3842,7 @@ globalThis.fetch = async url => ({
         with patch.object(workers, "_observe", return_value=observation):
             current = workers.worker_list("browser", limit=10)
         self.assertEqual(current["count"], 1)
-        with sqlite3.connect(workers.WORKER_DB) as connection:
+        with closing(sqlite3.connect(workers.WORKER_DB)) as connection:
             after = connection.execute(
                 "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
             ).fetchall()
