@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import fcntl
 import hashlib
 import hmac
@@ -21,7 +21,7 @@ import threading
 import grabowski_worker_process as worker_process
 import time
 import uuid
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import urlsplit
 
 import grabowski_mcp as base
@@ -103,13 +103,19 @@ def _canonical_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def _database() -> sqlite3.Connection:
+@contextmanager
+def _database() -> Iterator[sqlite3.Connection]:
     if WORKER_STATE.is_symlink():
         raise PermissionError("Worker state directory may not be a symlink")
     WORKER_STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
     if WORKER_DB.is_symlink():
         raise PermissionError("Worker database may not be a symlink")
-    connection = sqlite3.connect(WORKER_DB, timeout=10)
+    with closing(sqlite3.connect(WORKER_DB, timeout=10)) as connection, connection:
+        _initialize_worker_database(connection)
+        yield connection
+
+
+def _initialize_worker_database(connection: sqlite3.Connection) -> None:
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA journal_mode=WAL")
     connection.execute("PRAGMA synchronous=FULL")
@@ -152,11 +158,9 @@ def _database() -> sqlite3.Connection:
             "INSERT INTO metadata(key, value) VALUES('schema_version', '1')"
         )
     elif row["value"] != "1":
-        connection.close()
         raise RuntimeError("Unsupported worker database schema")
     connection.commit()
     os.chmod(WORKER_DB, 0o600)
-    return connection
 
 
 def _read_database() -> sqlite3.Connection | None:
@@ -8731,13 +8735,14 @@ def browser_semantic_gateway(
             not selection or set(selection) != BROWSER_EXACT_FILTER_KEYS | (BROWSER_CONTEXT_FILTER_KEYS if contextual else frozenset())
             or selection["role"] not in {"button", "menuitem"}):
         raise ValueError("audio download requires an exact origin-bound button or menuitem")
-    if action_kind in BROWSER_NATIVE_FORM_ACTIONS and selection and selection.get("role") in {"button", "menuitem", "gridcell", "treeitem"}:
-        raise ValueError("native form action requires a field role")
+    if action_kind in BROWSER_NATIVE_FORM_ACTIONS:
+        if not selection or set(selection) != BROWSER_EXACT_FILTER_KEYS:
+            raise ValueError("native form action requires exact origin, role and field name")
+        if selection["role"] in {"button", "menuitem", "gridcell", "treeitem"}:
+            raise ValueError("native form action requires a field role")
     if ((action_kind in BROWSER_NATIVE_FORM_ACTIONS | BROWSER_EXACT_POINTER_ACTIONS
          or (action_kind == "read_value" and selection and selection["role"] != "visual"))
             and snapshot_id is None and element_id is None):
-        if action_kind in BROWSER_NATIVE_FORM_ACTIONS and (not selection or set(selection) != BROWSER_EXACT_FILTER_KEYS):
-            raise ValueError("native form action requires exact origin, role and field name")
         fresh = browser_semantic_observe(
             identifier, timeout_seconds=timeout_seconds, observation_filter=selection,
         )

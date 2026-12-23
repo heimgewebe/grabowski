@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import inspect
 import json
@@ -3825,7 +3826,7 @@ globalThis.fetch = async url => ({
             workers.operator, "_run", return_value=result()
         ):
             workers.browser_start(str(self.binary), port=9323, runtime_seconds=60)
-        with sqlite3.connect(workers.WORKER_DB) as connection:
+        with closing(sqlite3.connect(workers.WORKER_DB)) as connection:
             before = connection.execute(
                 "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
             ).fetchall()
@@ -3841,7 +3842,7 @@ globalThis.fetch = async url => ({
         with patch.object(workers, "_observe", return_value=observation):
             current = workers.worker_list("browser", limit=10)
         self.assertEqual(current["count"], 1)
-        with sqlite3.connect(workers.WORKER_DB) as connection:
+        with closing(sqlite3.connect(workers.WORKER_DB)) as connection:
             after = connection.execute(
                 "SELECT type, name, sql FROM sqlite_master ORDER BY type, name"
             ).fetchall()
@@ -6856,6 +6857,49 @@ globalThis.fetch = async url => ({
         self.assertEqual(audit_record["result_code"], "ok")
         self.assertFalse(audit_record["retry_authorized"])
         self.assertEqual(result_payload["audit"]["outcome"]["record_sha256"], "a" * 64)
+
+    def test_worker_database_connections_close_after_use(self) -> None:
+        opened = []
+        connect = sqlite3.connect
+
+        def track(database, *args, **kwargs):
+            connection = connect(database, *args, **kwargs)
+            if database == workers.WORKER_DB:
+                opened.append(connection)
+            return connection
+
+        with patch.object(sqlite3, "connect", side_effect=track):
+            worker = self._running_browser(port=9766)
+            workers._row(worker["worker_id"])
+            with self.assertRaises(sqlite3.IntegrityError):
+                workers._insert(workers._row(worker["worker_id"]))
+            self.assertTrue(opened)
+            broken = workers.WORKER_STATE / "broken.db"
+            broken.write_bytes(b"not a database" * 32)
+            before = len(opened)
+            with patch.object(workers, "WORKER_DB", broken), self.assertRaises(sqlite3.DatabaseError):
+                workers._row(worker["worker_id"])
+            self.assertEqual(len(opened), before + 1)
+        for connection in opened:
+            with self.assertRaises(sqlite3.ProgrammingError):
+                connection.execute("SELECT 1")
+
+    def test_native_handles_do_not_replace_origin_binding(self) -> None:
+        selection = {"role": "combobox", "name_contains": "Visibility"}
+        for action in ("set_native_value", "verify_native_value"):
+            with self.subTest(action=action), patch.object(
+                workers.operator, "_require_operator_capability"
+            ), patch.object(workers, "browser_semantic_act") as act, patch.object(
+                workers, "browser_semantic_observe"
+            ) as observe:
+                with self.assertRaisesRegex(ValueError, "exact origin, role and field name"):
+                    workers.browser_semantic_gateway(
+                        "a" * 20, "act", action_kind=action, observation_filter=selection,
+                        snapshot_id="bsid2_" + "b" * 64, element_id="beid1_" + "c" * 64,
+                        text_value="Private",
+                    )
+                observe.assert_not_called()
+                act.assert_not_called()
 
     def test_browser_exact_control_name_limit(self):
         for name in ("x" * 159, "😀" * 79, "Download"):

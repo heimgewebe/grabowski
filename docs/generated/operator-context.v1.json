@@ -3979,7 +3979,7 @@
       "src/grabowski_work_acquire.py": "9251516e7115f8e471a491e2cd552a2e9e2d208f15674a93b0a03e109140759d",
       "src/grabowski_work_admission.py": "5c7529ac26df8ae698d59dbac8267dc1065711b9579274267e9a661e55748c2a",
       "src/grabowski_worker_process.py": "36b8bef1785e9e41c4a8a041b95cc69f3686c881680a89ac6680f2074f5919c0",
-      "src/grabowski_workers.py": "aa57712aabbabc05fc7f828da3b09ce477130f40a7c72a11aabee187b003eda8",
+      "src/grabowski_workers.py": "55b59c07080e2de9b4232030a10c03effa866688c341232ee9105023a7428511",
       "src/grabowski_worktree_ensure.py": "4b16010a5209e0b1ca02633eee2ce14da9fe1ff989fc04110995a3bc62abaff0",
       "tools/external_review_plain.py": "f3cf39a64328c958e8bbeaca57418743f8568874ba97eebf0423567fe075b6d9",
       "tools/plain_llm_review_contract.py": "82fbae2fd73188e957938a2cd6733e8ddbd77f23293cee1ce66a3ebfc950eb05",
