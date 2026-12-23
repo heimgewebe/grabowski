@@ -35,6 +35,7 @@ SERVER_OWNED_AUTHORITY_METADATA_KINDS = frozenset(
     {"grabowski.work_lane", BUREAU_TASK_PUBLICATION_AUTHORITY_KIND}
 )
 PUBLIC_RESERVED_AUTHORITY_METADATA_FIELDS = frozenset({
+    "path_connector_id",
     "unit_file_config_root", "executor_unit", "runtime_refresh_executor_prelaunch_acquisition_v1",
 })
 DEFAULT_RESOURCE_LIST_LIMIT = 200
@@ -1448,6 +1449,78 @@ def _public(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         "metadata_sha256": record["metadata_sha256"],
         "reclaimed_from_owner": record.get("reclaimed_from_owner"),
     }
+
+
+def _path_connector() -> str | None:
+    # Same enrolled capability as connector policy. A caller-supplied owner
+    # string (or a local call with no transport context) is not proof.
+    context = getattr(base.mcp, "get_context", None)
+    return base._transport_connector_identity(context()) if context else None
+
+
+def _bound_connector(row: sqlite3.Row) -> str | None:
+    metadata = _row_metadata(row)
+    connector = metadata.get("path_connector_id")
+    if _metadata(metadata)[1] != row["metadata_sha256"] or (
+        connector is not None and (not isinstance(connector, str) or not connector)
+    ):
+        raise RuntimeError("Resource lease metadata integrity mismatch")
+    return connector
+
+
+def _check_bound_path(row: sqlite3.Row) -> None:
+    if row["resource_key"].startswith("path:") and row["expires_at_unix"] > _now():
+        connector = _bound_connector(row)
+        if connector is not None and connector != _path_connector():
+            raise ResourceConflict(row["resource_key"], row["owner_id"], row["expires_at_unix"])
+
+
+@contextmanager
+def file_mutation(target: Path) -> Iterator[None]:
+    """Serialize authorization through publication with native lease turnover."""
+    key = f"path:{target}"
+    connector = _path_connector()
+    with closing(_database()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        now = _now()
+        _check_work_lane_path_scope_conflicts(
+            db, keys=[key], owner="", metadata={}, now=now,
+        )
+        row = db.execute(
+            "SELECT * FROM leases WHERE resource_key=? AND expires_at_unix>?",
+            (key, now),
+        ).fetchone()
+        if row is not None and (connector is None or _bound_connector(row) != connector):
+            raise ResourceConflict(key, row["owner_id"], row["expires_at_unix"])
+        yield
+
+
+def peer_command_prefix() -> list[str]:
+    """Pin existing peer files read-only at launch, without interpreting shell text.
+
+    This is a launch snapshot for direct connector reservations. It does not
+    revoke running processes or turn arbitrary commands into leased tasks.
+    """
+    connector = _path_connector()
+    if not RESOURCE_DB.exists():
+        return []
+    mounts = []
+    with closing(_database()) as db:
+        for row in db.execute(
+            "SELECT * FROM leases WHERE resource_key>=? AND resource_key<? "
+            "AND expires_at_unix>? ORDER BY resource_key", ("path:", "path;", _now()),
+        ):
+            peer = _bound_connector(row)
+            if peer is None or peer == connector:
+                continue
+            path = Path(row["resource_key"].removeprefix("path:"))
+            if path.is_file() and not path.is_symlink():
+                mounts.extend(["--ro-bind", str(path), str(path)])
+    if not mounts:
+        return []
+    from grabowski_agent_sandbox import require_bwrap
+
+    return [str(require_bwrap()), "--die-with-parent", "--bind", "/", "/", *mounts, "--"]
 
 
 def _row_metadata(row: sqlite3.Row) -> dict[str, Any]:
@@ -6903,6 +6976,10 @@ def acquire_resources(
                             f"Expired same-owner lease changed before reacquisition: {key}"
                         )
                     live = row["expires_at_unix"] > now
+                    if live and key.startswith("path:") and (
+                        _bound_connector(row) != sanitized_metadata.get("path_connector_id")
+                    ):
+                        raise ResourceConflict(key, row["owner_id"], row["expires_at_unix"])
                     critical_reentry = live and any(
                         key.startswith(prefix)
                         for prefix in NONRENEWABLE_CRITICAL_RESOURCE_PREFIXES
@@ -8515,6 +8592,7 @@ def renew_resources(
                     row
                 ) != expected_by_key[key]:
                     raise RuntimeError(f"Resource lease changed before renew: {key}")
+                _check_bound_path(row)
                 row_metadata = _row_metadata(row)
                 branch_attempt = row_metadata.get(BRANCH_MUTATION_ATTEMPT_METADATA_KEY)
                 if branch_attempt is not None:
@@ -8907,6 +8985,7 @@ def release_resources(
                     row
                 ) != expected_by_key[key]:
                     raise RuntimeError(f"Resource lease changed before release: {key}")
+                _check_bound_path(row)
                 row_metadata = _row_metadata(row)
                 branch_attempt = row_metadata.get(BRANCH_MUTATION_ATTEMPT_METADATA_KEY)
                 if branch_attempt is not None:
@@ -9395,6 +9474,10 @@ def grabowski_resource_acquire(
             )
     normalized_resource_keys = _public_repository_scope_keys(resource_keys, metadata)
     operator._require_operator_mutation("resource_lease")
+    if any(key.startswith("path:") for key in normalized_resource_keys):
+        connector = _path_connector()
+        if connector is not None:
+            metadata = {**(metadata or {}), "path_connector_id": connector}
     result = acquire_resources(
         owner_id,
         normalized_resource_keys,

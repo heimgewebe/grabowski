@@ -8154,11 +8154,29 @@ def grabowski_browser_profile_read(
     return result
 
 
+@contextmanager
+def _file_mutation(target: Path) -> Iterator[bool]:
+    import grabowski_resources
+
+    with grabowski_resources.file_mutation(target):
+        current, exists = _resolve_write_target(str(target))
+        if current != target:
+            raise RuntimeError("Write target changed while awaiting its lease")
+        yield exists
+
+
 @mcp.tool(name="grabowski_create_text", annotations=CREATE_ANNOTATIONS)
 def grabowski_create_text(path: str, content: str) -> dict[str, Any]:
     """Use this when a new UTF-8 text file must be created inside an allowed write root. It fails if the path already exists."""
-    target, exists = _resolve_write_target(path)
+    target, _ = _resolve_write_target(path)
     _require_mutations_enabled("file_write", path=str(target))
+    with _file_mutation(target) as exists:
+        return _leased_create_text(target, exists, content)
+
+
+def _leased_create_text(
+    target: Path, exists: bool, content: str,
+) -> dict[str, Any]:
     if exists:
         raise FileExistsError(f"Refusing to overwrite existing path: {target}")
 
@@ -8230,8 +8248,15 @@ def grabowski_replace_text(
     path: str, content: str, expected_sha256: str
 ) -> dict[str, Any]:
     """Use this when an existing allowed UTF-8 text file must be replaced atomically. The exact SHA-256 returned by grabowski_read_text or grabowski_stat is required."""
-    target, exists = _resolve_write_target(path)
+    target, _ = _resolve_write_target(path)
     _require_mutations_enabled("file_write", path=str(target))
+    with _file_mutation(target) as exists:
+        return _leased_replace_text(target, exists, content, expected_sha256)
+
+
+def _leased_replace_text(
+    target: Path, exists: bool, content: str, expected_sha256: str,
+) -> dict[str, Any]:
     if not exists:
         raise FileNotFoundError(f"Use grabowski_create_text for new files: {target}")
 
@@ -8324,8 +8349,15 @@ def grabowski_remove_path(
     expected_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Remove one allowed regular file or empty directory into quarantine for audit-backed restoration."""
-    target, exists = _resolve_write_target(path)
+    target, _ = _resolve_write_target(path)
     _require_mutations_enabled("file_delete", path=str(target))
+    with _file_mutation(target) as exists:
+        return _leased_remove_path(target, exists, expected_type, expected_sha256)
+
+
+def _leased_remove_path(
+    target: Path, exists: bool, expected_type: str, expected_sha256: str | None,
+) -> dict[str, Any]:
     if not exists:
         raise FileNotFoundError(f"Removal target is missing: {target}")
     snapshot = _removal_snapshot(target, expected_type, expected_sha256)
@@ -8401,8 +8433,15 @@ def grabowski_restore_removed_path(transaction_id: str) -> dict[str, Any]:
     raw_path = source.get("path")
     if not isinstance(raw_path, str):
         raise ValueError("Audit transaction has no target path")
-    target, exists = _resolve_write_target(raw_path)
+    target, _ = _resolve_write_target(raw_path)
     _require_mutations_enabled("file_delete", path=str(target))
+    with _file_mutation(target) as exists:
+        return _leased_restore_removed_path(target, exists, source, transaction_id)
+
+
+def _leased_restore_removed_path(
+    target: Path, exists: bool, source: dict[str, Any], transaction_id: str,
+) -> dict[str, Any]:
     if exists:
         raise FileExistsError(f"Restore target already exists: {target}")
 
@@ -8513,8 +8552,15 @@ def grabowski_destroy_path(
     _require_capability("file_destroy")
     if confirmation != "permanently-delete":
         raise ValueError("confirmation must be exactly 'permanently-delete'")
-    target, exists = _resolve_write_target(path)
+    target, _ = _resolve_write_target(path)
     _require_mutations_enabled("file_destroy", path=str(target))
+    with _file_mutation(target) as exists:
+        return _leased_destroy_path(target, exists, expected_type, expected_sha256)
+
+
+def _leased_destroy_path(
+    target: Path, exists: bool, expected_type: str, expected_sha256: str | None,
+) -> dict[str, Any]:
     if not exists:
         raise FileNotFoundError(f"Destroy target is missing: {target}")
     snapshot = _removal_snapshot(target, expected_type, expected_sha256)
@@ -8582,8 +8628,15 @@ def grabowski_rollback_text(transaction_id: str) -> dict[str, Any]:
     raw_path = source.get("path")
     if not isinstance(raw_path, str):
         raise ValueError("Audit transaction has no target path")
-    target, exists = _resolve_write_target(raw_path)
+    target, _ = _resolve_write_target(raw_path)
     _require_mutations_enabled("rollback_text", path=str(target))
+    with _file_mutation(target) as exists:
+        return _leased_rollback_text(target, exists, source, transaction_id)
+
+
+def _leased_rollback_text(
+    target: Path, exists: bool, source: dict[str, Any], transaction_id: str,
+) -> dict[str, Any]:
     if not exists:
         raise FileNotFoundError(f"Rollback target is missing: {target}")
 
