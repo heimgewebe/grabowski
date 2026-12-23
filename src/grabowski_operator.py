@@ -5630,10 +5630,11 @@ def _run(
     timeout_seconds: int,
     max_output_bytes: int,
     environment: dict[str, str] | None = None,
+    prefix: list[str] | None = None,
 ) -> dict[str, Any]:
     started = time.monotonic()
     process = subprocess.Popen(
-        argv,
+        (prefix or []) + argv,
         cwd=cwd,
         env=_safe_environment() if environment is None else environment,
         stdin=subprocess.DEVNULL,
@@ -8309,12 +8310,15 @@ def grabowski_terminal_run(
         max_output_bytes=output_limit,
         surface="grabowski_terminal_run",
     )
+    import grabowski_resources
+
     result = _run(
         command,
         cwd=working_directory,
         timeout_seconds=timeout,
         max_output_bytes=output_limit,
         environment=_terminal_environment(),
+        prefix=grabowski_resources.peer_command_prefix(),
     )
     result["synchronous_contract"] = _synchronous_public_contract(
         surface="grabowski_terminal_run"
@@ -8408,6 +8412,8 @@ def _start_job(
     deployment_observer_request: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Start an already-authorized durable job."""
+    import grabowski_resources
+
     working_directory = _resolve_cwd(cwd)
     command = _validate_argv(argv, cwd=working_directory)
     bureau_runtime_refresh_executor.reject_generic_runtime_refresh_execution(
@@ -8500,6 +8506,7 @@ def _start_job(
                 })
     # Complete origin allocation before publishing a canonical job footprint:
     # an unsuccessful bootstrap cannot leave missing-metadata review stubs.
+    peer_prefix = grabowski_resources.peer_command_prefix()
     directory = _jobs_root() / unit
     stdout_path = directory / "stdout.log"
     stderr_path = directory / "stderr.log"
@@ -8751,7 +8758,7 @@ def _start_job(
     if "expected_head" in finalization_contract:
         environment["GRABOWSKI_JOB_EXPECTED_HEAD"] = finalization_contract["expected_head"]
     systemd_argv.extend(f"--setenv={key}={value}" for key, value in environment.items())
-    systemd_argv.extend(["--", *command_identity.systemd_escape_argv(command)])
+    systemd_argv.extend(["--", *command_identity.systemd_escape_argv(peer_prefix + command)])
     result = _run(
         systemd_argv,
         cwd=HOME,
