@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import fcntl
 import hashlib
 import hmac
@@ -1300,7 +1300,7 @@ def _launch_argv(record: dict[str, Any], writable_paths: list[Path]) -> list[str
 
 
 def _insert(record: dict[str, Any]) -> None:
-    with _database() as connection:
+    with closing(_database()) as connection, connection:
         connection.execute(
             """
             INSERT INTO workers(
@@ -1324,7 +1324,7 @@ def _insert(record: dict[str, Any]) -> None:
 
 def _row(worker_id: str) -> dict[str, Any]:
     identifier = _validate_worker_id(worker_id)
-    with _database() as connection:
+    with closing(_database()) as connection, connection:
         row = connection.execute(
             "SELECT * FROM workers WHERE worker_id=?", (identifier,)
         ).fetchone()
@@ -1351,7 +1351,7 @@ def _update(
         updates.append("last_observation_json=?")
         values.append(_canonical_json(observation))
     values.append(_validate_worker_id(worker_id))
-    with _database() as connection:
+    with closing(_database()) as connection, connection:
         connection.execute(
             f"UPDATE workers SET {', '.join(updates)} WHERE worker_id=?", values
         )
@@ -8731,13 +8731,14 @@ def browser_semantic_gateway(
             not selection or set(selection) != BROWSER_EXACT_FILTER_KEYS | (BROWSER_CONTEXT_FILTER_KEYS if contextual else frozenset())
             or selection["role"] not in {"button", "menuitem"}):
         raise ValueError("audio download requires an exact origin-bound button or menuitem")
-    if action_kind in BROWSER_NATIVE_FORM_ACTIONS and selection and selection.get("role") in {"button", "menuitem", "gridcell", "treeitem"}:
-        raise ValueError("native form action requires a field role")
+    if action_kind in BROWSER_NATIVE_FORM_ACTIONS:
+        if not selection or set(selection) != BROWSER_EXACT_FILTER_KEYS:
+            raise ValueError("native form action requires exact origin, role and field name")
+        if selection["role"] in {"button", "menuitem", "gridcell", "treeitem"}:
+            raise ValueError("native form action requires a field role")
     if ((action_kind in BROWSER_NATIVE_FORM_ACTIONS | BROWSER_EXACT_POINTER_ACTIONS
          or (action_kind == "read_value" and selection and selection["role"] != "visual"))
             and snapshot_id is None and element_id is None):
-        if action_kind in BROWSER_NATIVE_FORM_ACTIONS and (not selection or set(selection) != BROWSER_EXACT_FILTER_KEYS):
-            raise ValueError("native form action requires exact origin, role and field name")
         fresh = browser_semantic_observe(
             identifier, timeout_seconds=timeout_seconds, observation_filter=selection,
         )

@@ -6857,6 +6857,42 @@ globalThis.fetch = async url => ({
         self.assertFalse(audit_record["retry_authorized"])
         self.assertEqual(result_payload["audit"]["outcome"]["record_sha256"], "a" * 64)
 
+    def test_worker_database_connections_close_after_use(self) -> None:
+        opened = []
+        connect = workers._database
+
+        def track():
+            connection = connect()
+            opened.append(connection)
+            return connection
+
+        with patch.object(workers, "_database", side_effect=track):
+            worker = self._running_browser(port=9766)
+            workers._row(worker["worker_id"])
+            with self.assertRaises(sqlite3.IntegrityError):
+                workers._insert(workers._row(worker["worker_id"]))
+        self.assertTrue(opened)
+        for connection in opened:
+            with self.assertRaises(sqlite3.ProgrammingError):
+                connection.execute("SELECT 1")
+
+    def test_native_handles_do_not_replace_origin_binding(self) -> None:
+        selection = {"role": "combobox", "name_contains": "Visibility"}
+        for action in ("set_native_value", "verify_native_value"):
+            with self.subTest(action=action), patch.object(
+                workers.operator, "_require_operator_capability"
+            ), patch.object(workers, "browser_semantic_act") as act, patch.object(
+                workers, "browser_semantic_observe"
+            ) as observe:
+                with self.assertRaisesRegex(ValueError, "exact origin, role and field name"):
+                    workers.browser_semantic_gateway(
+                        "a" * 20, "act", action_kind=action, observation_filter=selection,
+                        snapshot_id="bsid2_" + "b" * 64, element_id="beid1_" + "c" * 64,
+                        text_value="Private",
+                    )
+                observe.assert_not_called()
+                act.assert_not_called()
+
     def test_browser_exact_control_name_limit(self):
         for name in ("x" * 159, "😀" * 79, "Download"):
             workers._require_exact_browser_control_name({"name_contains": name})
