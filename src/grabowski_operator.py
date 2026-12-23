@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import concurrent.futures
+import contextvars
 import ctypes
 import errno
 import faulthandler
@@ -2989,6 +2990,9 @@ def _submit_sync_tool_call(
         tool_name,
         drain_neutral=drain_neutral,
     ).submit(
+        # Preserve the authenticated FastMCP request across the thread hop.
+        # A fresh context per submission also isolates reused worker threads.
+        contextvars.copy_context().run,
         call_runner,
         original,
         args,
