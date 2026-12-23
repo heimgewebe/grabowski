@@ -21,7 +21,7 @@ import threading
 import grabowski_worker_process as worker_process
 import time
 import uuid
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import urlsplit
 
 import grabowski_mcp as base
@@ -103,13 +103,19 @@ def _canonical_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def _database() -> sqlite3.Connection:
+@contextmanager
+def _database() -> Iterator[sqlite3.Connection]:
     if WORKER_STATE.is_symlink():
         raise PermissionError("Worker state directory may not be a symlink")
     WORKER_STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
     if WORKER_DB.is_symlink():
         raise PermissionError("Worker database may not be a symlink")
-    connection = sqlite3.connect(WORKER_DB, timeout=10)
+    with closing(sqlite3.connect(WORKER_DB, timeout=10)) as connection, connection:
+        _initialize_worker_database(connection)
+        yield connection
+
+
+def _initialize_worker_database(connection: sqlite3.Connection) -> None:
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA journal_mode=WAL")
     connection.execute("PRAGMA synchronous=FULL")
@@ -152,11 +158,9 @@ def _database() -> sqlite3.Connection:
             "INSERT INTO metadata(key, value) VALUES('schema_version', '1')"
         )
     elif row["value"] != "1":
-        connection.close()
         raise RuntimeError("Unsupported worker database schema")
     connection.commit()
     os.chmod(WORKER_DB, 0o600)
-    return connection
 
 
 def _read_database() -> sqlite3.Connection | None:
@@ -1300,7 +1304,7 @@ def _launch_argv(record: dict[str, Any], writable_paths: list[Path]) -> list[str
 
 
 def _insert(record: dict[str, Any]) -> None:
-    with closing(_database()) as connection, connection:
+    with _database() as connection:
         connection.execute(
             """
             INSERT INTO workers(
@@ -1324,7 +1328,7 @@ def _insert(record: dict[str, Any]) -> None:
 
 def _row(worker_id: str) -> dict[str, Any]:
     identifier = _validate_worker_id(worker_id)
-    with closing(_database()) as connection, connection:
+    with _database() as connection:
         row = connection.execute(
             "SELECT * FROM workers WHERE worker_id=?", (identifier,)
         ).fetchone()
@@ -1351,7 +1355,7 @@ def _update(
         updates.append("last_observation_json=?")
         values.append(_canonical_json(observation))
     values.append(_validate_worker_id(worker_id))
-    with closing(_database()) as connection, connection:
+    with _database() as connection:
         connection.execute(
             f"UPDATE workers SET {', '.join(updates)} WHERE worker_id=?", values
         )

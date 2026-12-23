@@ -6860,19 +6860,26 @@ globalThis.fetch = async url => ({
 
     def test_worker_database_connections_close_after_use(self) -> None:
         opened = []
-        connect = workers._database
+        connect = sqlite3.connect
 
-        def track():
-            connection = connect()
-            opened.append(connection)
+        def track(database, *args, **kwargs):
+            connection = connect(database, *args, **kwargs)
+            if database == workers.WORKER_DB:
+                opened.append(connection)
             return connection
 
-        with patch.object(workers, "_database", side_effect=track):
+        with patch.object(sqlite3, "connect", side_effect=track):
             worker = self._running_browser(port=9766)
             workers._row(worker["worker_id"])
             with self.assertRaises(sqlite3.IntegrityError):
                 workers._insert(workers._row(worker["worker_id"]))
-        self.assertTrue(opened)
+            self.assertTrue(opened)
+            broken = workers.WORKER_STATE / "broken.db"
+            broken.write_bytes(b"not a database" * 32)
+            before = len(opened)
+            with patch.object(workers, "WORKER_DB", broken), self.assertRaises(sqlite3.DatabaseError):
+                workers._row(worker["worker_id"])
+            self.assertEqual(len(opened), before + 1)
         for connection in opened:
             with self.assertRaises(sqlite3.ProgrammingError):
                 connection.execute("SELECT 1")
