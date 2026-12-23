@@ -52,7 +52,8 @@ HEIM_PC_JOB_EVIDENCE = (
     'echo "now=$(date +%s)"; '
     'echo "uptime=$(cut -d. -f1 /proc/uptime)"; '
     "systemctl --user show chronik-outbox-import.service "
-    "-p Result -p ExecMainExitTimestamp --timestamp=unix; "
+    "-p Result -p ExecMainExitTimestamp -p ActiveState -p ExecMainStartTimestamp "
+    "--timestamp=unix; "
     'echo "backup=$(head -c 4096 '
     '$HOME/.local/state/grabowski/recovery/last-server-recovery.json | tr -d \'\\n\')"'
 )
@@ -251,6 +252,12 @@ def heim_pc_jobs(evidence: dict[str, str] | None, state: dict) -> dict[str, bool
     uptime = evidence.get("uptime", "")
     if not uptime.isdigit() or int(uptime) < IMPORT_MAX_AGE:
         import_ok = None  # just booted: give the 2-minute timer time to run
+    elif evidence.get("ActiveState") == "activating":
+        # A run in progress has no exit time yet (systemd clears it at start),
+        # so it says nothing about freshness: unknown while it started within
+        # the window, stale once it hangs beyond it.
+        started = _unix(evidence.get("ExecMainStartTimestamp"))
+        import_ok = None if started is not None and now - started <= IMPORT_MAX_AGE else False
     else:
         exited = _unix(evidence.get("ExecMainExitTimestamp"))
         import_ok = (
