@@ -3012,6 +3012,115 @@ class TaskTests(unittest.TestCase):
                 [marker, marker_2, expected_terminal],
             )
 
+    def _chronik_blocked_events(self, outbox_root: Path, task_id: str, attempt: int) -> list[dict]:
+        path = (
+            outbox_root / "grabowski" / "chronik-outbox"
+            / f"grabowski_task-{task_id}-a{attempt}.jsonl"
+        )
+        if not path.exists():
+            return []
+        events = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+        return [event for event in events if event["kind"] == "agent.run.blocked"]
+
+    def _stored_task_row(self, task_id: str) -> dict:
+        with sqlite3.connect(self.database) as connection:
+            connection.row_factory = sqlite3.Row
+            return dict(
+                connection.execute("SELECT * FROM tasks WHERE task_id=?", (task_id,)).fetchone()
+            )
+
+    def test_chronik_repeated_outcome_unknown_observation_keeps_one_event(self) -> None:
+        outbox_root = self.root / "chronik-repeat-state"
+        launcher = _launcher()
+        launcher["outcome_unknown"] = True
+        with patch.object(tasks.fleet, "fleet_host", return_value=LOCAL_HOST), patch.object(
+            tasks, "_dispatch", return_value=launcher
+        ), patch.object(tasks.base, "_append_audit"), patch.object(
+            tasks, "_require_recovery_gate", return_value={"checked_at_unix": 141}
+        ), patch.object(tasks, "_now", return_value=1_000):
+            result = tasks.grabowski_task_start(
+                "local", ["/bin/true"], cwd=str(self.root), runtime_seconds=60,
+                chronik_outbox=True, chronik_outbox_state_root=str(outbox_root),
+                chronik_operation="implement",
+            )
+        task_id = result["task"]["task_id"]
+        first = self._chronik_blocked_events(outbox_root, task_id, 1)
+        self.assertEqual(len(first), 1)
+        self.assertNotIn(
+            tasks.CHRONIK_BLOCKED_OBSERVATION_KEY, tasks._public(self._stored_task_row(task_id))["launcher"]
+        )
+
+        # Repeated identical observations of the same attempt: the row records
+        # the newer observation, Chronik keeps exactly the first event.
+        for observed_at in (1_300, 1_600):
+            with patch.object(tasks, "_now", return_value=observed_at):
+                tasks._set_state(
+                    task_id, "outcome_unknown",
+                    observation={"state": "outcome_unknown", "observed_at_unix": observed_at},
+                )
+            self.assertEqual(self._stored_task_row(task_id)["updated_at_unix"], observed_at)
+            self.assertEqual(self._chronik_blocked_events(outbox_root, task_id, 1), first)
+
+        # A row persisted before the anchor existed reuses its last update time,
+        # which is the time of the blocked event it already emitted.
+        row = self._stored_task_row(task_id)
+        stored_launcher = json.loads(row["launcher_json"])
+        stored_launcher.pop(tasks.CHRONIK_BLOCKED_OBSERVATION_KEY)
+        legacy_event_time = 1_000
+        with sqlite3.connect(self.database) as connection:
+            connection.execute(
+                "UPDATE tasks SET launcher_json=?, updated_at_unix=? WHERE task_id=?",
+                (json.dumps(stored_launcher), legacy_event_time, task_id),
+            )
+        with patch.object(tasks, "_now", return_value=1_900):
+            tasks._set_state(task_id, "outcome_unknown")
+        self.assertEqual(self._chronik_blocked_events(outbox_root, task_id, 1), first)
+
+        # A new attempt is a real state change and gets its own blocked event.
+        with patch.object(tasks, "_now", return_value=2_200):
+            tasks._set_state(
+                task_id, "outcome_unknown",
+                launcher={"returncode": 0, "stdout": "", "stderr": "", "timed_out": False,
+                          "outcome_unknown": True},
+                attempt=2,
+            )
+        second = self._chronik_blocked_events(outbox_root, task_id, 2)
+        self.assertEqual(len(second), 1)
+        self.assertNotEqual(second[0]["event_id"], first[0]["event_id"])
+        self.assertEqual(self._chronik_blocked_events(outbox_root, task_id, 1), first)
+
+    def test_chronik_later_outcome_evidence_still_recorded_after_blocked(self) -> None:
+        outbox_root = self.root / "chronik-late-outcome-state"
+        launcher = _launcher()
+        launcher["outcome_unknown"] = True
+        with patch.object(tasks.fleet, "fleet_host", return_value=LOCAL_HOST), patch.object(
+            tasks, "_dispatch", return_value=launcher
+        ), patch.object(tasks.base, "_append_audit"), patch.object(
+            tasks, "_require_recovery_gate", return_value={"checked_at_unix": 141}
+        ):
+            result = tasks.grabowski_task_start(
+                "local", ["/bin/true"], cwd=str(self.root), runtime_seconds=60,
+                chronik_outbox=True, chronik_outbox_state_root=str(outbox_root),
+                chronik_operation="implement",
+            )
+        task_id = result["task"]["task_id"]
+        with patch.object(tasks, "_now", return_value=tasks._now() + 600):
+            tasks._set_state(task_id, "outcome_unknown")
+        self.assertEqual(len(self._chronik_blocked_events(outbox_root, task_id, 1)), 1)
+
+        # Later outcome evidence for the same attempt must still terminalize and
+        # be captured; the blocked suppression never hides a resolved outcome.
+        with patch.object(tasks.base, "_append_audit"):
+            final = tasks._set_state(task_id, "failed")
+        self.assertEqual(final["state"], "failed")
+        path = (
+            outbox_root / "grabowski" / "chronik-outbox"
+            / f"grabowski_task-{task_id}-a1.jsonl"
+        )
+        kinds = [json.loads(line)["kind"] for line in path.read_text().splitlines() if line.strip()]
+        self.assertEqual(kinds.count("agent.run.blocked"), 1)
+        self.assertEqual(kinds.count("agent.run.failed"), 1)
+
     def test_chronik_context_derives_repository_from_canonical_repo_claim(self) -> None:
         result = {"returncode": 0, "stdout": "git@github.com:heimgewebe/chronik.git\n", "stderr": "", "timed_out": False}
         with patch.object(tasks.fleet, "fleet_host", return_value=LOCAL_HOST), patch.object(tasks.operator, "_run", return_value=result) as run:
