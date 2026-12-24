@@ -1056,6 +1056,10 @@ TASK_STATES = {
 }
 CHRONIK_RETAINED_SOURCE_EXPECTATION_KEY = "_chronik_retained_source_expected_v1"
 CHRONIK_RETAINED_SOURCE_EXPECTATION_SCHEMA_VERSION = 1
+# Private, per-attempt anchor of the first outcome_unknown observation. Repeated
+# identical observations of the same attempt reuse it as the Chronik event time,
+# so the blocked event keeps one identity instead of one per observation.
+CHRONIK_BLOCKED_OBSERVATION_KEY = "_chronik_blocked_observation_v1"
 TASK_STATE_PROJECTIONS: dict[str, tuple[str, ...]] = {
     # "active" is current execution truth, not retained recovery history.
     "active": ("launching", "running"),
@@ -8127,6 +8131,54 @@ def _chronik_retained_source_expectations(record: dict[str, Any]) -> list[dict[s
     return expectations
 
 
+def _chronik_blocked_observation_anchor(
+    launcher: Any, attempt: int
+) -> int | None:
+    if not isinstance(launcher, dict):
+        return None
+    anchor = launcher.get(CHRONIK_BLOCKED_OBSERVATION_KEY)
+    if not isinstance(anchor, dict) or set(anchor) != {"attempt", "observed_at_unix"}:
+        return None
+    anchor_attempt = anchor["attempt"]
+    observed_at = anchor["observed_at_unix"]
+    if (
+        isinstance(anchor_attempt, bool) or not isinstance(anchor_attempt, int)
+        or isinstance(observed_at, bool) or not isinstance(observed_at, int)
+        or anchor_attempt != attempt or observed_at < 0
+    ):
+        return None
+    return observed_at
+
+
+def _chronik_blocked_observation_time(
+    current: dict[str, Any], attempt: int, now: int
+) -> int:
+    """Event time of the attempt's blocked observation, stable across repeats.
+
+    A fresh entry into outcome_unknown is anchored at the transition time. A
+    repeated observation of the same attempt keeps the stored anchor. Rows that
+    predate the anchor reuse their last persisted update time, which is exactly
+    the time of the blocked event already emitted for that observation.
+    """
+    try:
+        stored_launcher = json.loads(str(current.get("launcher_json") or "null"))
+    except json.JSONDecodeError:
+        stored_launcher = None
+    same_attempt_unknown = (
+        current.get("state") == "outcome_unknown"
+        and int(current["attempt"]) == attempt
+    )
+    if not same_attempt_unknown:
+        return now
+    anchor = _chronik_blocked_observation_anchor(stored_launcher, attempt)
+    if anchor is not None:
+        return anchor
+    previous = current.get("updated_at_unix")
+    if isinstance(previous, int) and not isinstance(previous, bool) and previous >= 0:
+        return previous
+    return now
+
+
 def _chronik_retained_source_expected(record: dict[str, Any]) -> bool:
     return bool(_chronik_retained_source_expectations(record))
 
@@ -8141,6 +8193,7 @@ def _public(record: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(launcher, dict):
         raise RuntimeError("Stored task launcher is invalid")
     launcher.pop(CHRONIK_RETAINED_SOURCE_EXPECTATION_KEY, None)
+    launcher.pop(CHRONIK_BLOCKED_OBSERVATION_KEY, None)
     return {
         "task_id": record["task_id"],
         "host": record["host"],
@@ -9000,6 +9053,23 @@ def _set_state(
         ]
         launcher = selected_launcher
 
+    now = _now()
+    chronik_event_time: int | None = None
+    if state == "outcome_unknown":
+        selected_attempt = int(current["attempt"] if attempt is None else attempt)
+        chronik_event_time = _chronik_blocked_observation_time(
+            current, selected_attempt, now
+        )
+        if launcher is None:
+            raise RuntimeError("Stored task launcher is invalid")
+        launcher = {
+            **launcher,
+            CHRONIK_BLOCKED_OBSERVATION_KEY: {
+                "attempt": selected_attempt,
+                "observed_at_unix": chronik_event_time,
+            },
+        }
+
     if _is_terminal_state(state):
         # The existing lifecycle receipt outlives managed stdout cleanup.
         # Only the native admitted release or exact immutable compatibility
@@ -9051,7 +9121,7 @@ def _set_state(
         )
         return _apply_terminalization_projection(terminalization)
     updates = ["state=?", "updated_at_unix=?"]
-    values: list[Any] = [state, _now()]
+    values: list[Any] = [state, now]
     if launcher is not None:
         updates.append("launcher_json=?")
         values.append(_canonical_json(launcher))
@@ -9089,7 +9159,11 @@ def _set_state(
         )
         connection.commit()
     updated = _row_raw(identifier)
-    chronik.record_task_state_safely(updated, state)
+    chronik_record = updated
+    if chronik_event_time is not None:
+        # Only the Chronik view is re-timed; the row keeps its observation time.
+        chronik_record = {**updated, "updated_at_unix": chronik_event_time}
+    chronik.record_task_state_safely(chronik_record, state)
     return updated
 
 def _task_terminal_journal_evidence(
