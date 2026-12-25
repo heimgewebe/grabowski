@@ -1907,7 +1907,8 @@ def _revalidated_pr_base_converge_cas_failure(
     returncode = failure.get("push_returncode")
     readback = failure.get("remote_readback")
     valid = (
-        failure.get("schema_version") == 1
+        type(failure.get("schema_version")) is int
+        and failure.get("schema_version") == 1
         and failure.get("outcome") in {"not_applied_proven", "outcome_unknown"}
         and (
             (phase, code) == ("unknown", "evidence_missing")
@@ -1947,7 +1948,8 @@ def _revalidated_pr_base_converge_cas_failure(
         and (
             failure.get("outcome") != "not_applied_proven"
             or _pr_base_converge_not_applied_supported(
-                returncode, old_head, readback.get("head_sha")
+                returncode, old_head, readback.get("head_sha"),
+                readback.get("pr_head_sha"),
             )
         )
     )
@@ -9164,14 +9166,15 @@ def _pr_base_converge_outcome_matches_effects(
 
 
 def _pr_base_converge_not_applied_supported(
-    returncode: Any, old_head: Any, head_after: Any
+    returncode: Any, old_head: Any, head_after: Any, pr_head_after: Any
 ) -> bool:
     """``not_applied_proven`` needs its own evidence, as the producer defines it.
 
     The CAS is only proven not applied when the push itself failed (an integer
-    result other than zero) and the authoritative post-push head readback still
-    equals the expected old head.  Absent, foreign or null observations do not
-    prove absence of an effect.
+    result other than zero) and the authoritative post-push readback of both
+    the head branch and the pull ref still equals the expected old head.
+    Absent, foreign, null or mutually inconsistent observations do not prove
+    absence of an effect.
     """
     return (
         type(returncode) is int
@@ -9179,6 +9182,7 @@ def _pr_base_converge_not_applied_supported(
         and isinstance(old_head, str)
         and _PR_BASE_CONVERGE_SHA_RE.fullmatch(old_head) is not None
         and head_after == old_head
+        and pr_head_after == old_head
     )
 
 
@@ -9267,10 +9271,12 @@ def _pr_base_converge_cas_failure_projection(
         for key in ("base_sha", "head_sha", "pr_head_sha")
     }
     if outcome == "not_applied_proven" and not _pr_base_converge_not_applied_supported(
-        returncode, expected_old_head, remote_readback["head_sha"]
+        returncode, expected_old_head, remote_readback["head_sha"],
+        remote_readback["pr_head_sha"],
     ):
         # The claimed absence of an effect is not supported by the persisted
-        # evidence (null/foreign post-push head, zero or missing push result):
+        # evidence (null/foreign post-push head or pull ref, zero or missing
+        # push result):
         # report an unknown outcome instead of a stronger claim.
         outcome, effect_proven, effect_not_applied_proven = "outcome_unknown", None, None
     return {

@@ -12795,6 +12795,15 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
              dict(self.stale_failure)),
             ("head-absent", {"remote_readback": dict(readback)},
              dict(self.stale_failure)),
+            ("pr-head-merge", {"remote_readback": dict(
+                readback, head_sha="a" * 40, pr_head_sha="c" * 40)},
+             dict(self.stale_failure)),
+            ("pr-head-null", {"remote_readback": dict(
+                readback, head_sha="a" * 40, pr_head_sha=None)},
+             dict(self.stale_failure)),
+            ("pr-head-absent", {"remote_readback": {
+                "base_sha": "e" * 40, "head_sha": "a" * 40}},
+             dict(self.stale_failure)),
             ("push-returncode-zero", None, dict(self.stale_failure, returncode=0)),
             ("push-returncode-missing", None,
              {k: v for k, v in self.stale_failure.items() if k != "returncode"}),
@@ -12831,6 +12840,8 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
         cases = (
             ("head-null", dict(failure, remote_readback=dict(readback, head_sha=None)), "a" * 40),
             ("head-foreign", dict(failure, remote_readback=dict(readback, head_sha="f" * 40)), "a" * 40),
+            ("pr-head-null", dict(failure, remote_readback=dict(readback, pr_head_sha=None)), "a" * 40),
+            ("pr-head-foreign", dict(failure, remote_readback=dict(readback, pr_head_sha="f" * 40)), "a" * 40),
             ("returncode-zero", dict(failure, push_returncode=0), "a" * 40),
             ("returncode-null", dict(failure, push_returncode=None), "a" * 40),
             ("old-head-null", failure, None),
@@ -12850,12 +12861,45 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
                 result["output"],
                 cas_failure=dict(failure, remote_readback=dict(readback, head_sha=None)),
             )),
+            ("output-pr-head-foreign", dict(
+                result["output"],
+                cas_failure=dict(
+                    failure, remote_readback=dict(readback, pr_head_sha="f" * 40)
+                ),
+            )),
         ):
             receipt = dict(result["receipt"], output_sha256=grips.sha256_json(output))
             with self.subTest(case=label):
                 with self.assertRaisesRegex(RuntimeError, "closed type"):
                     grips._pr_base_converge_result_readback_projection(
                         {"status": result["status"], "receipt": receipt, "output": output}
+                    )
+
+    def test_readback_rejects_non_integer_schema_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._run(
+                tmp, FakePrBaseConvergeGh(), status="not_applied_proven",
+                returncode=1, push_failure=dict(self.stale_failure),
+            )
+        failure = dict(result["output"]["cas_failure"])
+        self.assertIs(1, failure["schema_version"])
+        grips._revalidated_pr_base_converge_cas_failure(failure, old_head="a" * 40)
+        for value in (True, False, None, "1", 1.0, 2, 0):
+            with self.subTest(schema_version=value):
+                with self.assertRaisesRegex(RuntimeError, "closed type"):
+                    grips._revalidated_pr_base_converge_cas_failure(
+                        dict(failure, schema_version=value), old_head="a" * 40
+                    )
+                output = dict(
+                    result["output"], cas_failure=dict(failure, schema_version=value)
+                )
+                receipt = dict(
+                    result["receipt"], output_sha256=grips.sha256_json(output)
+                )
+                with self.assertRaisesRegex(RuntimeError, "closed type"):
+                    grips._pr_base_converge_result_readback_projection(
+                        {"status": result["status"], "receipt": receipt,
+                         "output": output}
                     )
 
     def _markerless(self, **overrides):

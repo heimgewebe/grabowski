@@ -81,8 +81,9 @@ Issue: <https://github.com/heimgewebe/grabowski/issues/1596>.
    exception codes carry an integer, failed (nonzero) push result, and `push_exception`
    never carries the exit-124 timeout sentinel.
    `not_applied_proven` is only kept when its own evidence supports it: a
-   nonzero push result and an authoritative post-push head equal to the
-   receipt-bound `old_head`. Otherwise the projection reports
+   nonzero push result and authoritative post-push readbacks of both the head
+   branch and the pull ref equal to the receipt-bound `old_head` (the producer
+   applies the same rule before it claims `not_applied_proven`). Otherwise the projection reports
    `outcome_unknown`, and the durable readback rejects the record. On the MCP surface
    the result is stored after the grip returned and can be reread with
    `grip-result-readback` and the original `receipt_sha256` without repeating

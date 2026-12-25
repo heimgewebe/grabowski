@@ -3688,7 +3688,15 @@ def _exact_base_content_git_head_cas_update_pr_head(
         evidence["push_failure"] = _pr_head_cas_push_failure_projection(
             push, head_ref=head_ref
         )
-        if head_after == head_sha and push["returncode"] != 0:
+        # Absence of an effect needs a mutually consistent readback: the
+        # branch and the pull ref (both verified equal to head_sha before
+        # dispatch) must still show the old head.  A pull ref that moved, is
+        # foreign or unreadable leaves the outcome unknown.
+        if (
+            head_after == head_sha
+            and pr_head_after == head_sha
+            and push["returncode"] != 0
+        ):
             evidence["effect_proven"] = False
             evidence["effect_not_applied_proven"] = True
             evidence["status"] = "not_applied_proven"

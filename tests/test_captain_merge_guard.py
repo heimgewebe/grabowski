@@ -2654,6 +2654,7 @@ class _ScriptedPrHeadCasGit:
         base_before: str = _CAS_BASE,
         base_after: str | None = None,
         head_after: str | None = None,
+        pr_head_after: str | None = None,
         origin_url: str = "git@github.com:heimgewebe/infra.git",
         push_urls: tuple[str, ...] = ("git@github.com:heimgewebe/infra.git",),
         push_stdout: str | None = None,
@@ -2677,6 +2678,7 @@ class _ScriptedPrHeadCasGit:
         self.base_before = base_before
         self.base_after = base_after
         self.head_after = head_after
+        self.pr_head_after = pr_head_after
         self.push_urls = push_urls
         self.origin_url = origin_url
         self.calls = []
@@ -2782,7 +2784,11 @@ class _ScriptedPrHeadCasGit:
             sha = (
                 _CAS_HEAD
                 if self.pull_reads == 1
-                else (_CAS_MERGE if self.pushed else _CAS_HEAD)
+                else (
+                    self.pr_head_after
+                    if self.pr_head_after is not None
+                    else (_CAS_MERGE if self.pushed else _CAS_HEAD)
+                )
             )
             return {
                 "returncode": 0,
@@ -3241,6 +3247,34 @@ class ExactPrHeadConvergenceCasTests(unittest.TestCase):
         self.assertEqual("not_applied_proven", evidence["status"])
         self.assertTrue(evidence["effect_not_applied_proven"])
         self.assertEqual(_CAS_HEAD, evidence["remote_readback"]["head_sha"])
+
+    def test_exact_pr_head_cas_inconsistent_pull_ref_is_never_not_applied(
+        self,
+    ) -> None:
+        for label, pr_head_after in (
+            ("pull-ref-shows-merge", _CAS_MERGE),
+            ("pull-ref-foreign", _CAS_OTHER),
+        ):
+            for push_label, kwargs in (
+                ("rejected", {"push_returncode": 1}),
+                ("exception", {"push_raises": True}),
+            ):
+                with self.subTest(case=label, push=push_label):
+                    git = _ScriptedPrHeadCasGit(
+                        push_applies=False, pr_head_after=pr_head_after, **kwargs
+                    )
+                    result, evidence = self.run_cas(git)
+                    self.assertEqual(2, result["returncode"])
+                    self.assertEqual("outcome_unknown", evidence["status"])
+                    self.assertIs(False, evidence["effect_proven"])
+                    self.assertIs(False, evidence["effect_not_applied_proven"])
+                    self.assertEqual(_CAS_HEAD, evidence["remote_readback"]["head_sha"])
+                    self.assertEqual(
+                        pr_head_after, evidence["remote_readback"]["pr_head_sha"]
+                    )
+                    self.assertEqual(
+                        1, sum(1 for call in git.calls if call[:1] == ("push",))
+                    )
 
     def test_exact_pr_head_cas_rejection_projects_bounded_stale_lease_code(
         self,
