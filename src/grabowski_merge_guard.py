@@ -3705,17 +3705,16 @@ def _exact_base_content_git_head_cas_update_pr_head(
         evidence["push_failure"] = _pr_head_cas_push_failure_projection(
             push, head_ref=head_ref
         )
-        # Absence of an effect needs target-specific refusal evidence from the
-        # push response itself (a rejected "!" porcelain line for the head
-        # ref); readback equality alone cannot exclude an applied push that
-        # another actor reverted before the reads.  In addition the branch and
-        # the pull ref (both verified equal to head_sha before dispatch) must
-        # still show the old head.  A pull ref that moved, is foreign or
-        # unreadable leaves the outcome unknown.
+        # Absence of this push's effect is proven by target-specific refusal
+        # evidence from the push response itself: a rejected ("!") porcelain
+        # line for the head ref with a refusal summary (a stale lease or a
+        # non-fast-forward is refused before sending, a remote rejection by
+        # the server) and a failed push.  The post-push readback is recorded
+        # as information only: readback equality alone could never prove
+        # absence (an applied push may have been reverted by another actor),
+        # and a head moved by a concurrent push does not weaken the refusal.
         if (
             evidence["push_failure"]["code"] in _PR_HEAD_CAS_NOT_APPLIED_CODES
-            and head_after == head_sha
-            and pr_head_after == head_sha
             and push["returncode"] != 0
         ):
             evidence["effect_proven"] = False

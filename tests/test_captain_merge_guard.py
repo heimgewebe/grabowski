@@ -3299,7 +3299,42 @@ class ExactPrHeadConvergenceCasTests(unittest.TestCase):
                     1, sum(1 for call in git.calls if call[:1] == ("push",))
                 )
 
-    def test_exact_pr_head_cas_inconsistent_pull_ref_is_never_not_applied(
+    def test_exact_pr_head_cas_refusal_proves_absence_even_when_head_moved(
+        self,
+    ) -> None:
+        # A concurrent push moved the head (and the pull ref): the lease is
+        # stale or the server rejects the update.  The target-specific refusal
+        # proves this push was not applied; the readback is only recorded.
+        for label, stdout in (
+            ("stale-lease", f"!\tHEAD:{_CAS_HEAD_REF}\t[rejected] (stale info)\n"),
+            ("remote-rejected",
+             f"!\tHEAD:{_CAS_HEAD_REF}\t[remote rejected] (pre-receive hook declined)\n"),
+        ):
+            for moved in ("head-and-pull-ref", "pull-ref-only"):
+                with self.subTest(refusal=label, moved=moved):
+                    git = _ScriptedPrHeadCasGit(
+                        push_returncode=1, push_applies=False,
+                        push_stdout=stdout, push_stderr="",
+                        head_after=_CAS_OTHER if moved == "head-and-pull-ref" else None,
+                        pr_head_after=_CAS_OTHER,
+                    )
+                    result, evidence = self.run_cas(git)
+                    self.assertEqual(1, result["returncode"])
+                    self.assertEqual("not_applied_proven", evidence["status"])
+                    self.assertIs(False, evidence["effect_proven"])
+                    self.assertIs(True, evidence["effect_not_applied_proven"])
+                    self.assertIn(
+                        evidence["push_failure"]["code"],
+                        merge_guard._PR_HEAD_CAS_NOT_APPLIED_CODES,
+                    )
+                    self.assertEqual(
+                        _CAS_OTHER, evidence["remote_readback"]["pr_head_sha"]
+                    )
+                    self.assertEqual(
+                        1, sum(1 for call in git.calls if call[:1] == ("push",))
+                    )
+
+    def test_exact_pr_head_cas_inconsistent_pull_ref_without_refusal_stays_unknown(
         self,
     ) -> None:
         for label, pr_head_after in (

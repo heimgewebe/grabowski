@@ -1936,134 +1936,17 @@ def prepare_grip_result_readback_store() -> Path:
     return _grip_result_readback_root(create=True)
 
 
-_PR_BASE_CONVERGE_CAS_FAILURE_FIELDS = (
-    "schema_version", "kind", "outcome", "phase", "code",
-    "matched_marker", "porcelain_ref_flag", "porcelain_target_line_present",
-    "push_returncode", "exception_type", "push_stdout_sha256", "push_stderr_sha256",
-    "effect_proven", "effect_not_applied_proven", "merge_sha",
-    "remote_readback", "cas_evidence_sha256",
-)
-
-
-def _revalidated_pr_base_converge_cas_failure(
-    failure: Any, *, old_head: Any
-) -> dict[str, Any]:
-    """Re-check every persisted cas_failure field against its closed type.
-
-    The receipt binding already rejects tampering; this keeps the durable
-    readback bounded even if a future producer emits an unexpected shape.
-    Any mismatch fails closed instead of being copied or silently repaired.
-    ``old_head`` is the receipt-bound expected PR head: a ``not_applied_proven``
-    outcome is only valid when its own evidence (nonzero push result and an
-    authoritative post-push head equal to ``old_head``) supports it.
-    """
-    if not isinstance(failure, dict) or failure.get("kind") != (
-        "grabowski.pr_base_converge_cas_failure"
-    ):
-        raise RuntimeError("pr-base-converge cas_failure kind is invalid")
-
-    def sha(value: Any) -> bool:
-        return value is None or (
-            isinstance(value, str) and _PR_BASE_CONVERGE_SHA_RE.fullmatch(value) is not None
-        )
-
-    def digest(value: Any) -> bool:
-        return value is None or (
-            isinstance(value, str) and _PR_BASE_CONVERGE_DIGEST_RE.fullmatch(value) is not None
-        )
-
-    def flag(value: Any) -> bool:
-        return value is None or type(value) is bool
-
-    code = failure.get("code")
-    phase = failure.get("phase")
-    marker = failure.get("matched_marker")
-    marker_codes = _pr_base_converge_marker_codes()
-    exception_type = failure.get("exception_type")
-    returncode = failure.get("push_returncode")
-    readback = failure.get("remote_readback")
-    valid = (
-        type(failure.get("schema_version")) is int
-        and failure.get("schema_version") == 1
-        and _pr_base_converge_closed_member(
-            failure.get("outcome"), {"not_applied_proven", "outcome_unknown"}
-        )
-        and (
-            (phase, code) == ("unknown", "evidence_missing")
-            or (
-                phase == grabowski_merge_guard._PR_HEAD_CAS_PUSH_FAILURE_PHASE
-                and isinstance(code, str)
-                and code in grabowski_merge_guard._PR_HEAD_CAS_PUSH_FAILURE_CODES
-            )
-        )
-        and _pr_base_converge_marker_justifies_code(marker, code, marker_codes)
-        and flag(failure.get("porcelain_target_line_present"))
-        and _pr_base_converge_cause_evidence_consistent(
-            phase, code, exception_type, returncode, failure.get("porcelain_ref_flag"),
-            failure.get("porcelain_target_line_present"),
-        )
-        and (
-            failure.get("porcelain_ref_flag") is None
-            or _pr_base_converge_closed_member(
-                failure.get("porcelain_ref_flag"),
-                grabowski_merge_guard._PR_HEAD_CAS_PORCELAIN_FLAGS,
-            )
-        )
-        and (returncode is None or type(returncode) is int)
-        and (
-            exception_type is None
-            or (
-                isinstance(exception_type, str)
-                and grabowski_merge_guard._PR_HEAD_CAS_PUSH_EXCEPTION_RE.fullmatch(
-                    exception_type
-                )
-                is not None
-            )
-        )
-        and digest(failure.get("push_stdout_sha256"))
-        and digest(failure.get("push_stderr_sha256"))
-        and (
-            # A classified cause is bound to the exact push response.
-            phase == "unknown"
-            or (
-                failure.get("push_stdout_sha256") is not None
-                and failure.get("push_stderr_sha256") is not None
-            )
-        )
-        and flag(failure.get("effect_proven"))
-        and flag(failure.get("effect_not_applied_proven"))
-        and _pr_base_converge_outcome_matches_effects(
-            failure.get("outcome"),
-            failure.get("effect_proven"),
-            failure.get("effect_not_applied_proven"),
-        )
-        and sha(failure.get("merge_sha"))
-        and isinstance(readback, dict)
-        and set(readback) == {"base_sha", "head_sha", "pr_head_sha"}
-        and all(sha(readback[key]) for key in readback)
-        and isinstance(failure.get("cas_evidence_sha256"), str)
-        and _PR_BASE_CONVERGE_DIGEST_RE.fullmatch(failure["cas_evidence_sha256"]) is not None
-        and (
-            failure.get("outcome") != "not_applied_proven"
-            or _pr_base_converge_not_applied_supported(
-                phase, code, returncode, old_head, readback.get("head_sha"),
-                readback.get("pr_head_sha"),
-            )
-        )
-    )
-    if not valid:
-        raise RuntimeError("pr-base-converge cas_failure field is outside its closed type")
-    projected = {key: failure.get(key) for key in _PR_BASE_CONVERGE_CAS_FAILURE_FIELDS}
-    projected["remote_readback"] = {
-        key: readback[key] for key in ("base_sha", "head_sha", "pr_head_sha")
-    }
-    return projected
-
-
 def _pr_base_converge_result_readback_projection(
     result: dict[str, Any],
 ) -> dict[str, Any]:
-    """Project only receipt-bound pr-base-converge output; add no authority."""
+    """Project only receipt-bound pr-base-converge output; add no authority.
+
+    The projected fields are a verbatim copy of output the producer emitted in
+    this process and bound to the receipt through ``output_sha256``.  Their
+    closed types are enforced once, where the producer projects the CAS
+    evidence (``_pr_base_converge_cas_failure_projection``); repeating that
+    matrix here would only be a second copy that can drift.
+    """
     receipt = result.get("receipt")
     output = result.get("output")
     if (
@@ -2072,43 +1955,9 @@ def _pr_base_converge_result_readback_projection(
         or sha256_json(output) != receipt.get("output_sha256")
     ):
         raise RuntimeError("pr-base-converge readback output is not bound to the receipt")
-    action = output.get("action")
-    failure = output.get("cas_failure")
-    if (action == "cas_failed") != (failure is not None):
-        raise RuntimeError(
-            "pr-base-converge cas_failure must accompany exactly the cas_failed action"
-        )
-    # The action must agree with the receipt outcome: a failed CAS is only ever
-    # a failed receipt, a completed action only a passed one, a result without
-    # an action (preflight/action error) never a passed one, and any other
-    # action value is outside the closed set and is rejected, not erased.
-    status = receipt.get("status")
-    requested = output.get("receipt_status")
-    if action == "cas_failed":
-        consistent = status == "failed" and requested == "failed"
-    elif isinstance(action, str) and action in {"updated", "unchanged", "conflict_preview"}:
-        consistent = status == "passed" and _pr_base_converge_closed_member(
-            requested, {None, "passed"}
-        )
-    elif action is None:
-        consistent = _pr_base_converge_closed_member(status, {"failed", "blocked"})
-    else:
-        consistent = False  # closed action set: unknown actions fail closed
-    if action is not None and receipt.get("phase") != "action":
-        consistent = False  # an action can only come from the action phase
-    if not consistent or result.get("status", status) != status:
-        raise RuntimeError(
-            "pr-base-converge action is inconsistent with the receipt status"
-        )
     return {
-        "action": action,
-        "cas_failure": (
-            None
-            if failure is None
-            else _revalidated_pr_base_converge_cas_failure(
-                failure, old_head=output.get("old_head")
-            )
-        ),
+        "action": output.get("action"),
+        "cas_failure": output.get("cas_failure"),
         "does_not_establish": [
             "retry_authority", "merge_authority", "current_remote_state",
         ],
@@ -9331,23 +9180,15 @@ def _pr_base_converge_outcome_matches_effects(
 
 
 def _pr_base_converge_not_applied_supported(
-    phase: Any,
-    code: Any,
-    returncode: Any,
-    old_head: Any,
-    head_after: Any,
-    pr_head_after: Any,
+    phase: Any, code: Any, returncode: Any
 ) -> bool:
     """``not_applied_proven`` needs its own evidence, as the producer defines it.
 
     The CAS is only proven not applied when the push response itself carries
     target-specific refusal evidence (a classified porcelain rejection of the
-    head ref), the push failed (an integer result other than zero) and the
-    authoritative post-push readback of both the head branch and the pull ref
-    still equals the expected old head.  Readback equality alone never proves
-    absence: an applied push may have been reverted by another actor before
-    the reads.  Absent, foreign, null or mutually inconsistent observations do
-    not prove absence of an effect either.
+    head ref) and the push failed (an integer result other than zero).  The
+    post-push readback is information only: equality could not prove absence,
+    and a head moved by a concurrent push does not weaken the refusal.
     """
     return (
         phase == grabowski_merge_guard._PR_HEAD_CAS_PUSH_FAILURE_PHASE
@@ -9355,10 +9196,6 @@ def _pr_base_converge_not_applied_supported(
         and code in grabowski_merge_guard._PR_HEAD_CAS_NOT_APPLIED_CODES
         and type(returncode) is int
         and returncode != 0
-        and isinstance(old_head, str)
-        and _PR_BASE_CONVERGE_SHA_RE.fullmatch(old_head) is not None
-        and head_after == old_head
-        and pr_head_after == old_head
     )
 
 
@@ -9366,8 +9203,6 @@ def _pr_base_converge_cas_failure_projection(
     cas_status: str,
     cas_evidence: dict[str, Any],
     cas_evidence_sha256: str,
-    *,
-    expected_old_head: str,
 ) -> dict[str, Any]:
     """Bounded, redacted projection of one failed PR-head CAS.
 
@@ -9485,13 +9320,11 @@ def _pr_base_converge_cas_failure_projection(
         for key in ("base_sha", "head_sha", "pr_head_sha")
     }
     if outcome == "not_applied_proven" and not _pr_base_converge_not_applied_supported(
-        phase, code, returncode, expected_old_head, remote_readback["head_sha"],
-        remote_readback["pr_head_sha"],
+        phase, code, returncode,
     ):
         # The claimed absence of an effect is not supported by the persisted
-        # evidence (no target-specific porcelain refusal, null/foreign
-        # post-push head or pull ref, zero or missing push result):
-        # report an unknown outcome instead of a stronger claim.
+        # evidence (no target-specific porcelain refusal, zero or missing push
+        # result): report an unknown outcome instead of a stronger claim.
         outcome, effect_proven, effect_not_applied_proven = "outcome_unknown", None, None
     return {
         "schema_version": 1,
@@ -9861,7 +9694,6 @@ def _run_pr_base_converge(
     if int(cas_result.get("returncode", 1)) != 0:
         failure = _pr_base_converge_cas_failure_projection(
             cas_status, cas_evidence, cas_evidence_sha256,
-            expected_old_head=expected_head,
         )
         _check(
             receipt,

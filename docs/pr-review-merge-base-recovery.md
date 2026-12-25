@@ -70,16 +70,13 @@ Issue: <https://github.com/heimgewebe/grabowski/issues/1596>.
    to `true`. Contradictory effect evidence is reported as `outcome_unknown`
    with both flags `null` (not established). A missing,
    untrusted or unjustified classification is reported as
-   `phase=unknown`/`code=evidence_missing`, never as a cause; the durable
-   readback re-checks the same rules and fails closed; it also requires
-   `cas_failed` to coincide with a `failed` receipt, a completed action with a
-   `passed` one, and a result without an action with a non-passed one;
-   any other action value is rejected. A recorded action must come from the
-   action phase.
+   `phase=unknown`/`code=evidence_missing`, never as a cause. These rules are
+   enforced once, in the producer projection; the durable readback stores that
+   output verbatim, bound to the receipt through `output_sha256`, and does not
+   keep a second copy of the matrix that could drift.
    Closed-set checks are total: a list, dict or other non-string value in a
    closed field (code, flag, marker, outcome, receipt status) is not a member
-   and degrades the projection or fails durable revalidation with the
-   documented closed-type error, never with an incidental `TypeError`.
+   and degrades the projection, never with an incidental `TypeError`.
    The grip runner applies the same rule to every action's requested
    `receipt_status`: only the exact strings `passed`, `blocked` and `failed`
    are honored, absent/null keeps the default, and any other value produces a
@@ -90,8 +87,7 @@ Issue: <https://github.com/heimgewebe/grabowski/issues/1596>.
    it degrades the whole classification to `unknown`/`evidence_missing`.
    Every classified cause carries both push-response digests
    (`push_stdout_sha256`, `push_stderr_sha256`); without them the projection
-   degrades to `unknown`/`evidence_missing` and the durable readback rejects
-   the record.
+   degrades to `unknown`/`evidence_missing`.
    Every classified cause records `porcelain_target_line_present` (a boolean:
    did stdout contain a porcelain line for the target ref, even one whose
    flag is unsupported and projected as `null`); a flag implies a line, and
@@ -103,14 +99,17 @@ Issue: <https://github.com/heimgewebe/grabowski/issues/1596>.
    `not_applied_proven` is only kept when its own evidence supports it: a
    target-specific refusal in the push response itself (a classified porcelain
    rejection of the head ref: `lease_stale`, `non_fast_forward` or
-   `remote_rejected`), a nonzero push result and authoritative post-push
-   readbacks of both the head branch and the pull ref equal to the
-   receipt-bound `old_head` (the producer applies the same rule before it
-   claims `not_applied_proven`). Readback equality alone never proves absence:
-   an applied push could have been reverted by another actor before the reads,
-   so exceptions, timeouts, transport/auth markers, `remote_failure` and
-   unclassified responses stay `outcome_unknown`. Otherwise the projection reports
-   `outcome_unknown`, and the durable readback rejects the record. On the MCP surface
+   `remote_rejected`) and a nonzero push result (the producer applies the same
+   rule before it claims `not_applied_proven`). A stale lease or a
+   non-fast-forward is refused before anything is sent and a remote rejection
+   by the server, so the refusal proves absence even when a concurrent push
+   moved the head; that is the common real case and it needs a fresh
+   preflight, not an unknown outcome. The post-push readbacks are recorded as
+   information only. Readback equality alone never proves absence: an applied
+   push could have been reverted by another actor before the reads, so
+   exceptions, timeouts, transport/auth markers, `remote_failure` and
+   unclassified responses stay `outcome_unknown`. Otherwise the projection
+   reports `outcome_unknown`. On the MCP surface
    the result is stored after the grip returned and can be reread with
    `grip-result-readback` and the original `receipt_sha256` without repeating
    the push; a storage failure appears separately as

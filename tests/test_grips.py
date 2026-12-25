@@ -12858,14 +12858,14 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
         self.assertEqual(1, cas.call_count)
         return result
 
-    def test_readback_revalidates_against_the_producer_vocabulary_itself(self) -> None:
+    def test_projection_uses_the_producer_vocabulary_itself(self) -> None:
         guard = grips.grabowski_merge_guard
         self.assertIs(
             guard._PR_HEAD_CAS_TIMEOUT_EXCEPTIONS,
             grips._PR_BASE_CONVERGE_TIMEOUT_EXCEPTIONS,
         )
         # A flag or exception name the producer would emit is accepted by the
-        # readback; anything outside the producer vocabulary is not.
+        # projection; anything outside the producer vocabulary is not.
         for flag in guard._PR_HEAD_CAS_PORCELAIN_FLAGS:
             self.assertTrue(
                 grips._pr_base_converge_closed_member(
@@ -12943,10 +12943,6 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
                 self.assertEqual("unknown", failure["phase"])
                 self.assertEqual("evidence_missing", failure["code"])
                 self.assertIsNone(failure["matched_marker"])
-                revalidated = grips._revalidated_pr_base_converge_cas_failure(failure, old_head="a" * 40)
-                self.assertEqual(
-                    {key: failure[key] for key in revalidated}, revalidated
-                )
 
     def test_markerless_codes_stay_classified_without_a_marker(self) -> None:
         timeout = dict(
@@ -12962,36 +12958,19 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
         self.assertEqual("exact-head-cas-push", failure["phase"])
         self.assertEqual("push_timeout", failure["code"])
         self.assertIsNone(failure["matched_marker"])
-        grips._revalidated_pr_base_converge_cas_failure(failure, old_head="a" * 40)
 
     def test_not_applied_claim_requires_its_own_evidence(self) -> None:
-        readback = {"base_sha": "e" * 40, "pr_head_sha": "a" * 40}
-        cases = (
-            ("head-null", {"remote_readback": dict(readback, head_sha=None)},
-             dict(self.stale_failure)),
-            ("head-foreign", {"remote_readback": dict(readback, head_sha="f" * 40)},
-             dict(self.stale_failure)),
-            ("head-absent", {"remote_readback": dict(readback)},
-             dict(self.stale_failure)),
-            ("pr-head-merge", {"remote_readback": dict(
-                readback, head_sha="a" * 40, pr_head_sha="c" * 40)},
-             dict(self.stale_failure)),
-            ("pr-head-null", {"remote_readback": dict(
-                readback, head_sha="a" * 40, pr_head_sha=None)},
-             dict(self.stale_failure)),
-            ("pr-head-absent", {"remote_readback": {
-                "base_sha": "e" * 40, "head_sha": "a" * 40}},
-             dict(self.stale_failure)),
-            ("push-returncode-zero", None, dict(self.stale_failure, returncode=0)),
-            ("push-returncode-missing", None,
+        # The push result itself is the evidence: without a failed (nonzero)
+        # integer return code the refusal does not prove absence.
+        for label, push_failure in (
+            ("push-returncode-zero", dict(self.stale_failure, returncode=0)),
+            ("push-returncode-missing",
              {k: v for k, v in self.stale_failure.items() if k != "returncode"}),
-        )
-        for label, overrides, push_failure in cases:
+        ):
             with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
                 result = self._run(
                     tmp, FakePrBaseConvergeGh(), status="not_applied_proven",
                     returncode=1, push_failure=push_failure,
-                    effect_overrides=overrides,
                 )
                 failure = result["output"]["cas_failure"]
                 self.assertEqual("failed", result["receipt"]["status"])
@@ -13000,10 +12979,42 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
                 self.assertIsNone(failure["effect_not_applied_proven"])
                 self.assertIn("outcome is unknown", result["output"]["error"])
                 self.assertEqual("lease_stale", failure["code"])
-                grips._revalidated_pr_base_converge_cas_failure(
-                    failure, old_head="a" * 40
-                )
                 grips._pr_base_converge_result_readback_projection(result)
+
+    def test_refused_push_is_not_applied_even_when_the_head_moved(self) -> None:
+        # The common real case: another actor pushed concurrently, the lease
+        # is stale and the head moved.  The target-specific refusal proves that
+        # this push was not applied; the post-push readback stays information
+        # and never weakens that proof into an unknown outcome.
+        readback = {"base_sha": "e" * 40, "pr_head_sha": "a" * 40}
+        for label, overrides in (
+            ("head-moved", {"remote_readback": dict(
+                readback, head_sha="f" * 40, pr_head_sha="f" * 40)}),
+            ("head-null", {"remote_readback": dict(readback, head_sha=None)}),
+            ("head-absent", {"remote_readback": dict(readback)}),
+            ("pr-head-moved", {"remote_readback": dict(
+                readback, head_sha="a" * 40, pr_head_sha="c" * 40)}),
+            ("pr-head-null", {"remote_readback": dict(
+                readback, head_sha="a" * 40, pr_head_sha=None)}),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                result = self._run(
+                    tmp, FakePrBaseConvergeGh(), status="not_applied_proven",
+                    returncode=1, push_failure=dict(self.stale_failure),
+                    effect_overrides=overrides,
+                )
+                failure = result["output"]["cas_failure"]
+                self.assertEqual("failed", result["receipt"]["status"])
+                self.assertEqual("not_applied_proven", failure["outcome"])
+                self.assertIs(False, failure["effect_proven"])
+                self.assertIs(True, failure["effect_not_applied_proven"])
+                self.assertIn("proven not applied", result["output"]["error"])
+                self.assertIs(False, result["output"]["retry_authority"])
+                expected_readback = {
+                    key: overrides["remote_readback"].get(key)
+                    for key in ("base_sha", "head_sha", "pr_head_sha")
+                }
+                self.assertEqual(expected_readback, failure["remote_readback"])
 
     def test_not_applied_needs_target_specific_refusal_not_readback_equality(
         self,
@@ -13037,75 +13048,18 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
                 self.assertEqual("outcome_unknown", failure["outcome"])
                 self.assertIsNone(failure["effect_not_applied_proven"])
                 self.assertIn("outcome is unknown", result["output"]["error"])
-                grips._revalidated_pr_base_converge_cas_failure(
-                    failure, old_head="a" * 40
-                )
                 grips._pr_base_converge_result_readback_projection(result)
-                # The same claim re-asserted in the durable record is rejected.
-                claimed = dict(
-                    failure, outcome="not_applied_proven", effect_proven=False,
-                    effect_not_applied_proven=True,
-                )
-                with self.assertRaisesRegex(RuntimeError, "closed type"):
-                    grips._revalidated_pr_base_converge_cas_failure(
-                        claimed, old_head="a" * 40
-                    )
         for code in sorted(merge_guard._PR_HEAD_CAS_NOT_APPLIED_CODES):
             with self.subTest(refusal=code):
                 self.assertTrue(grips._pr_base_converge_not_applied_supported(
-                    "exact-head-cas-push", code, 1, "a" * 40, "a" * 40, "a" * 40,
+                    "exact-head-cas-push", code, 1,
                 ))
         self.assertFalse(grips._pr_base_converge_not_applied_supported(
-            "unknown", "evidence_missing", 1, "a" * 40, "a" * 40, "a" * 40,
+            "unknown", "evidence_missing", 1,
         ))
-
-    def test_readback_rejects_not_applied_without_its_own_evidence(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            result = self._run(
-                tmp, FakePrBaseConvergeGh(), status="not_applied_proven",
-                returncode=1, push_failure=dict(self.stale_failure),
-            )
-        failure = dict(result["output"]["cas_failure"])
-        self.assertEqual("not_applied_proven", failure["outcome"])
-        grips._pr_base_converge_result_readback_projection(result)
-        readback = failure["remote_readback"]
-        cases = (
-            ("head-null", dict(failure, remote_readback=dict(readback, head_sha=None)), "a" * 40),
-            ("head-foreign", dict(failure, remote_readback=dict(readback, head_sha="f" * 40)), "a" * 40),
-            ("pr-head-null", dict(failure, remote_readback=dict(readback, pr_head_sha=None)), "a" * 40),
-            ("pr-head-foreign", dict(failure, remote_readback=dict(readback, pr_head_sha="f" * 40)), "a" * 40),
-            ("returncode-zero", dict(failure, push_returncode=0), "a" * 40),
-            ("returncode-null", dict(failure, push_returncode=None), "a" * 40),
-            ("old-head-null", failure, None),
-            ("old-head-malformed", failure, "A" * 40),
-            ("old-head-foreign", failure, "f" * 40),
-        )
-        for label, candidate, old_head in cases:
-            with self.subTest(case=label):
-                with self.assertRaisesRegex(RuntimeError, "closed type"):
-                    grips._revalidated_pr_base_converge_cas_failure(
-                        candidate, old_head=old_head
-                    )
-        # The same contradiction through the receipt-bound durable readback.
-        for label, output in (
-            ("output-old-head-foreign", dict(result["output"], old_head="f" * 40)),
-            ("output-head-null", dict(
-                result["output"],
-                cas_failure=dict(failure, remote_readback=dict(readback, head_sha=None)),
-            )),
-            ("output-pr-head-foreign", dict(
-                result["output"],
-                cas_failure=dict(
-                    failure, remote_readback=dict(readback, pr_head_sha="f" * 40)
-                ),
-            )),
-        ):
-            receipt = dict(result["receipt"], output_sha256=grips.sha256_json(output))
-            with self.subTest(case=label):
-                with self.assertRaisesRegex(RuntimeError, "closed type"):
-                    grips._pr_base_converge_result_readback_projection(
-                        {"status": result["status"], "receipt": receipt, "output": output}
-                    )
+        self.assertFalse(grips._pr_base_converge_not_applied_supported(
+            "exact-head-cas-push", "lease_stale", 0,
+        ))
 
     def test_classified_cause_needs_both_push_response_digests(self) -> None:
         auth = dict(
@@ -13138,7 +13092,6 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
                 )
             intact = dict(result["output"]["cas_failure"])
             self.assertEqual(code, intact["code"])
-            grips._revalidated_pr_base_converge_cas_failure(intact, old_head="a" * 40)
             for label, mutate in broken:
                 with self.subTest(code=code, case=label):
                     with tempfile.TemporaryDirectory() as tmp:
@@ -13154,15 +13107,6 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
                         "exception_type", "porcelain_target_line_present",
                     ):
                         self.assertIsNone(failure[key], key)
-                    grips._revalidated_pr_base_converge_cas_failure(
-                        failure, old_head="a" * 40
-                    )
-            for field in ("push_stdout_sha256", "push_stderr_sha256"):
-                with self.subTest(code=code, readback=field):
-                    with self.assertRaisesRegex(RuntimeError, "closed type"):
-                        grips._revalidated_pr_base_converge_cas_failure(
-                            dict(intact, **{field: None}), old_head="a" * 40
-                        )
 
     def test_unhashable_producer_values_degrade_instead_of_raising(self) -> None:
         cases = (
@@ -13195,9 +13139,6 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
                     "exception_type", "porcelain_target_line_present",
                 ):
                     self.assertIsNone(failure[key], key)
-                grips._revalidated_pr_base_converge_cas_failure(
-                    failure, old_head="a" * 40
-                )
                 grips._pr_base_converge_result_readback_projection(result)
         # A non-integer return code is never copied; it never raises either.
         with tempfile.TemporaryDirectory() as tmp:
@@ -13248,9 +13189,6 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
                     "exception_type", "porcelain_target_line_present",
                 ):
                     self.assertIsNone(failure[key], key)
-                grips._revalidated_pr_base_converge_cas_failure(
-                    failure, old_head="a" * 40
-                )
         # The intact fixtures themselves still keep their classified cause.
         for push_failure in (dict(self.stale_failure), auth):
             with tempfile.TemporaryDirectory() as tmp:
@@ -13293,71 +13231,6 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
                      "detail": "action requested a receipt status outside passed/blocked/failed"},
                     result["receipt"]["checks"],
                 )
-
-    def test_readback_rejects_unhashable_values_with_closed_type_error(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            result = self._run(
-                tmp, FakePrBaseConvergeGh(), status="outcome_unknown",
-                returncode=2, push_failure=dict(self.stale_failure),
-            )
-        intact = dict(result["output"]["cas_failure"])
-        self.assertEqual("lease_stale", intact["code"])
-        grips._revalidated_pr_base_converge_cas_failure(intact, old_head="a" * 40)
-        degraded = dict(
-            intact, phase="unknown", code="evidence_missing", matched_marker=None,
-            porcelain_ref_flag=None, porcelain_target_line_present=None,
-            push_returncode=None, exception_type=None,
-        )
-        grips._revalidated_pr_base_converge_cas_failure(degraded, old_head="a" * 40)
-        timeout = dict(
-            degraded, phase="exact-head-cas-push", code="push_timeout",
-            porcelain_target_line_present=False, push_returncode=1,
-        )
-        for base_label, base in (("stale", intact), ("degraded", degraded)):
-            for field in (
-                "outcome", "phase", "code", "matched_marker", "porcelain_ref_flag",
-                "exception_type", "push_returncode", "porcelain_target_line_present",
-                "schema_version",
-            ):
-                for value in ([], {}, [field]):
-                    with self.subTest(base=base_label, field=field, value=value):
-                        with self.assertRaisesRegex(RuntimeError, "closed type"):
-                            grips._revalidated_pr_base_converge_cas_failure(
-                                dict(base, **{field: value}), old_head="a" * 40
-                            )
-        for value in ([], ["TimeoutExpired"], {"TimeoutError": 1}):
-            with self.subTest(base="timeout", field="exception_type", value=value):
-                with self.assertRaisesRegex(RuntimeError, "closed type"):
-                    grips._revalidated_pr_base_converge_cas_failure(
-                        dict(timeout, exception_type=value), old_head="a" * 40
-                    )
-
-    def test_readback_rejects_non_integer_schema_version(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            result = self._run(
-                tmp, FakePrBaseConvergeGh(), status="not_applied_proven",
-                returncode=1, push_failure=dict(self.stale_failure),
-            )
-        failure = dict(result["output"]["cas_failure"])
-        self.assertIs(1, failure["schema_version"])
-        grips._revalidated_pr_base_converge_cas_failure(failure, old_head="a" * 40)
-        for value in (True, False, None, "1", 1.0, 2, 0):
-            with self.subTest(schema_version=value):
-                with self.assertRaisesRegex(RuntimeError, "closed type"):
-                    grips._revalidated_pr_base_converge_cas_failure(
-                        dict(failure, schema_version=value), old_head="a" * 40
-                    )
-                output = dict(
-                    result["output"], cas_failure=dict(failure, schema_version=value)
-                )
-                receipt = dict(
-                    result["receipt"], output_sha256=grips.sha256_json(output)
-                )
-                with self.assertRaisesRegex(RuntimeError, "closed type"):
-                    grips._pr_base_converge_result_readback_projection(
-                        {"status": result["status"], "receipt": receipt,
-                         "output": output}
-                    )
 
     def _markerless(self, **overrides):
         fields = dict(
@@ -13455,7 +13328,6 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
                 ):
                     self.assertIsNone(failure[key], key)
                 self.assertEqual("1" * 64, failure["push_stdout_sha256"])
-                grips._revalidated_pr_base_converge_cas_failure(failure, old_head="a" * 40)
 
     def test_supported_markerless_causes_stay_classified(self) -> None:
         cases = (
@@ -13489,72 +13361,6 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
                 )
                 self.assertEqual(push_failure["exception_type"], failure["exception_type"])
                 self.assertEqual(push_failure["returncode"], failure["push_returncode"])
-                grips._revalidated_pr_base_converge_cas_failure(failure, old_head="a" * 40)
-
-    def test_readback_rejects_causes_without_supporting_evidence(self) -> None:
-        def projected(push_failure):
-            with tempfile.TemporaryDirectory() as tmp:
-                result = self._run(
-                    tmp, FakePrBaseConvergeGh(), status="outcome_unknown",
-                    returncode=2, push_failure=push_failure,
-                )
-            failure = dict(result["output"]["cas_failure"])
-            grips._revalidated_pr_base_converge_cas_failure(failure, old_head="a" * 40)
-            return failure
-
-        exception = projected(self._markerless(
-            code="push_exception", exception_type="RuntimeError", returncode=125))
-        timeout_exception = projected(self._markerless(
-            code="push_timeout", exception_type="TimeoutExpired", returncode=125))
-        timeout = projected(self._markerless(
-            code="push_timeout", exception_type=None, returncode=124))
-        unclassified = projected(self._markerless(
-            code="unclassified", exception_type=None, returncode=1))
-        degraded = projected(None)
-        stale = projected(dict(self.stale_failure))
-        auth = projected(dict(
-            self.stale_failure, code="auth_denied",
-            matched_marker="Permission denied (publickey", porcelain_ref_flag=None,
-            porcelain_target_line_present=False, returncode=128))
-        for label, base, overrides in (
-            ("exception/no-type", exception, {"exception_type": None}),
-            ("exception/timeout-type", exception, {"exception_type": "TimeoutError"}),
-            ("exception/porcelain", exception, {"porcelain_ref_flag": "!"}),
-            ("timeout/exit-1", timeout, {"push_returncode": 1}),
-            ("timeout/foreign-type", timeout, {"exception_type": "RuntimeError"}),
-            ("unclassified/exception", unclassified, {"exception_type": "RuntimeError"}),
-            ("unclassified/exit-124", unclassified, {"push_returncode": 124}),
-            ("marker-code/exception", stale, {"exception_type": "RuntimeError"}),
-            ("exception/exit-124", exception, {"push_returncode": 124}),
-            ("exception/exit-0", exception, {"push_returncode": 0}),
-            ("exception/exit-null", exception, {"push_returncode": None}),
-            ("timeout-exception/exit-null", timeout_exception, {"push_returncode": None}),
-            ("timeout-exception/exit-0", timeout_exception, {"push_returncode": 0}),
-            ("porcelain-marker/flag-null", stale, {"porcelain_ref_flag": None}),
-            ("porcelain-marker/flag-up-to-date", stale, {"porcelain_ref_flag": "="}),
-            ("porcelain-marker/flag-forced", stale, {"porcelain_ref_flag": "+"}),
-            ("porcelain-marker/flag-space", stale, {"porcelain_ref_flag": " "}),
-            ("stderr-marker/porcelain-flag", auth, {"porcelain_ref_flag": "!"}),
-            ("stderr-marker/target-line", auth, {"porcelain_target_line_present": True}),
-            ("porcelain-marker/no-target-line", stale, {"porcelain_target_line_present": False}),
-            ("exception/target-line", exception, {"porcelain_target_line_present": True}),
-            ("timeout-exception/target-line", timeout_exception,
-             {"porcelain_target_line_present": True}),
-            ("unclassified/flag-without-line", unclassified, {"porcelain_ref_flag": "="}),
-            ("target-line/null", stale, {"porcelain_target_line_present": None}),
-            ("target-line/int", stale, {"porcelain_target_line_present": 1}),
-            ("degraded/target-line", degraded, {"porcelain_target_line_present": False}),
-            ("degraded/exception", degraded, {"exception_type": "RuntimeError"}),
-            ("degraded/porcelain", degraded, {"porcelain_ref_flag": "!"}),
-            ("degraded/returncode", degraded, {"push_returncode": 1}),
-            ("invalid-phase", stale, {"phase": "exact-head-cas-push-v2"}),
-            ("degraded-phase-mismatch", degraded, {"phase": "exact-head-cas-push"}),
-        ):
-            with self.subTest(case=label):
-                with self.assertRaisesRegex(RuntimeError, "closed type"):
-                    grips._revalidated_pr_base_converge_cas_failure(
-                        dict(base, **overrides), old_head="a" * 40
-                    )
 
     def test_unrecognized_cas_status_is_an_unknown_outcome_without_cause(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -13570,7 +13376,6 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
         self.assertEqual("unknown", failure["phase"])
         self.assertEqual("evidence_missing", failure["code"])
         self.assertIsNone(failure["matched_marker"])
-        grips._revalidated_pr_base_converge_cas_failure(failure, old_head="a" * 40)
 
     def test_contradictory_effect_flags_never_support_the_outcome(self) -> None:
         cases = (
@@ -13597,7 +13402,6 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
                 self.assertIsNone(failure["matched_marker"])
                 self.assertIsNone(failure["effect_proven"])
                 self.assertIsNone(failure["effect_not_applied_proven"])
-                grips._revalidated_pr_base_converge_cas_failure(failure, old_head="a" * 40)
 
     def test_non_boolean_effect_flag_is_not_established_not_false(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -13609,120 +13413,6 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
         self.assertEqual("outcome_unknown", failure["outcome"])
         self.assertIsNone(failure["effect_proven"])
         self.assertIs(False, failure["effect_not_applied_proven"])
-        grips._revalidated_pr_base_converge_cas_failure(failure, old_head="a" * 40)
-
-    def test_readback_requires_cas_failure_exactly_for_cas_failed(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            result = self._run(
-                tmp, FakePrBaseConvergeGh(), status="not_applied_proven",
-                returncode=1, push_failure=dict(self.stale_failure),
-            )
-        failure = result["output"]["cas_failure"]
-        for output in (
-            dict(result["output"], cas_failure=None),
-            dict(result["output"], action="updated"),
-            {"action": "unchanged", "cas_failure": failure},
-        ):
-            with self.subTest(action=output.get("action")):
-                receipt = dict(result["receipt"], output_sha256=grips.sha256_json(output))
-                with self.assertRaisesRegex(RuntimeError, "exactly the cas_failed action"):
-                    grips._pr_base_converge_result_readback_projection(
-                        {"receipt": receipt, "output": output}
-                    )
-
-    def test_readback_binds_action_to_receipt_status(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            result = self._run(
-                tmp, FakePrBaseConvergeGh(), status="not_applied_proven",
-                returncode=1, push_failure=dict(self.stale_failure),
-            )
-        failed_output = result["output"]
-        passed_output = {"action": "updated", "pr_number": 77}
-
-        def project(output, status):
-            receipt = dict(
-                result["receipt"], status=status, output_sha256=grips.sha256_json(output)
-            )
-            return grips._pr_base_converge_result_readback_projection(
-                {"status": status, "receipt": receipt, "output": output}
-            )
-
-        self.assertEqual("cas_failed", project(failed_output, "failed")["action"])
-        self.assertEqual("updated", project(passed_output, "passed")["action"])
-        self.assertIsNone(project({"error": "preflight"}, "blocked")["action"])
-        for label, output, status in (
-            ("cas_failed/passed", failed_output, "passed"),
-            ("cas_failed/blocked", failed_output, "blocked"),
-            ("cas_failed/requested-passed",
-             dict(failed_output, receipt_status="passed"), "failed"),
-            ("updated/failed", passed_output, "failed"),
-            ("unchanged/blocked", dict(passed_output, action="unchanged"), "blocked"),
-            ("conflict_preview/requested-failed",
-             dict(passed_output, action="conflict_preview", receipt_status="failed"),
-             "passed"),
-            ("no-action/passed", {"error": "no action"}, "passed"),
-            ("no-action/status-list", {"error": "no action"}, ["failed"]),
-            ("no-action/status-dict", {"error": "no action"}, {"failed": True}),
-            ("updated/requested-list",
-             dict(passed_output, receipt_status=["passed"]), "passed"),
-            ("updated/requested-dict",
-             dict(passed_output, receipt_status={"passed": 1}), "passed"),
-            *(
-                (f"unknown-action/{label}/{status}", {"action": value}, status)
-                for label, value in (
-                    ("string", "future_action"), ("int", 1), ("empty", ""),
-                    ("list", ["updated"]),
-                )
-                for status in ("passed", "failed", "blocked")
-            ),
-        ):
-            with self.subTest(case=label):
-                with self.assertRaisesRegex(RuntimeError, "inconsistent with the receipt status"):
-                    project(output, status)
-        receipt = dict(
-            result["receipt"], status="failed",
-            output_sha256=grips.sha256_json(failed_output),
-        )
-        with self.assertRaisesRegex(RuntimeError, "inconsistent with the receipt status"):
-            grips._pr_base_converge_result_readback_projection(
-                {"status": "passed", "receipt": receipt, "output": failed_output}
-            )
-        for output, status in ((failed_output, "failed"), (passed_output, "passed")):
-            receipt = dict(
-                result["receipt"], status=status, phase="preflight",
-                output_sha256=grips.sha256_json(output),
-            )
-            with self.subTest(phase="preflight", action=output["action"]):
-                with self.assertRaisesRegex(
-                    RuntimeError, "inconsistent with the receipt status"
-                ):
-                    grips._pr_base_converge_result_readback_projection(
-                        {"status": status, "receipt": receipt, "output": output}
-                    )
-
-    def test_readback_rejects_outcome_effect_contradictions(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            result = self._run(
-                tmp, FakePrBaseConvergeGh(), status="not_applied_proven",
-                returncode=1, push_failure=dict(self.stale_failure),
-            )
-        proven = dict(result["output"]["cas_failure"])
-        grips._revalidated_pr_base_converge_cas_failure(proven, old_head="a" * 40)
-        unknown = dict(proven, outcome="outcome_unknown", effect_not_applied_proven=False)
-        grips._revalidated_pr_base_converge_cas_failure(unknown, old_head="a" * 40)
-        for base, overrides in (
-            (proven, {"effect_not_applied_proven": False}),
-            (proven, {"effect_not_applied_proven": None}),
-            (proven, {"effect_proven": True}),
-            (proven, {"effect_proven": None}),
-            (unknown, {"effect_proven": True}),
-            (unknown, {"effect_not_applied_proven": True}),
-        ):
-            with self.subTest(outcome=base["outcome"], overrides=overrides):
-                with self.assertRaisesRegex(RuntimeError, "closed type"):
-                    grips._revalidated_pr_base_converge_cas_failure(
-                        dict(base, **overrides), old_head="a" * 40
-                    )
 
     def test_failed_convergence_is_durably_readable_without_repeating_the_push(self) -> None:
         import grabowski_mcp as mcp_module
@@ -13794,30 +13484,6 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
                             profile="operator", allow_mutation=True,
                         )
                     self.assertEqual([], list(root.glob("*.json")) if root.exists() else [])
-
-    def test_readback_revalidates_cas_failure_even_when_receipt_bound(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            result = self._run(
-                tmp, FakePrBaseConvergeGh(), status="not_applied_proven",
-                returncode=1, push_failure=dict(self.stale_failure),
-            )
-        failure = dict(result["output"]["cas_failure"])
-        grips._revalidated_pr_base_converge_cas_failure(failure, old_head="a" * 40)
-        for key, value in (
-            ("code", "invented_cause"),
-            ("matched_marker", "Permission denied (publickey"),
-            ("remote_readback", {"head_sha": "a" * 40}),
-            ("remote_readback", {"base_sha": None, "head_sha": "x", "pr_head_sha": None}),
-            ("push_returncode", True),
-            ("cas_evidence_sha256", None),
-            ("matched_marker", None),
-            ("outcome", "unrecognized"),
-        ):
-            with self.subTest(key=key, value=value):
-                with self.assertRaisesRegex(RuntimeError, "closed type"):
-                    grips._revalidated_pr_base_converge_cas_failure(
-                        dict(failure, **{key: value}), old_head="a" * 40
-                    )
 
     def test_readback_storage_failure_stays_distinguishable(self) -> None:
         import grabowski_mcp as mcp_module
