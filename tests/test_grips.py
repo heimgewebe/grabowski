@@ -13030,6 +13030,40 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
                 )
             self.assertEqual(push_failure["code"], result["output"]["cas_failure"]["code"])
 
+    def test_run_grip_never_passes_an_out_of_type_receipt_status(self) -> None:
+        spec = grips.GRIP_SPECS["pr-base-converge"]
+
+        def run_with(output):
+            def fake_action(*_args, **_kwargs):
+                return output
+            with tempfile.TemporaryDirectory() as tmp:
+                with patch.dict(grips._RUNNERS, {spec.runner: fake_action}):
+                    return grips.run_grip(
+                        "pr-base-converge",
+                        {"repo": tmp, **self.parameters},
+                        allow_mutation=True,
+                        github_runner=FakePrBaseConvergeGh(),
+                    )
+
+        for status in ("passed", "blocked", "failed"):
+            with self.subTest(requested=status):
+                self.assertEqual(
+                    status, run_with({"receipt_status": status})["receipt"]["status"]
+                )
+        for output in ({}, {"receipt_status": None}):
+            with self.subTest(requested=output.get("receipt_status", "absent")):
+                self.assertEqual("passed", run_with(output)["receipt"]["status"])
+        for value in (["passed"], {"passed": 1}, True, False, 1, 0, 1.0, "PASSED",
+                      "unknown", ""):
+            with self.subTest(requested=value):
+                result = run_with({"receipt_status": value})
+                self.assertEqual("failed", result["receipt"]["status"])
+                self.assertIn(
+                    {"id": "receipt_status_closed_type", "status": "fail",
+                     "detail": "action requested a receipt status outside passed/blocked/failed"},
+                    result["receipt"]["checks"],
+                )
+
     def test_readback_rejects_unhashable_values_with_closed_type_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             result = self._run(

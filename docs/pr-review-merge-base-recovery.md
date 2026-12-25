@@ -80,6 +80,10 @@ Issue: <https://github.com/heimgewebe/grabowski/issues/1596>.
    closed field (code, flag, marker, outcome, receipt status) is not a member
    and degrades the projection or fails durable revalidation with the
    documented closed-type error, never with an incidental `TypeError`.
+   The grip runner applies the same rule to every action's requested
+   `receipt_status`: only the exact strings `passed`, `blocked` and `failed`
+   are honored, absent/null keeps the default, and any other value produces a
+   failed receipt with the `receipt_status_closed_type` check.
    A residual push field (exception type, return code, porcelain flag,
    target-line flag) that the producer emitted outside its closed type is
    drift: the projection does not normalize it to null and keep the cause,

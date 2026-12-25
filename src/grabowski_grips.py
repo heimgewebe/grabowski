@@ -20386,10 +20386,22 @@ def run_grip(
         else:
             output = action(spec, parameters, receipt, command)
         final_status = "passed"
-        if isinstance(output, dict):
-            requested_status = output.get("receipt_status")
-            if requested_status in {"passed", "blocked", "failed"}:
+        if isinstance(output, dict) and output.get("receipt_status") is not None:
+            requested_status = output["receipt_status"]
+            if isinstance(requested_status, str) and requested_status in {
+                "passed", "blocked", "failed",
+            }:
                 final_status = requested_status
+            else:
+                # A requested status outside the closed set is producer drift:
+                # never a passed receipt, never an escaping TypeError.
+                final_status = "failed"
+                _check(
+                    receipt,
+                    "receipt_status_closed_type",
+                    "fail",
+                    "action requested a receipt status outside passed/blocked/failed",
+                )
         return _finish(receipt, final_status, "action", output)
     except GripPreflightError as exc:
         return _finish(receipt, "blocked", "preflight", {"error": str(exc)})
