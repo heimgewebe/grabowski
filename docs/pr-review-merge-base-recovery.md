@@ -101,15 +101,28 @@ Issue: <https://github.com/heimgewebe/grabowski/issues/1596>.
    exception codes carry an integer, failed (nonzero) push result, and `push_exception`
    never carries the exit-124 timeout sentinel.
    `not_applied_proven` is only kept when its own evidence supports it: a
-   nonzero push result and authoritative post-push readbacks of both the head
-   branch and the pull ref equal to the receipt-bound `old_head` (the producer
-   applies the same rule before it claims `not_applied_proven`). Otherwise the projection reports
+   target-specific refusal in the push response itself (a classified porcelain
+   rejection of the head ref: `lease_stale`, `non_fast_forward` or
+   `remote_rejected`), a nonzero push result and authoritative post-push
+   readbacks of both the head branch and the pull ref equal to the
+   receipt-bound `old_head` (the producer applies the same rule before it
+   claims `not_applied_proven`). Readback equality alone never proves absence:
+   an applied push could have been reverted by another actor before the reads,
+   so exceptions, timeouts, transport/auth markers, `remote_failure` and
+   unclassified responses stay `outcome_unknown`. Otherwise the projection reports
    `outcome_unknown`, and the durable readback rejects the record. On the MCP surface
    the result is stored after the grip returned and can be reread with
    `grip-result-readback` and the original `receipt_sha256` without repeating
    the push; a storage failure appears separately as
    `pr_base_converge_result_readback_unavailable`. Neither the projection nor
    its readback grants retry authority.
+   The store publishes each readback atomically: the JSON is written and
+   fsynced into a private pending file, linked to its receipt-named path with
+   no-overwrite semantics and the directory is fsynced, all under an exclusive
+   store lock that readers share. An interrupted publisher therefore leaves at
+   most a pending file (removed by the next publisher under the lock), never a
+   truncated receipt-named file, and a concurrent publisher of the same
+   receipt validates the completed file instead.
 6. Read GitHub again: verify the new PR head, base, ancestry, remote SHA,
    unchanged main, and absence of unintended source loss. Convergence can remove
    the anchor divergence for this revision, but **cannot** authenticate all

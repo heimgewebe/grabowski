@@ -11352,12 +11352,14 @@ class GripFoundationTests(unittest.TestCase):
                 side_effect=fake_pr_base_converge_cas(
                     gh, status="not_applied_proven", returncode=1,
                     # The real producer always projects the failed push before
-                    # claiming not_applied_proven; without it the claim lacks
-                    # its nonzero push result and degrades to outcome_unknown.
+                    # claiming not_applied_proven, and only claims it for a
+                    # target-specific porcelain refusal; without that the
+                    # claim degrades to outcome_unknown.
                     push_failure={
-                        "phase": "exact-head-cas-push", "code": "unclassified",
-                        "matched_marker": None, "porcelain_ref_flag": None,
-                        "porcelain_target_line_present": False,
+                        "phase": "exact-head-cas-push", "code": "lease_stale",
+                        "matched_marker": "[rejected] (stale info)",
+                        "porcelain_ref_flag": "!",
+                        "porcelain_target_line_present": True,
                         "returncode": 1, "exception_type": None,
                         "stdout_sha256": "1" * 64, "stderr_sha256": "2" * 64,
                     },
@@ -12635,6 +12637,82 @@ class CaptainResultReadbackTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "output is not bound"):
                 self._persist(result)
 
+    def test_interrupted_publication_never_leaves_receipt_named_file(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            grips, "GRIP_RESULT_READBACK_ROOT", Path(directory) / "readback"
+        ):
+            result = self._result("passed", {"merge_completion_verified": True})
+            receipt = result["receipt_sha256"]
+            root = grips.prepare_grip_result_readback_store()
+            final = root / f"{receipt}.json"
+            # A failing write/fsync of the pending file publishes nothing.
+            with patch.object(grips.os, "fsync", side_effect=OSError("disk gone")):
+                with self.assertRaises(OSError):
+                    self._persist(result)
+            self.assertFalse(grips.os.path.lexists(final))
+            self.assertEqual(
+                [], [p.name for p in root.iterdir() if p.name.startswith(".pending-")]
+            )
+            # A publisher killed mid-write leaves only an abandoned pending
+            # file; it never occupies the receipt name and is removed later.
+            abandoned = root / f".pending-{receipt}-dead.json"
+            abandoned.write_bytes(b'{"kind": "trunc')
+            abandoned.chmod(0o600)
+            with self.assertRaises(grips.GripPreflightError):
+                grips.read_grip_result_readback(receipt)
+            binding = self._persist(result)
+            self.assertFalse(binding["replayed"])
+            self.assertFalse(abandoned.exists())
+            self.assertEqual(1, final.stat().st_nlink)
+            self.assertEqual(
+                binding["readback_sha256"],
+                grips.read_grip_result_readback(receipt)["readback_sha256"],
+            )
+            lock = root / grips._GRIP_RESULT_READBACK_LOCK_NAME
+            self.assertEqual(0o600, statmod.S_IMODE(lock.stat().st_mode))
+
+    def test_same_receipt_publisher_race_validates_completed_file(self):
+        real_link = grips.os.link
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            grips, "GRIP_RESULT_READBACK_ROOT", Path(directory) / "readback"
+        ):
+            result = self._result("passed", {"merge_completion_verified": True})
+
+            def competitor_won(source, target):
+                # Another publisher completed the identical record first.
+                real_link(source, target)
+                raise FileExistsError(target)
+
+            with patch.object(grips.os, "link", side_effect=competitor_won):
+                binding = self._persist(result)
+            self.assertTrue(binding["replayed"])
+            path = Path(binding["path"])
+            self.assertEqual(1, path.stat().st_nlink)
+            self.assertEqual(
+                [], [p.name for p in path.parent.iterdir() if p.name.startswith(".pending-")]
+            )
+            grips.read_grip_result_readback(result["receipt_sha256"])
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            grips, "GRIP_RESULT_READBACK_ROOT", Path(directory) / "readback"
+        ):
+            result = self._result("passed", {"merge_completion_verified": True})
+            root = grips.prepare_grip_result_readback_store()
+
+            def conflicting_competitor(source, target):
+                # A competitor published a different record under the name.
+                Path(target).write_bytes(b"{}")
+                Path(target).chmod(0o600)
+                raise FileExistsError(target)
+
+            with patch.object(grips.os, "link", side_effect=conflicting_competitor):
+                with self.assertRaises(RuntimeError):
+                    self._persist(result)
+            self.assertEqual(
+                [], [p.name for p in root.iterdir() if p.name.startswith(".pending-")]
+            )
+
+
 
 class BrowserTextReceiptRedactionTests(unittest.TestCase):
     def test_browser_text_value_never_enters_offline_guessable_grip_hash(self) -> None:
@@ -12828,6 +12906,60 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
                     failure, old_head="a" * 40
                 )
                 grips._pr_base_converge_result_readback_projection(result)
+
+    def test_not_applied_needs_target_specific_refusal_not_readback_equality(
+        self,
+    ) -> None:
+        # Equal post-push readbacks cannot exclude an applied push that another
+        # actor reverted before the reads; only a classified porcelain refusal
+        # of the head ref supports not_applied_proven.
+        base = dict(self.stale_failure, matched_marker=None, porcelain_ref_flag=None,
+                    porcelain_target_line_present=False)
+        causes = (
+            ("unclassified", dict(base, code="unclassified")),
+            ("push-exception", dict(base, code="push_exception",
+                                    exception_type="OSError", returncode=1)),
+            ("push-timeout", dict(base, code="push_timeout", returncode=124)),
+            ("auth-denied", dict(base, code="auth_denied",
+                                 matched_marker="Permission denied (publickey")),
+            ("transport", dict(base, code="transport_unreachable",
+                               matched_marker="Connection closed by remote host")),
+            ("remote-failure", dict(self.stale_failure, code="remote_failure",
+                                    matched_marker="[remote failure]")),
+        )
+        for label, push_failure in causes:
+            with self.subTest(cause=label), tempfile.TemporaryDirectory() as tmp:
+                result = self._run(
+                    tmp, FakePrBaseConvergeGh(), status="not_applied_proven",
+                    returncode=1, push_failure=push_failure,
+                )
+                failure = result["output"]["cas_failure"]
+                self.assertEqual("failed", result["receipt"]["status"])
+                self.assertEqual(push_failure["code"], failure["code"])
+                self.assertEqual("outcome_unknown", failure["outcome"])
+                self.assertIsNone(failure["effect_not_applied_proven"])
+                self.assertIn("outcome is unknown", result["output"]["error"])
+                grips._revalidated_pr_base_converge_cas_failure(
+                    failure, old_head="a" * 40
+                )
+                grips._pr_base_converge_result_readback_projection(result)
+                # The same claim re-asserted in the durable record is rejected.
+                claimed = dict(
+                    failure, outcome="not_applied_proven", effect_proven=False,
+                    effect_not_applied_proven=True,
+                )
+                with self.assertRaisesRegex(RuntimeError, "closed type"):
+                    grips._revalidated_pr_base_converge_cas_failure(
+                        claimed, old_head="a" * 40
+                    )
+        for code in sorted(merge_guard._PR_HEAD_CAS_NOT_APPLIED_CODES):
+            with self.subTest(refusal=code):
+                self.assertTrue(grips._pr_base_converge_not_applied_supported(
+                    "exact-head-cas-push", code, 1, "a" * 40, "a" * 40, "a" * 40,
+                ))
+        self.assertFalse(grips._pr_base_converge_not_applied_supported(
+            "unknown", "evidence_missing", 1, "a" * 40, "a" * 40, "a" * 40,
+        ))
 
     def test_readback_rejects_not_applied_without_its_own_evidence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

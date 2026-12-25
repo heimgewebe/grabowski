@@ -9,6 +9,7 @@ import fcntl
 import hashlib
 import json
 import os
+import secrets
 from pathlib import Path
 import re
 import stat as statmod
@@ -1775,6 +1776,35 @@ def _grip_result_readback_root(*, create: bool = False) -> Path:
     return root.resolve(strict=True)
 
 
+_GRIP_RESULT_READBACK_LOCK_NAME = ".publish.lock"
+_GRIP_RESULT_READBACK_PENDING_PREFIX = ".pending-"
+
+
+@contextmanager
+def _grip_result_readback_lock(root: Path, *, exclusive: bool):
+    """Serialize publishers (exclusive) against readers (shared).
+
+    A publisher only links a fully written, fsynced pending file to its
+    receipt-named path while holding the exclusive lock, so readers never see
+    the transient second link and same-receipt publishers never race.
+    """
+    flags = os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(root / _GRIP_RESULT_READBACK_LOCK_NAME, flags, 0o600)
+    try:
+        metadata = os.fstat(descriptor)
+        if (
+            not statmod.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != os.getuid()
+            or statmod.S_IMODE(metadata.st_mode) & 0o077
+        ):
+            raise PermissionError("grip result readback lock is unsafe")
+        fcntl.flock(descriptor, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        yield
+    finally:
+        # Closing the descriptor releases the lock.
+        os.close(descriptor)
+
+
 def _read_grip_result_readback_file(path: Path) -> dict[str, Any]:
     root = _grip_result_readback_root()
     if path.parent.resolve(strict=True) != root:
@@ -1845,8 +1875,10 @@ def read_grip_result_readback(receipt_sha256: str) -> dict[str, Any]:
     if re.fullmatch(r"[0-9a-f]{64}", receipt_sha256) is None:
         raise ValueError("receipt_sha256 must be a lowercase SHA-256 digest")
     try:
-        path = _grip_result_readback_root() / f"{receipt_sha256}.json"
-        value = _read_grip_result_readback_file(path)
+        root = _grip_result_readback_root()
+        path = root / f"{receipt_sha256}.json"
+        with _grip_result_readback_lock(root, exclusive=False):
+            value = _read_grip_result_readback_file(path)
     except FileNotFoundError as exc:
         raise GripPreflightError(
             "durable grip result readback is missing for the supplied receipt"
@@ -1963,7 +1995,7 @@ def _revalidated_pr_base_converge_cas_failure(
         and (
             failure.get("outcome") != "not_applied_proven"
             or _pr_base_converge_not_applied_supported(
-                returncode, old_head, readback.get("head_sha"),
+                phase, code, returncode, old_head, readback.get("head_sha"),
                 readback.get("pr_head_sha"),
             )
         )
@@ -2270,9 +2302,8 @@ def persist_grip_result_readback(
         | os.O_CLOEXEC
         | getattr(os, "O_NOFOLLOW", 0)
     )
-    try:
-        descriptor = os.open(path, flags, 0o600)
-    except FileExistsError:
+
+    def replay_existing() -> None:
         existing = _validate_grip_result_readback_payload(
             _read_grip_result_readback_file(path),
             receipt_sha256=receipt_sha256,
@@ -2281,27 +2312,60 @@ def persist_grip_result_readback(
             raise RuntimeError(
                 "existing grip result readback conflicts with current result"
             )
-        replayed = True
-    else:
-        try:
-            view = memoryview(data)
-            while view:
-                written = os.write(descriptor, view)
-                if written <= 0:
-                    raise RuntimeError("grip result readback write was short")
-                view = view[written:]
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
-        directory = os.open(root, os.O_RDONLY | os.O_CLOEXEC)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-        _validate_grip_result_readback_payload(
-            _read_grip_result_readback_file(path),
-            receipt_sha256=receipt_sha256,
-        )
+
+    pending_prefix = f"{_GRIP_RESULT_READBACK_PENDING_PREFIX}{receipt_sha256}-"
+    with _grip_result_readback_lock(root, exclusive=True):
+        # Pending files only exist while their publisher holds this lock, so
+        # any left over were abandoned by an interrupted publisher.
+        with os.scandir(root) as entries:
+            abandoned = [
+                entry.name for entry in entries if entry.name.startswith(pending_prefix)
+            ]
+        for name_ in abandoned:
+            try:
+                os.unlink(root / name_)
+            except FileNotFoundError:
+                pass
+        if os.path.lexists(path):
+            replay_existing()
+            replayed = True
+        else:
+            # Write and fsync a private pending file first; the receipt-named
+            # path only ever appears as a complete file (no-overwrite link).
+            pending = root / f"{pending_prefix}{secrets.token_hex(8)}.json"
+            descriptor = os.open(pending, flags, 0o600)
+            try:
+                try:
+                    view = memoryview(data)
+                    while view:
+                        written = os.write(descriptor, view)
+                        if written <= 0:
+                            raise RuntimeError("grip result readback write was short")
+                        view = view[written:]
+                    os.fsync(descriptor)
+                finally:
+                    os.close(descriptor)
+                try:
+                    os.link(pending, path)
+                except FileExistsError:
+                    replayed = True
+            finally:
+                try:
+                    os.unlink(pending)
+                except FileNotFoundError:
+                    pass
+            directory = os.open(root, os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+            if replayed:
+                replay_existing()
+            else:
+                _validate_grip_result_readback_payload(
+                    _read_grip_result_readback_file(path),
+                    receipt_sha256=receipt_sha256,
+                )
     return {
         "schema_version": 1,
         "kind": "grabowski.grip_result_readback_binding",
@@ -9212,18 +9276,29 @@ def _pr_base_converge_outcome_matches_effects(
 
 
 def _pr_base_converge_not_applied_supported(
-    returncode: Any, old_head: Any, head_after: Any, pr_head_after: Any
+    phase: Any,
+    code: Any,
+    returncode: Any,
+    old_head: Any,
+    head_after: Any,
+    pr_head_after: Any,
 ) -> bool:
     """``not_applied_proven`` needs its own evidence, as the producer defines it.
 
-    The CAS is only proven not applied when the push itself failed (an integer
-    result other than zero) and the authoritative post-push readback of both
-    the head branch and the pull ref still equals the expected old head.
-    Absent, foreign, null or mutually inconsistent observations do not prove
-    absence of an effect.
+    The CAS is only proven not applied when the push response itself carries
+    target-specific refusal evidence (a classified porcelain rejection of the
+    head ref), the push failed (an integer result other than zero) and the
+    authoritative post-push readback of both the head branch and the pull ref
+    still equals the expected old head.  Readback equality alone never proves
+    absence: an applied push may have been reverted by another actor before
+    the reads.  Absent, foreign, null or mutually inconsistent observations do
+    not prove absence of an effect either.
     """
     return (
-        type(returncode) is int
+        phase == grabowski_merge_guard._PR_HEAD_CAS_PUSH_FAILURE_PHASE
+        and isinstance(code, str)
+        and code in grabowski_merge_guard._PR_HEAD_CAS_NOT_APPLIED_CODES
+        and type(returncode) is int
         and returncode != 0
         and isinstance(old_head, str)
         and _PR_BASE_CONVERGE_SHA_RE.fullmatch(old_head) is not None
@@ -9352,12 +9427,12 @@ def _pr_base_converge_cas_failure_projection(
         for key in ("base_sha", "head_sha", "pr_head_sha")
     }
     if outcome == "not_applied_proven" and not _pr_base_converge_not_applied_supported(
-        returncode, expected_old_head, remote_readback["head_sha"],
+        phase, code, returncode, expected_old_head, remote_readback["head_sha"],
         remote_readback["pr_head_sha"],
     ):
         # The claimed absence of an effect is not supported by the persisted
-        # evidence (null/foreign post-push head or pull ref, zero or missing
-        # push result):
+        # evidence (no target-specific porcelain refusal, null/foreign
+        # post-push head or pull ref, zero or missing push result):
         # report an unknown outcome instead of a stronger claim.
         outcome, effect_proven, effect_not_applied_proven = "outcome_unknown", None, None
     return {

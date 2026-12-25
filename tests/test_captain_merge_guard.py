@@ -3241,12 +3241,63 @@ class ExactPrHeadConvergenceCasTests(unittest.TestCase):
         self.assertEqual(_CAS_MERGE, evidence["remote_readback"]["head_sha"])
 
     def test_exact_pr_head_cas_rejection_preserves_old_head(self) -> None:
-        git = _ScriptedPrHeadCasGit(push_returncode=1, push_applies=False)
+        git = _ScriptedPrHeadCasGit(
+            push_returncode=1, push_applies=False,
+            push_stdout=f"!\tHEAD:{_CAS_HEAD_REF}\t[rejected] (stale info)\n",
+            push_stderr="",
+        )
         result, evidence = self.run_cas(git)
         self.assertEqual(1, result["returncode"])
         self.assertEqual("not_applied_proven", evidence["status"])
         self.assertTrue(evidence["effect_not_applied_proven"])
         self.assertEqual(_CAS_HEAD, evidence["remote_readback"]["head_sha"])
+
+    def test_exact_pr_head_cas_readback_equality_alone_never_proves_absence(
+        self,
+    ) -> None:
+        # Apply-then-revert race: the push response carries no target-specific
+        # refusal (bare failure, exception, timeout, transport/auth marker or
+        # "[remote failure]"), so the push may have installed the merge before
+        # another actor restored the old head ahead of both reads.  Equal
+        # post-push readbacks must then leave the outcome unknown.
+        cases = (
+            ("bare-failure", {"push_returncode": 1}),
+            ("exception", {"push_raises": True}),
+            ("timeout-sentinel", {"push_returncode": 124}),
+            (
+                "auth-marker",
+                {"push_returncode": 128, "push_stdout": "",
+                 "push_stderr": "git@github.com: Permission denied (publickey).\n"},
+            ),
+            (
+                "transport-marker",
+                {"push_returncode": 128, "push_stdout": "",
+                 "push_stderr": "Connection closed by remote host\n"},
+            ),
+            (
+                "remote-failure",
+                {"push_returncode": 1,
+                 "push_stdout": f"!\tHEAD:{_CAS_HEAD_REF}\t[remote failure] (remote failed to report status)\n",
+                 "push_stderr": ""},
+            ),
+        )
+        for label, kwargs in cases:
+            with self.subTest(push=label):
+                git = _ScriptedPrHeadCasGit(push_applies=False, **kwargs)
+                result, evidence = self.run_cas(git)
+                self.assertEqual(2, result["returncode"])
+                self.assertEqual("outcome_unknown", evidence["status"])
+                self.assertIs(False, evidence["effect_proven"])
+                self.assertIs(False, evidence["effect_not_applied_proven"])
+                self.assertEqual(_CAS_HEAD, evidence["remote_readback"]["head_sha"])
+                self.assertEqual(_CAS_HEAD, evidence["remote_readback"]["pr_head_sha"])
+                self.assertNotIn(
+                    evidence["push_failure"]["code"],
+                    merge_guard._PR_HEAD_CAS_NOT_APPLIED_CODES,
+                )
+                self.assertEqual(
+                    1, sum(1 for call in git.calls if call[:1] == ("push",))
+                )
 
     def test_exact_pr_head_cas_inconsistent_pull_ref_is_never_not_applied(
         self,
@@ -3316,35 +3367,42 @@ class ExactPrHeadConvergenceCasTests(unittest.TestCase):
             push_stdout="", push_stderr="something else entirely\n",
         )
         _, evidence = self.run_cas(git)
-        self.assertEqual("not_applied_proven", evidence["status"])
+        # No target-specific refusal: absence of an effect is not proven.
+        self.assertEqual("outcome_unknown", evidence["status"])
         self.assertEqual("unclassified", evidence["push_failure"]["code"])
         self.assertIsNone(evidence["push_failure"]["matched_marker"])
 
     def test_exact_pr_head_cas_classifies_auth_denial_and_remote_rejection(
         self,
     ) -> None:
+        # Only a target-specific porcelain refusal proves absence; transport
+        # and auth markers classify the cause but leave the outcome unknown.
         cases = (
-            ("", "git@github.com: Permission denied (publickey).\n", "auth_denied"),
+            ("", "git@github.com: Permission denied (publickey).\n", "auth_denied",
+             "outcome_unknown"),
             (
                 f"!\tHEAD:{_CAS_HEAD_REF}\t[remote rejected] (protected branch hook declined)\n",
                 "",
                 "remote_rejected",
+                "not_applied_proven",
             ),
             (
                 f"!\tHEAD:{_CAS_HEAD_REF}\t[rejected] (non-fast-forward)\n",
                 "",
                 "non_fast_forward",
+                "not_applied_proven",
             ),
-            ("", "ssh: Could not resolve hostname github.com\n", "transport_unreachable"),
+            ("", "ssh: Could not resolve hostname github.com\n", "transport_unreachable",
+             "outcome_unknown"),
         )
-        for stdout, stderr, code in cases:
+        for stdout, stderr, code, status in cases:
             with self.subTest(code=code):
                 git = _ScriptedPrHeadCasGit(
                     push_returncode=128, push_applies=False,
                     push_stdout=stdout, push_stderr=stderr,
                 )
                 _, evidence = self.run_cas(git)
-                self.assertEqual("not_applied_proven", evidence["status"])
+                self.assertEqual(status, evidence["status"])
                 self.assertEqual(code, evidence["push_failure"]["code"])
                 self.assertEqual(
                     bool(stdout), evidence["push_failure"]["porcelain_target_line_present"]
@@ -3472,8 +3530,9 @@ class ExactPrHeadConvergenceCasTests(unittest.TestCase):
             push_stdout=stdout, push_stderr="",
         )
         result, evidence = self.run_cas(git)
-        self.assertEqual(1, result["returncode"])
-        self.assertEqual("not_applied_proven", evidence["status"])
+        # A refusal on a foreign ref says nothing about the head ref.
+        self.assertEqual(2, result["returncode"])
+        self.assertEqual("outcome_unknown", evidence["status"])
         failure = evidence["push_failure"]
         self.assertEqual("unclassified", failure["code"])
         self.assertIsNone(failure["matched_marker"])
