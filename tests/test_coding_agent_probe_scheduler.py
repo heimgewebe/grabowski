@@ -1136,6 +1136,24 @@ for line in sys.stdin:
         ):
             SCHEDULER.validate_state_after_probe(before, tampered, probe)
 
+        # A Claude run may report its provider event between the two reads.
+        concurrent = json.loads(json.dumps(after))
+        concurrent["pools"]["claude-pro"] = {"status": "available", "remaining_ratio": 0.6}
+        SCHEDULER.validate_state_after_probe(before, concurrent, probe)
+
+    def test_quota_update_tolerates_only_event_owned_pool_changes(self) -> None:
+        before = {"pools": {"other": {"status": "unknown"}}}
+        pool = {"status": "unknown", "verified_at": "2026-12-25T00:00:00Z",
+                "updated_at": "2026-12-25T00:00:00Z"}
+        observation = {"pool": SCHEDULER.CODEX_QUOTA_POOL, "status": "unknown"}
+        result = {"updated": True, "pool": SCHEDULER.CODEX_QUOTA_POOL, "pool_state": pool}
+        after = {"pools": {**before["pools"], SCHEDULER.CODEX_QUOTA_POOL: pool,
+                           "claude-code-cloud": {"status": "available"}}}
+        SCHEDULER.validate_state_after_quota_update(before, after, observation, result)
+        after["pools"]["other"] = {"status": "available"}
+        with self.assertRaisesRegex(SCHEDULER.ProbeSchedulerError, "unrelated pool state"):
+            SCHEDULER.validate_state_after_quota_update(before, after, observation, result)
+
     def test_probe_validation_rejects_retired_ox_preview_verified_pool(self) -> None:
         probe = {
             "schema_version": 2,

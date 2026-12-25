@@ -622,6 +622,7 @@ def _validate_catalog(catalog: dict[str, Any]) -> dict[str, Any]:
             "paid_only",
             "experimental_quality_floor_bypass",
             "primary_review_authority",
+            "session_bound",
         ):
             if role_flag in route and not isinstance(route[role_flag], bool):
                 raise CodingAgentRouterError(
@@ -636,6 +637,13 @@ def _validate_catalog(catalog: dict[str, Any]) -> dict[str, Any]:
                 f"{identifier}: live model inventory requires a subscription Codex route"
             )
         _validate_codex_review_launch_contract(route)
+        if (route.get("session_bound") is True) != (route["harness"] == "claude-code-cloud"):
+            raise CodingAgentRouterError(
+                f"{identifier}: session_bound and the claude-code-cloud harness require each other"
+            )
+        surface = CLAUDE_HARNESS_SURFACES.get(route["harness"])
+        if surface is not None and CLAUDE_EVENT_SURFACES[surface][0] not in pools:
+            raise CodingAgentRouterError(f"{identifier}: route must use its own surface quota pool")
         if route.get("model") in PAID_ONLY_MODEL_IDS:
             if route.get("paid_only") is not True:
                 raise CodingAgentRouterError(
@@ -1605,6 +1613,11 @@ def _route_available(
     state: dict[str, Any],
 ) -> tuple[bool, str]:
     harness = route["harness"]
+    if harness == "claude-code-cloud":
+        # No local binary, login or probe can speak for a cloud session.
+        if _claude_exact_execution_proven(route, catalog, state):
+            return True, "exact model served in a cloud session with a fresh provider quota event"
+        return False, "no fresh cloud-session provider event for this exact model"
     live_catalog = state.get("catalog", {})
     harness_state = live_catalog.get("harnesses", {}).get(harness, {})
     if harness_state.get("available") is not True:
@@ -1894,6 +1907,8 @@ def _score_route(
         capabilities = _route_capabilities(route, catalog)
     if route.get("enabled") is not True or route.get("controller") is True:
         return None, 0.0, 0.0, reasons, ["disabled or controller route"], False
+    if route.get("session_bound") is True:
+        return None, 0.0, 0.0, reasons, ["session-bound route is executed by its own cloud session and never dispatched"], False
     if route.get("paid_only") is True and not allow_paid:
         return None, 0.0, 0.0, reasons, ["paid-only route requires explicit paid authorization"], False
     available, availability_reason = _route_available(route, catalog, state)
@@ -2762,6 +2777,221 @@ def review_route_execution_contract(
     )
 
 
+CLAUDE_PROVIDER_EVENT_SOURCE = "claude-code-rate-limit-event-v1"
+# One quota pool and one evidence class per executing surface. A local CLI run
+# never speaks for the cloud surface and the reverse, even under one account.
+CLAUDE_EVENT_SURFACES = {
+    "claude-code": ("claude-pro", "local-bound-run"),
+    "claude-code-cloud": ("claude-code-cloud", "executor-relay"),
+}
+CLAUDE_HARNESS_SURFACES = {
+    "claude": "claude-code",
+    "claude-code-cloud": "claude-code-cloud",
+}
+CLAUDE_EXACT_MODEL_RE = re.compile(r"claude-(?:opus|sonnet|haiku)-[0-9]+(?:-[0-9]+)*")
+CLAUDE_REQUIRED_WINDOWS = ("five_hour", "seven_day")
+MAX_CLAUDE_WINDOWS = 16
+
+
+def _bounded_utilization(value: Any) -> float | None:
+    if (
+        isinstance(value, bool) or not isinstance(value, (int, float))
+        or not math.isfinite(float(value)) or float(value) < 0
+    ):
+        return None
+    return min(float(value), 1.0)
+
+
+def _future_epoch(value: Any, after: datetime) -> datetime | None:
+    if type(value) is not int:
+        return None
+    try:
+        parsed = datetime.fromtimestamp(value, tz=timezone.utc)
+    except (OSError, OverflowError, ValueError):
+        return None
+    return parsed if parsed > after else None
+
+
+def project_claude_rate_limit(
+    info: Any,
+    *,
+    surface: str,
+    model: Any,
+    session_id: Any,
+    observed_at: datetime,
+    execution_verified: bool,
+    account_binding_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Project one provider-emitted Claude rate-limit event, or fail to unknown.
+
+    Only a complete event with every window current, no overage in use and
+    overage refused by the provider yields a measured remainder. The tightest
+    window wins. Raw provider text, the session id and credentials never leave
+    this function.
+    """
+    pool, provenance = CLAUDE_EVENT_SURFACES[surface]
+    observed = observed_at.astimezone(timezone.utc)
+    exact_model = (
+        model if isinstance(model, str) and CLAUDE_EXACT_MODEL_RE.fullmatch(model) else None
+    )
+    session = (
+        hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+        if isinstance(session_id, str) and 1 <= len(session_id) <= 128 else None
+    )
+    result: dict[str, Any] = {
+        "schema_version": 1,
+        "source": CLAUDE_PROVIDER_EVENT_SOURCE,
+        "surface": surface,
+        "pool": pool,
+        "provenance": provenance,
+        "status": "unknown",
+        "reason": "provider_event_missing",
+        "remaining_ratio": None,
+        "reset_at": None,
+        "limiting_window": None,
+        "windows": {},
+        "model": exact_model,
+        "session_id_sha256": session,
+        "account_binding_sha256": account_binding_sha256,
+        "execution_verified": execution_verified is True and exact_model is not None,
+        "paid_fallback_excluded": False,
+        "observed_at": observed.isoformat(),
+    }
+
+    def unknown(reason: str) -> dict[str, Any]:
+        return {**result, "reason": reason}
+
+    if not isinstance(info, dict):
+        return result
+    if exact_model is None or session is None:
+        return unknown("model_or_session_unbound")
+    using_overage = info.get("isUsingOverage")
+    refused = info.get("status") == "rejected" or using_overage is True
+    refusal_reason = "paid_overage_in_use" if using_overage is True else "provider_rejected"
+
+    def incomplete(reason: str) -> dict[str, Any]:
+        # A refusal stays a refusal even if its window detail is unusable.
+        reset = _future_epoch(info.get("resetsAt"), observed) if refused else None
+        if reset is None:
+            return unknown(reason)
+        return {**result, "status": "exhausted", "reason": refusal_reason,
+                "remaining_ratio": 0.0, "reset_at": reset.isoformat()}
+
+    raw_windows = info.get("unifiedWindows")
+    if not isinstance(raw_windows, dict) or not 1 <= len(raw_windows) <= MAX_CLAUDE_WINDOWS:
+        return incomplete("rate_limit_windows_invalid")
+    windows: dict[str, tuple[float, datetime]] = {}
+    rejected: set[str] = set()
+    for name, window in raw_windows.items():
+        if (
+            not isinstance(name, str) or re.fullmatch(r"[a-z0-9_]{1,48}", name) is None
+            or not isinstance(window, dict)
+        ):
+            return incomplete("rate_limit_windows_invalid")
+        used = _bounded_utilization(window.get("utilization"))
+        reset = _future_epoch(window.get("resetsAt"), observed)
+        if used is None or reset is None:
+            return incomplete("rate_limit_window_incomplete_or_expired")
+        if window.get("status") == "rejected":
+            rejected.add(name)
+        windows[name] = (used, reset)
+    if any(name not in windows for name in CLAUDE_REQUIRED_WINDOWS):
+        return incomplete("required_window_missing")
+    # The event names the window it is about. A model-specific limit may appear
+    # only there, so it has to be measurable as well.
+    limit_type = info.get("rateLimitType")
+    if limit_type is not None and limit_type not in windows:
+        used = _bounded_utilization(info.get("utilization"))
+        reset = _future_epoch(info.get("resetsAt"), observed)
+        if (
+            not isinstance(limit_type, str)
+            or re.fullmatch(r"[a-z0-9_]{1,48}", limit_type) is None
+            or used is None or reset is None
+        ):
+            return incomplete("limiting_window_unmeasured")
+        windows[limit_type] = (used, reset)
+    result["windows"] = {
+        name: {"used_ratio": round(used, 6), "reset_at": reset.isoformat()}
+        for name, (used, reset) in sorted(windows.items())
+    }
+    status = info.get("status")
+    if status not in {"allowed", "allowed_warning", "rejected"}:
+        return unknown("rate_limit_status_invalid")
+    if refused or rejected:
+        # Paid overage in use means the included allowance no longer carries
+        # the work. The latest reset of the affected windows is conservative.
+        affected = rejected or ({limit_type} if limit_type in windows else set(windows))
+        limiting = max(affected, key=lambda name: windows[name][1])
+        return {
+            **result,
+            "status": "exhausted",
+            "reason": refusal_reason,
+            "remaining_ratio": 0.0,
+            "reset_at": windows[limiting][1].isoformat(),
+            "limiting_window": limiting,
+        }
+    if using_overage is not False or info.get("overageStatus") != "rejected":
+        return unknown("paid_overage_not_excluded")
+    limiting = max(windows, key=lambda name: windows[name])
+    used, reset = windows[limiting]
+    return {
+        **result,
+        "status": "available",
+        "reason": "provider_event_measured",
+        "remaining_ratio": round(1.0 - used, 6),
+        "reset_at": reset.isoformat(),
+        "limiting_window": limiting,
+        "paid_fallback_excluded": True,
+    }
+
+
+def _claude_provider_observation(
+    pool_id: str, state: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Return the fresh stored event that the current pool state still reflects."""
+    observations = state.get("provider_quota_observations")
+    observation = observations.get(pool_id) if isinstance(observations, dict) else None
+    pool = state.get("pools", {}).get(pool_id)
+    if not isinstance(observation, dict) or not isinstance(pool, dict):
+        return None
+    observed = _parse_time(observation.get("observed_at"))
+    if (
+        observation.get("source") != CLAUDE_PROVIDER_EVENT_SOURCE
+        or observation.get("pool") != pool_id
+        or observed is None
+        or not 0 <= (_utc_now() - observed).total_seconds() <= CATALOG_FRESHNESS_SECONDS
+        or pool.get("verified_at") != observation.get("observed_at")
+        or pool.get("status") != observation.get("status")
+        or pool.get("remaining_ratio") != observation.get("remaining_ratio")
+        or pool.get("reset_at") != observation.get("reset_at")
+    ):
+        return None
+    return observation
+
+
+def _claude_exact_execution_proven(
+    route: dict[str, Any], catalog: dict[str, Any], state: dict[str, Any],
+) -> bool:
+    """Require a fresh real turn of this exact model on this exact surface."""
+    surface = CLAUDE_HARNESS_SURFACES.get(route.get("harness"))
+    if surface is None:
+        return False
+    observation = _claude_provider_observation(CLAUDE_EVENT_SURFACES[surface][0], state)
+    if (
+        observation is None
+        or observation.get("surface") != surface
+        or observation.get("status") != "available"
+        or observation.get("execution_verified") is not True
+        or observation.get("paid_fallback_excluded") is not True
+    ):
+        return False
+    if surface == "claude-code-cloud":
+        model = catalog["models"][route["model"]].get("resolved_model")
+    else:
+        model = _configured_model_arg(route)
+    return isinstance(model, str) and observation.get("model") == model
+
+
 def _catalog_route_health(
     route: dict[str, Any], catalog: dict[str, Any], state: dict[str, Any],
     *, current: bool, grok_current: bool,
@@ -2794,7 +3024,9 @@ def _catalog_route_health(
         if route["harness"] == "claude":
             # The picker is not a model turn or entitlement proof.
             inventory = _review_inventory(providers.get("claude"))
-            if inventory.get("subscription_entitlement_verified") is not True:
+            if _claude_exact_execution_proven(route, catalog, state):
+                reason = "exact model executed under the subscription with a fresh provider quota event"
+            elif inventory.get("subscription_entitlement_verified") is not True:
                 pending.append("Claude exact execution entitlement unverified")
         if route["harness"] == "codex" and route.get("review_only") is True:
             inventory = _review_inventory(providers.get("codex"))
@@ -2855,7 +3087,7 @@ def _quota_view(pool: dict[str, Any], receipt: Any, *, current: bool) -> dict[st
                 and stamp <= verified and receipt.get("remaining_ratio") == ratio
                 and receipt.get("reset_at") == data["reset_at"]):
             data["observed_at"] = receipt["observed_at"]
-            for key in ("source", "limiting_window", "reason"):
+            for key in ("source", "limiting_window", "reason", "surface", "provenance", "model"):
                 item = receipt.get(key)
                 if isinstance(item, str) and re.fullmatch(r"[a-zA-Z0-9._-]{1,96}", item):
                     data[key] = item
@@ -3063,7 +3295,9 @@ def grabowski_coding_agent_catalog(include_disabled: bool = False) -> dict[str, 
             if key in effective
         }
         quota_pool_runtime[pool_id].update(_quota_view(
-            effective, observations.get(pool_id), current=current
+            effective,
+            _claude_provider_observation(pool_id, state) or observations.get(pool_id),
+            current=current,
         ))
     return {
         **body,

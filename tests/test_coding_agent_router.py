@@ -3156,5 +3156,144 @@ class ClaudeStatuslineRouterAdvisoryTests(unittest.TestCase):
             self.assertNotIn("statusline_advisory", data)
 
 
+class ClaudeProviderEventTests(unittest.TestCase):
+    """Only a complete, fresh and surface-bound provider event may open a route."""
+
+    setUp = CodingAgentRouterTests.setUp
+    tearDown = CodingAgentRouterTests.tearDown
+    _fresh_state = CodingAgentRouterTests._fresh_state
+    _write_state = CodingAgentRouterTests._write_state
+
+    def _info(self, **changes: object) -> dict:
+        now = int(datetime.now(timezone.utc).timestamp())
+        return {
+            "status": "allowed", "rateLimitType": "five_hour", "resetsAt": now + 9000,
+            "overageStatus": "rejected", "isUsingOverage": False,
+            "unifiedWindows": {
+                "five_hour": {"utilization": 0.43, "resetsAt": now + 9000, "status": "allowed"},
+                "seven_day": {"utilization": 0.45, "resetsAt": now + 90000, "status": "allowed"},
+            },
+            **changes,
+        }
+
+    def _project(self, info: object, **changes: object) -> dict:
+        return router.project_claude_rate_limit(info, **{
+            "surface": "claude-code", "model": "claude-opus-5-5", "session_id": "s-1",
+            "observed_at": datetime.now(timezone.utc), "execution_verified": True, **changes,
+        })
+
+    def _store(self, observation: dict) -> None:
+        pool = {key: observation[key] for key in ("status", "remaining_ratio", "reset_at")
+                if observation[key] is not None}
+        pool["verified_at"] = pool["updated_at"] = observation["observed_at"]
+        self.state["pools"][observation["pool"]] = pool
+        self.state.setdefault("provider_quota_observations", {})[observation["pool"]] = observation
+
+    def _health(self, route_id: str) -> dict:
+        route = next(item for item in self.catalog["routes"] if item["id"] == route_id)
+        return router._catalog_route_health(
+            route, self.catalog, self.state, current=True, grok_current=True)
+
+    def test_tightest_window_wins(self) -> None:
+        observed = self._project(self._info())
+        self.assertEqual(("available", 0.55, "seven_day"), (
+            observed["status"], observed["remaining_ratio"], observed["limiting_window"]))
+        info = self._info()
+        info["unifiedWindows"]["seven_day_opus"] = {
+            "utilization": 0.9, "resetsAt": info["resetsAt"] + 5}
+        self.assertEqual(0.1, self._project(info)["remaining_ratio"])
+        named_only = self._info(rateLimitType="seven_day_opus", utilization=0.8)
+        self.assertEqual("seven_day_opus", self._project(named_only)["limiting_window"])
+
+    def test_incomplete_paid_or_unbound_events_stay_unknown(self) -> None:
+        past = int(datetime.now(timezone.utc).timestamp()) - 1
+        window = self._info()["unifiedWindows"]["five_hour"]
+        cases = [None, [], {}, self._info(unifiedWindows=None), self._info(status="odd"),
+                 self._info(unifiedWindows={"five_hour": window}),
+                 self._info(rateLimitType="seven_day_opus"),
+                 self._info(overageStatus="allowed"), self._info(overageStatus=None),
+                 self._info(isUsingOverage=None)]
+        for value in (None, True, "0.1", -0.1, float("nan")):
+            cases.append(self._info(unifiedWindows={
+                "five_hour": {**window, "utilization": value}, "seven_day": window}))
+        for value in (None, past, 1.5, True, 10**20):
+            cases.append(self._info(unifiedWindows={
+                "five_hour": {**window, "resetsAt": value}, "seven_day": window}))
+        for info in cases:
+            with self.subTest(info=info):
+                observed = self._project(info)
+                self.assertEqual(("unknown", None, False), (
+                    observed["status"], observed["remaining_ratio"],
+                    observed["paid_fallback_excluded"]))
+        for changes in ({"model": "opus"}, {"model": None}, {"session_id": None}):
+            with self.subTest(changes=changes):
+                self.assertEqual("unknown", self._project(self._info(), **changes)["status"])
+
+    def test_refusal_and_overage_use_are_exhausted(self) -> None:
+        for info, reason in (
+            (self._info(status="rejected"), "provider_rejected"),
+            (self._info(status="rejected", unifiedWindows=None), "provider_rejected"),
+            (self._info(isUsingOverage=True), "paid_overage_in_use"),
+        ):
+            with self.subTest(reason=reason):
+                observed = self._project(info)
+                self.assertEqual(("exhausted", 0.0, reason), (
+                    observed["status"], observed["remaining_ratio"], observed["reason"]))
+                self.assertIsNotNone(observed["reset_at"])
+
+    def test_fresh_local_event_qualifies_only_its_exact_model(self) -> None:
+        self.assertEqual("degraded", self._health("claude-opus-5.5-writer-high")["status"])
+        self._store(self._project(self._info()))
+        self.assertEqual("available", self._health("claude-opus-5.5-writer-high")["status"])
+        for other in ("claude-sonnet-5.5-review-high", "claude-sonnet-5-high"):
+            self.assertEqual("degraded", self._health(other)["status"])
+        self.assertEqual("unavailable", self._health("claude-opus-5.6-cloud-high")["status"])
+
+    def test_reserve_staleness_and_mismatch_close_the_route(self) -> None:
+        info = self._info()
+        info["unifiedWindows"]["five_hour"]["utilization"] = 0.7
+        self._store(self._project(info))
+        self.assertEqual("unavailable", self._health("claude-opus-5.5-writer-high")["status"])
+        old = datetime.now(timezone.utc) - timedelta(seconds=router.CATALOG_FRESHNESS_SECONDS + 5)
+        self._store(self._project(self._info(), observed_at=old))
+        self.assertEqual("degraded", self._health("claude-opus-5.5-writer-high")["status"])
+        self._store(self._project(self._info()))
+        self.state["pools"]["claude-pro"]["remaining_ratio"] = 0.99
+        self.assertEqual("degraded", self._health("claude-opus-5.5-writer-high")["status"])
+        self._store(self._project(self._info(), execution_verified=False))
+        self.assertEqual("degraded", self._health("claude-opus-5.5-writer-high")["status"])
+
+    def test_cloud_route_needs_cloud_evidence_and_is_never_dispatched(self) -> None:
+        route = "claude-opus-5.6-cloud-high"
+        self._store(self._project(self._info(), model="claude-opus-5-6"))
+        self.assertEqual("unavailable", self._health(route)["status"])
+        self._store(self._project(self._info(), surface="claude-code-cloud"))
+        self.assertEqual("unavailable", self._health(route)["status"])
+        self._store(self._project(
+            self._info(), surface="claude-code-cloud", model="claude-opus-5-6"))
+        self.assertEqual("available", self._health(route)["status"])
+        self._write_state()
+        selected = router.select_contrast_routes(
+            "architecture", duration_minutes=240, max_candidates=2)
+        self.assertNotIn(route, json.dumps(selected.get("candidates", selected.get("routes"))))
+        view = router.grabowski_coding_agent_catalog()["quota_pool_runtime"]["claude-code-cloud"]
+        self.assertEqual(("measured", 0.55, "executor-relay", "claude-opus-5-6"), (
+            view["quota_status"], view["remaining_ratio"], view["provenance"], view["model"]))
+
+    def test_catalog_rejects_mixed_surfaces(self) -> None:
+        for route_id, change in (
+            ("claude-opus-5.6-cloud-high", {"session_bound": False}),
+            ("claude-opus-5.6-cloud-high", {"quota_pools": ["claude-pro"]}),
+            ("claude-opus-5.5-writer-high", {"quota_pools": ["claude-code-cloud"]}),
+            ("claude-opus-5.5-writer-high", {"session_bound": True}),
+        ):
+            catalog = json.loads(json.dumps(self.catalog))
+            next(r for r in catalog["routes"] if r["id"] == route_id).update(change)
+            with self.subTest(route=route_id, change=change), self.assertRaises(
+                router.CodingAgentRouterError
+            ):
+                router._validate_catalog(catalog)
+
+
 if __name__ == "__main__":
     unittest.main()

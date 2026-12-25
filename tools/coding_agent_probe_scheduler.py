@@ -1503,6 +1503,17 @@ def _expected_probe_pools(
     return pools
 
 
+# Written by the router itself whenever a real Claude run reports its provider
+# event, so these entries may change between two scheduler reads.
+CLAUDE_EVENT_POOLS = frozenset({"claude-pro", "claude-code-cloud"})
+
+
+def _without_event_pools(pools: Any) -> Any:
+    if not isinstance(pools, dict):
+        return pools
+    return {key: value for key, value in pools.items() if key not in CLAUDE_EVENT_POOLS}
+
+
 def validate_state_after_probe(
     before: dict[str, Any],
     after: dict[str, Any],
@@ -1532,7 +1543,7 @@ def validate_state_after_probe(
     expected_pools = _expected_probe_pools(
         before, probe, catalog_changed=catalog_changed
     )
-    if after.get("pools", {}) != expected_pools:
+    if _without_event_pools(after.get("pools", {})) != _without_event_pools(expected_pools):
         reason = (
             "probe did not reset pool state after catalog change"
             if catalog_changed
@@ -1666,7 +1677,7 @@ def validate_state_after_quota_update(
     if not isinstance(expected_pools, dict):
         raise ProbeSchedulerError("router pool state before quota update is invalid")
     expected_pools[pool_id] = pool_state
-    if after.get("pools") != expected_pools:
+    if _without_event_pools(after.get("pools")) != _without_event_pools(expected_pools):
         raise ProbeSchedulerError("quota update changed unrelated pool state")
 
 

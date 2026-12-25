@@ -32,6 +32,7 @@ from grabowski_codex_preflight import (
 
 MAX_COMMAND_OUTPUT_BYTES = 256 * 1024
 MAX_GROK_AUTH_BYTES = 128 * 1024
+MAX_CLAUDE_EVENT_BYTES = 16 * 1024
 COMMAND_TIMEOUT_SECONDS = 20
 PROBE_DIGEST_DOMAIN = b"grabowski-coding-agent-probe-v3"
 PROBE_DIGEST_FIELDS = (
@@ -1463,7 +1464,7 @@ def _load_mutable_state(
 
 
 @contextmanager
-def _exclusive_state_write_lock(path: Path):
+def _exclusive_state_write_lock(path: Path, *, wait_seconds: float | None = None):
     path = path.expanduser()
     parent = path.parent
     parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -1500,7 +1501,19 @@ def _exclusive_state_write_lock(path: Path):
             or stat.S_IMODE(metadata.st_mode) != 0o600
         ):
             raise CodingAgentRouterCliError("router state lock is unsafe")
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        if wait_seconds is None:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        else:
+            # A finished reviewer must not hang behind a long metadata probe.
+            deadline = time.monotonic() + wait_seconds
+            while True:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise CodingAgentRouterCliError("router state is busy") from None
+                    time.sleep(0.2)
         yield
     finally:
         try:
@@ -1972,6 +1985,102 @@ def _set_quota(
         return _set_quota_locked(arguments, catalog, validation)
 
 
+def claude_account_binding() -> str | None:
+    """Return the file-identity binding of the subscription login in use now."""
+    catalog, _ = router._load_catalog()
+    return _claude_review_binding(_resolve_executable(
+        os.environ.get("GRABOWSKI_CLAUDE_BIN") or catalog["harnesses"]["claude"]["binary"]
+    ))
+
+
+def record_claude_provider_event(
+    info: Any,
+    *,
+    surface: str,
+    model: Any,
+    session_id: Any,
+    observed_at: Any,
+    execution_verified: bool,
+    account_binding_sha256: str | None = None,
+    wait_seconds: float | None = None,
+) -> dict[str, Any]:
+    """Store one provider event for its own surface pool; newest evidence wins.
+
+    An unusable event clears an older measurement, because the run behind it
+    has consumed quota that nobody measured. Operator blocks and running
+    cooldowns are never lifted from here.
+    """
+    if surface not in router.CLAUDE_EVENT_SURFACES:
+        raise CodingAgentRouterCliError("unknown Claude surface")
+    observed = router._parse_time(observed_at)
+    if observed is None:
+        raise CodingAgentRouterCliError("observed_at must be a timezone-aware timestamp")
+    age = (router._utc_now() - observed).total_seconds()
+    if not 0 <= age <= router.CATALOG_FRESHNESS_SECONDS:
+        raise CodingAgentRouterCliError("provider event is stale or future-dated")
+    observation = router.project_claude_rate_limit(
+        info, surface=surface, model=model, session_id=session_id, observed_at=observed,
+        execution_verified=execution_verified, account_binding_sha256=account_binding_sha256,
+    )
+    pool_id = observation["pool"]
+    _, validation = router._load_catalog()
+    with _exclusive_state_write_lock(router._state_path(), wait_seconds=wait_seconds):
+        state = _load_mutable_state(str(validation["catalog_sha256"]))
+        if surface == "claude-code":
+            inventory = router._review_inventory(
+                state["catalog"].get("providers", {}).get("claude")
+            )
+            expected = inventory.get("account_binding_sha256")
+            if not isinstance(expected, str) or expected != account_binding_sha256:
+                raise CodingAgentRouterCliError(
+                    "provider event is not bound to the currently probed Claude login"
+                )
+        observations = state.setdefault("provider_quota_observations", {})
+        if not isinstance(observations, dict):
+            raise CodingAgentRouterCliError("provider quota observations are invalid")
+        previous = observations.get(pool_id)
+        previous_time = (
+            router._parse_time(previous.get("observed_at"))
+            if isinstance(previous, dict) else None
+        )
+        if previous_time is not None and observed <= previous_time:
+            return {"recorded": False, "reason": "not_newer", "observation": previous}
+        pool = state["pools"].setdefault(pool_id, {})
+        cooldown_until = router._parse_time(pool.get("cooldown_until"))
+        if pool.get("status") == "blocked" or pool.get("blocked_reason") or (
+            pool.get("status") == "cooldown"
+            and (cooldown_until is None or cooldown_until > router._utc_now())
+        ):
+            return {"recorded": False, "reason": "pool_block_retained", "observation": observation}
+        for field in ("cooldown_until", "remaining_ratio", "reset_at"):
+            pool.pop(field, None)
+        pool["status"] = observation["status"]
+        for field in ("remaining_ratio", "reset_at"):
+            if observation[field] is not None:
+                pool[field] = observation[field]
+        pool["verified_at"] = observation["observed_at"]
+        pool["updated_at"] = _iso_now()
+        observations[pool_id] = observation
+        state["updated_at"] = _iso_now()
+        _atomic_write_private_json(router._state_path(), state)
+    return {"recorded": True, "reason": observation["reason"], "observation": observation}
+
+
+def _record_claude_cloud_event(arguments: argparse.Namespace) -> dict[str, Any]:
+    """Accept the raw provider event that a cloud session reads about itself."""
+    if len(arguments.event_json.encode("utf-8")) > MAX_CLAUDE_EVENT_BYTES:
+        raise CodingAgentRouterCliError("provider event exceeds the size limit")
+    try:
+        info = json.loads(arguments.event_json)
+    except json.JSONDecodeError as exc:
+        raise CodingAgentRouterCliError("provider event is not valid JSON") from exc
+    return record_claude_provider_event(
+        info, surface="claude-code-cloud", model=arguments.model,
+        session_id=arguments.session_id, observed_at=arguments.observed_at,
+        execution_verified=True,
+    )
+
+
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(
         description="Direct-first coding-agent metadata and advisory router."
@@ -2028,6 +2137,15 @@ def parser() -> argparse.ArgumentParser:
     quota.add_argument("--active-sessions", type=int)
     quota.add_argument("--used-tasks", type=int)
     quota.add_argument("--verified-now", action="store_true")
+
+    cloud = commands.add_parser(
+        "record-claude-cloud-event",
+        help="Relay this cloud session's own rate_limit_info; never a local or guessed value.",
+    )
+    cloud.add_argument("--event-json", required=True)
+    cloud.add_argument("--observed-at", required=True, help="Server-side event created_at.")
+    cloud.add_argument("--session-id", required=True)
+    cloud.add_argument("--model", required=True, help="Exact last_served_model of the session.")
     return result
 
 
@@ -2085,6 +2203,8 @@ def main(argv: list[str] | None = None) -> int:
             output = _observe(arguments, catalog, validation)
         elif arguments.command == "set-quota":
             output = _set_quota(arguments, catalog, validation)
+        elif arguments.command == "record-claude-cloud-event":
+            output = _record_claude_cloud_event(arguments)
         else:
             raise CodingAgentRouterCliError("unsupported command")
         print(json.dumps(output, sort_keys=True, separators=(",", ":"), ensure_ascii=False))

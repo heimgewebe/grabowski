@@ -41,7 +41,27 @@ Die Beobachtung wird SHA-256-gebunden und über den bestehenden `agent-route set
 
 ## Andere Provider
 
-Claude, Grok, Antigravity, Jules, OpenCode und OpenHands liefern in den aktuell installierten, metadata-only verwendbaren Oberflächen keine belastbare Restquote samt Resetzeit. Für diese Pools wird deshalb kein synthetischer Wert geschrieben. Ihr Zustand bleibt `opaque` beziehungsweise `unknown`, bis ein gleichwertiges Provider-Receipt verfügbar ist.
+Grok, Antigravity, Jules, OpenCode und OpenHands liefern in den aktuell installierten, metadata-only verwendbaren Oberflächen keine belastbare Restquote samt Resetzeit. Für diese Pools wird deshalb kein synthetischer Wert geschrieben. Ihr Zustand bleibt `opaque` beziehungsweise `unknown`, bis ein gleichwertiges Provider-Receipt verfügbar ist.
+
+### Claude Code: Rate-Limit-Ereignis des Anbieters
+
+Claude Code gibt im Format `stream-json` nach einer echten Anbieterantwort ein `rate_limit_event` aus. Es nennt alle gemeinsamen Zeitfenster mit Verbrauch und Resetzeit sowie den Overage-Zustand. Das ist die einzige Quelle, aus der für Claude eine positive Restquote entsteht. Es gibt dafür weder einen Dienst noch einen eigenen Modellaufruf: Gemessen wird nur, wenn ohnehin ein regulärer Lauf stattfindet.
+
+**Lokale CLI, Pool `claude-pro`.** `grabowski_agent_role` startet gebundene Claude-Reviews mit `--output-format stream-json --verbose`. Nach dem Lauf wird die einzige `result`-Zeile auf den unveränderten JSON-Envelope des Print-Modus zurückgeführt. Dabei entfallen nur die beiden Mitglieder `written_at` und `model_usage_since_last_result`, die ausschließlich im Stream vorkommen. Alle nachgelagerten Prüfungen sehen denselben Envelope wie bisher, Länge und SHA-256 des Rohstroms stehen zusätzlich im Receipt. Ein mehrdeutiger oder beschädigter Strom wird nicht reduziert und scheitert an der bestehenden Envelope-Prüfung.
+
+Ein Ereignis zählt nur, wenn der Lauf genau eine Initialisierung mit dem angeforderten Modell und `apiKeySource = none` enthält, alle Sitzungskennungen übereinstimmen und die Kontobindung vor und nach dem Lauf sowie in der aktuellen Zugangssonde identisch ist. Als Beobachtungszeit gilt der Zeitstempel des Ereignisses innerhalb der Laufzeit, sonst der Laufbeginn.
+
+**Cloud-Sitzung, Pool `claude-code-cloud`.** Eine Claude-Code-Cloud-Sitzung liest ihr eigenes Ereignis aus dem Sitzungsprotokoll und reicht es mit `agent-route record-claude-cloud-event` weiter. Übernommen werden `rate_limit_info`, der serverseitige Zeitstempel `created_at` und das tatsächlich bediente Modell. Grabowski kann diese Weitergabe nicht unabhängig prüfen. Sie ist deshalb als `provenance = executor-relay` gekennzeichnet, im Unterschied zu `local-bound-run`. Ob der Anbieter beide Oberflächen gemeinsam abrechnet, ist nicht belegt. Keiner der beiden Pools füllt den anderen.
+
+Die Auswertung ist für beide Oberflächen gleich:
+
+- `five_hour` und `seven_day` müssen vorhanden sein. Jedes weitere gemeldete Fenster zählt mit, auch ein modellbezogenes. Das engste Fenster bestimmt Restquote und Resetzeit.
+- Eine positive Restquote verlangt `isUsingOverage = false` und `overageStatus = rejected`. Ist bezahlte Mehrnutzung möglich oder unbekannt, bleibt die Quote `unknown`.
+- Eine Ablehnung des Anbieters oder laufende bezahlte Mehrnutzung ergibt `exhausted` bis zum Reset.
+- Fehlende, abgelaufene oder ungültige Werte ergeben `unknown`. Das gilt auch, wenn ein späterer Lauf kein verwertbares Ereignis liefert, denn er hat unbekannt viel verbraucht.
+- Eine Messung gilt höchstens 3600 Sekunden. Ältere Ereignisse überschreiben keine neueren. Operator-Sperren und laufende Cooldowns werden nicht aufgehoben.
+
+Eine frische Messung aus einem erfolgreichen Lauf belegt zugleich die Ausführbarkeit genau dieses Modells auf genau dieser Oberfläche. Sie belegt keine anderen Modelle und erteilt keine Ausführungsautorität. Die Route `claude-opus-5.6-cloud-high` ist `session_bound`: Sie zeigt den Zustand der Cloud-Oberfläche an, wird aber vom Router nie ausgewählt oder gestartet.
 
 ### Claude Code: passive Statusline-Beobachtung (Regie-Pilot)
 
@@ -51,7 +71,7 @@ Der vorhandene Probe-Scheduler besitzt dafür den **optional konfigurierbaren** 
 
 Ein wiederholter Render desselben Modells und derselben Rate-Limit-Werte verlängert den Anzeigezeitpunkt nicht, auch dann nicht, wenn ein anderer lokaler Session-Hash erscheint. Veraltete, fehlende, abgelaufene oder ungültige Fenster bleiben unbekannt. Die erste Sichtung ist **kein** Provider-Antwortzeitpunkt. Der Scheduler übernimmt ausschließlich die begrenzte Anzeige als `quota_observations.claude-pro`, nicht in `set-quota`. Der Router kann sie als `statusline_advisory` anzeigen, ohne `quota_status`, `remaining_ratio`, `verified_at`, Reservegrenze, Kontobindung oder Ausführungsberechtigung zu ändern.
 
-Die passive Anzeige belegt weder die exakte Cloud-Sitzung noch die konkrete Modellberechtigung oder die Sicherheit gegen bezahlten Fallback. Für einen positiven Dispatch-Beleg braucht es weiterhin eine echte, frische Rate-Limit-Beobachtung aus einer bereits autorisierten Ausführung, belastbare Konto-/Modell-/Surface-Bindung und eine konservative Entscheidung über alle relevanten Fenster. Der native Metadaten-Initialize-Pfad liefert in der installierten CLI-Generation nur Picker-/Konto-/Session-Metadaten und keine Rate-Limit-Felder; es ist keine Modellausführung als Ersatzprobe zulässig. Regie trennt nachweisbare Zustellung, Empfang, Zulassung und eigentliche Ausführung.
+Die passive Anzeige belegt weder die exakte Cloud-Sitzung noch die konkrete Modellberechtigung oder die Sicherheit gegen bezahlten Fallback. Für einen positiven Dispatch-Beleg braucht es weiterhin eine echte, frische Rate-Limit-Beobachtung aus einer bereits autorisierten Ausführung, belastbare Konto-/Modell-/Surface-Bindung und eine konservative Entscheidung über alle relevanten Fenster. Der native Metadaten-Initialize-Pfad liefert in der installierten CLI-Generation nur Picker-/Konto-/Session-Metadaten und keine Rate-Limit-Felder; es ist keine Modellausführung als Ersatzprobe zulässig. Diese Beobachtung liefert das Rate-Limit-Ereignis aus dem vorigen Abschnitt. Regie trennt nachweisbare Zustellung, Empfang, Zulassung und eigentliche Ausführung.
 
 ## Kosten- und Sicherheitsgrenzen
 

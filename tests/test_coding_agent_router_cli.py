@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import redirect_stderr, redirect_stdout
 import base64
 import contextlib
+from datetime import datetime, timedelta, timezone
 import io
 import json
 import os
@@ -2047,6 +2048,107 @@ class CodingAgentRouterCliTests(unittest.TestCase):
             self.assertFalse(oversized["authenticated"])
             self.assertIn(oversized["status"], {"invalid", "unsafe-storage"})
 
+
+class ClaudeProviderEventRecordTests(unittest.TestCase):
+    setUp = CodingAgentRouterCliTests.setUp
+    tearDown = CodingAgentRouterCliTests.tearDown
+    _main = CodingAgentRouterCliTests._main
+    BINDING = "d" * 64
+
+    def _info(self) -> dict:
+        now = int(datetime.now(timezone.utc).timestamp())
+        return {
+            "status": "allowed", "rateLimitType": "five_hour", "resetsAt": now + 9000,
+            "overageStatus": "rejected", "isUsingOverage": False,
+            "unifiedWindows": {
+                "five_hour": {"utilization": 0.2, "resetsAt": now + 9000},
+                "seven_day": {"utilization": 0.4, "resetsAt": now + 90000},
+            },
+        }
+
+    def _seed(self, pool: dict | None = None) -> None:
+        catalog, validation = router._load_catalog()
+        now = datetime.now(timezone.utc).isoformat()
+        state = cli._default_state(str(validation["catalog_sha256"]))
+        state["catalog"] = {"providers": {"claude": {"review_model_inventory": {
+            "status": "observed", "account_binding_sha256": self.BINDING,
+            "inventory_observed_at": now, "inventory_reused": False,
+            "models": {"claude-opus-5-5": ["high"]},
+        }}}}
+        if pool is not None:
+            state["pools"]["claude-pro"] = pool
+        cli._atomic_write_private_json(self.state, state)
+
+    def _record(self, info: object = ..., **changes: object) -> dict:
+        return cli.record_claude_provider_event(
+            self._info() if info is ... else info, **{
+                "surface": "claude-code", "model": "claude-opus-5-5", "session_id": "s-1",
+                "observed_at": datetime.now(timezone.utc).isoformat(),
+                "execution_verified": True, "account_binding_sha256": self.BINDING, **changes,
+            })
+
+    def _pool(self, name: str = "claude-pro") -> dict | None:
+        return json.loads(self.state.read_text(encoding="utf-8"))["pools"].get(name)
+
+    def test_bound_event_is_stored_and_replaced_by_newer_evidence(self) -> None:
+        self._seed()
+        self.assertTrue(self._record()["recorded"])
+        pool = self._pool()
+        self.assertEqual(("available", 0.6), (pool["status"], pool["remaining_ratio"]))
+        older = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+        self.assertEqual("not_newer", self._record(observed_at=older)["reason"])
+        self.assertEqual(pool, self._pool())
+        # A later run without a usable event has consumed unmeasured quota.
+        self.assertEqual("provider_event_missing", self._record(None)["reason"])
+        self.assertEqual("unknown", self._pool()["status"])
+        self.assertNotIn("remaining_ratio", self._pool())
+
+    def test_foreign_login_stale_and_future_events_are_refused(self) -> None:
+        self._seed()
+        now = datetime.now(timezone.utc)
+        for changes in (
+            {"account_binding_sha256": None}, {"account_binding_sha256": "e" * 64},
+            {"observed_at": (now - timedelta(hours=2)).isoformat()},
+            {"observed_at": (now + timedelta(minutes=2)).isoformat()},
+            {"observed_at": "yesterday"}, {"surface": "desktop"},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(cli.CodingAgentRouterCliError):
+                self._record(**changes)
+        self.assertIsNone(self._pool())
+
+    def test_operator_block_and_running_cooldown_are_retained(self) -> None:
+        later = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        earlier = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        for pool in ({"status": "blocked", "blocked_reason": "operator"},
+                     {"status": "cooldown", "cooldown_until": later}):
+            self._seed(pool)
+            with self.subTest(pool=pool):
+                self.assertEqual("pool_block_retained", self._record()["reason"])
+                self.assertEqual(pool, self._pool())
+        self._seed({"status": "cooldown", "cooldown_until": earlier})
+        self.assertTrue(self._record()["recorded"])
+
+    def test_cloud_relay_fills_only_the_cloud_pool(self) -> None:
+        self._seed()
+        argv = ["record-claude-cloud-event", "--event-json", json.dumps(self._info()),
+                "--observed-at", datetime.now(timezone.utc).isoformat(),
+                "--session-id", "session-x", "--model", "claude-opus-5-6"]
+        status, output = self._main(argv)
+        self.assertEqual(0, status)
+        self.assertEqual("executor-relay", output["observation"]["provenance"])
+        self.assertNotIn("session-x", self.state.read_text(encoding="utf-8"))
+        self.assertIsNone(self._pool())
+        self.assertEqual(0.6, self._pool("claude-code-cloud")["remaining_ratio"])
+        argv[2] = "{"
+        self.assertEqual(1, self._main(argv)[0])
+        argv[2] = json.dumps({"x": "y" * cli.MAX_CLAUDE_EVENT_BYTES})
+        self.assertEqual(1, self._main(argv)[0])
+
+    def test_busy_state_is_given_up_after_the_bounded_wait(self) -> None:
+        self._seed()
+        with cli._exclusive_state_write_lock(self.state):
+            with self.assertRaisesRegex(cli.CodingAgentRouterCliError, "busy"):
+                self._record(wait_seconds=0)
 
 
 if __name__ == "__main__":
