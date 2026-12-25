@@ -3233,6 +3233,9 @@ def _pr_head_cas_push_failure_projection(
         "code": "unclassified",
         "matched_marker": None,
         "porcelain_ref_flag": None,
+        # Whether stdout carried a porcelain line for the target ref at all;
+        # kept separately because an unsupported flag is projected as None.
+        "porcelain_target_line_present": False,
         "returncode": returncode if type(returncode) is int else None,
         "exception_type": None,
         "stdout_sha256": hashlib.sha256(stdout.encode("utf-8")).hexdigest(),
@@ -3259,6 +3262,7 @@ def _pr_head_cas_push_failure_projection(
             break
     if ref_line is not None:
         flag = ref_line[0]
+        projection["porcelain_target_line_present"] = True
         projection["porcelain_ref_flag"] = (
             flag if flag in {" ", "+", "-", "*", "!", "="} else None
         )

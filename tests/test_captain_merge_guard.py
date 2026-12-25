@@ -3296,6 +3296,7 @@ class ExactPrHeadConvergenceCasTests(unittest.TestCase):
         self.assertEqual("lease_stale", failure["code"])
         self.assertEqual("[rejected] (stale info)", failure["matched_marker"])
         self.assertEqual("!", failure["porcelain_ref_flag"])
+        self.assertIs(True, failure["porcelain_target_line_present"])
         self.assertEqual(1, failure["returncode"])
         self.assertEqual(
             hashlib.sha256(stderr.encode("utf-8")).hexdigest(),
@@ -3345,6 +3346,9 @@ class ExactPrHeadConvergenceCasTests(unittest.TestCase):
                 _, evidence = self.run_cas(git)
                 self.assertEqual("not_applied_proven", evidence["status"])
                 self.assertEqual(code, evidence["push_failure"]["code"])
+                self.assertEqual(
+                    bool(stdout), evidence["push_failure"]["porcelain_target_line_present"]
+                )
                 self.assertNotIn("protected branch hook declined", json.dumps(evidence))
 
     def test_exact_pr_head_cas_rejection_marker_needs_rejected_target_flag(
@@ -3367,6 +3371,7 @@ class ExactPrHeadConvergenceCasTests(unittest.TestCase):
                 self.assertEqual("unclassified", failure["code"])
                 self.assertIsNone(failure["matched_marker"])
                 self.assertEqual(flag, failure["porcelain_ref_flag"])
+                self.assertIs(True, failure["porcelain_target_line_present"])
 
     def test_exact_pr_head_cas_stderr_marker_needs_no_target_porcelain_line(
         self,
@@ -3374,6 +3379,7 @@ class ExactPrHeadConvergenceCasTests(unittest.TestCase):
         for label, stdout in (
             ("rejected-unmatched", f"!\tHEAD:{_CAS_HEAD_REF}\t[rejected] (hook)\n"),
             ("up-to-date", f"=\tHEAD:{_CAS_HEAD_REF}\t[up to date]\n"),
+            ("unsupported-flag", f"?\tHEAD:{_CAS_HEAD_REF}\t[rejected] (hook)\n"),
         ):
             with self.subTest(line=label):
                 git = _ScriptedPrHeadCasGit(
@@ -3384,6 +3390,7 @@ class ExactPrHeadConvergenceCasTests(unittest.TestCase):
                 failure = evidence["push_failure"]
                 self.assertEqual("unclassified", failure["code"])
                 self.assertIsNone(failure["matched_marker"])
+                self.assertIs(True, failure["porcelain_target_line_present"])
 
     def test_exact_pr_head_cas_unknown_outcome_keeps_exception_code_fail_closed(
         self,
@@ -3471,6 +3478,7 @@ class ExactPrHeadConvergenceCasTests(unittest.TestCase):
         self.assertEqual("unclassified", failure["code"])
         self.assertIsNone(failure["matched_marker"])
         self.assertIsNone(failure["porcelain_ref_flag"])
+        self.assertIs(False, failure["porcelain_target_line_present"])
 
     def test_exact_pr_head_cas_marks_inconclusive_readback_unknown(self) -> None:
         git = _ScriptedPrHeadCasGit(

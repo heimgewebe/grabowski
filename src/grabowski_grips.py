@@ -1862,8 +1862,8 @@ def prepare_grip_result_readback_store() -> Path:
 
 _PR_BASE_CONVERGE_CAS_FAILURE_FIELDS = (
     "schema_version", "kind", "outcome", "phase", "code",
-    "matched_marker", "porcelain_ref_flag", "push_returncode",
-    "exception_type", "push_stdout_sha256", "push_stderr_sha256",
+    "matched_marker", "porcelain_ref_flag", "porcelain_target_line_present",
+    "push_returncode", "exception_type", "push_stdout_sha256", "push_stderr_sha256",
     "effect_proven", "effect_not_applied_proven", "merge_sha",
     "remote_readback", "cas_evidence_sha256",
 )
@@ -1918,8 +1918,10 @@ def _revalidated_pr_base_converge_cas_failure(
             )
         )
         and _pr_base_converge_marker_justifies_code(marker, code, marker_codes)
+        and flag(failure.get("porcelain_target_line_present"))
         and _pr_base_converge_cause_evidence_consistent(
-            phase, code, exception_type, returncode, failure.get("porcelain_ref_flag")
+            phase, code, exception_type, returncode, failure.get("porcelain_ref_flag"),
+            failure.get("porcelain_target_line_present"),
         )
         and failure.get("porcelain_ref_flag") in {None, " ", "+", "-", "*", "!", "="}
         and (returncode is None or type(returncode) is int)
@@ -9100,24 +9102,37 @@ def _pr_base_converge_cause_evidence_consistent(
     exception_type: Any,
     returncode: Any,
     porcelain_ref_flag: Any,
+    target_line_present: Any,
 ) -> bool:
     """Cross-field matrix of the exact-head CAS push classifier.
 
     Mirrors ``grabowski_merge_guard._pr_head_cas_push_failure_projection``:
     an exception code needs its bounded exception type and a failed (nonzero)
     push result, ``push_exception`` never with the exit-124 timeout sentinel, ``push_timeout`` needs a timeout exception or exit 124,
-    every other code carries no exception evidence, a porcelain rejection code
-    needs the rejected ("!") target flag, a stderr marker code needs no target
-    porcelain line, and a degraded ``unknown``/``evidence_missing`` keeps none
-    of the residual push fields.  Anything else is an unsupported cause.
+    every other code carries no exception evidence, every classified code
+    records whether a target porcelain line existed (a flag implies one, an
+    exception path parsed none), a porcelain rejection code needs the rejected
+    ("!") target flag, a stderr marker code needs no target porcelain line, and
+    a degraded ``unknown``/``evidence_missing`` keeps none of the residual push
+    fields.  Anything else is an unsupported cause.
     """
     if (phase, code) == ("unknown", "evidence_missing"):
-        return exception_type is None and returncode is None and porcelain_ref_flag is None
+        return (
+            exception_type is None
+            and returncode is None
+            and porcelain_ref_flag is None
+            and target_line_present is None
+        )
+    if type(target_line_present) is not bool:
+        return False
+    if porcelain_ref_flag is not None and target_line_present is not True:
+        return False
     if code == "push_exception":
         return (
             isinstance(exception_type, str)
             and exception_type not in _PR_BASE_CONVERGE_TIMEOUT_EXCEPTIONS
             and porcelain_ref_flag is None
+            and target_line_present is False
             and type(returncode) is int
             and returncode not in {0, 124}
         )
@@ -9127,6 +9142,7 @@ def _pr_base_converge_cause_evidence_consistent(
         return (
             exception_type in _PR_BASE_CONVERGE_TIMEOUT_EXCEPTIONS
             and porcelain_ref_flag is None
+            and target_line_present is False
             and type(returncode) is int
             and returncode != 0
         )
@@ -9143,7 +9159,7 @@ def _pr_base_converge_cause_evidence_consistent(
         marker_code
         for _, marker_code in grabowski_merge_guard._PR_HEAD_CAS_STDERR_MARKERS
     }:
-        return porcelain_ref_flag is None
+        return porcelain_ref_flag is None and target_line_present is False
     return True
 
 
@@ -9240,10 +9256,11 @@ def _pr_base_converge_cas_failure_projection(
             key: push_failure.get(key) for key in ("stdout_sha256", "stderr_sha256")
         }
 
-    def bounded_push_fields(source: dict[str, Any]) -> tuple[Any, Any, Any]:
+    def bounded_push_fields(source: dict[str, Any]) -> tuple[Any, Any, Any, Any]:
         raw_exception = source.get("exception_type")
         raw_returncode = source.get("returncode")
         raw_flag = source.get("porcelain_ref_flag")
+        raw_line = source.get("porcelain_target_line_present")
         return (
             raw_exception
             if isinstance(raw_exception, str)
@@ -9251,11 +9268,15 @@ def _pr_base_converge_cas_failure_projection(
             else None,
             raw_returncode if type(raw_returncode) is int else None,
             raw_flag if raw_flag in {" ", "+", "-", "*", "!", "="} else None,
+            raw_line if type(raw_line) is bool else None,
         )
 
-    exception_type, returncode, porcelain_ref_flag = bounded_push_fields(push_failure)
+    exception_type, returncode, porcelain_ref_flag, target_line_present = (
+        bounded_push_fields(push_failure)
+    )
     if not _pr_base_converge_cause_evidence_consistent(
-        phase, code, exception_type, returncode, porcelain_ref_flag
+        phase, code, exception_type, returncode, porcelain_ref_flag,
+        target_line_present,
     ):
         # The classification is not supported by its own residual evidence
         # (e.g. push_exception without an exception type): no cause.
@@ -9263,7 +9284,9 @@ def _pr_base_converge_cas_failure_projection(
         push_failure = {
             key: push_failure.get(key) for key in ("stdout_sha256", "stderr_sha256")
         }
-        exception_type, returncode, porcelain_ref_flag = bounded_push_fields(push_failure)
+        exception_type, returncode, porcelain_ref_flag, target_line_present = (
+            bounded_push_fields(push_failure)
+        )
     readback = cas_evidence.get("remote_readback")
     readback = readback if isinstance(readback, dict) else {}
     remote_readback = {
@@ -9287,6 +9310,7 @@ def _pr_base_converge_cas_failure_projection(
         "code": code,
         "matched_marker": marker,
         "porcelain_ref_flag": porcelain_ref_flag,
+        "porcelain_target_line_present": target_line_present,
         "push_returncode": returncode,
         "exception_type": exception_type,
         "push_stdout_sha256": digest_or_none(push_failure.get("stdout_sha256")),

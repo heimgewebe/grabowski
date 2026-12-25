@@ -11357,6 +11357,7 @@ class GripFoundationTests(unittest.TestCase):
                     push_failure={
                         "phase": "exact-head-cas-push", "code": "unclassified",
                         "matched_marker": None, "porcelain_ref_flag": None,
+                        "porcelain_target_line_present": False,
                         "returncode": 1, "exception_type": None,
                         "stdout_sha256": "1" * 64, "stderr_sha256": "2" * 64,
                     },
@@ -12675,6 +12676,7 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
         "code": "lease_stale",
         "matched_marker": "[rejected] (stale info)",
         "porcelain_ref_flag": "!",
+        "porcelain_target_line_present": True,
         "returncode": 1,
         "exception_type": None,
         "stdout_sha256": "1" * 64,
@@ -12903,10 +12905,12 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
                     )
 
     def _markerless(self, **overrides):
-        return dict(
+        fields = dict(
             self.stale_failure, matched_marker=None, porcelain_ref_flag=None,
-            **overrides,
+            porcelain_target_line_present=False,
         )
+        fields.update(overrides)
+        return fields
 
     def test_cause_without_its_supporting_evidence_is_not_a_cause(self) -> None:
         cases = (
@@ -12955,6 +12959,30 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
             ("stderr-marker/porcelain-flag", dict(
                 self.stale_failure, code="auth_denied",
                 matched_marker="Permission denied (publickey", porcelain_ref_flag="!")),
+            # An unsupported target flag is projected as None; the target line
+            # itself still rules out a stderr-marker cause.
+            ("stderr-marker/unsupported-target-line", dict(
+                self.stale_failure, code="auth_denied",
+                matched_marker="Permission denied (publickey", porcelain_ref_flag="?",
+                porcelain_target_line_present=True, returncode=128)),
+            ("stderr-marker/target-line-without-flag", dict(
+                self.stale_failure, code="auth_denied",
+                matched_marker="Permission denied (publickey", porcelain_ref_flag=None,
+                porcelain_target_line_present=True, returncode=128)),
+            ("porcelain-marker/no-target-line", dict(
+                self.stale_failure, porcelain_target_line_present=False)),
+            ("flag-without-target-line", self._markerless(
+                code="unclassified", returncode=1, porcelain_ref_flag="=")),
+            ("exception/target-line", self._markerless(
+                code="push_exception", exception_type="RuntimeError", returncode=125,
+                porcelain_target_line_present=True)),
+            ("target-line/absent", {
+                k: v for k, v in self.stale_failure.items()
+                if k != "porcelain_target_line_present"}),
+            ("target-line/non-bool", dict(
+                self.stale_failure, porcelain_target_line_present=1)),
+            ("target-line/string", dict(
+                self.stale_failure, porcelain_target_line_present="true")),
         )
         for label, push_failure in cases:
             with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
@@ -12968,7 +12996,7 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
                 self.assertEqual("evidence_missing", failure["code"])
                 for key in (
                     "matched_marker", "porcelain_ref_flag", "push_returncode",
-                    "exception_type",
+                    "exception_type", "porcelain_target_line_present",
                 ):
                     self.assertIsNone(failure[key], key)
                 self.assertEqual("1" * 64, failure["push_stdout_sha256"])
@@ -12980,13 +13008,16 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
                 code="push_exception", exception_type="RuntimeError", returncode=125)),
             ("push_timeout", self._markerless(
                 code="push_timeout", exception_type="TimeoutExpired", returncode=125)),
-            ("unclassified", dict(self._markerless(
-                code="unclassified", exception_type=None, returncode=1),
-                porcelain_ref_flag="!")),
+            ("unclassified", self._markerless(
+                code="unclassified", exception_type=None, returncode=1,
+                porcelain_ref_flag="!", porcelain_target_line_present=True)),
+            ("unclassified/unsupported-target-flag", self._markerless(
+                code="unclassified", exception_type=None, returncode=1,
+                porcelain_target_line_present=True)),
             ("auth_denied", dict(
                 self.stale_failure, code="auth_denied",
                 matched_marker="Permission denied (publickey", porcelain_ref_flag=None,
-                returncode=128)),
+                porcelain_target_line_present=False, returncode=128)),
         )
         for code, push_failure in cases:
             with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp:
@@ -12996,7 +13027,11 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
                 )
                 failure = result["output"]["cas_failure"]
                 self.assertEqual("exact-head-cas-push", failure["phase"])
-                self.assertEqual(code, failure["code"])
+                self.assertEqual(code.split("/")[0], failure["code"])
+                self.assertEqual(
+                    push_failure["porcelain_target_line_present"],
+                    failure["porcelain_target_line_present"],
+                )
                 self.assertEqual(push_failure["exception_type"], failure["exception_type"])
                 self.assertEqual(push_failure["returncode"], failure["push_returncode"])
                 grips._revalidated_pr_base_converge_cas_failure(failure, old_head="a" * 40)
@@ -13025,7 +13060,7 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
         auth = projected(dict(
             self.stale_failure, code="auth_denied",
             matched_marker="Permission denied (publickey", porcelain_ref_flag=None,
-            returncode=128))
+            porcelain_target_line_present=False, returncode=128))
         for label, base, overrides in (
             ("exception/no-type", exception, {"exception_type": None}),
             ("exception/timeout-type", exception, {"exception_type": "TimeoutError"}),
@@ -13045,6 +13080,15 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
             ("porcelain-marker/flag-forced", stale, {"porcelain_ref_flag": "+"}),
             ("porcelain-marker/flag-space", stale, {"porcelain_ref_flag": " "}),
             ("stderr-marker/porcelain-flag", auth, {"porcelain_ref_flag": "!"}),
+            ("stderr-marker/target-line", auth, {"porcelain_target_line_present": True}),
+            ("porcelain-marker/no-target-line", stale, {"porcelain_target_line_present": False}),
+            ("exception/target-line", exception, {"porcelain_target_line_present": True}),
+            ("timeout-exception/target-line", timeout_exception,
+             {"porcelain_target_line_present": True}),
+            ("unclassified/flag-without-line", unclassified, {"porcelain_ref_flag": "="}),
+            ("target-line/null", stale, {"porcelain_target_line_present": None}),
+            ("target-line/int", stale, {"porcelain_target_line_present": 1}),
+            ("degraded/target-line", degraded, {"porcelain_target_line_present": False}),
             ("degraded/exception", degraded, {"exception_type": "RuntimeError"}),
             ("degraded/porcelain", degraded, {"porcelain_ref_flag": "!"}),
             ("degraded/returncode", degraded, {"push_returncode": 1}),

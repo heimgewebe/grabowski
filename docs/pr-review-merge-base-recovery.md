@@ -76,8 +76,12 @@ Issue: <https://github.com/heimgewebe/grabowski/issues/1596>.
    `passed` one, and a result without an action with a non-passed one;
    any other action value is rejected. A recorded action must come from the
    action phase.
-   A porcelain rejection code requires the rejected (`!`) target flag, a
-   stderr marker code requires that no target porcelain line exists, and
+   Every classified cause records `porcelain_target_line_present` (a boolean:
+   did stdout contain a porcelain line for the target ref, even one whose
+   flag is unsupported and projected as `null`); a flag implies a line, and
+   exception causes never carry one. A porcelain rejection code requires the
+   rejected (`!`) target flag, a stderr marker code requires
+   `porcelain_target_line_present=false`, and
    exception codes carry an integer, failed (nonzero) push result, and `push_exception`
    never carries the exit-124 timeout sentinel.
    `not_applied_proven` is only kept when its own evidence supports it: a
