@@ -75,7 +75,11 @@ Issue: <https://github.com/heimgewebe/grabowski/issues/1596>.
    `cas_failed` to coincide with a `failed` receipt, a completed action with a
    `passed` one, and a result without an action with a non-passed one;
    any other action value is rejected. A recorded action must come from the
-   action phase. On the MCP surface
+   action phase.
+   `not_applied_proven` is only kept when its own evidence supports it: a
+   nonzero push result and an authoritative post-push head equal to the
+   receipt-bound `old_head`. Otherwise the projection reports
+   `outcome_unknown`, and the durable readback rejects the record. On the MCP surface
    the result is stored after the grip returned and can be reread with
    `grip-result-readback` and the original `receipt_sha256` without repeating
    the push; a storage failure appears separately as
