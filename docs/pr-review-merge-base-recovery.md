@@ -78,7 +78,7 @@ Issue: <https://github.com/heimgewebe/grabowski/issues/1596>.
    action phase.
    A porcelain rejection code requires the rejected (`!`) target flag, a
    stderr marker code requires that no target porcelain line exists, and
-   exception codes carry a failed (nonzero) push result, and `push_exception`
+   exception codes carry an integer, failed (nonzero) push result, and `push_exception`
    never carries the exit-124 timeout sentinel.
    `not_applied_proven` is only kept when its own evidence supports it: a
    nonzero push result and an authoritative post-push head equal to the

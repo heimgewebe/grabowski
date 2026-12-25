@@ -9116,7 +9116,8 @@ def _pr_base_converge_cause_evidence_consistent(
             isinstance(exception_type, str)
             and exception_type not in _PR_BASE_CONVERGE_TIMEOUT_EXCEPTIONS
             and porcelain_ref_flag is None
-            and (returncode is None or (type(returncode) is int and returncode not in {0, 124}))
+            and type(returncode) is int
+            and returncode not in {0, 124}
         )
     if code == "push_timeout":
         if exception_type is None:
@@ -9124,7 +9125,8 @@ def _pr_base_converge_cause_evidence_consistent(
         return (
             exception_type in _PR_BASE_CONVERGE_TIMEOUT_EXCEPTIONS
             and porcelain_ref_flag is None
-            and (returncode is None or (type(returncode) is int and returncode != 0))
+            and type(returncode) is int
+            and returncode != 0
         )
     if exception_type is not None:
         return False

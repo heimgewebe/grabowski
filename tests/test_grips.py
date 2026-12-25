@@ -12889,6 +12889,20 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
                 code="push_exception", exception_type="RuntimeError", returncode=0)),
             ("push_timeout/exception-exit-0", self._markerless(
                 code="push_timeout", exception_type="TimeoutExpired", returncode=0)),
+            ("push_exception/exit-null", self._markerless(
+                code="push_exception", exception_type="RuntimeError", returncode=None)),
+            ("push_exception/exit-bool", self._markerless(
+                code="push_exception", exception_type="RuntimeError", returncode=True)),
+            ("push_exception/exit-string", self._markerless(
+                code="push_exception", exception_type="RuntimeError", returncode="125")),
+            ("push_exception/exit-absent", {
+                k: v for k, v in self._markerless(
+                    code="push_exception", exception_type="RuntimeError").items()
+                if k != "returncode"}),
+            ("push_timeout/exception-exit-null", self._markerless(
+                code="push_timeout", exception_type="TimeoutExpired", returncode=None)),
+            ("push_timeout/exception-exit-bool", self._markerless(
+                code="push_timeout", exception_type="TimeoutExpired", returncode=True)),
             ("porcelain-marker/flag-null", dict(self.stale_failure, porcelain_ref_flag=None)),
             ("porcelain-marker/flag-unknown", dict(self.stale_failure, porcelain_ref_flag="?")),
             ("porcelain-marker/flag-up-to-date", dict(self.stale_failure, porcelain_ref_flag="=")),
@@ -12956,6 +12970,8 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
 
         exception = projected(self._markerless(
             code="push_exception", exception_type="RuntimeError", returncode=125))
+        timeout_exception = projected(self._markerless(
+            code="push_timeout", exception_type="TimeoutExpired", returncode=125))
         timeout = projected(self._markerless(
             code="push_timeout", exception_type=None, returncode=124))
         unclassified = projected(self._markerless(
@@ -12977,6 +12993,9 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
             ("marker-code/exception", stale, {"exception_type": "RuntimeError"}),
             ("exception/exit-124", exception, {"push_returncode": 124}),
             ("exception/exit-0", exception, {"push_returncode": 0}),
+            ("exception/exit-null", exception, {"push_returncode": None}),
+            ("timeout-exception/exit-null", timeout_exception, {"push_returncode": None}),
+            ("timeout-exception/exit-0", timeout_exception, {"push_returncode": 0}),
             ("porcelain-marker/flag-null", stale, {"porcelain_ref_flag": None}),
             ("porcelain-marker/flag-up-to-date", stale, {"porcelain_ref_flag": "="}),
             ("porcelain-marker/flag-forced", stale, {"porcelain_ref_flag": "+"}),
