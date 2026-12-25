@@ -2654,9 +2654,19 @@ class _ScriptedPrHeadCasGit:
         base_before: str = _CAS_BASE,
         base_after: str | None = None,
         head_after: str | None = None,
+        pr_head_after: str | None = None,
         origin_url: str = "git@github.com:heimgewebe/infra.git",
         push_urls: tuple[str, ...] = ("git@github.com:heimgewebe/infra.git",),
+        push_stdout: str | None = None,
+        push_stderr: str | None = None,
+        post_push_readback: str = "ok",
     ) -> None:
+        if post_push_readback not in {"ok", "failed", "malformed", "raises"}:
+            raise ValueError(post_push_readback)
+        self.post_push_readback = post_push_readback
+        self.push_dispatched = False
+        self.push_stdout = push_stdout
+        self.push_stderr = push_stderr
         self.push_returncode = push_returncode
         self.push_applies = (
             push_returncode == 0 if push_applies is None else push_applies
@@ -2668,6 +2678,7 @@ class _ScriptedPrHeadCasGit:
         self.base_before = base_before
         self.base_after = base_after
         self.head_after = head_after
+        self.pr_head_after = pr_head_after
         self.push_urls = push_urls
         self.origin_url = origin_url
         self.calls = []
@@ -2732,6 +2743,16 @@ class _ScriptedPrHeadCasGit:
             }
         if args == ["rev-parse", "HEAD^{tree}"]:
             return {"returncode": 0, "stdout": _CAS_TREE + "\n", "stderr": ""}
+        if (
+            args[:2] == ["ls-remote", "origin"]
+            and self.push_dispatched
+            and self.post_push_readback != "ok"
+        ):
+            if self.post_push_readback == "raises":
+                raise RuntimeError("readback transport lost")
+            if self.post_push_readback == "failed":
+                return {"returncode": 128, "stdout": "", "stderr": "fatal: unreachable"}
+            return {"returncode": 0, "stdout": "not-a-sha\tgarbage\n", "stderr": ""}
         if args == ["ls-remote", "origin", _CAS_REF]:
             self.base_reads += 1
             sha = (
@@ -2763,7 +2784,11 @@ class _ScriptedPrHeadCasGit:
             sha = (
                 _CAS_HEAD
                 if self.pull_reads == 1
-                else (_CAS_MERGE if self.pushed else _CAS_HEAD)
+                else (
+                    self.pr_head_after
+                    if self.pr_head_after is not None
+                    else (_CAS_MERGE if self.pushed else _CAS_HEAD)
+                )
             )
             return {
                 "returncode": 0,
@@ -2771,14 +2796,23 @@ class _ScriptedPrHeadCasGit:
                 "stderr": "",
             }
         if args[:2] == ["push", "--porcelain"]:
+            self.push_dispatched = True
             if self.push_applies:
                 self.pushed = True
             if self.push_raises:
                 raise RuntimeError("transport lost after dispatch")
             return {
                 "returncode": self.push_returncode,
-                "stdout": "ok\n" if self.push_returncode == 0 else "",
-                "stderr": "" if self.push_returncode == 0 else "transport/rejection",
+                "stdout": (
+                    self.push_stdout
+                    if self.push_stdout is not None
+                    else ("ok\n" if self.push_returncode == 0 else "")
+                ),
+                "stderr": (
+                    self.push_stderr
+                    if self.push_stderr is not None
+                    else ("" if self.push_returncode == 0 else "transport/rejection")
+                ),
             }
         return {"returncode": 1, "stdout": "", "stderr": f"unexpected git call: {args}"}
 
@@ -3207,12 +3241,268 @@ class ExactPrHeadConvergenceCasTests(unittest.TestCase):
         self.assertEqual(_CAS_MERGE, evidence["remote_readback"]["head_sha"])
 
     def test_exact_pr_head_cas_rejection_preserves_old_head(self) -> None:
-        git = _ScriptedPrHeadCasGit(push_returncode=1, push_applies=False)
+        git = _ScriptedPrHeadCasGit(
+            push_returncode=1, push_applies=False,
+            push_stdout=f"!\tHEAD:{_CAS_HEAD_REF}\t[rejected] (stale info)\n",
+            push_stderr="",
+        )
         result, evidence = self.run_cas(git)
         self.assertEqual(1, result["returncode"])
         self.assertEqual("not_applied_proven", evidence["status"])
         self.assertTrue(evidence["effect_not_applied_proven"])
         self.assertEqual(_CAS_HEAD, evidence["remote_readback"]["head_sha"])
+
+    def test_exact_pr_head_cas_readback_equality_alone_never_proves_absence(
+        self,
+    ) -> None:
+        # Apply-then-revert race: the push response carries no target-specific
+        # refusal (bare failure, exception, timeout, transport/auth marker or
+        # "[remote failure]"), so the push may have installed the merge before
+        # another actor restored the old head ahead of both reads.  Equal
+        # post-push readbacks must then leave the outcome unknown.
+        cases = (
+            ("bare-failure", {"push_returncode": 1}),
+            ("exception", {"push_raises": True}),
+            ("timeout-sentinel", {"push_returncode": 124}),
+            (
+                "auth-marker",
+                {"push_returncode": 128, "push_stdout": "",
+                 "push_stderr": "git@github.com: Permission denied (publickey).\n"},
+            ),
+            (
+                "transport-marker",
+                {"push_returncode": 128, "push_stdout": "",
+                 "push_stderr": "Connection closed by remote host\n"},
+            ),
+            (
+                "remote-failure",
+                {"push_returncode": 1,
+                 "push_stdout": f"!\tHEAD:{_CAS_HEAD_REF}\t[remote failure] (remote failed to report status)\n",
+                 "push_stderr": ""},
+            ),
+        )
+        for label, kwargs in cases:
+            with self.subTest(push=label):
+                git = _ScriptedPrHeadCasGit(push_applies=False, **kwargs)
+                result, evidence = self.run_cas(git)
+                self.assertEqual(2, result["returncode"])
+                self.assertEqual("outcome_unknown", evidence["status"])
+                self.assertIs(False, evidence["effect_proven"])
+                self.assertIs(False, evidence["effect_not_applied_proven"])
+                self.assertEqual(_CAS_HEAD, evidence["remote_readback"]["head_sha"])
+                self.assertEqual(_CAS_HEAD, evidence["remote_readback"]["pr_head_sha"])
+                self.assertNotIn(
+                    evidence["push_failure"]["code"],
+                    merge_guard._PR_HEAD_CAS_NOT_APPLIED_CODES,
+                )
+                self.assertEqual(
+                    1, sum(1 for call in git.calls if call[:1] == ("push",))
+                )
+
+    def test_exact_pr_head_cas_refusal_proves_absence_even_when_head_moved(
+        self,
+    ) -> None:
+        # A concurrent push moved the head (and the pull ref): the lease is
+        # stale or the server rejects the update.  The target-specific refusal
+        # proves this push was not applied; the readback is only recorded.
+        for label, stdout in (
+            ("stale-lease", f"!\tHEAD:{_CAS_HEAD_REF}\t[rejected] (stale info)\n"),
+            ("remote-rejected",
+             f"!\tHEAD:{_CAS_HEAD_REF}\t[remote rejected] (pre-receive hook declined)\n"),
+        ):
+            for moved in ("head-and-pull-ref", "pull-ref-only"):
+                with self.subTest(refusal=label, moved=moved):
+                    git = _ScriptedPrHeadCasGit(
+                        push_returncode=1, push_applies=False,
+                        push_stdout=stdout, push_stderr="",
+                        head_after=_CAS_OTHER if moved == "head-and-pull-ref" else None,
+                        pr_head_after=_CAS_OTHER,
+                    )
+                    result, evidence = self.run_cas(git)
+                    self.assertEqual(1, result["returncode"])
+                    self.assertEqual("not_applied_proven", evidence["status"])
+                    self.assertIs(False, evidence["effect_proven"])
+                    self.assertIs(True, evidence["effect_not_applied_proven"])
+                    self.assertIn(
+                        evidence["push_failure"]["code"],
+                        merge_guard._PR_HEAD_CAS_NOT_APPLIED_CODES,
+                    )
+                    self.assertEqual(
+                        _CAS_OTHER, evidence["remote_readback"]["pr_head_sha"]
+                    )
+                    self.assertEqual(
+                        1, sum(1 for call in git.calls if call[:1] == ("push",))
+                    )
+
+    def test_exact_pr_head_cas_inconsistent_pull_ref_without_refusal_stays_unknown(
+        self,
+    ) -> None:
+        for label, pr_head_after in (
+            ("pull-ref-shows-merge", _CAS_MERGE),
+            ("pull-ref-foreign", _CAS_OTHER),
+        ):
+            for push_label, kwargs in (
+                ("rejected", {"push_returncode": 1}),
+                ("exception", {"push_raises": True}),
+            ):
+                with self.subTest(case=label, push=push_label):
+                    git = _ScriptedPrHeadCasGit(
+                        push_applies=False, pr_head_after=pr_head_after, **kwargs
+                    )
+                    result, evidence = self.run_cas(git)
+                    self.assertEqual(2, result["returncode"])
+                    self.assertEqual("outcome_unknown", evidence["status"])
+                    self.assertIs(False, evidence["effect_proven"])
+                    self.assertIs(False, evidence["effect_not_applied_proven"])
+                    self.assertEqual(_CAS_HEAD, evidence["remote_readback"]["head_sha"])
+                    self.assertEqual(
+                        pr_head_after, evidence["remote_readback"]["pr_head_sha"]
+                    )
+                    self.assertEqual(
+                        1, sum(1 for call in git.calls if call[:1] == ("push",))
+                    )
+
+    def test_exact_pr_head_cas_rejection_projects_bounded_stale_lease_code(
+        self,
+    ) -> None:
+        stdout = (
+            "To github.com:heimgewebe/infra.git\n"
+            f"!\tHEAD:{_CAS_HEAD_REF}\t[rejected] (stale info)\nDone\n"
+        )
+        stderr = "error: failed to push some refs to 'git@github.com:private/path'\n"
+        git = _ScriptedPrHeadCasGit(
+            push_returncode=1, push_applies=False,
+            push_stdout=stdout, push_stderr=stderr,
+        )
+        result, evidence = self.run_cas(git)
+        self.assertEqual(1, result["returncode"])
+        self.assertEqual("not_applied_proven", evidence["status"])
+        failure = evidence["push_failure"]
+        self.assertEqual("exact-head-cas-push", failure["phase"])
+        self.assertEqual("lease_stale", failure["code"])
+        self.assertEqual("[rejected] (stale info)", failure["matched_marker"])
+        self.assertEqual("!", failure["porcelain_ref_flag"])
+        self.assertIs(True, failure["porcelain_target_line_present"])
+        self.assertEqual(1, failure["returncode"])
+        self.assertEqual(
+            hashlib.sha256(stderr.encode("utf-8")).hexdigest(),
+            failure["stderr_sha256"],
+        )
+        push_stage = [s for s in evidence["stages"] if s["stage"] == "exact-head-cas-push"]
+        self.assertEqual(failure["stderr_sha256"], push_stage[0]["stderr_sha256"])
+        self.assertEqual(failure["stdout_sha256"], push_stage[0]["stdout_sha256"])
+        self.assertNotIn("private/path", json.dumps(evidence))
+        self.assertEqual(1, sum(1 for call in git.calls if call[:1] == ("push",)))
+
+    def test_exact_pr_head_cas_rejection_without_known_marker_stays_unclassified(
+        self,
+    ) -> None:
+        git = _ScriptedPrHeadCasGit(
+            push_returncode=1, push_applies=False,
+            push_stdout="", push_stderr="something else entirely\n",
+        )
+        _, evidence = self.run_cas(git)
+        # No target-specific refusal: absence of an effect is not proven.
+        self.assertEqual("outcome_unknown", evidence["status"])
+        self.assertEqual("unclassified", evidence["push_failure"]["code"])
+        self.assertIsNone(evidence["push_failure"]["matched_marker"])
+
+    def test_exact_pr_head_cas_classifies_auth_denial_and_remote_rejection(
+        self,
+    ) -> None:
+        # Only a target-specific porcelain refusal proves absence; transport
+        # and auth markers classify the cause but leave the outcome unknown.
+        cases = (
+            ("", "git@github.com: Permission denied (publickey).\n", "auth_denied",
+             "outcome_unknown"),
+            (
+                f"!\tHEAD:{_CAS_HEAD_REF}\t[remote rejected] (protected branch hook declined)\n",
+                "",
+                "remote_rejected",
+                "not_applied_proven",
+            ),
+            (
+                f"!\tHEAD:{_CAS_HEAD_REF}\t[rejected] (non-fast-forward)\n",
+                "",
+                "non_fast_forward",
+                "not_applied_proven",
+            ),
+            ("", "ssh: Could not resolve hostname github.com\n", "transport_unreachable",
+             "outcome_unknown"),
+        )
+        for stdout, stderr, code, status in cases:
+            with self.subTest(code=code):
+                git = _ScriptedPrHeadCasGit(
+                    push_returncode=128, push_applies=False,
+                    push_stdout=stdout, push_stderr=stderr,
+                )
+                _, evidence = self.run_cas(git)
+                self.assertEqual(status, evidence["status"])
+                self.assertEqual(code, evidence["push_failure"]["code"])
+                self.assertEqual(
+                    bool(stdout), evidence["push_failure"]["porcelain_target_line_present"]
+                )
+                self.assertNotIn("protected branch hook declined", json.dumps(evidence))
+
+    def test_exact_pr_head_cas_rejection_marker_needs_rejected_target_flag(
+        self,
+    ) -> None:
+        cases = (
+            ("up-to-date", f"=\tHEAD:{_CAS_HEAD_REF}\t[rejected] (stale info)\n", "="),
+            ("forced", f"+\tHEAD:{_CAS_HEAD_REF}\t[rejected] (stale info)\n", "+"),
+            ("space", f" \tHEAD:{_CAS_HEAD_REF}\t[remote rejected] (x)\n", " "),
+            ("unknown", f"?\tHEAD:{_CAS_HEAD_REF}\t[rejected] (non-fast-forward)\n", None),
+        )
+        for label, stdout, flag in cases:
+            with self.subTest(flag=label):
+                git = _ScriptedPrHeadCasGit(
+                    push_returncode=1, push_applies=False,
+                    push_stdout=stdout, push_stderr="",
+                )
+                _, evidence = self.run_cas(git)
+                failure = evidence["push_failure"]
+                self.assertEqual("unclassified", failure["code"])
+                self.assertIsNone(failure["matched_marker"])
+                self.assertEqual(flag, failure["porcelain_ref_flag"])
+                self.assertIs(True, failure["porcelain_target_line_present"])
+
+    def test_exact_pr_head_cas_stderr_marker_needs_no_target_porcelain_line(
+        self,
+    ) -> None:
+        for label, stdout in (
+            ("rejected-unmatched", f"!\tHEAD:{_CAS_HEAD_REF}\t[rejected] (hook)\n"),
+            ("up-to-date", f"=\tHEAD:{_CAS_HEAD_REF}\t[up to date]\n"),
+            ("unsupported-flag", f"?\tHEAD:{_CAS_HEAD_REF}\t[rejected] (hook)\n"),
+        ):
+            with self.subTest(line=label):
+                git = _ScriptedPrHeadCasGit(
+                    push_returncode=128, push_applies=False, push_stdout=stdout,
+                    push_stderr="git@github.com: Permission denied (publickey).\n",
+                )
+                _, evidence = self.run_cas(git)
+                failure = evidence["push_failure"]
+                self.assertEqual("unclassified", failure["code"])
+                self.assertIsNone(failure["matched_marker"])
+                self.assertIs(True, failure["porcelain_target_line_present"])
+
+    def test_exact_pr_head_cas_unknown_outcome_keeps_exception_code_fail_closed(
+        self,
+    ) -> None:
+        git = _ScriptedPrHeadCasGit(
+            push_raises=True, push_applies=False, head_after=_CAS_OTHER
+        )
+        result, evidence = self.run_cas(git)
+        self.assertEqual(2, result["returncode"])
+        self.assertEqual("outcome_unknown", evidence["status"])
+        self.assertFalse(evidence["effect_not_applied_proven"])
+        self.assertEqual("push_exception", evidence["push_failure"]["code"])
+        self.assertEqual("RuntimeError", evidence["push_failure"]["exception_type"])
+
+    def test_exact_pr_head_cas_applied_push_has_no_failure_projection(self) -> None:
+        git = _ScriptedPrHeadCasGit(push_returncode=0, push_applies=True)
+        _, evidence = self.run_cas(git)
+        self.assertEqual("pushed_and_read_back", evidence["status"])
+        self.assertNotIn("push_failure", evidence)
 
     def test_exact_pr_head_cas_recovers_accepted_push_with_lost_response(self) -> None:
         git = _ScriptedPrHeadCasGit(push_returncode=1, push_applies=True)
@@ -3232,6 +3522,57 @@ class ExactPrHeadConvergenceCasTests(unittest.TestCase):
             "push_response_ambiguous_recovered_applied", evidence["status"]
         )
         self.assertEqual("RuntimeError", evidence["push_exception_type"])
+
+    def test_exact_pr_head_cas_unavailable_readback_is_never_not_applied(
+        self,
+    ) -> None:
+        for readback in ("failed", "malformed", "raises"):
+            for label, kwargs in (
+                ("rejected", {"push_returncode": 1}),
+                ("exception", {"push_raises": True}),
+            ):
+                with self.subTest(readback=readback, push=label):
+                    git = _ScriptedPrHeadCasGit(
+                        push_applies=False, post_push_readback=readback, **kwargs
+                    )
+                    result, evidence = self.run_cas(git)
+                    self.assertEqual(2, result["returncode"])
+                    self.assertEqual("outcome_unknown", evidence["status"])
+                    self.assertIs(False, evidence["effect_proven"])
+                    self.assertIs(False, evidence["effect_not_applied_proven"])
+                    self.assertEqual(
+                        {"base_sha": None, "head_sha": None, "pr_head_sha": None},
+                        evidence["remote_readback"],
+                    )
+                    self.assertEqual(
+                        1, sum(1 for call in git.calls if call[:1] == ("push",))
+                    )
+                    self.assertFalse(
+                        any("--no-write-fetch-head" in call for call in git.calls)
+                    )
+
+    def test_exact_pr_head_cas_ignores_marker_on_foreign_porcelain_ref(
+        self,
+    ) -> None:
+        stdout = (
+            "To github.com:heimgewebe/infra.git\n"
+            "!\tHEAD:refs/heads/other\t[rejected] (stale info)\n"
+            f"!\tHEAD:{_CAS_HEAD_REF}-suffix\t[remote rejected] (hook declined)\n"
+            "Done\n"
+        )
+        git = _ScriptedPrHeadCasGit(
+            push_returncode=1, push_applies=False,
+            push_stdout=stdout, push_stderr="",
+        )
+        result, evidence = self.run_cas(git)
+        # A refusal on a foreign ref says nothing about the head ref.
+        self.assertEqual(2, result["returncode"])
+        self.assertEqual("outcome_unknown", evidence["status"])
+        failure = evidence["push_failure"]
+        self.assertEqual("unclassified", failure["code"])
+        self.assertIsNone(failure["matched_marker"])
+        self.assertIsNone(failure["porcelain_ref_flag"])
+        self.assertIs(False, failure["porcelain_target_line_present"])
 
     def test_exact_pr_head_cas_marks_inconclusive_readback_unknown(self) -> None:
         git = _ScriptedPrHeadCasGit(

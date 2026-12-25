@@ -48,6 +48,86 @@ Issue: <https://github.com/heimgewebe/grabowski/issues/1596>.
    mutation, or a GitHub API shortcut. Preserve the original PR and its source
    history. If the grip returns `outcome_unknown`, read its named receipt
    and GitHub branch state before considering any further effect.
+   A failed CAS publication returns a `failed` receipt whose output carries a
+   bounded `cas_failure` projection: `outcome` (`not_applied_proven` or
+   `outcome_unknown`), `phase`, a closed `code` (for example `lease_stale`,
+   `non_fast_forward`, `remote_rejected`, `auth_denied`,
+   `transport_unreachable`, `push_exception`, `unclassified`), the fixed
+   `matched_marker` that justified the code, push response digests, remote
+   readback SHAs and the CAS evidence digest. Provider text is never copied.
+   A marker-backed code (`lease_stale`, `non_fast_forward`, `remote_rejected`,
+   `remote_failure`, `auth_denied`, `transport_unreachable`) is only kept with
+   its own fixed marker; `push_exception`, `push_timeout` and `unclassified`
+   carry none. A markerless code also needs its own residual evidence:
+   `push_exception` a bounded non-timeout `exception_type`, `push_timeout` a
+   timeout exception or exit code 124, and `unclassified` (like every
+   marker-backed code) no exception evidence and, for `unclassified`, no exit
+   code 124. `phase=unknown`/`code=evidence_missing` keeps no exit code, ref
+   flag or exception type. Any other CAS status is reported as
+   `outcome_unknown`.
+   `not_applied_proven` always pairs with `effect_proven=false` and
+   `effect_not_applied_proven=true`; `outcome_unknown` never sets either flag
+   to `true`. Contradictory effect evidence is reported as `outcome_unknown`
+   with both flags `null` (not established). A missing,
+   untrusted or unjustified classification is reported as
+   `phase=unknown`/`code=evidence_missing`, never as a cause. These rules are
+   enforced once, in the producer projection; the durable readback stores that
+   output verbatim, bound to the receipt through `output_sha256`, and does not
+   keep a second copy of the matrix that could drift.
+   Closed-set checks are total: a list, dict or other non-string value in a
+   closed field (code, flag, marker, outcome, receipt status) is not a member
+   and degrades the projection, never with an incidental `TypeError`.
+   The grip runner applies the same rule to every action's requested
+   `receipt_status`: only the exact strings `passed`, `blocked` and `failed`
+   are honored, absent/null keeps the default, and any other value produces a
+   failed receipt with the `receipt_status_closed_type` check.
+   A residual push field (exception type, return code, porcelain flag,
+   target-line flag) that the producer emitted outside its closed type is
+   drift: the projection does not normalize it to null and keep the cause,
+   it degrades the whole classification to `unknown`/`evidence_missing`.
+   Every classified cause carries both push-response digests
+   (`push_stdout_sha256`, `push_stderr_sha256`); without them the projection
+   degrades to `unknown`/`evidence_missing`.
+   Every classified cause records `porcelain_target_line_present` (a boolean:
+   did stdout contain a porcelain line for the target ref, even one whose
+   flag is unsupported and projected as `null`); a flag implies a line, and
+   exception causes never carry one. A porcelain rejection code requires the
+   rejected (`!`) target flag, a stderr marker code requires
+   `porcelain_target_line_present=false`, and
+   exception codes carry an integer, failed (nonzero) push result, and `push_exception`
+   never carries the exit-124 timeout sentinel.
+   `not_applied_proven` is only kept when its own evidence supports it: a
+   target-specific refusal in the push response itself (a classified porcelain
+   rejection of the head ref: `lease_stale`, `non_fast_forward` or
+   `remote_rejected`) and a nonzero push result (the producer applies the same
+   rule before it claims `not_applied_proven`). A stale lease or a
+   non-fast-forward is refused before anything is sent and a remote rejection
+   by the server, so the refusal proves absence even when a concurrent push
+   moved the head; that is the common real case and it needs a fresh
+   preflight, not an unknown outcome. The post-push readbacks are recorded as
+   information only. Readback equality alone never proves absence: an applied
+   push could have been reverted by another actor before the reads, so
+   exceptions, timeouts, transport/auth markers, `remote_failure` and
+   unclassified responses stay `outcome_unknown`. Otherwise the projection
+   reports `outcome_unknown`. On the MCP surface
+   the result is stored after the grip returned and can be reread with
+   `grip-result-readback` and the original `receipt_sha256` without repeating
+   the push; a storage failure appears separately as
+   `pr_base_converge_result_readback_unavailable`. Neither the projection nor
+   its readback grants retry authority.
+   The store publishes each readback atomically: the JSON is written and
+   fsynced into a private pending file, renamed onto its receipt-named path
+   with the kernel-atomic `renameat2(RENAME_NOREPLACE)` and the directory is
+   fsynced. An existing record, also one created concurrently by a writer that
+   ignores the publisher lock, is validated as a replay or rejected as a
+   conflict, never replaced; without kernel support publication fails closed
+   instead of falling back to a replacing rename. The exclusive publisher lock
+   serializes cooperating publishers and their pending-file cleanup. An
+   interrupted publisher therefore
+   leaves at most a pending file (removed by the next publisher), never a
+   truncated or multiply linked receipt-named file. Readers take no lock and
+   write nothing, so `grip-result-readback` stays write-free and also works on
+   stores created before this change or mounted read-only.
 6. Read GitHub again: verify the new PR head, base, ancestry, remote SHA,
    unchanged main, and absence of unintended source loss. Convergence can remove
    the anchor divergence for this revision, but **cannot** authenticate all

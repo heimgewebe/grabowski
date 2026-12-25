@@ -5,10 +5,13 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from collections import Counter
+import ctypes
+import errno
 import fcntl
 import hashlib
 import json
 import os
+import secrets
 from pathlib import Path
 import re
 import stat as statmod
@@ -63,6 +66,9 @@ GRIP_RESULT_READBACK_ROOT = (
     Path.home() / ".local" / "state" / "grabowski" / "grip-result-readback"
 )
 DURABLE_GRIP_RESULT_READBACK_GRIPS = frozenset({"secret-pty-getpass-probe"})
+# Captured only after the existing execution path returned; no new pre-dispatch
+# gate and no reclassification of exceptions.
+POST_RESULT_READBACK_GRIPS = frozenset({"captain-run", "pr-base-converge"})
 _GRIP_RESULT_MILESTONE_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,95}\Z")
 READ_ONLY = "read_only"
 MUTATING = "mutating"
@@ -1772,6 +1778,79 @@ def _grip_result_readback_root(*, create: bool = False) -> Path:
     return root.resolve(strict=True)
 
 
+_GRIP_RESULT_READBACK_LOCK_NAME = ".publish.lock"
+_GRIP_RESULT_READBACK_PENDING_PREFIX = ".pending-"
+
+
+_AT_FDCWD = -100
+_RENAME_NOREPLACE = 1
+
+
+def _rename_noreplace(source: Path, destination: Path) -> None:
+    """Rename ``source`` onto ``destination`` only if it does not exist yet.
+
+    Uses the kernel-atomic ``renameat2(RENAME_NOREPLACE)``, so an existing
+    destination is never replaced, also not one created concurrently by a
+    writer that does not honour the publisher lock.  Raises
+    ``FileExistsError`` when the destination exists.  Fails closed with
+    ``OSError`` when the kernel, libc or filesystem lacks the primitive; it
+    never falls back to a replacing rename.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        renameat2 = libc.renameat2
+    except AttributeError as exc:
+        raise OSError(errno.ENOSYS, "renameat2 is unavailable") from exc
+    renameat2.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    renameat2.restype = ctypes.c_int
+    result = renameat2(
+        _AT_FDCWD,
+        os.fsencode(source),
+        _AT_FDCWD,
+        os.fsencode(destination),
+        _RENAME_NOREPLACE,
+    )
+    if result != 0:
+        error = ctypes.get_errno()
+        if error == errno.EEXIST:
+            raise FileExistsError(error, os.strerror(error), str(destination))
+        raise OSError(error, os.strerror(error), str(destination))
+
+
+@contextmanager
+def _grip_result_readback_publisher_lock(root: Path):
+    """Serialize publishers only; readers take no lock and write nothing.
+
+    Publication renames a complete, fsynced pending file onto the
+    receipt-named path with RENAME_NOREPLACE, so readers always see either no
+    file or a complete single-link file and an existing record is never
+    replaced.  The lock serializes cooperating publishers and their cleanup of
+    abandoned pending files; the no-replace guarantee itself comes from the
+    kernel, not from the lock.
+    """
+    flags = os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(root / _GRIP_RESULT_READBACK_LOCK_NAME, flags, 0o600)
+    try:
+        metadata = os.fstat(descriptor)
+        if (
+            not statmod.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != os.getuid()
+            or statmod.S_IMODE(metadata.st_mode) & 0o077
+        ):
+            raise PermissionError("grip result readback lock is unsafe")
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        # Closing the descriptor releases the lock.
+        os.close(descriptor)
+
+
 def _read_grip_result_readback_file(path: Path) -> dict[str, Any]:
     root = _grip_result_readback_root()
     if path.parent.resolve(strict=True) != root:
@@ -1855,6 +1934,34 @@ def read_grip_result_readback(receipt_sha256: str) -> dict[str, Any]:
 
 def prepare_grip_result_readback_store() -> Path:
     return _grip_result_readback_root(create=True)
+
+
+def _pr_base_converge_result_readback_projection(
+    result: dict[str, Any],
+) -> dict[str, Any]:
+    """Project only receipt-bound pr-base-converge output; add no authority.
+
+    The projected fields are a verbatim copy of output the producer emitted in
+    this process and bound to the receipt through ``output_sha256``.  Their
+    closed types are enforced once, where the producer projects the CAS
+    evidence (``_pr_base_converge_cas_failure_projection``); repeating that
+    matrix here would only be a second copy that can drift.
+    """
+    receipt = result.get("receipt")
+    output = result.get("output")
+    if (
+        not isinstance(receipt, dict)
+        or not isinstance(output, dict)
+        or sha256_json(output) != receipt.get("output_sha256")
+    ):
+        raise RuntimeError("pr-base-converge readback output is not bound to the receipt")
+    return {
+        "action": output.get("action"),
+        "cas_failure": output.get("cas_failure"),
+        "does_not_establish": [
+            "retry_authority", "merge_authority", "current_remote_state",
+        ],
+    }
 
 
 def _captain_result_readback_projection(result: dict[str, Any]) -> dict[str, Any]:
@@ -1980,7 +2087,10 @@ def persist_grip_result_readback(
 ) -> dict[str, Any]:
     # Captain is captured after its existing execution path. It must not
     # inherit the secret-PTY pre-dispatch gate or exception classification.
-    if not grip_requires_durable_result_readback(name) and name != "captain-run":
+    if (
+        not grip_requires_durable_result_readback(name)
+        and name not in POST_RESULT_READBACK_GRIPS
+    ):
         raise ValueError(f"grip does not use durable result readback: {name}")
     receipt = result.get("receipt")
     receipt_sha256 = result.get("receipt_sha256")
@@ -2072,6 +2182,10 @@ def persist_grip_result_readback(
     }
     if name == "captain-run":
         payload["captain_result"] = _captain_result_readback_projection(result)
+    elif name == "pr-base-converge":
+        payload["pr_base_converge_result"] = (
+            _pr_base_converge_result_readback_projection(result)
+        )
     payload["readback_sha256"] = sha256_json(payload)
     root = _grip_result_readback_root(create=True)
     path = root / f"{receipt_sha256}.json"
@@ -2088,9 +2202,8 @@ def persist_grip_result_readback(
         | os.O_CLOEXEC
         | getattr(os, "O_NOFOLLOW", 0)
     )
-    try:
-        descriptor = os.open(path, flags, 0o600)
-    except FileExistsError:
+
+    def replay_existing() -> None:
         existing = _validate_grip_result_readback_payload(
             _read_grip_result_readback_file(path),
             receipt_sha256=receipt_sha256,
@@ -2099,27 +2212,64 @@ def persist_grip_result_readback(
             raise RuntimeError(
                 "existing grip result readback conflicts with current result"
             )
-        replayed = True
-    else:
-        try:
-            view = memoryview(data)
-            while view:
-                written = os.write(descriptor, view)
-                if written <= 0:
-                    raise RuntimeError("grip result readback write was short")
-                view = view[written:]
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
-        directory = os.open(root, os.O_RDONLY | os.O_CLOEXEC)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-        _validate_grip_result_readback_payload(
-            _read_grip_result_readback_file(path),
-            receipt_sha256=receipt_sha256,
-        )
+
+    pending_prefix = f"{_GRIP_RESULT_READBACK_PENDING_PREFIX}{receipt_sha256}-"
+    with _grip_result_readback_publisher_lock(root):
+        # Pending files only exist while their publisher holds this lock, so
+        # any left over were abandoned by an interrupted publisher.
+        with os.scandir(root) as entries:
+            abandoned = [
+                entry.name for entry in entries if entry.name.startswith(pending_prefix)
+            ]
+        for name_ in abandoned:
+            try:
+                os.unlink(root / name_)
+            except FileNotFoundError:
+                pass
+        if os.path.lexists(path):
+            replay_existing()
+            replayed = True
+        else:
+            # Write and fsync a private pending file first; the receipt-named
+            # path only ever appears as a complete single-link file (atomic
+            # no-replace rename, so a record created concurrently by any other
+            # writer is validated as a replay, never replaced).
+            raced = False
+            pending = root / f"{pending_prefix}{secrets.token_hex(8)}.json"
+            descriptor = os.open(pending, flags, 0o600)
+            try:
+                try:
+                    view = memoryview(data)
+                    while view:
+                        written = os.write(descriptor, view)
+                        if written <= 0:
+                            raise RuntimeError("grip result readback write was short")
+                        view = view[written:]
+                    os.fsync(descriptor)
+                finally:
+                    os.close(descriptor)
+                try:
+                    _rename_noreplace(pending, path)
+                except FileExistsError:
+                    raced = True
+            finally:
+                try:
+                    os.unlink(pending)
+                except FileNotFoundError:
+                    pass
+            if raced:
+                replay_existing()
+                replayed = True
+            else:
+                directory = os.open(root, os.O_RDONLY | os.O_CLOEXEC)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+                _validate_grip_result_readback_payload(
+                    _read_grip_result_readback_file(path),
+                    receipt_sha256=receipt_sha256,
+                )
     return {
         "schema_version": 1,
         "kind": "grabowski.grip_result_readback_binding",
@@ -8904,6 +9054,304 @@ def _run_remote_head_materialize(
     }
 
 
+_PR_BASE_CONVERGE_SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
+_PR_BASE_CONVERGE_DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def _pr_base_converge_marker_codes() -> dict[str, str]:
+    return dict(
+        (
+            *grabowski_merge_guard._PR_HEAD_CAS_PORCELAIN_REJECTIONS,
+            *grabowski_merge_guard._PR_HEAD_CAS_STDERR_MARKERS,
+        )
+    )
+
+
+def _pr_base_converge_closed_member(value: Any, choices: Any) -> bool:
+    """Total closed-set membership for untrusted values.
+
+    Only ``None`` and strings can be members; any other value (including
+    unhashable lists or dicts from a drifted producer) is simply not a member
+    instead of raising ``TypeError`` out of the projection or the readback.
+    """
+    return (value is None or isinstance(value, str)) and value in choices
+
+
+def _pr_base_converge_marker_justifies_code(
+    marker: Any, code: Any, marker_codes: dict[str, str]
+) -> bool:
+    """A marker-backed code needs its own fixed marker; others carry none."""
+    if code is not None and _pr_base_converge_closed_member(
+        code, set(marker_codes.values())
+    ):
+        return isinstance(marker, str) and marker_codes.get(marker) == code
+    return marker is None
+
+
+_PR_BASE_CONVERGE_TIMEOUT_EXCEPTIONS = grabowski_merge_guard._PR_HEAD_CAS_TIMEOUT_EXCEPTIONS
+
+
+def _pr_base_converge_cause_evidence_consistent(
+    phase: Any,
+    code: Any,
+    exception_type: Any,
+    returncode: Any,
+    porcelain_ref_flag: Any,
+    target_line_present: Any,
+) -> bool:
+    """Cross-field matrix of the exact-head CAS push classifier.
+
+    Mirrors ``grabowski_merge_guard._pr_head_cas_push_failure_projection``:
+    an exception code needs its bounded exception type and a failed (nonzero)
+    push result, ``push_exception`` never with the exit-124 timeout sentinel, ``push_timeout`` needs a timeout exception or exit 124,
+    every other code carries no exception evidence, every classified code
+    records whether a target porcelain line existed (a flag implies one, an
+    exception path parsed none), a porcelain rejection code needs the rejected
+    ("!") target flag, a stderr marker code needs no target porcelain line, and
+    a degraded ``unknown``/``evidence_missing`` keeps none of the residual push
+    fields.  Anything else is an unsupported cause.
+    """
+    if (phase, code) == ("unknown", "evidence_missing"):
+        return (
+            exception_type is None
+            and returncode is None
+            and porcelain_ref_flag is None
+            and target_line_present is None
+        )
+    if type(target_line_present) is not bool:
+        return False
+    if porcelain_ref_flag is not None and target_line_present is not True:
+        return False
+    if code == "push_exception":
+        return (
+            isinstance(exception_type, str)
+            and exception_type not in _PR_BASE_CONVERGE_TIMEOUT_EXCEPTIONS
+            and porcelain_ref_flag is None
+            and target_line_present is False
+            and type(returncode) is int
+            and returncode not in {0, 124}
+        )
+    if code == "push_timeout":
+        if exception_type is None:
+            return type(returncode) is int and returncode == 124
+        return (
+            isinstance(exception_type, str)
+            and exception_type in _PR_BASE_CONVERGE_TIMEOUT_EXCEPTIONS
+            and porcelain_ref_flag is None
+            and target_line_present is False
+            and type(returncode) is int
+            and returncode != 0
+        )
+    if exception_type is not None:
+        return False
+    if code == "unclassified":
+        return not (type(returncode) is int and returncode == 124)
+    if not isinstance(code, str):
+        return False
+    if code in {
+        marker_code
+        for _, marker_code in grabowski_merge_guard._PR_HEAD_CAS_PORCELAIN_REJECTIONS
+    }:
+        return porcelain_ref_flag == "!"
+    if code in {
+        marker_code
+        for _, marker_code in grabowski_merge_guard._PR_HEAD_CAS_STDERR_MARKERS
+    }:
+        return porcelain_ref_flag is None and target_line_present is False
+    return True
+
+
+def _pr_base_converge_outcome_matches_effects(
+    outcome: Any, effect_proven: Any, effect_not_applied_proven: Any
+) -> bool:
+    """Outcome/effect matrix of the exact-head CAS producer.
+
+    ``not_applied_proven`` is exactly (effect_proven=False,
+    effect_not_applied_proven=True).  ``outcome_unknown`` never claims a proven
+    effect or a proven absence: each flag is False or None (not established).
+    """
+    if outcome == "not_applied_proven":
+        return effect_proven is False and effect_not_applied_proven is True
+    if outcome == "outcome_unknown":
+        return (effect_proven is False or effect_proven is None) and (
+            effect_not_applied_proven is False or effect_not_applied_proven is None
+        )
+    return False
+
+
+def _pr_base_converge_not_applied_supported(
+    phase: Any, code: Any, returncode: Any
+) -> bool:
+    """``not_applied_proven`` needs its own evidence, as the producer defines it.
+
+    The CAS is only proven not applied when the push response itself carries
+    target-specific refusal evidence (a classified porcelain rejection of the
+    head ref) and the push failed (an integer result other than zero).  The
+    post-push readback is information only: equality could not prove absence,
+    and a head moved by a concurrent push does not weaken the refusal.
+    """
+    return (
+        phase == grabowski_merge_guard._PR_HEAD_CAS_PUSH_FAILURE_PHASE
+        and isinstance(code, str)
+        and code in grabowski_merge_guard._PR_HEAD_CAS_NOT_APPLIED_CODES
+        and type(returncode) is int
+        and returncode != 0
+    )
+
+
+def _pr_base_converge_cas_failure_projection(
+    cas_status: str,
+    cas_evidence: dict[str, Any],
+    cas_evidence_sha256: str,
+) -> dict[str, Any]:
+    """Bounded, redacted projection of one failed PR-head CAS.
+
+    Fields are copied only when they match their closed type; everything else is
+    reported as ``None`` so a missing observation is never turned into a cause.
+    """
+
+    def sha_or_none(value: Any) -> str | None:
+        return value if isinstance(value, str) and _PR_BASE_CONVERGE_SHA_RE.fullmatch(value) else None
+
+    def digest_or_none(value: Any) -> str | None:
+        return value if isinstance(value, str) and _PR_BASE_CONVERGE_DIGEST_RE.fullmatch(value) else None
+
+    def bool_or_none(value: Any) -> bool | None:
+        return value if type(value) is bool else None
+
+    # Only the two documented outcomes exist.  Any other CAS status is upstream
+    # drift: report it as an unknown outcome without a concrete cause.
+    status_recognized = cas_status in {"not_applied_proven", "outcome_unknown"}
+    outcome = cas_status if status_recognized else "outcome_unknown"
+    effect_proven = bool_or_none(cas_evidence.get("effect_proven"))
+    effect_not_applied_proven = bool_or_none(cas_evidence.get("effect_not_applied_proven"))
+    if not _pr_base_converge_outcome_matches_effects(
+        outcome, effect_proven, effect_not_applied_proven
+    ):
+        # Contradictory effect evidence: claim neither the outcome nor the
+        # flags.  ``None`` means "not established", never a proven absence.
+        status_recognized = False
+        outcome, effect_proven, effect_not_applied_proven = "outcome_unknown", None, None
+    push_failure = cas_evidence.get("push_failure")
+    push_failure = push_failure if isinstance(push_failure, dict) else {}
+    phase = push_failure.get("phase")
+    code = push_failure.get("code")
+    marker = push_failure.get("matched_marker")
+    marker_codes = _pr_base_converge_marker_codes()
+    known_codes = grabowski_merge_guard._PR_HEAD_CAS_PUSH_FAILURE_CODES
+    if (
+        not status_recognized
+        or phase != grabowski_merge_guard._PR_HEAD_CAS_PUSH_FAILURE_PHASE
+        or not isinstance(code, str)
+        or code not in known_codes
+        or not _pr_base_converge_marker_justifies_code(marker, code, marker_codes)
+    ):
+        # Untrusted, absent or unjustified classification: keep only digests.
+        phase, code, marker = "unknown", "evidence_missing", None
+        push_failure = {
+            key: push_failure.get(key) for key in ("stdout_sha256", "stderr_sha256")
+        }
+
+    def bounded_push_fields(source: dict[str, Any]) -> tuple[Any, Any, Any, Any]:
+        raw_exception = source.get("exception_type")
+        raw_returncode = source.get("returncode")
+        raw_flag = source.get("porcelain_ref_flag")
+        raw_line = source.get("porcelain_target_line_present")
+        return (
+            raw_exception
+            if isinstance(raw_exception, str)
+            and grabowski_merge_guard._PR_HEAD_CAS_PUSH_EXCEPTION_RE.fullmatch(
+                raw_exception
+            )
+            else None,
+            raw_returncode if type(raw_returncode) is int else None,
+            raw_flag
+            if isinstance(raw_flag, str)
+            and raw_flag in grabowski_merge_guard._PR_HEAD_CAS_PORCELAIN_FLAGS
+            else None,
+            raw_line if type(raw_line) is bool else None,
+        )
+
+    def raw_push_fields_closed(source: dict[str, Any]) -> bool:
+        # A residual field the producer emitted outside its closed type is
+        # drift, not "absent": it must not be normalized to null and then
+        # survive as a supported classified cause.
+        bounded = bounded_push_fields(source)
+        return all(
+            source.get(key) is None or value is not None
+            for key, value in zip(
+                (
+                    "exception_type", "returncode", "porcelain_ref_flag",
+                    "porcelain_target_line_present",
+                ),
+                bounded,
+            )
+        )
+
+    exception_type, returncode, porcelain_ref_flag, target_line_present = (
+        bounded_push_fields(push_failure)
+    )
+    response_bound = (
+        digest_or_none(push_failure.get("stdout_sha256")) is not None
+        and digest_or_none(push_failure.get("stderr_sha256")) is not None
+    )
+    if phase != "unknown" and (
+        not response_bound
+        or not raw_push_fields_closed(push_failure)
+        or not _pr_base_converge_cause_evidence_consistent(
+            phase, code, exception_type, returncode, porcelain_ref_flag,
+            target_line_present,
+        )
+    ):
+        # The classification is not supported by its own residual evidence
+        # (e.g. push_exception without an exception type) or is not bound to
+        # the exact push response by both stream digests: no cause.
+        phase, code, marker = "unknown", "evidence_missing", None
+        push_failure = {
+            key: push_failure.get(key) for key in ("stdout_sha256", "stderr_sha256")
+        }
+        exception_type, returncode, porcelain_ref_flag, target_line_present = (
+            bounded_push_fields(push_failure)
+        )
+    readback = cas_evidence.get("remote_readback")
+    readback = readback if isinstance(readback, dict) else {}
+    remote_readback = {
+        key: sha_or_none(readback.get(key))
+        for key in ("base_sha", "head_sha", "pr_head_sha")
+    }
+    if outcome == "not_applied_proven" and not _pr_base_converge_not_applied_supported(
+        phase, code, returncode,
+    ):
+        # The claimed absence of an effect is not supported by the persisted
+        # evidence (no target-specific porcelain refusal, zero or missing push
+        # result): report an unknown outcome instead of a stronger claim.
+        outcome, effect_proven, effect_not_applied_proven = "outcome_unknown", None, None
+    return {
+        "schema_version": 1,
+        "kind": "grabowski.pr_base_converge_cas_failure",
+        "outcome": outcome,
+        "phase": phase,
+        "code": code,
+        "matched_marker": marker,
+        "porcelain_ref_flag": porcelain_ref_flag,
+        "porcelain_target_line_present": target_line_present,
+        "push_returncode": returncode,
+        "exception_type": exception_type,
+        "push_stdout_sha256": digest_or_none(push_failure.get("stdout_sha256")),
+        "push_stderr_sha256": digest_or_none(push_failure.get("stderr_sha256")),
+        "effect_proven": effect_proven,
+        "effect_not_applied_proven": effect_not_applied_proven,
+        "merge_sha": sha_or_none(cas_evidence.get("merge_sha")),
+        "remote_readback": remote_readback,
+        "cas_evidence_sha256": cas_evidence_sha256,
+        "does_not_establish": [
+            "retry_authority",
+            "cause_beyond_matched_marker",
+            "remote_state_after_readback",
+        ],
+    }
+
+
 def _run_pr_base_converge(
     spec: GripSpec,
     parameters: dict[str, Any],
@@ -9244,19 +9692,47 @@ def _run_pr_base_converge(
             "remote_mutation_observed": False,
         }
     if int(cas_result.get("returncode", 1)) != 0:
+        failure = _pr_base_converge_cas_failure_projection(
+            cas_status, cas_evidence, cas_evidence_sha256,
+        )
         _check(
             receipt,
             "exact_base_head_cas",
             "fail",
             f"status={cas_status}; evidence_sha256={cas_evidence_sha256}",
         )
-        if cas_status == "not_applied_proven":
-            raise GripActionError(
+        _check(
+            receipt,
+            "exact_base_head_cas_failure",
+            "fail",
+            (
+                f"phase={failure['phase']}; code={failure['code']}; "
+                f"outcome={failure['outcome']}; "
+                f"evidence_sha256={cas_evidence_sha256}"
+            ),
+        )
+        if failure["outcome"] == "not_applied_proven":
+            error = (
                 "exact-base PR-head CAS was proven not applied; fresh PR/base/head preflight is required before any retry"
             )
-        raise GripActionError(
-            "exact-base PR-head CAS outcome is unknown after authoritative readback; do not retry unchanged or create a successor PR"
-        )
+        else:
+            error = (
+                "exact-base PR-head CAS outcome is unknown after authoritative readback; do not retry unchanged or create a successor PR"
+            )
+        # Failed, not raised: the bounded cause projection must survive in the
+        # receipt-bound output so it can be read back without repeating a push.
+        return {
+            "error": error,
+            "receipt_status": "failed",
+            "action": "cas_failed",
+            "pr_number": pr_number,
+            "base": base,
+            "base_sha": expected_base_sha,
+            "old_head": expected_head,
+            "head_branch": head_branch,
+            "cas_failure": failure,
+            "retry_authority": False,
+        }
     _check(
         receipt,
         "exact_base_head_cas",
@@ -19875,10 +20351,22 @@ def run_grip(
         else:
             output = action(spec, parameters, receipt, command)
         final_status = "passed"
-        if isinstance(output, dict):
-            requested_status = output.get("receipt_status")
-            if requested_status in {"passed", "blocked", "failed"}:
+        if isinstance(output, dict) and output.get("receipt_status") is not None:
+            requested_status = output["receipt_status"]
+            if isinstance(requested_status, str) and requested_status in {
+                "passed", "blocked", "failed",
+            }:
                 final_status = requested_status
+            else:
+                # A requested status outside the closed set is producer drift:
+                # never a passed receipt, never an escaping TypeError.
+                final_status = "failed"
+                _check(
+                    receipt,
+                    "receipt_status_closed_type",
+                    "fail",
+                    "action requested a receipt status outside passed/blocked/failed",
+                )
         return _finish(receipt, final_status, "action", output)
     except GripPreflightError as exc:
         return _finish(receipt, "blocked", "preflight", {"error": str(exc)})
