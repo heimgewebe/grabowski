@@ -12978,6 +12978,58 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
         self.assertIsNone(result["output"]["cas_failure"]["push_returncode"])
         grips._pr_base_converge_result_readback_projection(result)
 
+    def test_out_of_type_residuals_never_survive_as_classified_cause(self) -> None:
+        auth = dict(
+            self.stale_failure, code="auth_denied",
+            matched_marker="Permission denied (publickey", porcelain_ref_flag=None,
+            porcelain_target_line_present=False, returncode=128)
+        cases = (
+            ("stale/exception-list", dict(self.stale_failure, exception_type=[])),
+            ("stale/exception-malformed", dict(self.stale_failure, exception_type="no such")),
+            ("stale/returncode-bool", dict(self.stale_failure, returncode=True)),
+            ("stale/returncode-string", dict(self.stale_failure, returncode="1")),
+            ("stale/line-string", dict(self.stale_failure, porcelain_target_line_present="yes")),
+            ("stale/flag-unsupported", dict(self.stale_failure, porcelain_ref_flag="?")),
+            ("auth/flag-list", dict(auth, porcelain_ref_flag=[])),
+            ("auth/flag-unsupported", dict(auth, porcelain_ref_flag="?")),
+            ("auth/exception-dict", dict(auth, exception_type={})),
+            ("unclassified/flag-unsupported", self._markerless(
+                code="unclassified", returncode=1, porcelain_ref_flag="?")),
+            ("unclassified/line-int", self._markerless(
+                code="unclassified", returncode=1, porcelain_target_line_present=0)),
+            ("timeout/returncode-bool", self._markerless(
+                code="push_timeout", exception_type="TimeoutExpired", returncode=True)),
+            ("exception/flag-unsupported", self._markerless(
+                code="push_exception", exception_type="RuntimeError", returncode=125,
+                porcelain_ref_flag="?")),
+        )
+        for label, push_failure in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    result = self._run(
+                        tmp, FakePrBaseConvergeGh(), status="outcome_unknown",
+                        returncode=2, push_failure=push_failure,
+                    )
+                failure = result["output"]["cas_failure"]
+                self.assertEqual("unknown", failure["phase"])
+                self.assertEqual("evidence_missing", failure["code"])
+                for key in (
+                    "matched_marker", "porcelain_ref_flag", "push_returncode",
+                    "exception_type", "porcelain_target_line_present",
+                ):
+                    self.assertIsNone(failure[key], key)
+                grips._revalidated_pr_base_converge_cas_failure(
+                    failure, old_head="a" * 40
+                )
+        # The intact fixtures themselves still keep their classified cause.
+        for push_failure in (dict(self.stale_failure), auth):
+            with tempfile.TemporaryDirectory() as tmp:
+                result = self._run(
+                    tmp, FakePrBaseConvergeGh(), status="outcome_unknown",
+                    returncode=2, push_failure=push_failure,
+                )
+            self.assertEqual(push_failure["code"], result["output"]["cas_failure"]["code"])
+
     def test_readback_rejects_unhashable_values_with_closed_type_error(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             result = self._run(

@@ -80,6 +80,10 @@ Issue: <https://github.com/heimgewebe/grabowski/issues/1596>.
    closed field (code, flag, marker, outcome, receipt status) is not a member
    and degrades the projection or fails durable revalidation with the
    documented closed-type error, never with an incidental `TypeError`.
+   A residual push field (exception type, return code, porcelain flag,
+   target-line flag) that the producer emitted outside its closed type is
+   drift: the projection does not normalize it to null and keep the cause,
+   it degrades the whole classification to `unknown`/`evidence_missing`.
    Every classified cause carries both push-response digests
    (`push_stdout_sha256`, `push_stderr_sha256`); without them the projection
    degrades to `unknown`/`evidence_missing` and the durable readback rejects

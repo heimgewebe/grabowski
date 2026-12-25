@@ -9304,6 +9304,22 @@ def _pr_base_converge_cas_failure_projection(
             raw_line if type(raw_line) is bool else None,
         )
 
+    def raw_push_fields_closed(source: dict[str, Any]) -> bool:
+        # A residual field the producer emitted outside its closed type is
+        # drift, not "absent": it must not be normalized to null and then
+        # survive as a supported classified cause.
+        bounded = bounded_push_fields(source)
+        return all(
+            source.get(key) is None or value is not None
+            for key, value in zip(
+                (
+                    "exception_type", "returncode", "porcelain_ref_flag",
+                    "porcelain_target_line_present",
+                ),
+                bounded,
+            )
+        )
+
     exception_type, returncode, porcelain_ref_flag, target_line_present = (
         bounded_push_fields(push_failure)
     )
@@ -9313,6 +9329,7 @@ def _pr_base_converge_cas_failure_projection(
     )
     if phase != "unknown" and (
         not response_bound
+        or not raw_push_fields_closed(push_failure)
         or not _pr_base_converge_cause_evidence_consistent(
             phase, code, exception_type, returncode, porcelain_ref_flag,
             target_line_present,
