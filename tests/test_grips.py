@@ -13005,6 +13005,18 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
             grips._pr_base_converge_result_readback_projection(
                 {"status": "passed", "receipt": receipt, "output": failed_output}
             )
+        for output, status in ((failed_output, "failed"), (passed_output, "passed")):
+            receipt = dict(
+                result["receipt"], status=status, phase="preflight",
+                output_sha256=grips.sha256_json(output),
+            )
+            with self.subTest(phase="preflight", action=output["action"]):
+                with self.assertRaisesRegex(
+                    RuntimeError, "inconsistent with the receipt status"
+                ):
+                    grips._pr_base_converge_result_readback_projection(
+                        {"status": status, "receipt": receipt, "output": output}
+                    )
 
     def test_readback_rejects_outcome_effect_contradictions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

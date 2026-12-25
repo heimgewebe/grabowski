@@ -1981,6 +1981,8 @@ def _pr_base_converge_result_readback_projection(
         consistent = status in {"failed", "blocked"}
     else:
         consistent = False  # closed action set: unknown actions fail closed
+    if action is not None and receipt.get("phase") != "action":
+        consistent = False  # an action can only come from the action phase
     if not consistent or result.get("status", status) != status:
         raise RuntimeError(
             "pr-base-converge action is inconsistent with the receipt status"
