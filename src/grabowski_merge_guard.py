@@ -3190,6 +3190,10 @@ def _import_published_head_object(
 
 _PR_HEAD_CAS_PUSH_FAILURE_PHASE = "exact-head-cas-push"
 _PR_HEAD_CAS_PUSH_EXCEPTION_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
+# Shared closed vocabularies of the producer; the durable readback in
+# grabowski_grips revalidates against these same objects, never a copy.
+_PR_HEAD_CAS_PORCELAIN_FLAGS = frozenset({" ", "+", "-", "*", "!", "="})
+_PR_HEAD_CAS_TIMEOUT_EXCEPTIONS = frozenset({"TimeoutExpired", "TimeoutError"})
 # Closed vocabulary.  Each code is only emitted when its fixed marker was
 # observed verbatim in the bounded push response; provider text itself is never
 # copied into evidence, only digested.
@@ -3259,7 +3263,7 @@ def _pr_head_cas_push_failure_projection(
         )
         projection["exception_type"] = bounded
         projection["code"] = (
-            "push_timeout" if bounded in {"TimeoutExpired", "TimeoutError"}
+            "push_timeout" if bounded in _PR_HEAD_CAS_TIMEOUT_EXCEPTIONS
             else "push_exception"
         )
         return projection
@@ -3273,7 +3277,7 @@ def _pr_head_cas_push_failure_projection(
         flag = ref_line[0]
         projection["porcelain_target_line_present"] = True
         projection["porcelain_ref_flag"] = (
-            flag if flag in {" ", "+", "-", "*", "!", "="} else None
+            flag if flag in _PR_HEAD_CAS_PORCELAIN_FLAGS else None
         )
         # A rejection summary is only a cause on a rejected ("!") target line.
         if flag == "!":

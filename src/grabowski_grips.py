@@ -2002,15 +2002,22 @@ def _revalidated_pr_base_converge_cas_failure(
             phase, code, exception_type, returncode, failure.get("porcelain_ref_flag"),
             failure.get("porcelain_target_line_present"),
         )
-        and _pr_base_converge_closed_member(
-            failure.get("porcelain_ref_flag"), {None, " ", "+", "-", "*", "!", "="}
+        and (
+            failure.get("porcelain_ref_flag") is None
+            or _pr_base_converge_closed_member(
+                failure.get("porcelain_ref_flag"),
+                grabowski_merge_guard._PR_HEAD_CAS_PORCELAIN_FLAGS,
+            )
         )
         and (returncode is None or type(returncode) is int)
         and (
             exception_type is None
             or (
                 isinstance(exception_type, str)
-                and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", exception_type) is not None
+                and grabowski_merge_guard._PR_HEAD_CAS_PUSH_EXCEPTION_RE.fullmatch(
+                    exception_type
+                )
+                is not None
             )
         )
         and digest(failure.get("push_stdout_sha256"))
@@ -9232,7 +9239,7 @@ def _pr_base_converge_marker_justifies_code(
     return marker is None
 
 
-_PR_BASE_CONVERGE_TIMEOUT_EXCEPTIONS = frozenset({"TimeoutExpired", "TimeoutError"})
+_PR_BASE_CONVERGE_TIMEOUT_EXCEPTIONS = grabowski_merge_guard._PR_HEAD_CAS_TIMEOUT_EXCEPTIONS
 
 
 def _pr_base_converge_cause_evidence_consistent(
@@ -9418,11 +9425,14 @@ def _pr_base_converge_cas_failure_projection(
         return (
             raw_exception
             if isinstance(raw_exception, str)
-            and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", raw_exception)
+            and grabowski_merge_guard._PR_HEAD_CAS_PUSH_EXCEPTION_RE.fullmatch(
+                raw_exception
+            )
             else None,
             raw_returncode if type(raw_returncode) is int else None,
             raw_flag
-            if isinstance(raw_flag, str) and raw_flag in {" ", "+", "-", "*", "!", "="}
+            if isinstance(raw_flag, str)
+            and raw_flag in grabowski_merge_guard._PR_HEAD_CAS_PORCELAIN_FLAGS
             else None,
             raw_line if type(raw_line) is bool else None,
         )

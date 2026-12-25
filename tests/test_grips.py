@@ -12858,6 +12858,25 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
         self.assertEqual(1, cas.call_count)
         return result
 
+    def test_readback_revalidates_against_the_producer_vocabulary_itself(self) -> None:
+        guard = grips.grabowski_merge_guard
+        self.assertIs(
+            guard._PR_HEAD_CAS_TIMEOUT_EXCEPTIONS,
+            grips._PR_BASE_CONVERGE_TIMEOUT_EXCEPTIONS,
+        )
+        # A flag or exception name the producer would emit is accepted by the
+        # readback; anything outside the producer vocabulary is not.
+        for flag in guard._PR_HEAD_CAS_PORCELAIN_FLAGS:
+            self.assertTrue(
+                grips._pr_base_converge_closed_member(
+                    flag, guard._PR_HEAD_CAS_PORCELAIN_FLAGS
+                )
+            )
+        self.assertFalse(
+            grips._pr_base_converge_closed_member("?", guard._PR_HEAD_CAS_PORCELAIN_FLAGS)
+        )
+        self.assertIsNone(guard._PR_HEAD_CAS_PUSH_EXCEPTION_RE.fullmatch("Bad-Name"))
+
     def test_not_applied_cas_projects_bounded_cause_into_failed_receipt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             gh = FakePrBaseConvergeGh()
