@@ -12779,6 +12779,54 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
         )
         self.assertIn("retry_authority", projection["does_not_establish"])
 
+    def test_readback_rejects_output_changed_after_receipt(self) -> None:
+        import copy
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._run(
+                tmp, FakePrBaseConvergeGh(), status="not_applied_proven",
+                returncode=1, push_failure=dict(self.stale_failure),
+            )
+        tampered_code = copy.deepcopy(result)
+        tampered_code["output"]["cas_failure"]["code"] = "auth_denied"
+        tampered_readback = copy.deepcopy(result)
+        tampered_readback["output"]["cas_failure"]["remote_readback"] = {
+            "head_sha": "a" * 40, "raw": "unbounded provider text",
+        }
+        for label, candidate in (("code", tampered_code), ("readback", tampered_readback)):
+            with self.subTest(field=label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory) / "readback"
+                with patch.object(grips, "GRIP_RESULT_READBACK_ROOT", root):
+                    with self.assertRaisesRegex(RuntimeError, "not bound to the receipt"):
+                        grips.persist_grip_result_readback(
+                            "pr-base-converge", candidate, tool_name="grip_run",
+                            runtime_binding=dict(self.runtime_binding),
+                            profile="operator", allow_mutation=True,
+                        )
+                    self.assertEqual([], list(root.glob("*.json")) if root.exists() else [])
+
+    def test_readback_revalidates_cas_failure_even_when_receipt_bound(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._run(
+                tmp, FakePrBaseConvergeGh(), status="not_applied_proven",
+                returncode=1, push_failure=dict(self.stale_failure),
+            )
+        failure = dict(result["output"]["cas_failure"])
+        grips._revalidated_pr_base_converge_cas_failure(failure)
+        for key, value in (
+            ("code", "invented_cause"),
+            ("matched_marker", "Permission denied (publickey"),
+            ("remote_readback", {"head_sha": "a" * 40}),
+            ("remote_readback", {"base_sha": None, "head_sha": "x", "pr_head_sha": None}),
+            ("push_returncode", True),
+            ("cas_evidence_sha256", None),
+        ):
+            with self.subTest(key=key, value=value):
+                with self.assertRaisesRegex(RuntimeError, "closed type"):
+                    grips._revalidated_pr_base_converge_cas_failure(
+                        dict(failure, **{key: value})
+                    )
+
     def test_readback_storage_failure_stays_distinguishable(self) -> None:
         import grabowski_mcp as mcp_module
 

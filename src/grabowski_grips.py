@@ -1860,38 +1860,121 @@ def prepare_grip_result_readback_store() -> Path:
     return _grip_result_readback_root(create=True)
 
 
+_PR_BASE_CONVERGE_CAS_FAILURE_FIELDS = (
+    "schema_version", "kind", "outcome", "phase", "code",
+    "matched_marker", "porcelain_ref_flag", "push_returncode",
+    "exception_type", "push_stdout_sha256", "push_stderr_sha256",
+    "effect_proven", "effect_not_applied_proven", "merge_sha",
+    "remote_readback", "cas_evidence_sha256",
+)
+
+
+def _revalidated_pr_base_converge_cas_failure(failure: Any) -> dict[str, Any]:
+    """Re-check every persisted cas_failure field against its closed type.
+
+    The receipt binding already rejects tampering; this keeps the durable
+    readback bounded even if a future producer emits an unexpected shape.
+    Any mismatch fails closed instead of being copied or silently repaired.
+    """
+    if not isinstance(failure, dict) or failure.get("kind") != (
+        "grabowski.pr_base_converge_cas_failure"
+    ):
+        raise RuntimeError("pr-base-converge cas_failure kind is invalid")
+
+    def sha(value: Any) -> bool:
+        return value is None or (
+            isinstance(value, str) and _PR_BASE_CONVERGE_SHA_RE.fullmatch(value) is not None
+        )
+
+    def digest(value: Any) -> bool:
+        return value is None or (
+            isinstance(value, str) and _PR_BASE_CONVERGE_DIGEST_RE.fullmatch(value) is not None
+        )
+
+    def flag(value: Any) -> bool:
+        return value is None or type(value) is bool
+
+    code = failure.get("code")
+    phase = failure.get("phase")
+    marker = failure.get("matched_marker")
+    marker_codes = dict(
+        (
+            *grabowski_merge_guard._PR_HEAD_CAS_PORCELAIN_REJECTIONS,
+            *grabowski_merge_guard._PR_HEAD_CAS_STDERR_MARKERS,
+        )
+    )
+    exception_type = failure.get("exception_type")
+    returncode = failure.get("push_returncode")
+    readback = failure.get("remote_readback")
+    valid = (
+        failure.get("schema_version") == 1
+        and failure.get("outcome") in {"not_applied_proven", "outcome_unknown", "unrecognized"}
+        and (
+            (phase, code) == ("unknown", "evidence_missing")
+            or (
+                phase == grabowski_merge_guard._PR_HEAD_CAS_PUSH_FAILURE_PHASE
+                and code in grabowski_merge_guard._PR_HEAD_CAS_PUSH_FAILURE_CODES
+            )
+        )
+        and (marker is None or marker_codes.get(marker) == code)
+        and failure.get("porcelain_ref_flag") in {None, " ", "+", "-", "*", "!", "="}
+        and (returncode is None or type(returncode) is int)
+        and (
+            exception_type is None
+            or (
+                isinstance(exception_type, str)
+                and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", exception_type) is not None
+            )
+        )
+        and digest(failure.get("push_stdout_sha256"))
+        and digest(failure.get("push_stderr_sha256"))
+        and flag(failure.get("effect_proven"))
+        and flag(failure.get("effect_not_applied_proven"))
+        and sha(failure.get("merge_sha"))
+        and isinstance(readback, dict)
+        and set(readback) == {"base_sha", "head_sha", "pr_head_sha"}
+        and all(sha(readback[key]) for key in readback)
+        and isinstance(failure.get("cas_evidence_sha256"), str)
+        and _PR_BASE_CONVERGE_DIGEST_RE.fullmatch(failure["cas_evidence_sha256"]) is not None
+    )
+    if not valid:
+        raise RuntimeError("pr-base-converge cas_failure field is outside its closed type")
+    projected = {key: failure.get(key) for key in _PR_BASE_CONVERGE_CAS_FAILURE_FIELDS}
+    projected["remote_readback"] = {
+        key: readback[key] for key in ("base_sha", "head_sha", "pr_head_sha")
+    }
+    return projected
+
+
 def _pr_base_converge_result_readback_projection(
     result: dict[str, Any],
 ) -> dict[str, Any]:
+    """Project only receipt-bound pr-base-converge output; add no authority."""
+    receipt = result.get("receipt")
     output = result.get("output")
-    output = output if isinstance(output, dict) else {}
+    if (
+        not isinstance(receipt, dict)
+        or not isinstance(output, dict)
+        or sha256_json(output) != receipt.get("output_sha256")
+    ):
+        raise RuntimeError("pr-base-converge readback output is not bound to the receipt")
     action = output.get("action")
     failure = output.get("cas_failure")
-    projection: dict[str, Any] = {
+    if action == "cas_failed" and failure is None:
+        raise RuntimeError("pr-base-converge cas_failed output lacks its cas_failure")
+    return {
         "action": (
             action
             if action in {"updated", "unchanged", "conflict_preview", "cas_failed"}
             else None
         ),
-        "cas_failure": None,
+        "cas_failure": (
+            None if failure is None else _revalidated_pr_base_converge_cas_failure(failure)
+        ),
         "does_not_establish": [
             "retry_authority", "merge_authority", "current_remote_state",
         ],
     }
-    if isinstance(failure, dict) and failure.get("kind") == (
-        "grabowski.pr_base_converge_cas_failure"
-    ):
-        projection["cas_failure"] = {
-            key: failure.get(key)
-            for key in (
-                "schema_version", "kind", "outcome", "phase", "code",
-                "matched_marker", "porcelain_ref_flag", "push_returncode",
-                "exception_type", "push_stdout_sha256", "push_stderr_sha256",
-                "effect_proven", "effect_not_applied_proven", "merge_sha",
-                "remote_readback", "cas_evidence_sha256",
-            )
-        }
-    return projection
 
 
 def _captain_result_readback_projection(result: dict[str, Any]) -> dict[str, Any]:
