@@ -998,15 +998,18 @@ def fake_pr_base_converge_cas(
     merge_sha: str = "b" * 40,
     remote_base_sha: str | None = None,
     remote_base_available: bool = True,
+    push_failure: dict[str, object] | None = None,
 ):
     def effect(*args: object, **kwargs: object):
         del args, kwargs
         if returncode == 0:
             gh.updated = True
             gh.view["headRefOid"] = merge_sha
+        extra = {"push_failure": push_failure} if push_failure is not None else {}
         return (
             {"returncode": returncode, "stdout": "", "stderr": ""},
             {
+                **extra,
                 "schema_version": 1,
                 "kind": "grabowski_exact_base_content_git_head_cas_pr_head_update",
                 "status": status,
@@ -12642,6 +12645,186 @@ class BrowserTextReceiptRedactionTests(unittest.TestCase):
                 b = grips.grip_run(name, make("short-private-two"), profile="operator", allow_mutation=False)
                 self.assertEqual(a["receipt"]["parameters_sha256"], b["receipt"]["parameters_sha256"])
                 self.assertNotIn("short-private-one", json.dumps(a))
+
+
+class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
+    runtime_binding = {
+        "release_id": "test-release",
+        "repo_head": "b" * 40,
+        "entrypoint_contract_sha256": "c" * 64,
+    }
+    parameters = {
+        "pr_number": 77,
+        "base": "main",
+        "expected_head": "a" * 40,
+        "expected_base_sha": "e" * 40,
+    }
+    stale_failure = {
+        "phase": "exact-head-cas-push",
+        "code": "lease_stale",
+        "matched_marker": "[rejected] (stale info)",
+        "porcelain_ref_flag": "!",
+        "returncode": 1,
+        "exception_type": None,
+        "stdout_sha256": "1" * 64,
+        "stderr_sha256": "2" * 64,
+    }
+
+    def _run(self, tmp, gh, *, status, returncode, push_failure):
+        with patch.object(
+            merge_guard,
+            "_exact_base_content_git_head_cas_update_pr_head",
+            side_effect=fake_pr_base_converge_cas(
+                gh, status=status, returncode=returncode, push_failure=push_failure
+            ),
+        ) as cas:
+            result = grips.run_grip(
+                "pr-base-converge",
+                {"repo": tmp, **self.parameters},
+                allow_mutation=True,
+                github_runner=gh,
+            )
+        self.assertEqual(1, cas.call_count)
+        return result
+
+    def test_not_applied_cas_projects_bounded_cause_into_failed_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            gh = FakePrBaseConvergeGh()
+            result = self._run(
+                tmp, gh, status="not_applied_proven", returncode=1,
+                push_failure=dict(self.stale_failure),
+            )
+        self.assertEqual("failed", result["receipt"]["status"])
+        self.assertEqual("action", result["receipt"]["phase"])
+        output = result["output"]
+        self.assertIn("proven not applied", output["error"])
+        self.assertIs(False, output["retry_authority"])
+        failure = output["cas_failure"]
+        self.assertEqual("not_applied_proven", failure["outcome"])
+        self.assertEqual("exact-head-cas-push", failure["phase"])
+        self.assertEqual("lease_stale", failure["code"])
+        self.assertEqual("[rejected] (stale info)", failure["matched_marker"])
+        self.assertIs(True, failure["effect_not_applied_proven"])
+        self.assertEqual("a" * 40, failure["remote_readback"]["head_sha"])
+        checks = {item["id"]: item for item in result["receipt"]["checks"]}
+        self.assertIn(
+            "code=lease_stale", checks["exact_base_head_cas_failure"]["detail"]
+        )
+        self.assertIn(
+            failure["cas_evidence_sha256"],
+            checks["exact_base_head_cas"]["detail"],
+        )
+        self.assertFalse(gh.updated)
+        self.assertFalse(any(call[:2] == ("pr", "create") for call in gh.calls))
+
+    def test_missing_or_foreign_push_evidence_is_not_turned_into_a_cause(self) -> None:
+        foreign = dict(self.stale_failure, code="invented_cause")
+        for push_failure in (None, foreign):
+            with self.subTest(push_failure=push_failure):
+                with tempfile.TemporaryDirectory() as tmp:
+                    result = self._run(
+                        tmp, FakePrBaseConvergeGh(), status="outcome_unknown",
+                        returncode=2, push_failure=push_failure,
+                    )
+                failure = result["output"]["cas_failure"]
+                self.assertEqual("failed", result["receipt"]["status"])
+                self.assertIn("outcome is unknown", result["output"]["error"])
+                self.assertEqual("outcome_unknown", failure["outcome"])
+                self.assertEqual("unknown", failure["phase"])
+                self.assertEqual("evidence_missing", failure["code"])
+                self.assertIsNone(failure["matched_marker"])
+
+    def test_failed_convergence_is_durably_readable_without_repeating_the_push(self) -> None:
+        import grabowski_mcp as mcp_module
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._run(
+                tmp, FakePrBaseConvergeGh(), status="not_applied_proven",
+                returncode=1, push_failure=dict(self.stale_failure),
+            )
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            grips, "GRIP_RESULT_READBACK_ROOT", Path(directory) / "readback"
+        ), patch.object(mcp_module, "_require_capability"), patch.object(
+            mcp_module, "_grip_run_core", return_value=result
+        ) as dispatch, patch.object(
+            mcp_module, "_grip_result_readback_runtime_binding",
+            return_value=dict(self.runtime_binding),
+        ):
+            returned = asyncio.run(mcp_module._grip_run_mcp(
+                "pr-base-converge", {}, profile="operator", allow_mutation=True
+            ))
+            dispatch.assert_called_once()
+            self.assertFalse(
+                grips.grip_requires_durable_result_readback("pr-base-converge")
+            )
+            self.assertEqual(result["output"], returned["output"])
+            self.assertIn("readback_sha256", returned["result_readback"])
+            recovered = grips.grip_run(
+                "grip-result-readback",
+                {"receipt_sha256": returned["receipt_sha256"]},
+                profile="observer",
+                command_runner=Mock(side_effect=AssertionError("unexpected execution")),
+                github_runner=Mock(side_effect=AssertionError("unexpected GitHub call")),
+            )
+            dispatch.assert_called_once()
+        self.assertEqual("passed", recovered["status"])
+        value = recovered["output"]
+        self.assertEqual("failed", value["status"])
+        projection = value["pr_base_converge_result"]
+        self.assertEqual("cas_failed", projection["action"])
+        self.assertEqual("lease_stale", projection["cas_failure"]["code"])
+        self.assertEqual(
+            result["output"]["cas_failure"]["cas_evidence_sha256"],
+            projection["cas_failure"]["cas_evidence_sha256"],
+        )
+        self.assertIn("retry_authority", projection["does_not_establish"])
+
+    def test_readback_storage_failure_stays_distinguishable(self) -> None:
+        import grabowski_mcp as mcp_module
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._run(
+                tmp, FakePrBaseConvergeGh(), status="not_applied_proven",
+                returncode=1, push_failure=dict(self.stale_failure),
+            )
+        with patch.object(mcp_module, "_require_capability"), patch.object(
+            mcp_module, "_grip_run_core", return_value=result
+        ), patch.object(
+            mcp_module, "_grip_result_readback_runtime_binding",
+            side_effect=RuntimeError("private storage diagnostic"),
+        ):
+            returned = asyncio.run(mcp_module._grip_run_mcp(
+                "pr-base-converge", {}, profile="operator", allow_mutation=True
+            ))
+        self.assertEqual(result["receipt"], returned["receipt"])
+        self.assertEqual("failed", returned["status"])
+        readback = returned["result_readback"]
+        self.assertEqual("unavailable", readback["status"])
+        self.assertEqual(
+            "pr_base_converge_result_readback_unavailable", readback["error_code"]
+        )
+        self.assertNotIn("private storage diagnostic", json.dumps(readback))
+
+    def test_nonmutating_or_preflight_calls_do_not_create_readback(self) -> None:
+        import grabowski_mcp as mcp_module
+
+        blocked = grips.run_grip("pr-base-converge", {"repo": "."})
+        for allow_mutation, result in ((False, blocked), (True, blocked)):
+            with self.subTest(allow_mutation=allow_mutation), patch.object(
+                mcp_module, "_require_capability"
+            ), patch.object(
+                mcp_module, "_require_mutations_enabled"
+            ), patch.object(
+                mcp_module, "_grip_run_core", return_value=result
+            ), patch.object(
+                mcp_module, "_grip_result_readback_runtime_binding"
+            ) as binding:
+                returned = asyncio.run(mcp_module._grip_run_mcp(
+                    "pr-base-converge", {}, profile="operator",
+                    allow_mutation=allow_mutation,
+                ))
+            binding.assert_not_called()
+            self.assertNotIn("result_readback", returned)
 
 
 if __name__ == "__main__":

@@ -16227,6 +16227,40 @@ async def _grip_run_mcp(
                             "merge_failure",
                         ],
                     }
+            elif (
+                name == "pr-base-converge"
+                and effective_allow_mutation
+                and isinstance(result.get("receipt"), dict)
+                and result["receipt"].get("phase") == "action"
+            ):
+                # Same post-result capture as Captain: only after the existing
+                # convergence path returned, never a new dispatch precondition.
+                result = dict(result)
+                try:
+                    result["result_readback"] = (
+                        grabowski_grips.persist_grip_result_readback(
+                            name,
+                            result,
+                            tool_name="grip_run",
+                            runtime_binding=_grip_result_readback_runtime_binding(),
+                            profile=profile,
+                            allow_mutation=effective_allow_mutation,
+                        )
+                    )
+                except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                    # Distinguishable from the convergence outcome itself; the
+                    # primary result stays authoritative and is not retried.
+                    result["result_readback"] = {
+                        "status": "unavailable",
+                        "error_code": "pr_base_converge_result_readback_unavailable",
+                        "error_class": type(exc).__name__,
+                        "receipt_sha256": result.get("receipt_sha256"),
+                        "does_not_establish": [
+                            "retry_authority",
+                            "convergence_failure",
+                            "convergence_success",
+                        ],
+                    }
             return result
         finally:
             if retained_claim_challenge is not None:

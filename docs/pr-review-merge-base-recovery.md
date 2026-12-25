@@ -48,6 +48,20 @@ Issue: <https://github.com/heimgewebe/grabowski/issues/1596>.
    mutation, or a GitHub API shortcut. Preserve the original PR and its source
    history. If the grip returns `outcome_unknown`, read its named receipt
    and GitHub branch state before considering any further effect.
+   A failed CAS publication returns a `failed` receipt whose output carries a
+   bounded `cas_failure` projection: `outcome` (`not_applied_proven` or
+   `outcome_unknown`), `phase`, a closed `code` (for example `lease_stale`,
+   `non_fast_forward`, `remote_rejected`, `auth_denied`,
+   `transport_unreachable`, `push_exception`, `unclassified`), the fixed
+   `matched_marker` that justified the code, push response digests, remote
+   readback SHAs and the CAS evidence digest. Provider text is never copied.
+   A missing or untrusted classification is reported as
+   `phase=unknown`/`code=evidence_missing`, never as a cause. On the MCP surface
+   the result is stored after the grip returned and can be reread with
+   `grip-result-readback` and the original `receipt_sha256` without repeating
+   the push; a storage failure appears separately as
+   `pr_base_converge_result_readback_unavailable`. Neither the projection nor
+   its readback grants retry authority.
 6. Read GitHub again: verify the new PR head, base, ancestry, remote SHA,
    unchanged main, and absence of unintended source loss. Convergence can remove
    the anchor divergence for this revision, but **cannot** authenticate all

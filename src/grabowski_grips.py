@@ -63,6 +63,9 @@ GRIP_RESULT_READBACK_ROOT = (
     Path.home() / ".local" / "state" / "grabowski" / "grip-result-readback"
 )
 DURABLE_GRIP_RESULT_READBACK_GRIPS = frozenset({"secret-pty-getpass-probe"})
+# Captured only after the existing execution path returned; no new pre-dispatch
+# gate and no reclassification of exceptions.
+POST_RESULT_READBACK_GRIPS = frozenset({"captain-run", "pr-base-converge"})
 _GRIP_RESULT_MILESTONE_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,95}\Z")
 READ_ONLY = "read_only"
 MUTATING = "mutating"
@@ -1857,6 +1860,40 @@ def prepare_grip_result_readback_store() -> Path:
     return _grip_result_readback_root(create=True)
 
 
+def _pr_base_converge_result_readback_projection(
+    result: dict[str, Any],
+) -> dict[str, Any]:
+    output = result.get("output")
+    output = output if isinstance(output, dict) else {}
+    action = output.get("action")
+    failure = output.get("cas_failure")
+    projection: dict[str, Any] = {
+        "action": (
+            action
+            if action in {"updated", "unchanged", "conflict_preview", "cas_failed"}
+            else None
+        ),
+        "cas_failure": None,
+        "does_not_establish": [
+            "retry_authority", "merge_authority", "current_remote_state",
+        ],
+    }
+    if isinstance(failure, dict) and failure.get("kind") == (
+        "grabowski.pr_base_converge_cas_failure"
+    ):
+        projection["cas_failure"] = {
+            key: failure.get(key)
+            for key in (
+                "schema_version", "kind", "outcome", "phase", "code",
+                "matched_marker", "porcelain_ref_flag", "push_returncode",
+                "exception_type", "push_stdout_sha256", "push_stderr_sha256",
+                "effect_proven", "effect_not_applied_proven", "merge_sha",
+                "remote_readback", "cas_evidence_sha256",
+            )
+        }
+    return projection
+
+
 def _captain_result_readback_projection(result: dict[str, Any]) -> dict[str, Any]:
     """Project only observed result fields; never persist raw guard messages.
 
@@ -1980,7 +2017,10 @@ def persist_grip_result_readback(
 ) -> dict[str, Any]:
     # Captain is captured after its existing execution path. It must not
     # inherit the secret-PTY pre-dispatch gate or exception classification.
-    if not grip_requires_durable_result_readback(name) and name != "captain-run":
+    if (
+        not grip_requires_durable_result_readback(name)
+        and name not in POST_RESULT_READBACK_GRIPS
+    ):
         raise ValueError(f"grip does not use durable result readback: {name}")
     receipt = result.get("receipt")
     receipt_sha256 = result.get("receipt_sha256")
@@ -2072,6 +2112,10 @@ def persist_grip_result_readback(
     }
     if name == "captain-run":
         payload["captain_result"] = _captain_result_readback_projection(result)
+    elif name == "pr-base-converge":
+        payload["pr_base_converge_result"] = (
+            _pr_base_converge_result_readback_projection(result)
+        )
     payload["readback_sha256"] = sha256_json(payload)
     root = _grip_result_readback_root(create=True)
     path = root / f"{receipt_sha256}.json"
@@ -8904,6 +8948,92 @@ def _run_remote_head_materialize(
     }
 
 
+_PR_BASE_CONVERGE_SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
+_PR_BASE_CONVERGE_DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def _pr_base_converge_cas_failure_projection(
+    cas_status: str, cas_evidence: dict[str, Any], cas_evidence_sha256: str
+) -> dict[str, Any]:
+    """Bounded, redacted projection of one failed PR-head CAS.
+
+    Fields are copied only when they match their closed type; everything else is
+    reported as ``None`` so a missing observation is never turned into a cause.
+    """
+
+    def sha_or_none(value: Any) -> str | None:
+        return value if isinstance(value, str) and _PR_BASE_CONVERGE_SHA_RE.fullmatch(value) else None
+
+    def digest_or_none(value: Any) -> str | None:
+        return value if isinstance(value, str) and _PR_BASE_CONVERGE_DIGEST_RE.fullmatch(value) else None
+
+    def bool_or_none(value: Any) -> bool | None:
+        return value if type(value) is bool else None
+
+    outcome = (
+        cas_status if cas_status in {"not_applied_proven", "outcome_unknown"} else "unrecognized"
+    )
+    push_failure = cas_evidence.get("push_failure")
+    push_failure = push_failure if isinstance(push_failure, dict) else {}
+    phase = push_failure.get("phase")
+    code = push_failure.get("code")
+    known_codes = grabowski_merge_guard._PR_HEAD_CAS_PUSH_FAILURE_CODES
+    if phase != grabowski_merge_guard._PR_HEAD_CAS_PUSH_FAILURE_PHASE or code not in known_codes:
+        # Untrusted or absent classification: keep only the digests below.
+        phase, code = "unknown", "evidence_missing"
+        push_failure = {
+            key: push_failure.get(key) for key in ("stdout_sha256", "stderr_sha256")
+        }
+    marker = push_failure.get("matched_marker")
+    marker_codes = dict(
+        (
+            *grabowski_merge_guard._PR_HEAD_CAS_PORCELAIN_REJECTIONS,
+            *grabowski_merge_guard._PR_HEAD_CAS_STDERR_MARKERS,
+        )
+    )
+    exception_type = push_failure.get("exception_type")
+    readback = cas_evidence.get("remote_readback")
+    readback = readback if isinstance(readback, dict) else {}
+    returncode = push_failure.get("returncode")
+    return {
+        "schema_version": 1,
+        "kind": "grabowski.pr_base_converge_cas_failure",
+        "outcome": outcome,
+        "phase": phase,
+        "code": code,
+        "matched_marker": marker if marker_codes.get(marker) == code else None,
+        "porcelain_ref_flag": (
+            push_failure.get("porcelain_ref_flag")
+            if push_failure.get("porcelain_ref_flag") in {" ", "+", "-", "*", "!", "="}
+            else None
+        ),
+        "push_returncode": returncode if type(returncode) is int else None,
+        "exception_type": (
+            exception_type
+            if isinstance(exception_type, str)
+            and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", exception_type)
+            else None
+        ),
+        "push_stdout_sha256": digest_or_none(push_failure.get("stdout_sha256")),
+        "push_stderr_sha256": digest_or_none(push_failure.get("stderr_sha256")),
+        "effect_proven": bool_or_none(cas_evidence.get("effect_proven")),
+        "effect_not_applied_proven": bool_or_none(
+            cas_evidence.get("effect_not_applied_proven")
+        ),
+        "merge_sha": sha_or_none(cas_evidence.get("merge_sha")),
+        "remote_readback": {
+            key: sha_or_none(readback.get(key))
+            for key in ("base_sha", "head_sha", "pr_head_sha")
+        },
+        "cas_evidence_sha256": cas_evidence_sha256,
+        "does_not_establish": [
+            "retry_authority",
+            "cause_beyond_matched_marker",
+            "remote_state_after_readback",
+        ],
+    }
+
+
 def _run_pr_base_converge(
     spec: GripSpec,
     parameters: dict[str, Any],
@@ -9244,19 +9374,47 @@ def _run_pr_base_converge(
             "remote_mutation_observed": False,
         }
     if int(cas_result.get("returncode", 1)) != 0:
+        failure = _pr_base_converge_cas_failure_projection(
+            cas_status, cas_evidence, cas_evidence_sha256
+        )
         _check(
             receipt,
             "exact_base_head_cas",
             "fail",
             f"status={cas_status}; evidence_sha256={cas_evidence_sha256}",
         )
+        _check(
+            receipt,
+            "exact_base_head_cas_failure",
+            "fail",
+            (
+                f"phase={failure['phase']}; code={failure['code']}; "
+                f"outcome={failure['outcome']}; "
+                f"evidence_sha256={cas_evidence_sha256}"
+            ),
+        )
         if cas_status == "not_applied_proven":
-            raise GripActionError(
+            error = (
                 "exact-base PR-head CAS was proven not applied; fresh PR/base/head preflight is required before any retry"
             )
-        raise GripActionError(
-            "exact-base PR-head CAS outcome is unknown after authoritative readback; do not retry unchanged or create a successor PR"
-        )
+        else:
+            error = (
+                "exact-base PR-head CAS outcome is unknown after authoritative readback; do not retry unchanged or create a successor PR"
+            )
+        # Failed, not raised: the bounded cause projection must survive in the
+        # receipt-bound output so it can be read back without repeating a push.
+        return {
+            "error": error,
+            "receipt_status": "failed",
+            "action": "cas_failed",
+            "pr_number": pr_number,
+            "base": base,
+            "base_sha": expected_base_sha,
+            "old_head": expected_head,
+            "head_branch": head_branch,
+            "cas_failure": failure,
+            "retry_authority": False,
+        }
     _check(
         receipt,
         "exact_base_head_cas",

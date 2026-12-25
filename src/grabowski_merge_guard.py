@@ -3188,6 +3188,96 @@ def _import_published_head_object(
     return local_import
 
 
+_PR_HEAD_CAS_PUSH_FAILURE_PHASE = "exact-head-cas-push"
+_PR_HEAD_CAS_PUSH_EXCEPTION_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
+# Closed vocabulary.  Each code is only emitted when its fixed marker was
+# observed verbatim in the bounded push response; provider text itself is never
+# copied into evidence, only digested.
+_PR_HEAD_CAS_PORCELAIN_REJECTIONS = (
+    ("[rejected] (stale info)", "lease_stale"),
+    ("[rejected] (non-fast-forward)", "non_fast_forward"),
+    ("[rejected] (fetch first)", "non_fast_forward"),
+    ("[remote rejected]", "remote_rejected"),
+    ("[remote failure]", "remote_failure"),
+)
+_PR_HEAD_CAS_STDERR_MARKERS = (
+    ("Permission denied (publickey", "auth_denied"),
+    ("Could not resolve hostname", "transport_unreachable"),
+    ("Connection timed out", "transport_unreachable"),
+    ("Connection refused", "transport_unreachable"),
+    ("Connection closed by remote host", "transport_unreachable"),
+    ("kex_exchange_identification", "transport_unreachable"),
+)
+_PR_HEAD_CAS_PUSH_FAILURE_CODES = frozenset(
+    {code for _, code in _PR_HEAD_CAS_PORCELAIN_REJECTIONS}
+    | {code for _, code in _PR_HEAD_CAS_STDERR_MARKERS}
+    | {"push_exception", "push_timeout", "unclassified"}
+)
+
+
+def _pr_head_cas_push_failure_projection(
+    push: dict[str, Any], *, head_ref: str
+) -> dict[str, Any]:
+    """Classify one non-applied or unclear CAS push into a bounded code.
+
+    Only fixed markers are matched; anything else stays ``unclassified``.  The
+    projection binds the exact response through digests and never states a
+    concrete cause that the response itself did not show.
+    """
+
+    stdout = push.get("stdout") if isinstance(push.get("stdout"), str) else ""
+    stderr = push.get("stderr") if isinstance(push.get("stderr"), str) else ""
+    returncode = push.get("returncode")
+    projection: dict[str, Any] = {
+        "phase": _PR_HEAD_CAS_PUSH_FAILURE_PHASE,
+        "code": "unclassified",
+        "matched_marker": None,
+        "porcelain_ref_flag": None,
+        "returncode": returncode if type(returncode) is int else None,
+        "exception_type": None,
+        "stdout_sha256": hashlib.sha256(stdout.encode("utf-8")).hexdigest(),
+        "stderr_sha256": hashlib.sha256(stderr.encode("utf-8")).hexdigest(),
+    }
+    exception_type = push.get("exception_type")
+    if isinstance(exception_type, str):
+        bounded = (
+            exception_type
+            if _PR_HEAD_CAS_PUSH_EXCEPTION_RE.fullmatch(exception_type)
+            else "UnrecognizedException"
+        )
+        projection["exception_type"] = bounded
+        projection["code"] = (
+            "push_timeout" if bounded in {"TimeoutExpired", "TimeoutError"}
+            else "push_exception"
+        )
+        return projection
+    ref_line = None
+    for line in stdout.splitlines()[:64]:
+        fields = line.split("\t")
+        if len(fields) >= 3 and fields[1].endswith(f":{head_ref}"):
+            ref_line = fields
+            break
+    if ref_line is not None:
+        flag = ref_line[0]
+        projection["porcelain_ref_flag"] = (
+            flag if flag in {" ", "+", "-", "*", "!", "="} else None
+        )
+        summary = ref_line[2][:200]
+        for marker, code in _PR_HEAD_CAS_PORCELAIN_REJECTIONS:
+            if summary.startswith(marker):
+                projection["code"] = code
+                projection["matched_marker"] = marker
+                return projection
+    for marker, code in _PR_HEAD_CAS_STDERR_MARKERS:
+        if marker in stderr[:8192]:
+            projection["code"] = code
+            projection["matched_marker"] = marker
+            return projection
+    if returncode == 124:
+        projection["code"] = "push_timeout"
+    return projection
+
+
 def _exact_base_content_git_head_cas_update_pr_head(
     repo_path: Path,
     *,
@@ -3590,6 +3680,9 @@ def _exact_base_content_git_head_cas_update_pr_head(
                 "stderr": local_error,
             }, evidence
 
+        evidence["push_failure"] = _pr_head_cas_push_failure_projection(
+            push, head_ref=head_ref
+        )
         if head_after == head_sha and push["returncode"] != 0:
             evidence["effect_proven"] = False
             evidence["effect_not_applied_proven"] = True
