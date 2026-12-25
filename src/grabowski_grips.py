@@ -1925,6 +1925,11 @@ def _revalidated_pr_base_converge_cas_failure(failure: Any) -> dict[str, Any]:
         and digest(failure.get("push_stderr_sha256"))
         and flag(failure.get("effect_proven"))
         and flag(failure.get("effect_not_applied_proven"))
+        and _pr_base_converge_outcome_matches_effects(
+            failure.get("outcome"),
+            failure.get("effect_proven"),
+            failure.get("effect_not_applied_proven"),
+        )
         and sha(failure.get("merge_sha"))
         and isinstance(readback, dict)
         and set(readback) == {"base_sha", "head_sha", "pr_head_sha"}
@@ -1955,8 +1960,10 @@ def _pr_base_converge_result_readback_projection(
         raise RuntimeError("pr-base-converge readback output is not bound to the receipt")
     action = output.get("action")
     failure = output.get("cas_failure")
-    if action == "cas_failed" and failure is None:
-        raise RuntimeError("pr-base-converge cas_failed output lacks its cas_failure")
+    if (action == "cas_failed") != (failure is not None):
+        raise RuntimeError(
+            "pr-base-converge cas_failure must accompany exactly the cas_failed action"
+        )
     return {
         "action": (
             action
@@ -9048,6 +9055,24 @@ def _pr_base_converge_marker_justifies_code(
     return marker is None
 
 
+def _pr_base_converge_outcome_matches_effects(
+    outcome: Any, effect_proven: Any, effect_not_applied_proven: Any
+) -> bool:
+    """Outcome/effect matrix of the exact-head CAS producer.
+
+    ``not_applied_proven`` is exactly (effect_proven=False,
+    effect_not_applied_proven=True).  ``outcome_unknown`` never claims a proven
+    effect or a proven absence: each flag is False or None (not established).
+    """
+    if outcome == "not_applied_proven":
+        return effect_proven is False and effect_not_applied_proven is True
+    if outcome == "outcome_unknown":
+        return (effect_proven is False or effect_proven is None) and (
+            effect_not_applied_proven is False or effect_not_applied_proven is None
+        )
+    return False
+
+
 def _pr_base_converge_cas_failure_projection(
     cas_status: str, cas_evidence: dict[str, Any], cas_evidence_sha256: str
 ) -> dict[str, Any]:
@@ -9070,6 +9095,15 @@ def _pr_base_converge_cas_failure_projection(
     # drift: report it as an unknown outcome without a concrete cause.
     status_recognized = cas_status in {"not_applied_proven", "outcome_unknown"}
     outcome = cas_status if status_recognized else "outcome_unknown"
+    effect_proven = bool_or_none(cas_evidence.get("effect_proven"))
+    effect_not_applied_proven = bool_or_none(cas_evidence.get("effect_not_applied_proven"))
+    if not _pr_base_converge_outcome_matches_effects(
+        outcome, effect_proven, effect_not_applied_proven
+    ):
+        # Contradictory effect evidence: claim neither the outcome nor the
+        # flags.  ``None`` means "not established", never a proven absence.
+        status_recognized = False
+        outcome, effect_proven, effect_not_applied_proven = "outcome_unknown", None, None
     push_failure = cas_evidence.get("push_failure")
     push_failure = push_failure if isinstance(push_failure, dict) else {}
     phase = push_failure.get("phase")
@@ -9113,10 +9147,8 @@ def _pr_base_converge_cas_failure_projection(
         ),
         "push_stdout_sha256": digest_or_none(push_failure.get("stdout_sha256")),
         "push_stderr_sha256": digest_or_none(push_failure.get("stderr_sha256")),
-        "effect_proven": bool_or_none(cas_evidence.get("effect_proven")),
-        "effect_not_applied_proven": bool_or_none(
-            cas_evidence.get("effect_not_applied_proven")
-        ),
+        "effect_proven": effect_proven,
+        "effect_not_applied_proven": effect_not_applied_proven,
         "merge_sha": sha_or_none(cas_evidence.get("merge_sha")),
         "remote_readback": {
             key: sha_or_none(readback.get(key))
@@ -9490,7 +9522,7 @@ def _run_pr_base_converge(
                 f"evidence_sha256={cas_evidence_sha256}"
             ),
         )
-        if cas_status == "not_applied_proven":
+        if failure["outcome"] == "not_applied_proven":
             error = (
                 "exact-base PR-head CAS was proven not applied; fresh PR/base/head preflight is required before any retry"
             )

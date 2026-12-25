@@ -999,6 +999,7 @@ def fake_pr_base_converge_cas(
     remote_base_sha: str | None = None,
     remote_base_available: bool = True,
     push_failure: dict[str, object] | None = None,
+    effect_overrides: dict[str, object] | None = None,
 ):
     def effect(*args: object, **kwargs: object):
         del args, kwargs
@@ -1025,6 +1026,7 @@ def fake_pr_base_converge_cas(
                     "head_sha": merge_sha if returncode == 0 else gh.head_sha,
                     "pr_head_sha": merge_sha if returncode == 0 else gh.head_sha,
                 },
+                **(effect_overrides or {}),
             },
         )
 
@@ -12670,12 +12672,13 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
         "stderr_sha256": "2" * 64,
     }
 
-    def _run(self, tmp, gh, *, status, returncode, push_failure):
+    def _run(self, tmp, gh, *, status, returncode, push_failure, effect_overrides=None):
         with patch.object(
             merge_guard,
             "_exact_base_content_git_head_cas_update_pr_head",
             side_effect=fake_pr_base_converge_cas(
-                gh, status=status, returncode=returncode, push_failure=push_failure
+                gh, status=status, returncode=returncode, push_failure=push_failure,
+                effect_overrides=effect_overrides,
             ),
         ) as cas:
             result = grips.run_grip(
@@ -12785,6 +12788,88 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
         self.assertEqual("evidence_missing", failure["code"])
         self.assertIsNone(failure["matched_marker"])
         grips._revalidated_pr_base_converge_cas_failure(failure)
+
+    def test_contradictory_effect_flags_never_support_the_outcome(self) -> None:
+        cases = (
+            ("not_applied_proven", 1, {"effect_not_applied_proven": False}),
+            ("not_applied_proven", 1, {"effect_not_applied_proven": None}),
+            ("not_applied_proven", 1, {"effect_proven": True}),
+            ("not_applied_proven", 1, {"effect_proven": None}),
+            ("outcome_unknown", 2, {"effect_proven": True}),
+            ("outcome_unknown", 2, {"effect_not_applied_proven": True}),
+        )
+        for status, returncode, overrides in cases:
+            with self.subTest(status=status, overrides=overrides), \
+                    tempfile.TemporaryDirectory() as tmp:
+                result = self._run(
+                    tmp, FakePrBaseConvergeGh(), status=status, returncode=returncode,
+                    push_failure=dict(self.stale_failure), effect_overrides=overrides,
+                )
+                self.assertEqual("failed", result["receipt"]["status"])
+                self.assertIn("outcome is unknown", result["output"]["error"])
+                failure = result["output"]["cas_failure"]
+                self.assertEqual("outcome_unknown", failure["outcome"])
+                self.assertEqual("unknown", failure["phase"])
+                self.assertEqual("evidence_missing", failure["code"])
+                self.assertIsNone(failure["matched_marker"])
+                self.assertIsNone(failure["effect_proven"])
+                self.assertIsNone(failure["effect_not_applied_proven"])
+                grips._revalidated_pr_base_converge_cas_failure(failure)
+
+    def test_non_boolean_effect_flag_is_not_established_not_false(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._run(
+                tmp, FakePrBaseConvergeGh(), status="outcome_unknown", returncode=2,
+                push_failure=dict(self.stale_failure), effect_overrides={"effect_proven": 0},
+            )
+        failure = result["output"]["cas_failure"]
+        self.assertEqual("outcome_unknown", failure["outcome"])
+        self.assertIsNone(failure["effect_proven"])
+        self.assertIs(False, failure["effect_not_applied_proven"])
+        grips._revalidated_pr_base_converge_cas_failure(failure)
+
+    def test_readback_requires_cas_failure_exactly_for_cas_failed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._run(
+                tmp, FakePrBaseConvergeGh(), status="not_applied_proven",
+                returncode=1, push_failure=dict(self.stale_failure),
+            )
+        failure = result["output"]["cas_failure"]
+        for output in (
+            dict(result["output"], cas_failure=None),
+            dict(result["output"], action="updated"),
+            {"action": "unchanged", "cas_failure": failure},
+        ):
+            with self.subTest(action=output.get("action")):
+                receipt = dict(result["receipt"], output_sha256=grips.sha256_json(output))
+                with self.assertRaisesRegex(RuntimeError, "exactly the cas_failed action"):
+                    grips._pr_base_converge_result_readback_projection(
+                        {"receipt": receipt, "output": output}
+                    )
+
+    def test_readback_rejects_outcome_effect_contradictions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._run(
+                tmp, FakePrBaseConvergeGh(), status="not_applied_proven",
+                returncode=1, push_failure=dict(self.stale_failure),
+            )
+        proven = dict(result["output"]["cas_failure"])
+        grips._revalidated_pr_base_converge_cas_failure(proven)
+        unknown = dict(proven, outcome="outcome_unknown", effect_not_applied_proven=False)
+        grips._revalidated_pr_base_converge_cas_failure(unknown)
+        for base, overrides in (
+            (proven, {"effect_not_applied_proven": False}),
+            (proven, {"effect_not_applied_proven": None}),
+            (proven, {"effect_proven": True}),
+            (proven, {"effect_proven": None}),
+            (unknown, {"effect_proven": True}),
+            (unknown, {"effect_not_applied_proven": True}),
+        ):
+            with self.subTest(outcome=base["outcome"], overrides=overrides):
+                with self.assertRaisesRegex(RuntimeError, "closed type"):
+                    grips._revalidated_pr_base_converge_cas_failure(
+                        dict(base, **overrides)
+                    )
 
     def test_failed_convergence_is_durably_readable_without_repeating_the_push(self) -> None:
         import grabowski_mcp as mcp_module
