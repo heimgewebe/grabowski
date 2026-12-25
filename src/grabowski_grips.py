@@ -1897,18 +1897,13 @@ def _revalidated_pr_base_converge_cas_failure(failure: Any) -> dict[str, Any]:
     code = failure.get("code")
     phase = failure.get("phase")
     marker = failure.get("matched_marker")
-    marker_codes = dict(
-        (
-            *grabowski_merge_guard._PR_HEAD_CAS_PORCELAIN_REJECTIONS,
-            *grabowski_merge_guard._PR_HEAD_CAS_STDERR_MARKERS,
-        )
-    )
+    marker_codes = _pr_base_converge_marker_codes()
     exception_type = failure.get("exception_type")
     returncode = failure.get("push_returncode")
     readback = failure.get("remote_readback")
     valid = (
         failure.get("schema_version") == 1
-        and failure.get("outcome") in {"not_applied_proven", "outcome_unknown", "unrecognized"}
+        and failure.get("outcome") in {"not_applied_proven", "outcome_unknown"}
         and (
             (phase, code) == ("unknown", "evidence_missing")
             or (
@@ -1916,7 +1911,7 @@ def _revalidated_pr_base_converge_cas_failure(failure: Any) -> dict[str, Any]:
                 and code in grabowski_merge_guard._PR_HEAD_CAS_PUSH_FAILURE_CODES
             )
         )
-        and (marker is None or marker_codes.get(marker) == code)
+        and _pr_base_converge_marker_justifies_code(marker, code, marker_codes)
         and failure.get("porcelain_ref_flag") in {None, " ", "+", "-", "*", "!", "="}
         and (returncode is None or type(returncode) is int)
         and (
@@ -9035,6 +9030,24 @@ _PR_BASE_CONVERGE_SHA_RE = re.compile(r"[0-9a-f]{40}\Z")
 _PR_BASE_CONVERGE_DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
 
 
+def _pr_base_converge_marker_codes() -> dict[str, str]:
+    return dict(
+        (
+            *grabowski_merge_guard._PR_HEAD_CAS_PORCELAIN_REJECTIONS,
+            *grabowski_merge_guard._PR_HEAD_CAS_STDERR_MARKERS,
+        )
+    )
+
+
+def _pr_base_converge_marker_justifies_code(
+    marker: Any, code: Any, marker_codes: dict[str, str]
+) -> bool:
+    """A marker-backed code needs its own fixed marker; others carry none."""
+    if code in set(marker_codes.values()):
+        return isinstance(marker, str) and marker_codes.get(marker) == code
+    return marker is None
+
+
 def _pr_base_converge_cas_failure_projection(
     cas_status: str, cas_evidence: dict[str, Any], cas_evidence_sha256: str
 ) -> dict[str, Any]:
@@ -9053,27 +9066,28 @@ def _pr_base_converge_cas_failure_projection(
     def bool_or_none(value: Any) -> bool | None:
         return value if type(value) is bool else None
 
-    outcome = (
-        cas_status if cas_status in {"not_applied_proven", "outcome_unknown"} else "unrecognized"
-    )
+    # Only the two documented outcomes exist.  Any other CAS status is upstream
+    # drift: report it as an unknown outcome without a concrete cause.
+    status_recognized = cas_status in {"not_applied_proven", "outcome_unknown"}
+    outcome = cas_status if status_recognized else "outcome_unknown"
     push_failure = cas_evidence.get("push_failure")
     push_failure = push_failure if isinstance(push_failure, dict) else {}
     phase = push_failure.get("phase")
     code = push_failure.get("code")
+    marker = push_failure.get("matched_marker")
+    marker_codes = _pr_base_converge_marker_codes()
     known_codes = grabowski_merge_guard._PR_HEAD_CAS_PUSH_FAILURE_CODES
-    if phase != grabowski_merge_guard._PR_HEAD_CAS_PUSH_FAILURE_PHASE or code not in known_codes:
-        # Untrusted or absent classification: keep only the digests below.
-        phase, code = "unknown", "evidence_missing"
+    if (
+        not status_recognized
+        or phase != grabowski_merge_guard._PR_HEAD_CAS_PUSH_FAILURE_PHASE
+        or code not in known_codes
+        or not _pr_base_converge_marker_justifies_code(marker, code, marker_codes)
+    ):
+        # Untrusted, absent or unjustified classification: keep only digests.
+        phase, code, marker = "unknown", "evidence_missing", None
         push_failure = {
             key: push_failure.get(key) for key in ("stdout_sha256", "stderr_sha256")
         }
-    marker = push_failure.get("matched_marker")
-    marker_codes = dict(
-        (
-            *grabowski_merge_guard._PR_HEAD_CAS_PORCELAIN_REJECTIONS,
-            *grabowski_merge_guard._PR_HEAD_CAS_STDERR_MARKERS,
-        )
-    )
     exception_type = push_failure.get("exception_type")
     readback = cas_evidence.get("remote_readback")
     readback = readback if isinstance(readback, dict) else {}
@@ -9084,7 +9098,7 @@ def _pr_base_converge_cas_failure_projection(
         "outcome": outcome,
         "phase": phase,
         "code": code,
-        "matched_marker": marker if marker_codes.get(marker) == code else None,
+        "matched_marker": marker,
         "porcelain_ref_flag": (
             push_failure.get("porcelain_ref_flag")
             if push_failure.get("porcelain_ref_flag") in {" ", "+", "-", "*", "!", "="}

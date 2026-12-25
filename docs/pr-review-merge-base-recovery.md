@@ -55,8 +55,13 @@ Issue: <https://github.com/heimgewebe/grabowski/issues/1596>.
    `transport_unreachable`, `push_exception`, `unclassified`), the fixed
    `matched_marker` that justified the code, push response digests, remote
    readback SHAs and the CAS evidence digest. Provider text is never copied.
-   A missing or untrusted classification is reported as
-   `phase=unknown`/`code=evidence_missing`, never as a cause. On the MCP surface
+   A marker-backed code (`lease_stale`, `non_fast_forward`, `remote_rejected`,
+   `remote_failure`, `auth_denied`, `transport_unreachable`) is only kept with
+   its own fixed marker; `push_exception`, `push_timeout` and `unclassified`
+   carry none. Any other CAS status is reported as `outcome_unknown`. A missing,
+   untrusted or unjustified classification is reported as
+   `phase=unknown`/`code=evidence_missing`, never as a cause; the durable
+   readback re-checks the same rules and fails closed. On the MCP surface
    the result is stored after the grip returned and can be reread with
    `grip-result-readback` and the original `receipt_sha256` without repeating
    the push; a storage failure appears separately as

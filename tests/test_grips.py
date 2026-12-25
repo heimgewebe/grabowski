@@ -12734,6 +12734,58 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
                 self.assertEqual("evidence_missing", failure["code"])
                 self.assertIsNone(failure["matched_marker"])
 
+    def test_marker_backed_code_without_its_marker_is_not_a_cause(self) -> None:
+        markerless = dict(self.stale_failure, matched_marker=None)
+        absent = {k: v for k, v in self.stale_failure.items() if k != "matched_marker"}
+        wrong = dict(self.stale_failure, matched_marker="Permission denied (publickey")
+        for label, push_failure in (("null", markerless), ("absent", absent), ("wrong", wrong)):
+            with self.subTest(marker=label), tempfile.TemporaryDirectory() as tmp:
+                result = self._run(
+                    tmp, FakePrBaseConvergeGh(), status="not_applied_proven",
+                    returncode=1, push_failure=push_failure,
+                )
+                failure = result["output"]["cas_failure"]
+                self.assertEqual("not_applied_proven", failure["outcome"])
+                self.assertEqual("unknown", failure["phase"])
+                self.assertEqual("evidence_missing", failure["code"])
+                self.assertIsNone(failure["matched_marker"])
+                revalidated = grips._revalidated_pr_base_converge_cas_failure(failure)
+                self.assertEqual(
+                    {key: failure[key] for key in revalidated}, revalidated
+                )
+
+    def test_markerless_codes_stay_classified_without_a_marker(self) -> None:
+        timeout = dict(
+            self.stale_failure, code="push_timeout", matched_marker=None,
+            porcelain_ref_flag=None, returncode=124,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._run(
+                tmp, FakePrBaseConvergeGh(), status="outcome_unknown",
+                returncode=2, push_failure=timeout,
+            )
+        failure = result["output"]["cas_failure"]
+        self.assertEqual("exact-head-cas-push", failure["phase"])
+        self.assertEqual("push_timeout", failure["code"])
+        self.assertIsNone(failure["matched_marker"])
+        grips._revalidated_pr_base_converge_cas_failure(failure)
+
+    def test_unrecognized_cas_status_is_an_unknown_outcome_without_cause(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._run(
+                tmp, FakePrBaseConvergeGh(), status="future_status",
+                returncode=1, push_failure=dict(self.stale_failure),
+            )
+        self.assertEqual("failed", result["receipt"]["status"])
+        self.assertIn("outcome is unknown", result["output"]["error"])
+        self.assertIs(False, result["output"]["retry_authority"])
+        failure = result["output"]["cas_failure"]
+        self.assertEqual("outcome_unknown", failure["outcome"])
+        self.assertEqual("unknown", failure["phase"])
+        self.assertEqual("evidence_missing", failure["code"])
+        self.assertIsNone(failure["matched_marker"])
+        grips._revalidated_pr_base_converge_cas_failure(failure)
+
     def test_failed_convergence_is_durably_readable_without_repeating_the_push(self) -> None:
         import grabowski_mcp as mcp_module
 
@@ -12820,6 +12872,8 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
             ("remote_readback", {"base_sha": None, "head_sha": "x", "pr_head_sha": None}),
             ("push_returncode", True),
             ("cas_evidence_sha256", None),
+            ("matched_marker", None),
+            ("outcome", "unrecognized"),
         ):
             with self.subTest(key=key, value=value):
                 with self.assertRaisesRegex(RuntimeError, "closed type"):
