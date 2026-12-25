@@ -3262,17 +3262,22 @@ def _pr_head_cas_push_failure_projection(
         projection["porcelain_ref_flag"] = (
             flag if flag in {" ", "+", "-", "*", "!", "="} else None
         )
-        summary = ref_line[2][:200]
-        for marker, code in _PR_HEAD_CAS_PORCELAIN_REJECTIONS:
-            if summary.startswith(marker):
+        # A rejection summary is only a cause on a rejected ("!") target line.
+        if flag == "!":
+            summary = ref_line[2][:200]
+            for marker, code in _PR_HEAD_CAS_PORCELAIN_REJECTIONS:
+                if summary.startswith(marker):
+                    projection["code"] = code
+                    projection["matched_marker"] = marker
+                    return projection
+    else:
+        # Transport/auth stderr markers only explain a push that produced no
+        # porcelain line for the target ref at all.
+        for marker, code in _PR_HEAD_CAS_STDERR_MARKERS:
+            if marker in stderr[:8192]:
                 projection["code"] = code
                 projection["matched_marker"] = marker
                 return projection
-    for marker, code in _PR_HEAD_CAS_STDERR_MARKERS:
-        if marker in stderr[:8192]:
-            projection["code"] = code
-            projection["matched_marker"] = marker
-            return projection
     if returncode == 124:
         projection["code"] = "push_timeout"
     return projection

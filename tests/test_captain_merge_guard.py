@@ -3313,6 +3313,44 @@ class ExactPrHeadConvergenceCasTests(unittest.TestCase):
                 self.assertEqual(code, evidence["push_failure"]["code"])
                 self.assertNotIn("protected branch hook declined", json.dumps(evidence))
 
+    def test_exact_pr_head_cas_rejection_marker_needs_rejected_target_flag(
+        self,
+    ) -> None:
+        cases = (
+            ("up-to-date", f"=\tHEAD:{_CAS_HEAD_REF}\t[rejected] (stale info)\n", "="),
+            ("forced", f"+\tHEAD:{_CAS_HEAD_REF}\t[rejected] (stale info)\n", "+"),
+            ("space", f" \tHEAD:{_CAS_HEAD_REF}\t[remote rejected] (x)\n", " "),
+            ("unknown", f"?\tHEAD:{_CAS_HEAD_REF}\t[rejected] (non-fast-forward)\n", None),
+        )
+        for label, stdout, flag in cases:
+            with self.subTest(flag=label):
+                git = _ScriptedPrHeadCasGit(
+                    push_returncode=1, push_applies=False,
+                    push_stdout=stdout, push_stderr="",
+                )
+                _, evidence = self.run_cas(git)
+                failure = evidence["push_failure"]
+                self.assertEqual("unclassified", failure["code"])
+                self.assertIsNone(failure["matched_marker"])
+                self.assertEqual(flag, failure["porcelain_ref_flag"])
+
+    def test_exact_pr_head_cas_stderr_marker_needs_no_target_porcelain_line(
+        self,
+    ) -> None:
+        for label, stdout in (
+            ("rejected-unmatched", f"!\tHEAD:{_CAS_HEAD_REF}\t[rejected] (hook)\n"),
+            ("up-to-date", f"=\tHEAD:{_CAS_HEAD_REF}\t[up to date]\n"),
+        ):
+            with self.subTest(line=label):
+                git = _ScriptedPrHeadCasGit(
+                    push_returncode=128, push_applies=False, push_stdout=stdout,
+                    push_stderr="git@github.com: Permission denied (publickey).\n",
+                )
+                _, evidence = self.run_cas(git)
+                failure = evidence["push_failure"]
+                self.assertEqual("unclassified", failure["code"])
+                self.assertIsNone(failure["matched_marker"])
+
     def test_exact_pr_head_cas_unknown_outcome_keeps_exception_code_fail_closed(
         self,
     ) -> None:

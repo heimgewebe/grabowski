@@ -9102,10 +9102,12 @@ def _pr_base_converge_cause_evidence_consistent(
     """Cross-field matrix of the exact-head CAS push classifier.
 
     Mirrors ``grabowski_merge_guard._pr_head_cas_push_failure_projection``:
-    an exception code needs its bounded exception type, ``push_timeout`` needs
-    a timeout exception or exit 124, every other code carries no exception
-    evidence, and a degraded ``unknown``/``evidence_missing`` keeps none of the
-    residual push fields.  Anything else is an unsupported cause.
+    an exception code needs its bounded exception type and a failed (nonzero)
+    push result, ``push_exception`` never with the exit-124 timeout sentinel, ``push_timeout`` needs a timeout exception or exit 124,
+    every other code carries no exception evidence, a porcelain rejection code
+    needs the rejected ("!") target flag, a stderr marker code needs no target
+    porcelain line, and a degraded ``unknown``/``evidence_missing`` keeps none
+    of the residual push fields.  Anything else is an unsupported cause.
     """
     if (phase, code) == ("unknown", "evidence_missing"):
         return exception_type is None and returncode is None and porcelain_ref_flag is None
@@ -9114,6 +9116,7 @@ def _pr_base_converge_cause_evidence_consistent(
             isinstance(exception_type, str)
             and exception_type not in _PR_BASE_CONVERGE_TIMEOUT_EXCEPTIONS
             and porcelain_ref_flag is None
+            and (returncode is None or (type(returncode) is int and returncode not in {0, 124}))
         )
     if code == "push_timeout":
         if exception_type is None:
@@ -9121,11 +9124,22 @@ def _pr_base_converge_cause_evidence_consistent(
         return (
             exception_type in _PR_BASE_CONVERGE_TIMEOUT_EXCEPTIONS
             and porcelain_ref_flag is None
+            and (returncode is None or (type(returncode) is int and returncode != 0))
         )
     if exception_type is not None:
         return False
     if code == "unclassified":
         return not (type(returncode) is int and returncode == 124)
+    if code in {
+        marker_code
+        for _, marker_code in grabowski_merge_guard._PR_HEAD_CAS_PORCELAIN_REJECTIONS
+    }:
+        return porcelain_ref_flag == "!"
+    if code in {
+        marker_code
+        for _, marker_code in grabowski_merge_guard._PR_HEAD_CAS_STDERR_MARKERS
+    }:
+        return porcelain_ref_flag is None
     return True
 
 

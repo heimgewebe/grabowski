@@ -12883,6 +12883,20 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
                 code="unclassified", exception_type=None, returncode=124)),
             ("marker-code/exception", dict(
                 self.stale_failure, exception_type="RuntimeError")),
+            ("push_exception/exit-124", self._markerless(
+                code="push_exception", exception_type="RuntimeError", returncode=124)),
+            ("push_exception/exit-0", self._markerless(
+                code="push_exception", exception_type="RuntimeError", returncode=0)),
+            ("push_timeout/exception-exit-0", self._markerless(
+                code="push_timeout", exception_type="TimeoutExpired", returncode=0)),
+            ("porcelain-marker/flag-null", dict(self.stale_failure, porcelain_ref_flag=None)),
+            ("porcelain-marker/flag-unknown", dict(self.stale_failure, porcelain_ref_flag="?")),
+            ("porcelain-marker/flag-up-to-date", dict(self.stale_failure, porcelain_ref_flag="=")),
+            ("porcelain-marker/flag-forced", dict(self.stale_failure, porcelain_ref_flag="+")),
+            ("porcelain-marker/flag-space", dict(self.stale_failure, porcelain_ref_flag=" ")),
+            ("stderr-marker/porcelain-flag", dict(
+                self.stale_failure, code="auth_denied",
+                matched_marker="Permission denied (publickey", porcelain_ref_flag="!")),
         )
         for label, push_failure in cases:
             with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
@@ -12911,6 +12925,10 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
             ("unclassified", dict(self._markerless(
                 code="unclassified", exception_type=None, returncode=1),
                 porcelain_ref_flag="!")),
+            ("auth_denied", dict(
+                self.stale_failure, code="auth_denied",
+                matched_marker="Permission denied (publickey", porcelain_ref_flag=None,
+                returncode=128)),
         )
         for code, push_failure in cases:
             with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp:
@@ -12944,6 +12962,10 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
             code="unclassified", exception_type=None, returncode=1))
         degraded = projected(None)
         stale = projected(dict(self.stale_failure))
+        auth = projected(dict(
+            self.stale_failure, code="auth_denied",
+            matched_marker="Permission denied (publickey", porcelain_ref_flag=None,
+            returncode=128))
         for label, base, overrides in (
             ("exception/no-type", exception, {"exception_type": None}),
             ("exception/timeout-type", exception, {"exception_type": "TimeoutError"}),
@@ -12953,6 +12975,13 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
             ("unclassified/exception", unclassified, {"exception_type": "RuntimeError"}),
             ("unclassified/exit-124", unclassified, {"push_returncode": 124}),
             ("marker-code/exception", stale, {"exception_type": "RuntimeError"}),
+            ("exception/exit-124", exception, {"push_returncode": 124}),
+            ("exception/exit-0", exception, {"push_returncode": 0}),
+            ("porcelain-marker/flag-null", stale, {"porcelain_ref_flag": None}),
+            ("porcelain-marker/flag-up-to-date", stale, {"porcelain_ref_flag": "="}),
+            ("porcelain-marker/flag-forced", stale, {"porcelain_ref_flag": "+"}),
+            ("porcelain-marker/flag-space", stale, {"porcelain_ref_flag": " "}),
+            ("stderr-marker/porcelain-flag", auth, {"porcelain_ref_flag": "!"}),
             ("degraded/exception", degraded, {"exception_type": "RuntimeError"}),
             ("degraded/porcelain", degraded, {"porcelain_ref_flag": "!"}),
             ("degraded/returncode", degraded, {"push_returncode": 1}),
