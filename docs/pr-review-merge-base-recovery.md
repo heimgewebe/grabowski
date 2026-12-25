@@ -73,7 +73,8 @@ Issue: <https://github.com/heimgewebe/grabowski/issues/1596>.
    `phase=unknown`/`code=evidence_missing`, never as a cause; the durable
    readback re-checks the same rules and fails closed; it also requires
    `cas_failed` to coincide with a `failed` receipt, a completed action with a
-   `passed` one, and a result without an action with a non-passed one. On the MCP surface
+   `passed` one, and a result without an action with a non-passed one;
+   any other action value is rejected. On the MCP surface
    the result is stored after the grip returned and can be reread with
    `grip-result-readback` and the original `receipt_sha256` without repeating
    the push; a storage failure appears separately as

@@ -12985,6 +12985,14 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
              dict(passed_output, action="conflict_preview", receipt_status="failed"),
              "passed"),
             ("no-action/passed", {"error": "no action"}, "passed"),
+            *(
+                (f"unknown-action/{label}/{status}", {"action": value}, status)
+                for label, value in (
+                    ("string", "future_action"), ("int", 1), ("empty", ""),
+                    ("list", ["updated"]),
+                )
+                for status in ("passed", "failed", "blocked")
+            ),
         ):
             with self.subTest(case=label):
                 with self.assertRaisesRegex(RuntimeError, "inconsistent with the receipt status"):
