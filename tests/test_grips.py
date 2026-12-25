@@ -12664,6 +12664,7 @@ class CaptainResultReadbackTests(unittest.TestCase):
             self.assertFalse(binding["replayed"])
             self.assertFalse(abandoned.exists())
             self.assertEqual(1, final.stat().st_nlink)
+            self.assertTrue(self._persist(result)["replayed"])
             self.assertEqual(
                 binding["readback_sha256"],
                 grips.read_grip_result_readback(receipt)["readback_sha256"],
@@ -12671,47 +12672,55 @@ class CaptainResultReadbackTests(unittest.TestCase):
             lock = root / grips._GRIP_RESULT_READBACK_LOCK_NAME
             self.assertEqual(0o600, statmod.S_IMODE(lock.stat().st_mode))
 
-    def test_same_receipt_publisher_race_validates_completed_file(self):
-        real_link = grips.os.link
+    def test_publication_is_rename_only_and_never_replaces_a_record(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(
             grips, "GRIP_RESULT_READBACK_ROOT", Path(directory) / "readback"
         ):
             result = self._result("passed", {"merge_completion_verified": True})
-
-            def competitor_won(source, target):
-                # Another publisher completed the identical record first.
-                real_link(source, target)
-                raise FileExistsError(target)
-
-            with patch.object(grips.os, "link", side_effect=competitor_won):
-                binding = self._persist(result)
-            self.assertTrue(binding["replayed"])
-            path = Path(binding["path"])
-            self.assertEqual(1, path.stat().st_nlink)
-            self.assertEqual(
-                [], [p.name for p in path.parent.iterdir() if p.name.startswith(".pending-")]
-            )
-            grips.read_grip_result_readback(result["receipt_sha256"])
-
-        with tempfile.TemporaryDirectory() as directory, patch.object(
-            grips, "GRIP_RESULT_READBACK_ROOT", Path(directory) / "readback"
-        ):
-            result = self._result("passed", {"merge_completion_verified": True})
+            receipt = result["receipt_sha256"]
             root = grips.prepare_grip_result_readback_store()
-
-            def conflicting_competitor(source, target):
-                # A competitor published a different record under the name.
-                Path(target).write_bytes(b"{}")
-                Path(target).chmod(0o600)
-                raise FileExistsError(target)
-
-            with patch.object(grips.os, "link", side_effect=conflicting_competitor):
-                with self.assertRaises(RuntimeError):
+            final = root / f"{receipt}.json"
+            # A failed rename publishes nothing and leaves no pending file.
+            with patch.object(grips.os, "rename", side_effect=OSError("io")):
+                with self.assertRaises(OSError):
                     self._persist(result)
+            self.assertFalse(grips.os.path.lexists(final))
+            self.assertEqual(
+                [], [p.name for p in root.iterdir() if p.name.startswith(".pending-")]
+            )
+            # An existing foreign record under the receipt name is validated
+            # and rejected, never replaced.
+            final.write_bytes(b"{}")
+            final.chmod(0o600)
+            with self.assertRaises(RuntimeError):
+                self._persist(result)
+            self.assertEqual(b"{}", final.read_bytes())
             self.assertEqual(
                 [], [p.name for p in root.iterdir() if p.name.startswith(".pending-")]
             )
 
+    def test_readback_reader_is_write_free_on_legacy_and_read_only_stores(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            grips, "GRIP_RESULT_READBACK_ROOT", Path(directory) / "readback"
+        ):
+            result = self._result("passed", {"merge_completion_verified": True})
+            binding = self._persist(result)
+            root = Path(binding["path"]).parent
+            # A store written before publisher locks existed has no lock file.
+            (root / grips._GRIP_RESULT_READBACK_LOCK_NAME).unlink()
+            before = sorted(p.name for p in root.iterdir())
+            root.chmod(0o500)
+            try:
+                value = grips.read_grip_result_readback(result["receipt_sha256"])
+                missing = grips.grip_run(
+                    "grip-result-readback", {"receipt_sha256": "a" * 64},
+                    profile="observer",
+                )
+            finally:
+                root.chmod(0o700)
+            self.assertEqual(binding["readback_sha256"], value["readback_sha256"])
+            self.assertEqual("blocked", missing["status"])
+            self.assertEqual(before, sorted(p.name for p in root.iterdir()))
 
 
 class BrowserTextReceiptRedactionTests(unittest.TestCase):

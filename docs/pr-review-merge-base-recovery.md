@@ -117,12 +117,14 @@ Issue: <https://github.com/heimgewebe/grabowski/issues/1596>.
    `pr_base_converge_result_readback_unavailable`. Neither the projection nor
    its readback grants retry authority.
    The store publishes each readback atomically: the JSON is written and
-   fsynced into a private pending file, linked to its receipt-named path with
-   no-overwrite semantics and the directory is fsynced, all under an exclusive
-   store lock that readers share. An interrupted publisher therefore leaves at
-   most a pending file (removed by the next publisher under the lock), never a
-   truncated receipt-named file, and a concurrent publisher of the same
-   receipt validates the completed file instead.
+   fsynced into a private pending file, renamed onto its receipt-named path
+   and the directory is fsynced, all under an exclusive publisher lock that
+   makes the existence check and the rename one step (an existing record is
+   validated as a replay, never replaced). An interrupted publisher therefore
+   leaves at most a pending file (removed by the next publisher), never a
+   truncated or multiply linked receipt-named file. Readers take no lock and
+   write nothing, so `grip-result-readback` stays write-free and also works on
+   stores created before this change or mounted read-only.
 6. Read GitHub again: verify the new PR head, base, ancestry, remote SHA,
    unchanged main, and absence of unintended source loss. Convergence can remove
    the anchor divergence for this revision, but **cannot** authenticate all

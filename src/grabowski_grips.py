@@ -1781,12 +1781,13 @@ _GRIP_RESULT_READBACK_PENDING_PREFIX = ".pending-"
 
 
 @contextmanager
-def _grip_result_readback_lock(root: Path, *, exclusive: bool):
-    """Serialize publishers (exclusive) against readers (shared).
+def _grip_result_readback_publisher_lock(root: Path):
+    """Serialize publishers only; readers take no lock and write nothing.
 
-    A publisher only links a fully written, fsynced pending file to its
-    receipt-named path while holding the exclusive lock, so readers never see
-    the transient second link and same-receipt publishers never race.
+    Publication renames a complete, fsynced pending file onto the
+    receipt-named path, so readers always see either no file or a complete
+    single-link file.  The lock only makes the publishers' existence check and
+    rename one step, so a publisher never replaces another's record.
     """
     flags = os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(root / _GRIP_RESULT_READBACK_LOCK_NAME, flags, 0o600)
@@ -1798,7 +1799,7 @@ def _grip_result_readback_lock(root: Path, *, exclusive: bool):
             or statmod.S_IMODE(metadata.st_mode) & 0o077
         ):
             raise PermissionError("grip result readback lock is unsafe")
-        fcntl.flock(descriptor, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
         yield
     finally:
         # Closing the descriptor releases the lock.
@@ -1875,10 +1876,8 @@ def read_grip_result_readback(receipt_sha256: str) -> dict[str, Any]:
     if re.fullmatch(r"[0-9a-f]{64}", receipt_sha256) is None:
         raise ValueError("receipt_sha256 must be a lowercase SHA-256 digest")
     try:
-        root = _grip_result_readback_root()
-        path = root / f"{receipt_sha256}.json"
-        with _grip_result_readback_lock(root, exclusive=False):
-            value = _read_grip_result_readback_file(path)
+        path = _grip_result_readback_root() / f"{receipt_sha256}.json"
+        value = _read_grip_result_readback_file(path)
     except FileNotFoundError as exc:
         raise GripPreflightError(
             "durable grip result readback is missing for the supplied receipt"
@@ -2314,7 +2313,7 @@ def persist_grip_result_readback(
             )
 
     pending_prefix = f"{_GRIP_RESULT_READBACK_PENDING_PREFIX}{receipt_sha256}-"
-    with _grip_result_readback_lock(root, exclusive=True):
+    with _grip_result_readback_publisher_lock(root):
         # Pending files only exist while their publisher holds this lock, so
         # any left over were abandoned by an interrupted publisher.
         with os.scandir(root) as entries:
@@ -2331,7 +2330,8 @@ def persist_grip_result_readback(
             replayed = True
         else:
             # Write and fsync a private pending file first; the receipt-named
-            # path only ever appears as a complete file (no-overwrite link).
+            # path only ever appears as a complete single-link file (atomic
+            # rename while the publisher lock excludes other publishers).
             pending = root / f"{pending_prefix}{secrets.token_hex(8)}.json"
             descriptor = os.open(pending, flags, 0o600)
             try:
@@ -2345,10 +2345,11 @@ def persist_grip_result_readback(
                     os.fsync(descriptor)
                 finally:
                     os.close(descriptor)
-                try:
-                    os.link(pending, path)
-                except FileExistsError:
-                    replayed = True
+                if os.path.lexists(path):
+                    raise RuntimeError(
+                        "grip result readback appeared outside the publisher lock"
+                    )
+                os.rename(pending, path)
             finally:
                 try:
                     os.unlink(pending)
@@ -2359,13 +2360,10 @@ def persist_grip_result_readback(
                 os.fsync(directory)
             finally:
                 os.close(directory)
-            if replayed:
-                replay_existing()
-            else:
-                _validate_grip_result_readback_payload(
-                    _read_grip_result_readback_file(path),
-                    receipt_sha256=receipt_sha256,
-                )
+            _validate_grip_result_readback_payload(
+                _read_grip_result_readback_file(path),
+                receipt_sha256=receipt_sha256,
+            )
     return {
         "schema_version": 1,
         "kind": "grabowski.grip_result_readback_binding",
