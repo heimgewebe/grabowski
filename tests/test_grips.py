@@ -12877,6 +12877,63 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
                         {"status": result["status"], "receipt": receipt, "output": output}
                     )
 
+    def test_classified_cause_needs_both_push_response_digests(self) -> None:
+        auth = dict(
+            self.stale_failure, code="auth_denied",
+            matched_marker="Permission denied (publickey", porcelain_ref_flag=None,
+            porcelain_target_line_present=False, returncode=128)
+        causes = {
+            "lease_stale": dict(self.stale_failure),
+            "auth_denied": auth,
+            "push_exception": self._markerless(
+                code="push_exception", exception_type="RuntimeError", returncode=125),
+            "push_timeout": self._markerless(
+                code="push_timeout", exception_type=None, returncode=124),
+            "unclassified": self._markerless(
+                code="unclassified", exception_type=None, returncode=1),
+        }
+        broken = (
+            ("stdout-absent", lambda f: {k: v for k, v in f.items() if k != "stdout_sha256"}),
+            ("stderr-absent", lambda f: {k: v for k, v in f.items() if k != "stderr_sha256"}),
+            ("stdout-null", lambda f: dict(f, stdout_sha256=None)),
+            ("stderr-malformed", lambda f: dict(f, stderr_sha256="Z" * 64)),
+            ("stdout-short", lambda f: dict(f, stdout_sha256="1" * 63)),
+            ("stderr-non-string", lambda f: dict(f, stderr_sha256=1)),
+        )
+        for code, push_failure in causes.items():
+            with tempfile.TemporaryDirectory() as tmp:
+                result = self._run(
+                    tmp, FakePrBaseConvergeGh(), status="outcome_unknown",
+                    returncode=2, push_failure=push_failure,
+                )
+            intact = dict(result["output"]["cas_failure"])
+            self.assertEqual(code, intact["code"])
+            grips._revalidated_pr_base_converge_cas_failure(intact, old_head="a" * 40)
+            for label, mutate in broken:
+                with self.subTest(code=code, case=label):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        result = self._run(
+                            tmp, FakePrBaseConvergeGh(), status="outcome_unknown",
+                            returncode=2, push_failure=mutate(push_failure),
+                        )
+                    failure = result["output"]["cas_failure"]
+                    self.assertEqual("unknown", failure["phase"])
+                    self.assertEqual("evidence_missing", failure["code"])
+                    for key in (
+                        "matched_marker", "porcelain_ref_flag", "push_returncode",
+                        "exception_type", "porcelain_target_line_present",
+                    ):
+                        self.assertIsNone(failure[key], key)
+                    grips._revalidated_pr_base_converge_cas_failure(
+                        failure, old_head="a" * 40
+                    )
+            for field in ("push_stdout_sha256", "push_stderr_sha256"):
+                with self.subTest(code=code, readback=field):
+                    with self.assertRaisesRegex(RuntimeError, "closed type"):
+                        grips._revalidated_pr_base_converge_cas_failure(
+                            dict(intact, **{field: None}), old_head="a" * 40
+                        )
+
     def test_readback_rejects_non_integer_schema_version(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             result = self._run(

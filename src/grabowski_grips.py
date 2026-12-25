@@ -1934,6 +1934,14 @@ def _revalidated_pr_base_converge_cas_failure(
         )
         and digest(failure.get("push_stdout_sha256"))
         and digest(failure.get("push_stderr_sha256"))
+        and (
+            # A classified cause is bound to the exact push response.
+            phase == "unknown"
+            or (
+                failure.get("push_stdout_sha256") is not None
+                and failure.get("push_stderr_sha256") is not None
+            )
+        )
         and flag(failure.get("effect_proven"))
         and flag(failure.get("effect_not_applied_proven"))
         and _pr_base_converge_outcome_matches_effects(
@@ -9274,12 +9282,20 @@ def _pr_base_converge_cas_failure_projection(
     exception_type, returncode, porcelain_ref_flag, target_line_present = (
         bounded_push_fields(push_failure)
     )
-    if not _pr_base_converge_cause_evidence_consistent(
-        phase, code, exception_type, returncode, porcelain_ref_flag,
-        target_line_present,
+    response_bound = (
+        digest_or_none(push_failure.get("stdout_sha256")) is not None
+        and digest_or_none(push_failure.get("stderr_sha256")) is not None
+    )
+    if phase != "unknown" and (
+        not response_bound
+        or not _pr_base_converge_cause_evidence_consistent(
+            phase, code, exception_type, returncode, porcelain_ref_flag,
+            target_line_present,
+        )
     ):
         # The classification is not supported by its own residual evidence
-        # (e.g. push_exception without an exception type): no cause.
+        # (e.g. push_exception without an exception type) or is not bound to
+        # the exact push response by both stream digests: no cause.
         phase, code, marker = "unknown", "evidence_missing", None
         push_failure = {
             key: push_failure.get(key) for key in ("stdout_sha256", "stderr_sha256")

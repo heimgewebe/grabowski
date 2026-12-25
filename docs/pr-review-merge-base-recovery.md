@@ -76,6 +76,10 @@ Issue: <https://github.com/heimgewebe/grabowski/issues/1596>.
    `passed` one, and a result without an action with a non-passed one;
    any other action value is rejected. A recorded action must come from the
    action phase.
+   Every classified cause carries both push-response digests
+   (`push_stdout_sha256`, `push_stderr_sha256`); without them the projection
+   degrades to `unknown`/`evidence_missing` and the durable readback rejects
+   the record.
    Every classified cause records `porcelain_target_line_present` (a boolean:
    did stdout contain a porcelain line for the target ref, even one whose
    flag is unsupported and projected as `null`); a flag implies a line, and
