@@ -118,9 +118,13 @@ Issue: <https://github.com/heimgewebe/grabowski/issues/1596>.
    its readback grants retry authority.
    The store publishes each readback atomically: the JSON is written and
    fsynced into a private pending file, renamed onto its receipt-named path
-   and the directory is fsynced, all under an exclusive publisher lock that
-   makes the existence check and the rename one step (an existing record is
-   validated as a replay, never replaced). An interrupted publisher therefore
+   with the kernel-atomic `renameat2(RENAME_NOREPLACE)` and the directory is
+   fsynced. An existing record, also one created concurrently by a writer that
+   ignores the publisher lock, is validated as a replay or rejected as a
+   conflict, never replaced; without kernel support publication fails closed
+   instead of falling back to a replacing rename. The exclusive publisher lock
+   serializes cooperating publishers and their pending-file cleanup. An
+   interrupted publisher therefore
    leaves at most a pending file (removed by the next publisher), never a
    truncated or multiply linked receipt-named file. Readers take no lock and
    write nothing, so `grip-result-readback` stays write-free and also works on

@@ -12680,8 +12680,15 @@ class CaptainResultReadbackTests(unittest.TestCase):
             receipt = result["receipt_sha256"]
             root = grips.prepare_grip_result_readback_store()
             final = root / f"{receipt}.json"
-            # A failed rename publishes nothing and leaves no pending file.
-            with patch.object(grips.os, "rename", side_effect=OSError("io")):
+            # A failed rename publishes nothing and leaves no pending file,
+            # and publication never uses a replacing rename.
+            with patch.object(
+                grips, "_rename_noreplace", side_effect=OSError("io")
+            ), patch.object(
+                grips.os, "rename", side_effect=AssertionError("replacing rename")
+            ), patch.object(
+                grips.os, "replace", side_effect=AssertionError("replacing rename")
+            ):
                 with self.assertRaises(OSError):
                     self._persist(result)
             self.assertFalse(grips.os.path.lexists(final))
@@ -12698,6 +12705,69 @@ class CaptainResultReadbackTests(unittest.TestCase):
             self.assertEqual(
                 [], [p.name for p in root.iterdir() if p.name.startswith(".pending-")]
             )
+
+    def test_rename_noreplace_never_replaces_an_existing_destination(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source"
+            destination = root / "destination"
+            source.write_bytes(b"new")
+            destination.write_bytes(b"old")
+            with self.assertRaises(FileExistsError):
+                grips._rename_noreplace(source, destination)
+            self.assertEqual(b"old", destination.read_bytes())
+            self.assertEqual(b"new", source.read_bytes())
+            destination.unlink()
+            grips._rename_noreplace(source, destination)
+            self.assertEqual(b"new", destination.read_bytes())
+            self.assertFalse(grips.os.path.lexists(source))
+
+    def test_record_created_between_check_and_rename_is_never_replaced(self):
+        real_rename = grips._rename_noreplace
+        for racer in ("conflicting", "identical"):
+            with self.subTest(racer=racer), tempfile.TemporaryDirectory() as directory, patch.object(
+                grips, "GRIP_RESULT_READBACK_ROOT", Path(directory) / "readback"
+            ):
+                result = self._result("passed", {"merge_completion_verified": True})
+                receipt = result["receipt_sha256"]
+                root = grips.prepare_grip_result_readback_store()
+                final = root / f"{receipt}.json"
+                if racer == "identical":
+                    # Learn the exact bytes a cooperating publisher writes.
+                    self._persist(result)
+                    racer_bytes = final.read_bytes()
+                    final.unlink()
+                else:
+                    racer_bytes = b"{}"
+
+                def lock_ignoring_writer(source, destination):
+                    # Another writer that does not honour the publisher lock
+                    # (e.g. an older release) creates the record right after
+                    # the existence check, immediately before the rename.
+                    descriptor = grips.os.open(
+                        destination,
+                        grips.os.O_WRONLY | grips.os.O_CREAT | grips.os.O_EXCL,
+                        0o600,
+                    )
+                    try:
+                        grips.os.write(descriptor, racer_bytes)
+                    finally:
+                        grips.os.close(descriptor)
+                    real_rename(source, destination)
+
+                with patch.object(
+                    grips, "_rename_noreplace", side_effect=lock_ignoring_writer
+                ):
+                    if racer == "conflicting":
+                        with self.assertRaises(RuntimeError):
+                            self._persist(result)
+                    else:
+                        self.assertTrue(self._persist(result)["replayed"])
+                self.assertEqual(racer_bytes, final.read_bytes())
+                self.assertEqual(1, final.stat().st_nlink)
+                self.assertEqual(
+                    [], [p.name for p in root.iterdir() if p.name.startswith(".pending-")]
+                )
 
     def test_readback_reader_is_write_free_on_legacy_and_read_only_stores(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(

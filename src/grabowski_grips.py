@@ -5,6 +5,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from collections import Counter
+import ctypes
+import errno
 import fcntl
 import hashlib
 import json
@@ -1780,14 +1782,57 @@ _GRIP_RESULT_READBACK_LOCK_NAME = ".publish.lock"
 _GRIP_RESULT_READBACK_PENDING_PREFIX = ".pending-"
 
 
+_AT_FDCWD = -100
+_RENAME_NOREPLACE = 1
+
+
+def _rename_noreplace(source: Path, destination: Path) -> None:
+    """Rename ``source`` onto ``destination`` only if it does not exist yet.
+
+    Uses the kernel-atomic ``renameat2(RENAME_NOREPLACE)``, so an existing
+    destination is never replaced, also not one created concurrently by a
+    writer that does not honour the publisher lock.  Raises
+    ``FileExistsError`` when the destination exists.  Fails closed with
+    ``OSError`` when the kernel, libc or filesystem lacks the primitive; it
+    never falls back to a replacing rename.
+    """
+    libc = ctypes.CDLL(None, use_errno=True)
+    try:
+        renameat2 = libc.renameat2
+    except AttributeError as exc:
+        raise OSError(errno.ENOSYS, "renameat2 is unavailable") from exc
+    renameat2.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    renameat2.restype = ctypes.c_int
+    result = renameat2(
+        _AT_FDCWD,
+        os.fsencode(source),
+        _AT_FDCWD,
+        os.fsencode(destination),
+        _RENAME_NOREPLACE,
+    )
+    if result != 0:
+        error = ctypes.get_errno()
+        if error == errno.EEXIST:
+            raise FileExistsError(error, os.strerror(error), str(destination))
+        raise OSError(error, os.strerror(error), str(destination))
+
+
 @contextmanager
 def _grip_result_readback_publisher_lock(root: Path):
     """Serialize publishers only; readers take no lock and write nothing.
 
     Publication renames a complete, fsynced pending file onto the
-    receipt-named path, so readers always see either no file or a complete
-    single-link file.  The lock only makes the publishers' existence check and
-    rename one step, so a publisher never replaces another's record.
+    receipt-named path with RENAME_NOREPLACE, so readers always see either no
+    file or a complete single-link file and an existing record is never
+    replaced.  The lock serializes cooperating publishers and their cleanup of
+    abandoned pending files; the no-replace guarantee itself comes from the
+    kernel, not from the lock.
     """
     flags = os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(root / _GRIP_RESULT_READBACK_LOCK_NAME, flags, 0o600)
@@ -2331,7 +2376,9 @@ def persist_grip_result_readback(
         else:
             # Write and fsync a private pending file first; the receipt-named
             # path only ever appears as a complete single-link file (atomic
-            # rename while the publisher lock excludes other publishers).
+            # no-replace rename, so a record created concurrently by any other
+            # writer is validated as a replay, never replaced).
+            raced = False
             pending = root / f"{pending_prefix}{secrets.token_hex(8)}.json"
             descriptor = os.open(pending, flags, 0o600)
             try:
@@ -2345,25 +2392,28 @@ def persist_grip_result_readback(
                     os.fsync(descriptor)
                 finally:
                     os.close(descriptor)
-                if os.path.lexists(path):
-                    raise RuntimeError(
-                        "grip result readback appeared outside the publisher lock"
-                    )
-                os.rename(pending, path)
+                try:
+                    _rename_noreplace(pending, path)
+                except FileExistsError:
+                    raced = True
             finally:
                 try:
                     os.unlink(pending)
                 except FileNotFoundError:
                     pass
-            directory = os.open(root, os.O_RDONLY | os.O_CLOEXEC)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
-            _validate_grip_result_readback_payload(
-                _read_grip_result_readback_file(path),
-                receipt_sha256=receipt_sha256,
-            )
+            if raced:
+                replay_existing()
+                replayed = True
+            else:
+                directory = os.open(root, os.O_RDONLY | os.O_CLOEXEC)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+                _validate_grip_result_readback_payload(
+                    _read_grip_result_readback_file(path),
+                    receipt_sha256=receipt_sha256,
+                )
     return {
         "schema_version": 1,
         "kind": "grabowski.grip_result_readback_binding",
