@@ -12934,6 +12934,88 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
                             dict(intact, **{field: None}), old_head="a" * 40
                         )
 
+    def test_unhashable_producer_values_degrade_instead_of_raising(self) -> None:
+        cases = (
+            ("code-list", dict(self.stale_failure, code=[])),
+            ("code-dict", dict(self.stale_failure, code={"lease_stale": 1})),
+            ("flag-list", dict(self.stale_failure, porcelain_ref_flag=[])),
+            ("flag-dict", dict(self.stale_failure, porcelain_ref_flag={"!": 1})),
+            ("marker-list", dict(self.stale_failure, matched_marker=["x"])),
+            ("phase-list", dict(self.stale_failure, phase=["exact-head-cas-push"])),
+            ("exception-list", self._markerless(
+                code="push_timeout", exception_type=["TimeoutExpired"], returncode=1)),
+            ("line-list", dict(self.stale_failure, porcelain_target_line_present=[True])),
+        )
+        for label, push_failure in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    result = self._run(
+                        tmp, FakePrBaseConvergeGh(), status="outcome_unknown",
+                        returncode=2, push_failure=push_failure,
+                    )
+                self.assertEqual("failed", result["receipt"]["status"])
+                self.assertEqual("action", result["receipt"]["phase"])
+                self.assertEqual("cas_failed", result["output"]["action"])
+                self.assertIs(False, result["output"]["retry_authority"])
+                failure = result["output"]["cas_failure"]
+                self.assertEqual("unknown", failure["phase"])
+                self.assertEqual("evidence_missing", failure["code"])
+                for key in (
+                    "matched_marker", "porcelain_ref_flag", "push_returncode",
+                    "exception_type", "porcelain_target_line_present",
+                ):
+                    self.assertIsNone(failure[key], key)
+                grips._revalidated_pr_base_converge_cas_failure(
+                    failure, old_head="a" * 40
+                )
+                grips._pr_base_converge_result_readback_projection(result)
+        # A non-integer return code is never copied; it never raises either.
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._run(
+                tmp, FakePrBaseConvergeGh(), status="outcome_unknown", returncode=2,
+                push_failure=dict(self.stale_failure, returncode=[1]),
+            )
+        self.assertIsNone(result["output"]["cas_failure"]["push_returncode"])
+        grips._pr_base_converge_result_readback_projection(result)
+
+    def test_readback_rejects_unhashable_values_with_closed_type_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._run(
+                tmp, FakePrBaseConvergeGh(), status="outcome_unknown",
+                returncode=2, push_failure=dict(self.stale_failure),
+            )
+        intact = dict(result["output"]["cas_failure"])
+        self.assertEqual("lease_stale", intact["code"])
+        grips._revalidated_pr_base_converge_cas_failure(intact, old_head="a" * 40)
+        degraded = dict(
+            intact, phase="unknown", code="evidence_missing", matched_marker=None,
+            porcelain_ref_flag=None, porcelain_target_line_present=None,
+            push_returncode=None, exception_type=None,
+        )
+        grips._revalidated_pr_base_converge_cas_failure(degraded, old_head="a" * 40)
+        timeout = dict(
+            degraded, phase="exact-head-cas-push", code="push_timeout",
+            porcelain_target_line_present=False, push_returncode=1,
+        )
+        for base_label, base in (("stale", intact), ("degraded", degraded)):
+            for field in (
+                "outcome", "phase", "code", "matched_marker", "porcelain_ref_flag",
+                "exception_type", "push_returncode", "porcelain_target_line_present",
+                "schema_version",
+            ):
+                for value in ([], {}, [field]):
+                    with self.subTest(base=base_label, field=field, value=value):
+                        with self.assertRaisesRegex(RuntimeError, "closed type"):
+                            grips._revalidated_pr_base_converge_cas_failure(
+                                dict(base, **{field: value}), old_head="a" * 40
+                            )
+        for value in ([], ["TimeoutExpired"], {"TimeoutError": 1}):
+            with self.subTest(base="timeout", field="exception_type", value=value):
+                with self.assertRaisesRegex(RuntimeError, "closed type"):
+                    grips._revalidated_pr_base_converge_cas_failure(
+                        dict(timeout, exception_type=value), old_head="a" * 40
+                    )
+
     def test_readback_rejects_non_integer_schema_version(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             result = self._run(
@@ -13263,6 +13345,12 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
              dict(passed_output, action="conflict_preview", receipt_status="failed"),
              "passed"),
             ("no-action/passed", {"error": "no action"}, "passed"),
+            ("no-action/status-list", {"error": "no action"}, ["failed"]),
+            ("no-action/status-dict", {"error": "no action"}, {"failed": True}),
+            ("updated/requested-list",
+             dict(passed_output, receipt_status=["passed"]), "passed"),
+            ("updated/requested-dict",
+             dict(passed_output, receipt_status={"passed": 1}), "passed"),
             *(
                 (f"unknown-action/{label}/{status}", {"action": value}, status)
                 for label, value in (

@@ -1909,11 +1909,14 @@ def _revalidated_pr_base_converge_cas_failure(
     valid = (
         type(failure.get("schema_version")) is int
         and failure.get("schema_version") == 1
-        and failure.get("outcome") in {"not_applied_proven", "outcome_unknown"}
+        and _pr_base_converge_closed_member(
+            failure.get("outcome"), {"not_applied_proven", "outcome_unknown"}
+        )
         and (
             (phase, code) == ("unknown", "evidence_missing")
             or (
                 phase == grabowski_merge_guard._PR_HEAD_CAS_PUSH_FAILURE_PHASE
+                and isinstance(code, str)
                 and code in grabowski_merge_guard._PR_HEAD_CAS_PUSH_FAILURE_CODES
             )
         )
@@ -1923,7 +1926,9 @@ def _revalidated_pr_base_converge_cas_failure(
             phase, code, exception_type, returncode, failure.get("porcelain_ref_flag"),
             failure.get("porcelain_target_line_present"),
         )
-        and failure.get("porcelain_ref_flag") in {None, " ", "+", "-", "*", "!", "="}
+        and _pr_base_converge_closed_member(
+            failure.get("porcelain_ref_flag"), {None, " ", "+", "-", "*", "!", "="}
+        )
         and (returncode is None or type(returncode) is int)
         and (
             exception_type is None
@@ -1999,9 +2004,11 @@ def _pr_base_converge_result_readback_projection(
     if action == "cas_failed":
         consistent = status == "failed" and requested == "failed"
     elif isinstance(action, str) and action in {"updated", "unchanged", "conflict_preview"}:
-        consistent = status == "passed" and requested in {None, "passed"}
+        consistent = status == "passed" and _pr_base_converge_closed_member(
+            requested, {None, "passed"}
+        )
     elif action is None:
-        consistent = status in {"failed", "blocked"}
+        consistent = _pr_base_converge_closed_member(status, {"failed", "blocked"})
     else:
         consistent = False  # closed action set: unknown actions fail closed
     if action is not None and receipt.get("phase") != "action":
@@ -9092,11 +9099,23 @@ def _pr_base_converge_marker_codes() -> dict[str, str]:
     )
 
 
+def _pr_base_converge_closed_member(value: Any, choices: Any) -> bool:
+    """Total closed-set membership for untrusted values.
+
+    Only ``None`` and strings can be members; any other value (including
+    unhashable lists or dicts from a drifted producer) is simply not a member
+    instead of raising ``TypeError`` out of the projection or the readback.
+    """
+    return (value is None or isinstance(value, str)) and value in choices
+
+
 def _pr_base_converge_marker_justifies_code(
     marker: Any, code: Any, marker_codes: dict[str, str]
 ) -> bool:
     """A marker-backed code needs its own fixed marker; others carry none."""
-    if code in set(marker_codes.values()):
+    if code is not None and _pr_base_converge_closed_member(
+        code, set(marker_codes.values())
+    ):
         return isinstance(marker, str) and marker_codes.get(marker) == code
     return marker is None
 
@@ -9148,7 +9167,8 @@ def _pr_base_converge_cause_evidence_consistent(
         if exception_type is None:
             return type(returncode) is int and returncode == 124
         return (
-            exception_type in _PR_BASE_CONVERGE_TIMEOUT_EXCEPTIONS
+            isinstance(exception_type, str)
+            and exception_type in _PR_BASE_CONVERGE_TIMEOUT_EXCEPTIONS
             and porcelain_ref_flag is None
             and target_line_present is False
             and type(returncode) is int
@@ -9158,6 +9178,8 @@ def _pr_base_converge_cause_evidence_consistent(
         return False
     if code == "unclassified":
         return not (type(returncode) is int and returncode == 124)
+    if not isinstance(code, str):
+        return False
     if code in {
         marker_code
         for _, marker_code in grabowski_merge_guard._PR_HEAD_CAS_PORCELAIN_REJECTIONS
@@ -9255,6 +9277,7 @@ def _pr_base_converge_cas_failure_projection(
     if (
         not status_recognized
         or phase != grabowski_merge_guard._PR_HEAD_CAS_PUSH_FAILURE_PHASE
+        or not isinstance(code, str)
         or code not in known_codes
         or not _pr_base_converge_marker_justifies_code(marker, code, marker_codes)
     ):
@@ -9275,7 +9298,9 @@ def _pr_base_converge_cas_failure_projection(
             and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", raw_exception)
             else None,
             raw_returncode if type(raw_returncode) is int else None,
-            raw_flag if raw_flag in {" ", "+", "-", "*", "!", "="} else None,
+            raw_flag
+            if isinstance(raw_flag, str) and raw_flag in {" ", "+", "-", "*", "!", "="}
+            else None,
             raw_line if type(raw_line) is bool else None,
         )
 

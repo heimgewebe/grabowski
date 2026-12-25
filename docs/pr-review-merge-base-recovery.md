@@ -76,6 +76,10 @@ Issue: <https://github.com/heimgewebe/grabowski/issues/1596>.
    `passed` one, and a result without an action with a non-passed one;
    any other action value is rejected. A recorded action must come from the
    action phase.
+   Closed-set checks are total: a list, dict or other non-string value in a
+   closed field (code, flag, marker, outcome, receipt status) is not a member
+   and degrades the projection or fails durable revalidation with the
+   documented closed-type error, never with an incidental `TypeError`.
    Every classified cause carries both push-response digests
    (`push_stdout_sha256`, `push_stderr_sha256`); without them the projection
    degrades to `unknown`/`evidence_missing` and the durable readback rejects
