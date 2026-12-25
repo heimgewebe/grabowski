@@ -12773,6 +12773,113 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
         self.assertIsNone(failure["matched_marker"])
         grips._revalidated_pr_base_converge_cas_failure(failure)
 
+    def _markerless(self, **overrides):
+        return dict(
+            self.stale_failure, matched_marker=None, porcelain_ref_flag=None,
+            **overrides,
+        )
+
+    def test_cause_without_its_supporting_evidence_is_not_a_cause(self) -> None:
+        cases = (
+            ("push_exception/no-type", self._markerless(
+                code="push_exception", exception_type=None, returncode=125)),
+            ("push_exception/timeout-type", self._markerless(
+                code="push_exception", exception_type="TimeoutExpired", returncode=125)),
+            ("push_exception/porcelain", dict(self._markerless(
+                code="push_exception", exception_type="RuntimeError", returncode=125),
+                porcelain_ref_flag="!")),
+            ("push_timeout/no-evidence", self._markerless(
+                code="push_timeout", exception_type=None, returncode=1)),
+            ("push_timeout/foreign-type", self._markerless(
+                code="push_timeout", exception_type="RuntimeError", returncode=125)),
+            ("unclassified/exception", self._markerless(
+                code="unclassified", exception_type="RuntimeError", returncode=125)),
+            ("unclassified/exit-124", self._markerless(
+                code="unclassified", exception_type=None, returncode=124)),
+            ("marker-code/exception", dict(
+                self.stale_failure, exception_type="RuntimeError")),
+        )
+        for label, push_failure in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                result = self._run(
+                    tmp, FakePrBaseConvergeGh(), status="outcome_unknown",
+                    returncode=2, push_failure=push_failure,
+                )
+                failure = result["output"]["cas_failure"]
+                self.assertEqual("outcome_unknown", failure["outcome"])
+                self.assertEqual("unknown", failure["phase"])
+                self.assertEqual("evidence_missing", failure["code"])
+                for key in (
+                    "matched_marker", "porcelain_ref_flag", "push_returncode",
+                    "exception_type",
+                ):
+                    self.assertIsNone(failure[key], key)
+                self.assertEqual("1" * 64, failure["push_stdout_sha256"])
+                grips._revalidated_pr_base_converge_cas_failure(failure)
+
+    def test_supported_markerless_causes_stay_classified(self) -> None:
+        cases = (
+            ("push_exception", self._markerless(
+                code="push_exception", exception_type="RuntimeError", returncode=125)),
+            ("push_timeout", self._markerless(
+                code="push_timeout", exception_type="TimeoutExpired", returncode=125)),
+            ("unclassified", dict(self._markerless(
+                code="unclassified", exception_type=None, returncode=1),
+                porcelain_ref_flag="!")),
+        )
+        for code, push_failure in cases:
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp:
+                result = self._run(
+                    tmp, FakePrBaseConvergeGh(), status="outcome_unknown",
+                    returncode=2, push_failure=push_failure,
+                )
+                failure = result["output"]["cas_failure"]
+                self.assertEqual("exact-head-cas-push", failure["phase"])
+                self.assertEqual(code, failure["code"])
+                self.assertEqual(push_failure["exception_type"], failure["exception_type"])
+                self.assertEqual(push_failure["returncode"], failure["push_returncode"])
+                grips._revalidated_pr_base_converge_cas_failure(failure)
+
+    def test_readback_rejects_causes_without_supporting_evidence(self) -> None:
+        def projected(push_failure):
+            with tempfile.TemporaryDirectory() as tmp:
+                result = self._run(
+                    tmp, FakePrBaseConvergeGh(), status="outcome_unknown",
+                    returncode=2, push_failure=push_failure,
+                )
+            failure = dict(result["output"]["cas_failure"])
+            grips._revalidated_pr_base_converge_cas_failure(failure)
+            return failure
+
+        exception = projected(self._markerless(
+            code="push_exception", exception_type="RuntimeError", returncode=125))
+        timeout = projected(self._markerless(
+            code="push_timeout", exception_type=None, returncode=124))
+        unclassified = projected(self._markerless(
+            code="unclassified", exception_type=None, returncode=1))
+        degraded = projected(None)
+        stale = projected(dict(self.stale_failure))
+        for label, base, overrides in (
+            ("exception/no-type", exception, {"exception_type": None}),
+            ("exception/timeout-type", exception, {"exception_type": "TimeoutError"}),
+            ("exception/porcelain", exception, {"porcelain_ref_flag": "!"}),
+            ("timeout/exit-1", timeout, {"push_returncode": 1}),
+            ("timeout/foreign-type", timeout, {"exception_type": "RuntimeError"}),
+            ("unclassified/exception", unclassified, {"exception_type": "RuntimeError"}),
+            ("unclassified/exit-124", unclassified, {"push_returncode": 124}),
+            ("marker-code/exception", stale, {"exception_type": "RuntimeError"}),
+            ("degraded/exception", degraded, {"exception_type": "RuntimeError"}),
+            ("degraded/porcelain", degraded, {"porcelain_ref_flag": "!"}),
+            ("degraded/returncode", degraded, {"push_returncode": 1}),
+            ("invalid-phase", stale, {"phase": "exact-head-cas-push-v2"}),
+            ("degraded-phase-mismatch", degraded, {"phase": "exact-head-cas-push"}),
+        ):
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(RuntimeError, "closed type"):
+                    grips._revalidated_pr_base_converge_cas_failure(
+                        dict(base, **overrides)
+                    )
+
     def test_unrecognized_cas_status_is_an_unknown_outcome_without_cause(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             result = self._run(

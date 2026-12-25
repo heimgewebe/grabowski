@@ -58,7 +58,13 @@ Issue: <https://github.com/heimgewebe/grabowski/issues/1596>.
    A marker-backed code (`lease_stale`, `non_fast_forward`, `remote_rejected`,
    `remote_failure`, `auth_denied`, `transport_unreachable`) is only kept with
    its own fixed marker; `push_exception`, `push_timeout` and `unclassified`
-   carry none. Any other CAS status is reported as `outcome_unknown`.
+   carry none. A markerless code also needs its own residual evidence:
+   `push_exception` a bounded non-timeout `exception_type`, `push_timeout` a
+   timeout exception or exit code 124, and `unclassified` (like every
+   marker-backed code) no exception evidence and, for `unclassified`, no exit
+   code 124. `phase=unknown`/`code=evidence_missing` keeps no exit code, ref
+   flag or exception type. Any other CAS status is reported as
+   `outcome_unknown`.
    `not_applied_proven` always pairs with `effect_proven=false` and
    `effect_not_applied_proven=true`; `outcome_unknown` never sets either flag
    to `true`. Contradictory effect evidence is reported as `outcome_unknown`

@@ -1912,6 +1912,9 @@ def _revalidated_pr_base_converge_cas_failure(failure: Any) -> dict[str, Any]:
             )
         )
         and _pr_base_converge_marker_justifies_code(marker, code, marker_codes)
+        and _pr_base_converge_cause_evidence_consistent(
+            phase, code, exception_type, returncode, failure.get("porcelain_ref_flag")
+        )
         and failure.get("porcelain_ref_flag") in {None, " ", "+", "-", "*", "!", "="}
         and (returncode is None or type(returncode) is int)
         and (
@@ -9055,6 +9058,46 @@ def _pr_base_converge_marker_justifies_code(
     return marker is None
 
 
+_PR_BASE_CONVERGE_TIMEOUT_EXCEPTIONS = frozenset({"TimeoutExpired", "TimeoutError"})
+
+
+def _pr_base_converge_cause_evidence_consistent(
+    phase: Any,
+    code: Any,
+    exception_type: Any,
+    returncode: Any,
+    porcelain_ref_flag: Any,
+) -> bool:
+    """Cross-field matrix of the exact-head CAS push classifier.
+
+    Mirrors ``grabowski_merge_guard._pr_head_cas_push_failure_projection``:
+    an exception code needs its bounded exception type, ``push_timeout`` needs
+    a timeout exception or exit 124, every other code carries no exception
+    evidence, and a degraded ``unknown``/``evidence_missing`` keeps none of the
+    residual push fields.  Anything else is an unsupported cause.
+    """
+    if (phase, code) == ("unknown", "evidence_missing"):
+        return exception_type is None and returncode is None and porcelain_ref_flag is None
+    if code == "push_exception":
+        return (
+            isinstance(exception_type, str)
+            and exception_type not in _PR_BASE_CONVERGE_TIMEOUT_EXCEPTIONS
+            and porcelain_ref_flag is None
+        )
+    if code == "push_timeout":
+        if exception_type is None:
+            return type(returncode) is int and returncode == 124
+        return (
+            exception_type in _PR_BASE_CONVERGE_TIMEOUT_EXCEPTIONS
+            and porcelain_ref_flag is None
+        )
+    if exception_type is not None:
+        return False
+    if code == "unclassified":
+        return not (type(returncode) is int and returncode == 124)
+    return True
+
+
 def _pr_base_converge_outcome_matches_effects(
     outcome: Any, effect_proven: Any, effect_not_applied_proven: Any
 ) -> bool:
@@ -9122,10 +9165,33 @@ def _pr_base_converge_cas_failure_projection(
         push_failure = {
             key: push_failure.get(key) for key in ("stdout_sha256", "stderr_sha256")
         }
-    exception_type = push_failure.get("exception_type")
+
+    def bounded_push_fields(source: dict[str, Any]) -> tuple[Any, Any, Any]:
+        raw_exception = source.get("exception_type")
+        raw_returncode = source.get("returncode")
+        raw_flag = source.get("porcelain_ref_flag")
+        return (
+            raw_exception
+            if isinstance(raw_exception, str)
+            and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", raw_exception)
+            else None,
+            raw_returncode if type(raw_returncode) is int else None,
+            raw_flag if raw_flag in {" ", "+", "-", "*", "!", "="} else None,
+        )
+
+    exception_type, returncode, porcelain_ref_flag = bounded_push_fields(push_failure)
+    if not _pr_base_converge_cause_evidence_consistent(
+        phase, code, exception_type, returncode, porcelain_ref_flag
+    ):
+        # The classification is not supported by its own residual evidence
+        # (e.g. push_exception without an exception type): no cause.
+        phase, code, marker = "unknown", "evidence_missing", None
+        push_failure = {
+            key: push_failure.get(key) for key in ("stdout_sha256", "stderr_sha256")
+        }
+        exception_type, returncode, porcelain_ref_flag = bounded_push_fields(push_failure)
     readback = cas_evidence.get("remote_readback")
     readback = readback if isinstance(readback, dict) else {}
-    returncode = push_failure.get("returncode")
     return {
         "schema_version": 1,
         "kind": "grabowski.pr_base_converge_cas_failure",
@@ -9133,18 +9199,9 @@ def _pr_base_converge_cas_failure_projection(
         "phase": phase,
         "code": code,
         "matched_marker": marker,
-        "porcelain_ref_flag": (
-            push_failure.get("porcelain_ref_flag")
-            if push_failure.get("porcelain_ref_flag") in {" ", "+", "-", "*", "!", "="}
-            else None
-        ),
-        "push_returncode": returncode if type(returncode) is int else None,
-        "exception_type": (
-            exception_type
-            if isinstance(exception_type, str)
-            and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", exception_type)
-            else None
-        ),
+        "porcelain_ref_flag": porcelain_ref_flag,
+        "push_returncode": returncode,
+        "exception_type": exception_type,
         "push_stdout_sha256": digest_or_none(push_failure.get("stdout_sha256")),
         "push_stderr_sha256": digest_or_none(push_failure.get("stderr_sha256")),
         "effect_proven": effect_proven,

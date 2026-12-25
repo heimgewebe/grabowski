@@ -2658,7 +2658,12 @@ class _ScriptedPrHeadCasGit:
         push_urls: tuple[str, ...] = ("git@github.com:heimgewebe/infra.git",),
         push_stdout: str | None = None,
         push_stderr: str | None = None,
+        post_push_readback: str = "ok",
     ) -> None:
+        if post_push_readback not in {"ok", "failed", "malformed", "raises"}:
+            raise ValueError(post_push_readback)
+        self.post_push_readback = post_push_readback
+        self.push_dispatched = False
         self.push_stdout = push_stdout
         self.push_stderr = push_stderr
         self.push_returncode = push_returncode
@@ -2736,6 +2741,16 @@ class _ScriptedPrHeadCasGit:
             }
         if args == ["rev-parse", "HEAD^{tree}"]:
             return {"returncode": 0, "stdout": _CAS_TREE + "\n", "stderr": ""}
+        if (
+            args[:2] == ["ls-remote", "origin"]
+            and self.push_dispatched
+            and self.post_push_readback != "ok"
+        ):
+            if self.post_push_readback == "raises":
+                raise RuntimeError("readback transport lost")
+            if self.post_push_readback == "failed":
+                return {"returncode": 128, "stdout": "", "stderr": "fatal: unreachable"}
+            return {"returncode": 0, "stdout": "not-a-sha\tgarbage\n", "stderr": ""}
         if args == ["ls-remote", "origin", _CAS_REF]:
             self.base_reads += 1
             sha = (
@@ -2775,6 +2790,7 @@ class _ScriptedPrHeadCasGit:
                 "stderr": "",
             }
         if args[:2] == ["push", "--porcelain"]:
+            self.push_dispatched = True
             if self.push_applies:
                 self.pushed = True
             if self.push_raises:
@@ -3334,6 +3350,55 @@ class ExactPrHeadConvergenceCasTests(unittest.TestCase):
             "push_response_ambiguous_recovered_applied", evidence["status"]
         )
         self.assertEqual("RuntimeError", evidence["push_exception_type"])
+
+    def test_exact_pr_head_cas_unavailable_readback_is_never_not_applied(
+        self,
+    ) -> None:
+        for readback in ("failed", "malformed", "raises"):
+            for label, kwargs in (
+                ("rejected", {"push_returncode": 1}),
+                ("exception", {"push_raises": True}),
+            ):
+                with self.subTest(readback=readback, push=label):
+                    git = _ScriptedPrHeadCasGit(
+                        push_applies=False, post_push_readback=readback, **kwargs
+                    )
+                    result, evidence = self.run_cas(git)
+                    self.assertEqual(2, result["returncode"])
+                    self.assertEqual("outcome_unknown", evidence["status"])
+                    self.assertIs(False, evidence["effect_proven"])
+                    self.assertIs(False, evidence["effect_not_applied_proven"])
+                    self.assertEqual(
+                        {"base_sha": None, "head_sha": None, "pr_head_sha": None},
+                        evidence["remote_readback"],
+                    )
+                    self.assertEqual(
+                        1, sum(1 for call in git.calls if call[:1] == ("push",))
+                    )
+                    self.assertFalse(
+                        any("--no-write-fetch-head" in call for call in git.calls)
+                    )
+
+    def test_exact_pr_head_cas_ignores_marker_on_foreign_porcelain_ref(
+        self,
+    ) -> None:
+        stdout = (
+            "To github.com:heimgewebe/infra.git\n"
+            "!\tHEAD:refs/heads/other\t[rejected] (stale info)\n"
+            f"!\tHEAD:{_CAS_HEAD_REF}-suffix\t[remote rejected] (hook declined)\n"
+            "Done\n"
+        )
+        git = _ScriptedPrHeadCasGit(
+            push_returncode=1, push_applies=False,
+            push_stdout=stdout, push_stderr="",
+        )
+        result, evidence = self.run_cas(git)
+        self.assertEqual(1, result["returncode"])
+        self.assertEqual("not_applied_proven", evidence["status"])
+        failure = evidence["push_failure"]
+        self.assertEqual("unclassified", failure["code"])
+        self.assertIsNone(failure["matched_marker"])
+        self.assertIsNone(failure["porcelain_ref_flag"])
 
     def test_exact_pr_head_cas_marks_inconclusive_readback_unknown(self) -> None:
         git = _ScriptedPrHeadCasGit(
