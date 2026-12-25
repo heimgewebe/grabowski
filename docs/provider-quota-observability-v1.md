@@ -43,6 +43,16 @@ Die Beobachtung wird SHA-256-gebunden und über den bestehenden `agent-route set
 
 Claude, Grok, Antigravity, Jules, OpenCode und OpenHands liefern in den aktuell installierten, metadata-only verwendbaren Oberflächen keine belastbare Restquote samt Resetzeit. Für diese Pools wird deshalb kein synthetischer Wert geschrieben. Ihr Zustand bleibt `opaque` beziehungsweise `unknown`, bis ein gleichwertiges Provider-Receipt verfügbar ist.
 
+### Claude Code: passive Statusline-Beobachtung (Regie-Pilot)
+
+Claude Code liefert seiner optionalen Statusline nach einer echten API-Antwort die Felder `rate_limits.five_hour.used_percentage`, `rate_limits.seven_day.used_percentage` und die jeweiligen `resets_at`-Zeitpunkte. Sie können fehlen oder nach Ablauf entfernt werden. Die [Statusline-Dokumentation](https://code.claude.com/docs/en/statusline#when-the-status-line-updates) nennt außerdem UI-Ereignisse, Konfigurationswechsel und Ablauf eines Limitfensters als Render-Trigger. Ein Render ist daher keine neue Provider-Beobachtung.
+
+Der vorhandene Probe-Scheduler besitzt dafür den **optional konfigurierbaren** lokalen Statusline-Einstieg `python3 ~/.local/libexec/grabowski/coding_agent_probe_scheduler.py --capture-claude-statusline`. Er liest ausschließlich das vom Claude-Code-Client über stdin bereitgestellte JSON, ohne Modell-/Netzwerkaufruf. Er projiziert Modell-ID, Session-Hash und gültige Zeitfenster; Rohtext, Transcriptpfad und Zugangsdaten gelangen nicht in das Receipt. Die private Datei `claude-statusline-advisory.json` liegt neben dem vorhandenen Router-State; es gibt keinen zweiten Dienst oder Timer. Das optionale `statusLine.command` ist erst nach Prüfung der tatsächlichen lokalen Installation und bestehender Nutzerkonfiguration zu setzen; kein `refreshInterval` erforderlich.
+
+Ein wiederholter Render desselben Modells und derselben Rate-Limit-Werte verlängert den Anzeigezeitpunkt nicht, auch dann nicht, wenn ein anderer lokaler Session-Hash erscheint. Veraltete, fehlende, abgelaufene oder ungültige Fenster bleiben unbekannt. Die erste Sichtung ist **kein** Provider-Antwortzeitpunkt. Der Scheduler übernimmt ausschließlich die begrenzte Anzeige als `quota_observations.claude-pro`, nicht in `set-quota`. Der Router kann sie als `statusline_advisory` anzeigen, ohne `quota_status`, `remaining_ratio`, `verified_at`, Reservegrenze, Kontobindung oder Ausführungsberechtigung zu ändern.
+
+Die passive Anzeige belegt weder die exakte Cloud-Sitzung noch die konkrete Modellberechtigung oder die Sicherheit gegen bezahlten Fallback. Für einen positiven Dispatch-Beleg braucht es weiterhin eine echte, frische Rate-Limit-Beobachtung aus einer bereits autorisierten Ausführung, belastbare Konto-/Modell-/Surface-Bindung und eine konservative Entscheidung über alle relevanten Fenster. Der native Metadaten-Initialize-Pfad liefert in der installierten CLI-Generation nur Picker-/Konto-/Session-Metadaten und keine Rate-Limit-Felder; es ist keine Modellausführung als Ersatzprobe zulässig. Regie trennt nachweisbare Zustellung, Empfang, Zulassung und eigentliche Ausführung.
+
 ## Kosten- und Sicherheitsgrenzen
 
 - keine Modellinvokation

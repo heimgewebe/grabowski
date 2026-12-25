@@ -3106,5 +3106,55 @@ class CodingAgentRouterTests(unittest.TestCase):
         self.assertTrue(callable(router.canonical_execution_route))
 
 
+class ClaudeStatuslineRouterAdvisoryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.now = datetime(2026, 12, 25, 20, 0, tzinfo=timezone.utc)
+        self.pool = {
+            "status": "unknown", "reserve_floor": 0.3,
+            "cost_mode": "subscription_included",
+        }
+        self.receipt = {
+            "source": "claude-code-statusline-advisory-v1",
+            "status": "unknown", "advisory_only": True,
+            "execution_authorized": False, "paid_fallback_authorized": False,
+            "model": "claude-opus-5-6", "first_seen_at": self.now.isoformat(),
+            "windows": {
+                "five_hour": {"used_percentage": 20.0, "resets_at": int((self.now + timedelta(hours=4)).timestamp())},
+                "seven_day": {"used_percentage": 40.0, "resets_at": int((self.now + timedelta(days=3)).timestamp())},
+            },
+        }
+
+    def test_statusline_display_has_no_execution_effect(self) -> None:
+        with mock.patch.object(router, "_utc_now", return_value=self.now):
+            baseline = router._quota_view(self.pool, None, current=True)
+            result = router._quota_view(self.pool, self.receipt, current=True)
+        self.assertEqual("unknown", result["quota_status"])
+        self.assertIsNone(result["remaining_ratio"])
+        self.assertIsNone(result["verified_at"])
+        self.assertIsNone(result["source"])
+        advisory = result.pop("statusline_advisory")
+        self.assertEqual(result, baseline)
+        self.assertFalse(advisory["execution_authorized"])
+        self.assertIsNone(advisory["provider_observed_at"])
+        self.assertIn("account or cloud executor binding", advisory["does_not_establish"])
+
+    def test_expired_or_untrusted_statusline_never_changes_normal_quota(self) -> None:
+        for changed in (
+            {"execution_authorized": True}, {"paid_fallback_authorized": True},
+            {"status": "available"}, {"advisory_only": False},
+            {"first_seen_at": (self.now - timedelta(hours=2)).isoformat()},
+            {"first_seen_at": (self.now + timedelta(seconds=1)).isoformat()},
+            {"windows": {"five_hour": {"used_percentage": False, "resets_at": 1}}},
+        ):
+            with self.subTest(changed=changed), mock.patch.object(router, "_utc_now", return_value=self.now):
+                data = router._quota_view(self.pool, {**self.receipt, **changed}, current=True)
+                self.assertNotIn("statusline_advisory", data)
+                self.assertEqual("unknown", data["quota_status"])
+                self.assertIsNone(data["remaining_ratio"])
+        with mock.patch.object(router, "_utc_now", return_value=self.now):
+            data = router._quota_view(self.pool, self.receipt, current=False)
+            self.assertNotIn("statusline_advisory", data)
+
+
 if __name__ == "__main__":
     unittest.main()

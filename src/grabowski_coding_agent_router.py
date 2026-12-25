@@ -2859,6 +2859,62 @@ def _quota_view(pool: dict[str, Any], receipt: Any, *, current: bool) -> dict[st
                 item = receipt.get(key)
                 if isinstance(item, str) and re.fullmatch(r"[a-zA-Z0-9._-]{1,96}", item):
                     data[key] = item
+    # A local Claude Statusline can re-render cached data without another
+    # provider response. It is useful for coordination/display only and must
+    # not alter the measured quota, account/route entitlement, or admission.
+    if (
+        current and isinstance(receipt, dict)
+        and receipt.get("source") == "claude-code-statusline-advisory-v1"
+        and receipt.get("status") == "unknown"
+        and receipt.get("advisory_only") is True
+        and receipt.get("execution_authorized") is False
+        and receipt.get("paid_fallback_authorized") is False
+    ):
+        seen = _parse_time(receipt.get("first_seen_at"))
+        model = receipt.get("model")
+        raw_windows = receipt.get("windows")
+        windows: dict[str, dict[str, Any]] = {}
+        if (
+            seen is not None and 0 <= (now - seen).total_seconds() <= ttl
+            and isinstance(model, str)
+            and re.fullmatch(r"claude-(?:opus|sonnet|haiku)-[0-9]+(?:-[0-9]+)*", model)
+            and isinstance(raw_windows, dict)
+        ):
+            for name in ("five_hour", "seven_day"):
+                value = raw_windows.get(name)
+                if not isinstance(value, dict):
+                    continue
+                used = value.get("used_percentage")
+                reset_epoch = value.get("resets_at")
+                if (
+                    isinstance(used, bool) or not isinstance(used, (int, float))
+                    or not math.isfinite(float(used)) or not 0 <= float(used) <= 100
+                    or type(reset_epoch) is not int
+                ):
+                    continue
+                try:
+                    reset_time = datetime.fromtimestamp(reset_epoch, tz=timezone.utc)
+                except (OSError, OverflowError, ValueError):
+                    continue
+                if reset_time > now:
+                    windows[name] = {
+                        "used_percentage": float(used), "resets_at": reset_epoch,
+                    }
+            if windows:
+                data["statusline_advisory"] = {
+                    "source": "claude-code-statusline-advisory-v1",
+                    "model": model,
+                    "first_seen_at": seen.isoformat(),
+                    "windows": windows,
+                    "provider_observed_at": None,
+                    "execution_authorized": False,
+                    "does_not_establish": [
+                        "provider-response freshness",
+                        "account or cloud executor binding",
+                        "exact-model entitlement",
+                        "paid-fallback safety",
+                    ],
+                }
     return data
 
 
