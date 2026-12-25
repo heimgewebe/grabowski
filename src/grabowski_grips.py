@@ -1967,6 +1967,23 @@ def _pr_base_converge_result_readback_projection(
         raise RuntimeError(
             "pr-base-converge cas_failure must accompany exactly the cas_failed action"
         )
+    # The action must agree with the receipt outcome: a failed CAS is only ever
+    # a failed receipt, a completed action only a passed one, and a result
+    # without an action (preflight/action error) never a passed one.
+    status = receipt.get("status")
+    requested = output.get("receipt_status")
+    if action == "cas_failed":
+        consistent = status == "failed" and requested == "failed"
+    elif action in {"updated", "unchanged", "conflict_preview"}:
+        consistent = status == "passed" and requested in {None, "passed"}
+    elif action is None:
+        consistent = status in {"failed", "blocked"}
+    else:
+        consistent = True  # unknown action is projected as None below
+    if not consistent or result.get("status", status) != status:
+        raise RuntimeError(
+            "pr-base-converge action is inconsistent with the receipt status"
+        )
     return {
         "action": (
             action

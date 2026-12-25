@@ -12954,6 +12954,50 @@ class PrBaseConvergeCasFailureReadbackTests(unittest.TestCase):
                         {"receipt": receipt, "output": output}
                     )
 
+    def test_readback_binds_action_to_receipt_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._run(
+                tmp, FakePrBaseConvergeGh(), status="not_applied_proven",
+                returncode=1, push_failure=dict(self.stale_failure),
+            )
+        failed_output = result["output"]
+        passed_output = {"action": "updated", "pr_number": 77}
+
+        def project(output, status):
+            receipt = dict(
+                result["receipt"], status=status, output_sha256=grips.sha256_json(output)
+            )
+            return grips._pr_base_converge_result_readback_projection(
+                {"status": status, "receipt": receipt, "output": output}
+            )
+
+        self.assertEqual("cas_failed", project(failed_output, "failed")["action"])
+        self.assertEqual("updated", project(passed_output, "passed")["action"])
+        self.assertIsNone(project({"error": "preflight"}, "blocked")["action"])
+        for label, output, status in (
+            ("cas_failed/passed", failed_output, "passed"),
+            ("cas_failed/blocked", failed_output, "blocked"),
+            ("cas_failed/requested-passed",
+             dict(failed_output, receipt_status="passed"), "failed"),
+            ("updated/failed", passed_output, "failed"),
+            ("unchanged/blocked", dict(passed_output, action="unchanged"), "blocked"),
+            ("conflict_preview/requested-failed",
+             dict(passed_output, action="conflict_preview", receipt_status="failed"),
+             "passed"),
+            ("no-action/passed", {"error": "no action"}, "passed"),
+        ):
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(RuntimeError, "inconsistent with the receipt status"):
+                    project(output, status)
+        receipt = dict(
+            result["receipt"], status="failed",
+            output_sha256=grips.sha256_json(failed_output),
+        )
+        with self.assertRaisesRegex(RuntimeError, "inconsistent with the receipt status"):
+            grips._pr_base_converge_result_readback_projection(
+                {"status": "passed", "receipt": receipt, "output": failed_output}
+            )
+
     def test_readback_rejects_outcome_effect_contradictions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             result = self._run(
