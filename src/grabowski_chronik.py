@@ -1625,6 +1625,34 @@ _KNOWLEDGE_VALIDATION_DIAGNOSTICS = {
     "unsupported knowledge type": "knowledge_type",
     "unsupported epistemic status": "epistemic_status",
     "knowledge event exceeds size budget": "record_size",
+    "evidence_ref needs the form system:reference with only letters, digits and "
+    ":/._@#-; without a link use conversation:<date>:<topic>": "evidence_reference_form",
+    **{
+        f"epistemic_status {_status} needs evidence beyond user-decision: and "
+        "conversation: references": "evidence_beyond_origin"
+        for _status in ("confirmed", "implemented", "production_verified")
+    },
+}
+# The length is the only variable part a diagnostic may carry.
+_KNOWLEDGE_LENGTH_DIAGNOSTIC = re.compile(
+    r"([a-z_.]+) has [1-9][0-9]{0,8} characters, limit is [1-9][0-9]{0,4}"
+)
+_KNOWLEDGE_STATEMENT_LENGTH_SUFFIX = "; capture a summary and reference the full text"
+_KNOWLEDGE_LENGTH_CATEGORIES = {"statement": "statement_length"}
+# Static guidance only; a receipt never repeats rejected content.
+_KNOWLEDGE_VALIDATION_HINTS = {
+    "statement_length": (
+        "statement is limited to 900 characters and is never shortened for you; "
+        "capture a summary and reference the full text in evidence_refs"
+    ),
+    "evidence_reference_form": (
+        "use system:reference with only letters, digits and :/._@#-; "
+        "without a link name the origin, e.g. conversation:<date>:<topic>"
+    ),
+    "evidence_beyond_origin": (
+        "a conversation or user decision is an origin, not evidence; add a "
+        "technical source or use observed, hypothesis or decided"
+    ),
 }
 # Mirror only the exact, pre-write _reference_text errors for caller fields.
 # Unknown diagnostics still require readback. Never return the rejected text.
@@ -1639,6 +1667,7 @@ for _label, _category in {
         "contains forbidden raw or credential-like data",
     ):
         _KNOWLEDGE_VALIDATION_DIAGNOSTICS[f"{_label} {_suffix}"] = _category
+    _KNOWLEDGE_LENGTH_CATEGORIES[_label] = f"{_category}_length"
 
 
 def _knowledge_capture_validation_error(execution: Any) -> str | None:
@@ -1658,7 +1687,16 @@ def _knowledge_capture_validation_error(execution: Any) -> str | None:
     prefix = "chronik-knowledge: ValueError: "
     if not stderr.startswith(prefix) or not stderr.endswith("\n"):
         return None
-    return _KNOWLEDGE_VALIDATION_DIAGNOSTICS.get(stderr[len(prefix):-1])
+    message = stderr[len(prefix):-1]
+    category = _KNOWLEDGE_VALIDATION_DIAGNOSTICS.get(message)
+    if category is not None:
+        return category
+    # Only the statement diagnostic carries, and must carry, the way out.
+    bounded = message.removesuffix(_KNOWLEDGE_STATEMENT_LENGTH_SUFFIX)
+    match = _KNOWLEDGE_LENGTH_DIAGNOSTIC.fullmatch(bounded)
+    if match is None or (match[1] == "statement") is (bounded == message):
+        return None
+    return _KNOWLEDGE_LENGTH_CATEGORIES.get(match[1])
 
 
 def knowledge_publication_readback(
@@ -1866,7 +1904,11 @@ def publish_knowledge(
             return finish("identity_conflict")
         validation_error = _knowledge_capture_validation_error(execution)
         if validation_error is not None:
-            return finish("invalid_record", validation_error=validation_error)
+            hint = _KNOWLEDGE_VALIDATION_HINTS.get(validation_error)
+            return finish(
+                "invalid_record", validation_error=validation_error,
+                **({} if hint is None else {"validation_hint": hint}),
+            )
         # No raw stderr or record content crosses the receipt boundary.
         # A nonzero exit is not proof that no outbox effect occurred.
         after, digest = lookup()

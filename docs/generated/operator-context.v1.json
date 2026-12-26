@@ -1639,7 +1639,7 @@
     },
     {
       "category": "coding-memory",
-      "description": "Publish one minimized, evidence-bound technical insight to Chronik.\n\nUse a stable record_key and original timezone-aware observation timestamp;\nreplay identical inputs to check a pending record. The existing Chronik\nschema validates content. Never submit raw chats, prompts, logs or secrets.\nThe existing import timer owns delivery: queued is NOT ledger_verified.\nAn exact committed event readback can verify an identical replay without\nanother capture. Historical knowledge is not authority or live truth.",
+      "description": "Publish one minimized, evidence-bound technical insight to Chronik.\n\nUse a stable record_key and original timezone-aware observation timestamp;\nreplay identical inputs to check a pending record. The existing Chronik\nschema validates content. Never submit raw chats, prompts, logs or secrets.\nIdeas and user decisions need no repository, PR or link: name a component as\nsubject and the honest origin in evidence_refs (conversation:<date>:<topic>\nor user-decision:<date>:<topic>) with observed, hypothesis or decided.\nAn origin is not evidence: confirmed, implemented and production_verified\nneed another source. Longer text: a summary plus a reference to the full text.\nThe existing import timer owns delivery: queued is NOT ledger_verified.\nAn exact committed event readback can verify an identical replay without\nanother capture. Historical knowledge is not authority or live truth.",
       "effects": [
         "state-create",
         "audit-append"
@@ -3976,7 +3976,7 @@
       "src/grabowski_systemkatalog.py": "3740e9245ed599123bec5a96381a102bdd77f800346be71bd956bd02f9bdbc98",
       "src/grabowski_task_attention.py": "a16d4b045bef23bf78ad3df0c4c58d91a304dc9a83b6e757fb1b0f88754ad6f3",
       "src/grabowski_task_reconcile.py": "64dc6195c9d0cb3435d192e4715a0d4d5679b9f1904057308366f4e2f2e9bbea",
-      "src/grabowski_tasks.py": "4413ca500db71797dc21b2139c34a5ac5c79e7b09842d01fdb0caff4607d3951",
+      "src/grabowski_tasks.py": "f5e2a4c48287aea3efac5c9086ecf212ceb1b1f7484e9dd8f192feef04038942",
       "src/grabowski_terminal_convergence.py": "8f172a65b2af1dbca3d5b226a18e82df3ca5229ca5f4ae8b2ab1792506c69195",
       "src/grabowski_text_artifact_reconcile.py": "b302be1dbb101abbf825732bfe41658c13ac64417c2a6034326e57409daa4772",
       "src/grabowski_transport_assertion.py": "20d75d1f94c1d0273108c36eed8c58aa85e55a30b73546c4ac8af8a835fb8c8e",
