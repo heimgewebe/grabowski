@@ -3359,6 +3359,14 @@ class ClaudeProviderEventTests(unittest.TestCase):
             with self.subTest(change=change):
                 claude["auth"] = {**good, **change}
                 self._assert_writer(False, reason)
+                self._write_state()
+                review = next(item for item in self.catalog["routes"]
+                              if item["id"] == "claude-opus-5.5-high")
+                admission = router.coding_agent_pre_dispatch_admission(
+                    [*review["argv_prefix"], "-p", "Review"])
+                self.assertFalse(admission["admitted"])
+                if admission["quota_pools"]:
+                    self.assertIn(reason, admission["quota_pools"][0]["reasons"])
         claude["auth"] = {**good, "auth_method": None}
         self.assertFalse(self._writer_admission()["admitted"])
         for field in ("automatic_overage", "credits_allowed", "payg_fallback_allowed"):
@@ -3378,7 +3386,16 @@ class ClaudeProviderEventTests(unittest.TestCase):
             self.assertFalse(admission["admitted"], extra)
             return admission["quota_pools"][0]["reasons"]
 
-        for name in sorted(router.CLAUDE_BILLING_ENV):
+        for name in (
+            "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_AWS_API_KEY", "ANTHROPIC_FOUNDRY_API_KEY", "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+            "ANTHROPIC_PROFILE", "ANTHROPIC_FEDERATION_RULE_ID", "ANTHROPIC_DEFAULT_OPUS_MODEL",
+            "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+            "CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+            "CLAUDE_CODE_USE_GATEWAY", "CLAUDE_CODE_OAUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+            "CLAUDE_CONFIG_DIR",
+        ):
             self.launch_environment_mock.return_value = {
                 "returncode": 0, "stdout": f"LANG=C\n{name}=fixture-value\n"}
             for prefix in (route["argv_prefix"], review["argv_prefix"]):
@@ -3408,6 +3425,44 @@ class ClaudeProviderEventTests(unittest.TestCase):
         self._store(self._project(self._info()))
         self._write_state()
         self.assertIn("route bills paid usage credits", reasons(paid["argv_prefix"], "Review"))
+
+    def test_persisted_claude_configuration_cannot_leave_the_subscription(self) -> None:
+        prefixes = [next(item for item in self.catalog["routes"] if item["id"] == route_id)[
+            "argv_prefix"] for route_id in ("claude-opus-5.5-writer-high", "claude-opus-5.5-high")]
+        self._probe_claude_login()
+        self._store(self._project(self._info()))
+        self._write_state()
+        settings = self.claude_auth_root / "settings.json"
+        login = "overrides the subscription login"
+
+        def check(admitted: bool, reason: str = "") -> None:
+            for prefix in prefixes:
+                admission = router.coding_agent_pre_dispatch_admission([*prefix, "-p", "Work"])
+                self.assertIs(admitted, admission["admitted"], admission["quota_pools"])
+                if not admitted:
+                    self.assertIn(reason, admission["quota_pools"][0]["reasons"])
+                self.assertNotIn("fixture-value", json.dumps(admission))
+
+        with tempfile.TemporaryDirectory() as home, mock.patch.object(
+            router.operator, "HOME", Path(home)
+        ):
+            for text, reason in (
+                ('{"fastMode": true}', "fast mode bills usage credits"),
+                ('{"apiKeyHelper": "fixture-value"}', f"apiKeyHelper {login}"),
+                ('{"env": {"ANTHROPIC_BASE_URL": "fixture-value"}}', f"ANTHROPIC_BASE_URL {login}"),
+                ('{"env": []}', "Claude user settings are not readable"),
+                ("[]", "Claude user settings are not readable"),
+                ("{", "Claude user settings are not readable"),
+            ):
+                with self.subTest(text=text):
+                    settings.write_text(text, encoding="utf-8")
+                    check(False, reason)
+            settings.write_text('{"fastMode": false, "env": {"LANG": "C"}}', encoding="utf-8")
+            check(True)
+            settings.unlink()
+            check(True)
+            (Path(home) / ".config" / "anthropic").mkdir(parents=True)
+            check(False, "an Anthropic profile can replace the subscription login")
 
     def test_exhaustion_defers_until_the_reset_and_then_resumes(self) -> None:
         refusal = self._project(self._info(status="rejected"))

@@ -1494,8 +1494,6 @@ def _claude_cost_defect(route: dict[str, Any], state: dict[str, Any]) -> str | N
         return None
     if route.get("paid_only") is True:
         return "route bills paid usage credits"
-    if _claude_read_only_review_route(route):
-        return None
     probed = state.get("catalog")
     providers = probed.get("providers") if isinstance(probed, dict) else None
     claude = providers.get("claude") if isinstance(providers, dict) else None
@@ -1509,9 +1507,41 @@ def _claude_cost_defect(route: dict[str, Any], state: dict[str, Any]) -> str | N
         return "subscription login is not proven"
     if auth.get("usage_credits_off_confirmed") is not True:
         return "usage credits are not confirmed off for this account"
+    if _claude_read_only_review_route(route):
+        return None
     if CLAUDE_EXACT_MODEL_RE.fullmatch(_configured_model_arg(route) or "") is None:
         return "route names a model alias instead of an exact model"
     return None
+
+
+def _claude_billing_override(names: Any) -> str | None:
+    """Name the first variable that can select another login, provider or model."""
+    found = sorted(
+        str(name) for name in names
+        if name == "CLAUDE_CONFIG_DIR" or str(name).startswith(CLAUDE_BILLING_ENV_PREFIXES)
+    )
+    return f"{found[0]} overrides the subscription login" if found else None
+
+
+def _claude_user_config_cost_defect() -> str | None:
+    """Check persisted choices `claude auth status` does not report; never their values."""
+    if (operator.HOME / ".config" / "anthropic").exists():
+        return "an Anthropic profile can replace the subscription login"
+    root = Path(os.environ.get(CLAUDE_AUTH_ROOT_ENV, str(operator.HOME / ".claude")))
+    try:
+        settings = json.loads((root / "settings.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return "Claude user settings are not readable"
+    environment = settings.get("env", {}) if isinstance(settings, dict) else None
+    if not isinstance(environment, dict):
+        return "Claude user settings are not readable"
+    if settings.get("fastMode", False) is not False:
+        return "fast mode bills usage credits"
+    if "apiKeyHelper" in settings:
+        return "apiKeyHelper overrides the subscription login"
+    return _claude_billing_override(environment)
 
 
 def _claude_launch_cost_defect(extra_argv: list[str]) -> str | None:
@@ -1538,8 +1568,7 @@ def _claude_launch_cost_defect(extra_argv: list[str]) -> str | None:
     ):
         return "launch environment is not observable"
     names = {line.split("=", 1)[0] for line in str(shown.get("stdout", "")).splitlines()}
-    found = sorted(names & CLAUDE_BILLING_ENV)
-    return f"{found[0]} overrides the subscription login" if found else None
+    return _claude_billing_override(names) or _claude_user_config_cost_defect()
 
 
 def _pool_gate(
@@ -2842,12 +2871,12 @@ CLAUDE_HARNESS_SURFACES = {
     "claude": "claude-code",
     "claude-code-cloud": "claude-code-cloud",
 }
+# Logins, providers, endpoints and model remaps all live under these names. A
+# plan-login run needs none of them, so the whole family is refused.
+CLAUDE_BILLING_ENV_PREFIXES = (
+    "ANTHROPIC_", "CLAUDE_CODE_API_KEY", "CLAUDE_CODE_OAUTH_", "CLAUDE_CODE_USE_",
+)
 # Each of these moves a Claude run off the plan login or onto another model.
-CLAUDE_BILLING_ENV = frozenset({
-    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
-    "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
-    "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CONFIG_DIR",
-})
 CLAUDE_COST_OPTIONS = frozenset({
     "--bare", "--fallback-model", "--model", "--setting-sources", "--settings",
 })
