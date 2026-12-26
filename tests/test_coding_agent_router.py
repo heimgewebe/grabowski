@@ -2447,7 +2447,8 @@ class CodingAgentRouterTests(unittest.TestCase):
         self._write_state()
 
         result = self._route(
-            "bounded-patch",
+            "complex-patch",
+            risk_flags=["high-risk"],
             changed_files=2,
             duration_minutes=30,
             novelty="medium",
@@ -2460,6 +2461,15 @@ class CodingAgentRouterTests(unittest.TestCase):
             result["scoped_writer"]["execution_eligible_if_separately_authorized"]
         )
         self.assertEqual(result["writer_route"], result["scoped_writer"]["route"])
+        # The Sonnet writers name a moving alias, which no event can prove.
+        alias_only = self._route(
+            "bounded-patch",
+            changed_files=2,
+            duration_minutes=30,
+            novelty="medium",
+        )
+        self.assertEqual(alias_only["executor"], "controller")
+        self.assertIsNone(alias_only["scoped_writer"])
 
     def test_candidate_effect_profile_remains_the_byte_compatible_default(self) -> None:
         implicit = self._route("bounded-patch")
@@ -2555,7 +2565,8 @@ class CodingAgentRouterTests(unittest.TestCase):
             router, "_rank_routes", side_effect=rank_routes_with_mixed_reviewers
         ):
             candidate = self._route(
-                "bounded-patch",
+                "complex-patch",
+                risk_flags=["high-risk"],
                 changed_files=2,
                 duration_minutes=30,
                 novelty="medium",
@@ -2563,7 +2574,8 @@ class CodingAgentRouterTests(unittest.TestCase):
                 effect_profile="candidate",
             )
             delivery = self._route(
-                "bounded-patch",
+                "complex-patch",
+                risk_flags=["high-risk"],
                 changed_files=2,
                 duration_minutes=30,
                 novelty="medium",
@@ -2600,7 +2612,8 @@ class CodingAgentRouterTests(unittest.TestCase):
             "requires an available independent reviewer route",
         ):
             self._route(
-                "bounded-patch",
+                "complex-patch",
+                risk_flags=["high-risk"],
                 changed_files=2,
                 duration_minutes=30,
                 novelty="medium",
@@ -3013,7 +3026,7 @@ class CodingAgentRouterTests(unittest.TestCase):
                 "complex-patch",
                 need_review=True,
                 novelty="medium",
-                risk_flags=[],
+                risk_flags=["high-risk"],
                 effect_profile="delivery",
             )
 
@@ -3057,7 +3070,8 @@ class CodingAgentRouterTests(unittest.TestCase):
                 "requires an available independent reviewer route",
             ):
                 self._route(
-                    "bounded-patch",
+                    "complex-patch",
+                    risk_flags=["high-risk"],
                     changed_files=2,
                     duration_minutes=30,
                     novelty="medium",
@@ -3083,7 +3097,7 @@ class CodingAgentRouterTests(unittest.TestCase):
     ) -> None:
         self._measure_claude()
         self._write_state()
-        result = self._route("complex-patch")
+        result = self._route("complex-patch", risk_flags=["high-risk"])
         self.assertEqual(result["decision"], "controller")
         self.assertEqual(result["controller"], "grabowski-primary")
         self.assertEqual(result["primary_role"], "controller-integrator")
@@ -3281,6 +3295,57 @@ class ClaudeProviderEventTests(unittest.TestCase):
         for other in ("claude-sonnet-5.5-review-high", "claude-sonnet-5-high"):
             self.assertEqual("degraded", self._health(other)["status"])
         self.assertEqual("degraded", self._health("claude-opus-5.6-cloud-high")["status"])
+
+    def _writer(self, task_class: str) -> dict:
+        ranked, _ = router._rank_routes(
+            task_class, self.catalog, self.state, changed_files=3, duration_minutes=60,
+            novelty="normal", risk_flags=["high-risk"], latency_priority=False,
+            reviewer=False, previous_group=None, previous_provider=None)
+        return next(item for item in ranked if item["route"] == "claude-opus-5.5-writer-high")
+
+    def _writer_admission(self) -> dict:
+        self._write_state()
+        route = next(item for item in self.catalog["routes"]
+                     if item["id"] == "claude-opus-5.5-writer-high")
+        return router.coding_agent_pre_dispatch_admission(
+            [*route["argv_prefix"], "-p", "Edit files"])
+
+    def test_writer_selection_needs_the_same_exact_execution(self) -> None:
+        # A positive quota alone, or one measured on another model, is not enough.
+        self._probe_claude_login()
+        info = self._info()
+        for changes, proven in (
+            ({"model": "claude-sonnet-5-5"}, False),
+            ({"execution_verified": False}, False),
+            ({}, True),
+        ):
+            self._store(self._project(info, **changes))
+            self.assertEqual((True, ["remaining=0.55"]), self._gate()[:2])
+            for task_class in ("architecture", "complex-patch", "deep-debug", "migration"):
+                with self.subTest(changes=changes, task_class=task_class):
+                    writer = self._writer(task_class)
+                    self.assertEqual("scoped-writer", writer["route_role"])
+                    self.assertIs(
+                        proven, writer["execution_eligible_if_separately_authorized"])
+                    exclusion = router._automatic_scoped_writer_exclusion_reason(writer)
+                    self.assertIs(proven, exclusion is None)
+            with self.subTest(changes=changes, stage="pre-dispatch"):
+                admission = self._writer_admission()
+                self.assertIs(proven, admission["admitted"], admission)
+                self.assertIs(
+                    not proven,
+                    router.CLAUDE_UNPROVEN_WRITER_REASON
+                    in admission["quota_pools"][0]["reasons"])
+
+    def test_other_model_event_keeps_the_read_only_review(self) -> None:
+        self._probe_claude_login()
+        self._store(self._project(self._info(), model="claude-sonnet-5-5"))
+        self._write_state()
+        review = next(item for item in self.catalog["routes"]
+                      if item["id"] == "claude-opus-5.5-high")
+        admission = router.coding_agent_pre_dispatch_admission(
+            [*review["argv_prefix"], "-p", "Review"])
+        self.assertTrue(admission["admitted"], admission)
 
     def _assert_unknown(self, reason: str) -> None:
         opaque = (True, ["quota is opaque"], 0.55, False)

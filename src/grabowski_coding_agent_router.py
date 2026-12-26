@@ -1482,6 +1482,23 @@ def _effective_pool(
     return pool
 
 
+def _claude_read_only_review_route(route: dict[str, Any]) -> bool:
+    return (
+        route.get("harness") == "claude"
+        and route.get("review_only") is True
+        and _route_uses_plan_mode(route)
+    )
+
+
+def _claude_unproven_writer(route: dict[str, Any], state: dict[str, Any]) -> bool:
+    """A quota measured on one Claude model never opens a writer on another."""
+    return (
+        route.get("harness") in CLAUDE_HARNESS_SURFACES
+        and not _claude_read_only_review_route(route)
+        and not _claude_exact_execution_proven(route, state)
+    )
+
+
 def _bounded_opaque_claude_review(
     route: dict[str, Any], pool_id: str, allowed: bool,
     reasons: list[str], execution_eligible: bool,
@@ -1491,10 +1508,8 @@ def _bounded_opaque_claude_review(
         allowed and not execution_eligible
         and pool_id == "claude-pro"
         and reasons == ["quota is opaque"]
-        and route.get("harness") == "claude"
-        and route.get("review_only") is True
         and route.get("paid_only") is not True
-        and _route_uses_plan_mode(route)
+        and _claude_read_only_review_route(route)
     )
 
 
@@ -2053,6 +2068,9 @@ def _score_route(
         ):
             pool_execution = True
             reasons.append("claude-pro: bounded read-only review attempt allowed with opaque quota")
+        if pool_execution and _claude_unproven_writer(route, state):
+            pool_execution = False
+            reasons.append(f"{pool_id}: {CLAUDE_UNPROVEN_WRITER_REASON}")
         execution_eligible = execution_eligible and pool_execution
         if not allowed:
             return (
@@ -2618,6 +2636,11 @@ def coding_agent_pre_dispatch_admission(argv: list[str]) -> dict[str, Any]:
         ):
             execution_eligible = True
             reasons = [*reasons, "bounded read-only Claude Pro subscription review"]
+        if execution_eligible and any(
+            _claude_unproven_writer(route, runtime_state) for route in enabled
+        ):
+            execution_eligible = False
+            reasons = [*reasons, CLAUDE_UNPROVEN_WRITER_REASON]
         effective = _effective_pool(pool_id, catalog, runtime_state)
         pool_evidence.append(
             {
@@ -2793,6 +2816,9 @@ CLAUDE_EVENT_SURFACES = {
 CLAUDE_EVENT_POOLS = frozenset(pool for pool, _ in CLAUDE_EVENT_SURFACES.values())
 # Only a run that Grabowski launched and captured itself can carry admission.
 CLAUDE_ADMITTING_PROVENANCE = "local-bound-run"
+CLAUDE_UNPROVEN_WRITER_REASON = (
+    "no fresh verified execution of this exact model; writer stays advisory"
+)
 CLOUD_ROUTE_REASON = (
     "session-bound cloud route: relayed provider events are advisory and never admit"
 )
