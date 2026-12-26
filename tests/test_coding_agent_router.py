@@ -3282,6 +3282,9 @@ class ClaudeProviderEventTests(unittest.TestCase):
             (self._info(status="rejected"), "provider_rejected"),
             (self._info(status="rejected", unifiedWindows=None), "provider_rejected"),
             (self._info(isUsingOverage=True), "paid_overage_in_use"),
+            (self._info(status="rejected", rateLimitType=[]), "provider_rejected"),
+            (self._info(status="rejected", unifiedWindows={
+                "five_hour": {"utilization": 10**400}}), "provider_rejected"),
         ):
             with self.subTest(reason=reason):
                 observed = self._project(info)

@@ -2761,6 +2761,35 @@ class ClaudeReviewStreamTests(unittest.TestCase):
                 self.assertEqual("unknown", receipt["provider_quota_observation"]["status"])
                 record.assert_called_once()
 
+    def test_main_turns_a_failed_projection_into_missing_evidence(self) -> None:
+        import grabowski_coding_agent_router as router
+
+        real = router.project_claude_rate_limit
+
+        def project(info: Any, **binding: Any) -> dict:
+            if info is not None:
+                raise TypeError("unprojectable")
+            return real(info, **binding)
+
+        finding = {"severity": "P2", "path": "a", "line": 1, "evidence": "e",
+                   "impact": "i", "minimal_fix": "f"}
+        with mock.patch.object(router, "project_claude_rate_limit", side_effect=project):
+            for verdict, findings in (("PASS", []), ("NEEDS_CHANGE", [finding])):
+                with self.subTest(verdict=verdict):
+                    records = self._records()
+                    records[-1]["structured_output"] = {
+                        "verdict": verdict, "findings": findings}
+                    status, receipt, record = self._run_main(
+                        stream_bytes(records), accounts=["d" * 64] * 2)
+                    self.assertEqual((0, verdict, len(findings)), (
+                        status, receipt["verdict"], len(receipt["findings"])))
+                    observation = receipt["provider_quota_observation"]
+                    self.assertEqual("unknown", observation["status"])
+                    self.assertFalse(observation["execution_verified"])
+                    record.assert_called_once()
+                    self.assertEqual((None,), record.call_args.args)
+                    self.assertFalse(record.call_args.kwargs["execution_verified"])
+
     def test_quota_recording_failure_never_changes_the_review(self) -> None:
         with mock.patch.object(role, "_record_claude_quota_evidence", wraps=(
             role._record_claude_quota_evidence)):

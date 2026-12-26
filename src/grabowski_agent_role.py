@@ -2200,10 +2200,20 @@ def main(argv: list[str] | None = None) -> int:
     if claude_quota_evidence is not None:
         from grabowski_coding_agent_router import project_claude_rate_limit
 
-        payload["provider_quota_observation"] = project_claude_rate_limit(
-            claude_quota_evidence["info"],
-            **{key: value for key, value in claude_quota_evidence.items() if key != "info"},
-        )
+        def project_quota() -> dict[str, Any]:
+            binding = {k: v for k, v in claude_quota_evidence.items() if k != "info"}
+            return project_claude_rate_limit(claude_quota_evidence["info"], **binding)
+
+        try:
+            payload["provider_quota_observation"] = project_quota()
+        except (ArithmeticError, LookupError, TypeError, ValueError):
+            # The review is already delivered. An unprojectable event only costs
+            # the measurement, and recording it as missing drops older evidence.
+            claude_quota_evidence.update(
+                info=None, session_id=None, execution_verified=False,
+                observed_at=datetime.now(timezone.utc),
+            )
+            payload["provider_quota_observation"] = project_quota()
     if check_index and postflight_error_type is None:
         payload["index_visibility"] = VALIDATION_INDEX_CHECK
     if completed.output_limit_exceeded:
