@@ -25,7 +25,10 @@ import stat
 import subprocess
 from typing import Any, Iterator
 
-import grabowski_operator as operator
+try:
+    import grabowski_operator_core as operator
+except ModuleNotFoundError:
+    import grabowski_operator as operator
 from grabowski_redaction import redact_sensitive_text
 
 
