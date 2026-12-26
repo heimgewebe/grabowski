@@ -621,12 +621,12 @@ GRIP_SPECS: dict[str, GripSpec] = {
         name="agent-session-message",
         version="1.0",
         summary=(
-            "Bind a Claude Code cloud session to its own Bureau run, deliver one message to exactly "
-            "that session without a local task or lease, and record the recipient's confirmation."
+            "Name one existing Claude Code cloud session as an authorized target, deliver one message to "
+            "exactly that session without a local task or lease, and record the recipient's confirmation."
         ),
         effect=MUTATING,
-        required_parameters=("action", "run_id", "worker_id", "session_id"),
-        acceptance_ids=("server-principal-bound", "session-run-bound", "delivery-outcome-explicit"),
+        required_parameters=("action", "session_id"),
+        acceptance_ids=("server-principal-bound", "target-bound", "delivery-outcome-explicit"),
         runner="agent_session_message",
     ),
     "reposkop-retirement-surface-observe": GripSpec(
@@ -1222,7 +1222,7 @@ GRIP_SURFACE_TARGETS = {
     "browser-semantic-observe": "one canonical semantic browser observation",
     "browser-semantic-act": "one snapshot-bound canonical semantic browser action",
     "connector-snapshot-bind": "one connector client snapshot receipt",
-    "agent-session-message": "one existing Claude Code cloud session bound to one open Bureau run",
+    "agent-session-message": "one existing Claude Code cloud session named by an operator connector",
     "reposkop-retirement-surface-observe": (
         "one ChatGPT Reposkop retirement observation bound to server connector identity"
     ),
@@ -1421,8 +1421,10 @@ GRIP_CONDITIONAL_PRECONDITIONS = {
         "blocked and delegated outcomes may not carry closure_classification",
     ),
     "agent-session-message": (
-        "action is bind, send, confirm or status; only the receiving cloud session may bind and confirm; "
-        "bind needs the worker_id Bureau names for an open run and cannot be changed afterwards",
+        "action is bind, unbind, send, confirm or status; only primary or claude-code may bind and unbind, "
+        "bind needs authorization, a reference to the owner instruction that names this session",
+        "run_id and worker_id are optional together; when given, Bureau must name that worker for an open run "
+        "and no other session, and the same pair is repeated in every later action",
         "send adds delivery_id and message, confirm adds delivery_id, the token from the message and an optional note, "
         "status adds delivery_id",
         "a message grants no approval, write access or lease; any repository write by the recipient keeps its own gates",
@@ -5000,9 +5002,9 @@ def _run_agent_session_message(
     try:
         output = delivery.perform(request, connector_id=connector_id)
     except delivery.SessionDeliveryError as exc:
-        _check(receipt, "session-run-bound", "fail", str(exc))
+        _check(receipt, "target-bound", "fail", str(exc))
         raise GripPreflightError(str(exc)) from exc
-    _check(receipt, "session-run-bound", "pass", str(output["run_id"]))
+    _check(receipt, "target-bound", "pass", str(output["session_id"]))
     undelivered = output["action"] == "send" and output["state"] not in {"sent", "confirmed"}
     _check(
         receipt, "delivery-outcome-explicit", "fail" if undelivered else "pass",

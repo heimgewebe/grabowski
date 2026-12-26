@@ -27,12 +27,12 @@ This mode reads a protected branch as a source identity only. All existing SSH i
 
 ## Messages to an existing Claude Code cloud session
 
-`agent-session-message` hands one follow-up to a cloud session that already works a Bureau run. It writes nothing in a local checkout, so it creates no task, lease, worktree or session. Starting `claude --cloud <session>` as a task is refused, because that would claim the working directory it never touches. `claude --cloud "<description>"` starts a new session and keeps the ordinary agent rules.
+`agent-session-message` hands one follow-up to an existing cloud session. It writes nothing in a local checkout, so it creates no task, lease, worktree or session. Every action names the target: `session_id`, and for a session that works a Bureau run also `run_id` and `worker_id`. A project session without a run needs only `session_id`; no write job has to be invented for it.
 
-1. The receiving session binds itself once: `action: bind` with `run_id`, `worker_id` and `session_id`. Bureau must name that worker for an open run. The binding cannot be changed.
-2. A sender uses `action: send` with the same three fields, a `delivery_id` and the `message`. A closed run, another session or a login that could bill beyond the plan is refused before anything leaves the host.
-3. The recipient confirms with `action: confirm` and the token that only the delivered message contains, optionally with a `note`.
-4. `action: status` returns the state of one delivery.
+1. An operator connector (`primary` or `claude-code`) authorizes the target once: `action: bind` with `authorization`, a reference to the owner instruction that names this session. The cloud connector cannot bind, because all cloud sessions share it and its own claim proves nothing. For a run, Bureau must name that worker for an open run and must not name another session.
+2. A sender uses `action: send` with the target, a `delivery_id` and the `message`. An unbound or different session, a closed or unobservable run and a login that could bill beyond the plan are refused before anything leaves the host.
+3. The recipient confirms with `action: confirm` and the token that only the delivered message contains, optionally with a `note`. This needs Grabowski in the receiving session; without it the state stays `sent`.
+4. `action: status` returns the state of one delivery. `action: unbind` withdraws a wrong or outdated target and keeps its history.
 
 | State | Meaning |
 | --- | --- |
@@ -41,4 +41,6 @@ This mode reads a protected branch as a source identity only. All existing SSH i
 | `not_sent` | The CLI did not start, or it named the session as missing or archived. A new `delivery_id` is safe. |
 | `outcome_unknown` | Timeout, interruption or an unclear answer. The message may have arrived; it is never posted again. |
 
-Repeating a `send` with the same `delivery_id` returns the stored state. A message is not an approval by the owner and grants no write access. All cloud sessions share one connector identity, so Grabowski proves the run, its worker and possession of the token, not which cloud session made a call.
+Repeating a `send` with the same `delivery_id` returns the stored state. A message is not an approval by the owner and grants no write access; `confirmed` shows receipt, not that the work was done.
+
+Starting `claude -p --cloud <session>` as a task still works under the ordinary rules for local agents. It asks for the repository of its working directory and is therefore blocked while another writer holds it. It also lacks the target, cost and repeat checks above, so prefer the grip.

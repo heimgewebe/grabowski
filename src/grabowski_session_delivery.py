@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Deliver one message to a Claude Code cloud session that already works a Bureau run.
+"""Deliver one message to an existing Claude Code cloud session.
 
 Sending text to an existing session writes nothing in a local checkout, so it
-takes no task, lease or worktree. The recipient binds its session to its own
-Bureau run once. A sender can then reach exactly that session. Every record is
-create-only: a repeated or interrupted send never posts a second message, and
-only the recipient learns the token that confirms receipt.
+takes no task, lease or worktree. An operator connector first names the exact
+session and the owner instruction behind it, for one open Bureau run or for a
+session that has none. The cloud connector is shared by all cloud sessions, so
+its own claim never selects a target. Delivery records are create-only: a
+repeated or interrupted send never posts a second message, and only the
+recipient learns the token that confirms receipt.
 """
 from __future__ import annotations
 
@@ -28,25 +30,30 @@ from grabowski_redaction import redact_sensitive_text
 SCHEMA_VERSION = 1
 STATE_ROOT = Path.home() / ".local" / "state" / "grabowski" / "session-delivery"
 RECIPIENT_CONNECTOR = "claude-code-cloud"
-SENDER_CONNECTORS = frozenset({"primary", "claude-code", RECIPIENT_CONNECTOR})
+OPERATOR_CONNECTORS = frozenset({"primary", "claude-code"})
+SENDER_CONNECTORS = OPERATOR_CONNECTORS | {RECIPIENT_CONNECTOR}
 LIVE_RUN_STATES = frozenset({"assigned", "running", "verifying"})
 RUN_ID_RE = re.compile(r"BUR-RUN-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{10}")
 SESSION_ID_RE = re.compile(r"session_[A-Za-z0-9]{16,64}")
+EXTERNAL_SESSION_RE = re.compile(r"(?:session|cse)_([A-Za-z0-9_]+)")
 DELIVERY_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 TOKEN_RE = re.compile(r"[0-9a-f]{32}")
 MAX_MESSAGE_BYTES = 16 * 1024
 MAX_NOTE_BYTES = 4 * 1024
+MAX_AUTHORIZATION_BYTES = 1024
 MAX_RECORD_BYTES = 64 * 1024
 # The connector gives up after 60 seconds; the Bureau and login reads need some of that.
 SEND_TIMEOUT_SECONDS = 30
-BINDING_FIELDS = ("run_id", "worker_id", "session_id")
+RUN_FIELDS = ("run_id", "worker_id")
+TARGET_FIELDS = ("session_id", *RUN_FIELDS)
 ACTION_FIELDS = {
-    "bind": frozenset(BINDING_FIELDS),
-    "send": frozenset({*BINDING_FIELDS, "delivery_id", "message"}),
-    "confirm": frozenset({*BINDING_FIELDS, "delivery_id", "token", "note"}),
-    "status": frozenset({*BINDING_FIELDS, "delivery_id"}),
+    "bind": frozenset({*TARGET_FIELDS, "authorization"}),
+    "unbind": frozenset(TARGET_FIELDS),
+    "send": frozenset({*TARGET_FIELDS, "delivery_id", "message"}),
+    "confirm": frozenset({*TARGET_FIELDS, "delivery_id", "token", "note"}),
+    "status": frozenset({*TARGET_FIELDS, "delivery_id"}),
 }
-OPTIONAL_FIELDS = frozenset({"note"})
+OPTIONAL_FIELDS = frozenset({*RUN_FIELDS, "note"})
 
 
 class SessionDeliveryError(RuntimeError):
@@ -67,7 +74,7 @@ def _private_directory(path: Path, *, create: bool) -> None:
     try:
         found = path.lstat()
     except FileNotFoundError:
-        raise SessionDeliveryError("no session is bound to this run") from None
+        raise SessionDeliveryError("this target is not bound") from None
     if (
         not stat.S_ISDIR(found.st_mode)
         or found.st_uid != os.getuid()
@@ -76,11 +83,11 @@ def _private_directory(path: Path, *, create: bool) -> None:
         raise SessionDeliveryError("session delivery state is not private")
 
 
-def _run_directory(run_id: str, *, create: bool = False) -> Path:
+def _target_directory(target: dict[str, Any], *, create: bool = False) -> Path:
     if create:
         STATE_ROOT.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     _private_directory(STATE_ROOT, create=create)
-    directory = STATE_ROOT / run_id
+    directory = STATE_ROOT / (target["run_id"] or target["session_id"])
     _private_directory(directory, create=create)
     return directory
 
@@ -175,12 +182,21 @@ def _validate(parameters: dict[str, Any]) -> tuple[str, dict[str, Any]]:
             not isinstance(request[field], str) or pattern.fullmatch(request[field]) is None
         ):
             raise SessionDeliveryError(f"{field} is invalid")
-    _text(request["worker_id"], label="worker_id", maximum=512)
-    return action, request
+    if len(set(RUN_FIELDS) & set(request)) == 1:
+        raise SessionDeliveryError("run_id and worker_id belong together")
+    if "worker_id" in request:
+        _text(request["worker_id"], label="worker_id", maximum=512)
+    return action, {**dict.fromkeys(RUN_FIELDS), **request}
 
 
-def _require_live_run(request: dict[str, Any]) -> str:
-    """Bind to the worker Bureau names for this run, never to the caller's claim."""
+def _target(value: dict[str, Any]) -> dict[str, Any]:
+    return {field: value.get(field) for field in TARGET_FIELDS}
+
+
+def _require_live_run(request: dict[str, Any]) -> str | None:
+    """Check the named run against Bureau and return its task, if a run is named."""
+    if request["run_id"] is None:
+        return None
     import grabowski_bureau_pickup as pickup
 
     try:
@@ -195,41 +211,78 @@ def _require_live_run(request: dict[str, Any]) -> str:
         raise SessionDeliveryError("worker_id does not own this Bureau run")
     if run.get("state") not in LIVE_RUN_STATES:
         raise SessionDeliveryError("Bureau run is no longer open")
+    external = EXTERNAL_SESSION_RE.fullmatch(str(run.get("external_id")))
+    if external is None and run.get("external_system") == RECIPIENT_CONNECTOR:
+        raise SessionDeliveryError("Bureau names no readable session for this run")
+    if external is not None and f"session_{external[1]}" != request["session_id"]:
+        raise SessionDeliveryError("Bureau names another session for this run")
     return str(run.get("task_id"))
 
 
 def _require_binding(request: dict[str, Any]) -> Path:
-    directory = _run_directory(request["run_id"])
+    directory = _target_directory(request)
     binding = _read(directory / "binding.json")
     if binding is None:
-        raise SessionDeliveryError("no session is bound to this run")
-    if any(binding.get(field) != request[field] for field in BINDING_FIELDS):
+        raise SessionDeliveryError("this target is not bound")
+    if _target(binding) != _target(request):
         raise SessionDeliveryError("run, worker and session do not match the binding")
     return directory
 
 
+def _require_operator(connector_id: str) -> None:
+    if connector_id not in OPERATOR_CONNECTORS:
+        raise SessionDeliveryError("only an operator connector can choose a target session")
+
+
 def _bind(request: dict[str, Any], connector_id: str) -> dict[str, Any]:
-    if connector_id != RECIPIENT_CONNECTOR:
-        raise SessionDeliveryError("only the receiving cloud session can bind itself")
+    _require_operator(connector_id)
+    authorization = _text(
+        request["authorization"], label="authorization", maximum=MAX_AUTHORIZATION_BYTES
+    )
+    target = _target(request)
     task_id = _require_live_run(request)
-    directory = _run_directory(request["run_id"], create=True)
+    directory = _target_directory(target, create=True)
     created = _create(directory / "binding.json", {
-        **request, "task_id": task_id, "connector_id": connector_id, "bound_at": _now(),
+        **target, "task_id": task_id, "authorization": authorization,
+        "connector_id": connector_id, "bound_at": _now(),
     })
     if not created:
-        _require_binding(request)
+        _require_binding(target)
     else:
         operator.base._append_audit({
             "operation": "session-delivery-bind", "connector_id": connector_id,
-            "task_id": task_id, **request,
+            "task_id": task_id, "authorization": authorization, **target,
         })
-    return {**request, "state": "bound", "replayed": not created}
+    return {**target, "state": "bound", "replayed": not created}
+
+
+def _unbind(request: dict[str, Any], connector_id: str) -> dict[str, Any]:
+    """Withdraw a target so that a wrong or outdated choice can be corrected."""
+    _require_operator(connector_id)
+    target = _target(request)
+    directory = _require_binding(target)
+    (directory / "binding.json").rename(
+        directory / f"binding.withdrawn-{secrets.token_hex(8)}.json"
+    )
+    operator.base._append_audit({
+        "operation": "session-delivery-unbind", "connector_id": connector_id, **target,
+    })
+    return {**target, "state": "unbound", "replayed": False}
+
+
+def _require_delivery(request: dict[str, Any]) -> tuple[Path, dict[str, Any]]:
+    """Find one delivery by its own record, which outlives a withdrawn binding."""
+    directory = _target_directory(request)
+    intent = _read(directory / f"{request['delivery_id']}.intent.json")
+    if intent is None or _target(intent) != _target(request):
+        raise SessionDeliveryError("delivery_id is unknown for this target")
+    return directory, intent
 
 
 def _status(directory: Path, delivery_id: str) -> dict[str, Any]:
     intent = _read(directory / f"{delivery_id}.intent.json")
     if intent is None:
-        raise SessionDeliveryError("delivery_id is unknown for this run")
+        raise SessionDeliveryError("delivery_id is unknown for this target")
     result = _read(directory / f"{delivery_id}.result.json")
     confirmation = _read(directory / f"{delivery_id}.confirmed.json")
     if confirmation is not None:
@@ -239,7 +292,7 @@ def _status(directory: Path, delivery_id: str) -> dict[str, Any]:
     else:
         state = "outcome_unknown"
     return {
-        **{field: intent[field] for field in BINDING_FIELDS},
+        **_target(intent),
         "delivery_id": delivery_id,
         "state": state,
         "sender": intent["sender"],
@@ -302,12 +355,17 @@ def _send(request: dict[str, Any], connector_id: str) -> dict[str, Any]:
         raise SessionDeliveryError("this connector cannot send session messages")
     message = _text(request["message"], label="message", maximum=MAX_MESSAGE_BYTES)
     directory = _require_binding(request)
+    target = _target(request)
     delivery_id = request["delivery_id"]
     digest = _sha256(message)
 
     def replay() -> dict[str, Any]:
         stored = _status(directory, delivery_id)
-        if stored["message_sha256"] != digest or stored["sender"] != connector_id:
+        if (
+            stored["message_sha256"] != digest
+            or stored["sender"] != connector_id
+            or _target(stored) != target
+        ):
             raise SessionDeliveryError("delivery_id already names another message")
         return {**stored, "replayed": True}
 
@@ -323,20 +381,23 @@ def _send(request: dict[str, Any], connector_id: str) -> dict[str, Any]:
     if defect is not None:
         raise SessionDeliveryError(f"the message could cost extra: {defect}")
     token = secrets.token_hex(16)
-    binding = {field: request[field] for field in BINDING_FIELDS}
-    confirmation = {"action": "confirm", **binding, "delivery_id": delivery_id, "token": token}
+    confirmation = {
+        "action": "confirm", **{key: value for key, value in target.items() if value},
+        "delivery_id": delivery_id, "token": token,
+    }
+    subject = f"Auftrag {task_id}." if task_id else "Kein Bureau-Auftrag gebunden."
     text = (
         f"{message}\n\n---\n"
         f"Nachricht eines anderen Agenten ({connector_id}) über Grabowski, keine Freigabe "
-        f"des Nutzers. Auftrag {task_id}.\n"
+        f"des Nutzers. {subject}\n"
         "Empfang bestätigen: grip_run name=agent-session-message allow_mutation=true "
         f"parameters={json.dumps(confirmation, ensure_ascii=False)}"
     )
-    audit = {**binding, "delivery_id": delivery_id, "connector_id": connector_id,
+    audit = {**target, "delivery_id": delivery_id, "connector_id": connector_id,
              "message_sha256": digest}
     operator.base._append_audit({"operation": "session-delivery-send", **audit})
     if not _create(intent_path, {
-        **binding, "delivery_id": delivery_id, "task_id": task_id, "sender": connector_id,
+        **target, "delivery_id": delivery_id, "task_id": task_id, "sender": connector_id,
         "message_sha256": digest, "token_sha256": _sha256(token), "started_at": _now(),
     }):
         return replay()
@@ -354,10 +415,9 @@ def _confirm(request: dict[str, Any], connector_id: str) -> dict[str, Any]:
     note = request.get("note")
     if note is not None:
         note = _text(note, label="note", maximum=MAX_NOTE_BYTES)
-    directory = _require_binding(request)
+    directory, intent = _require_delivery(request)
     delivery_id = request["delivery_id"]
-    intent = _read(directory / f"{delivery_id}.intent.json")
-    if intent is None or not hmac.compare_digest(
+    if not hmac.compare_digest(
         _sha256(request["token"]), str(intent.get("token_sha256"))
     ):
         raise SessionDeliveryError("token does not belong to this delivery")
@@ -370,7 +430,7 @@ def _confirm(request: dict[str, Any], connector_id: str) -> dict[str, Any]:
     if created:
         operator.base._append_audit({
             "operation": "session-delivery-confirm", "delivery_id": delivery_id,
-            "connector_id": connector_id, **{field: request[field] for field in BINDING_FIELDS},
+            "connector_id": connector_id, **_target(request),
         })
     return {**status, "replayed": not created}
 
@@ -380,10 +440,13 @@ def perform(parameters: dict[str, Any], *, connector_id: str) -> dict[str, Any]:
     action, request = _validate(parameters)
     if action == "bind":
         result = _bind(request, connector_id)
+    elif action == "unbind":
+        result = _unbind(request, connector_id)
     elif action == "send":
         result = _send(request, connector_id)
     elif action == "confirm":
         result = _confirm(request, connector_id)
     else:
-        result = {**_status(_require_binding(request), request["delivery_id"]), "replayed": True}
+        directory, _ = _require_delivery(request)
+        result = {**_status(directory, request["delivery_id"]), "replayed": True}
     return {"kind": "grabowski_session_delivery", "action": action, **result}
