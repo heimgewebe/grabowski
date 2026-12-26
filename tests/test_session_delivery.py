@@ -103,20 +103,31 @@ class SessionDeliveryTests(unittest.TestCase):
         self.bind()
         barrier = threading.Barrier(4)
         results: list[dict] = []
+        busy: list[str] = []
 
         def attempt(environment: dict) -> None:
             barrier.wait(5)
 
         self.cost.side_effect = attempt
-        threads = [threading.Thread(target=lambda: results.append(self.send())) for _ in range(4)]
+
+        def run() -> None:
+            try:
+                results.append(self.send())
+            except delivery.SessionDeliveryError as exc:
+                busy.append(str(exc))
+
+        threads = [threading.Thread(target=run) for _ in range(4)]
         for thread in threads:
             thread.start()
         for thread in threads:
             thread.join(10)
 
-        self.assertEqual(4, len(results))
+        self.assertEqual(4, len(results) + len(busy))
+        self.assertTrue(all("is running" in item for item in busy), busy)
         self.assertEqual(1, self.cli.call_count)
-        self.assertEqual(3, sum(item["replayed"] for item in results))
+        self.assertEqual(1, sum(not item["replayed"] for item in results))
+        self.cost.side_effect = None
+        self.assertTrue(self.send()["replayed"])
 
     def test_timeout_stays_unknown_is_never_resent_and_can_still_be_confirmed(self) -> None:
         self.bind()
@@ -201,6 +212,42 @@ class SessionDeliveryTests(unittest.TestCase):
         self.assertEqual("bound", self.bind()["state"])
         self.assertEqual("sent", self.send()["state"])
         self.assertEqual(1, len(list(self.root.rglob("binding.withdrawn-*.json"))))
+
+    def test_withdrawal_during_the_checks_stops_the_message(self) -> None:
+        self.bind()
+        unbind = {"action": "unbind", **BINDING}
+        self.cost.side_effect = lambda environment: (
+            delivery.perform(unbind, connector_id="primary"), None
+        )[1]
+        with self.assertRaisesRegex(delivery.SessionDeliveryError, "not bound"):
+            self.send()
+        self.cli.assert_not_called()
+
+    def test_run_that_ends_during_the_cost_check_stops_the_message(self) -> None:
+        self.bind()
+        self.cost.side_effect = lambda environment: self.run_state.update(state="succeeded")
+        with self.assertRaisesRegex(delivery.SessionDeliveryError, "no longer open"):
+            self.send()
+        self.cli.assert_not_called()
+
+    def test_target_cannot_change_while_the_message_leaves(self) -> None:
+        self.bind()
+        refused: list[str] = []
+
+        def leave(*args: object, **kwargs: object) -> subprocess.CompletedProcess:
+            for request in (
+                {"action": "unbind", **BINDING},
+                {"action": "bind", **BINDING, "authorization": "neu"},
+            ):
+                with self.assertRaisesRegex(delivery.SessionDeliveryError, "is running"):
+                    delivery.perform(request, connector_id="primary")
+                refused.append(request["action"])
+            return subprocess.CompletedProcess([], 0, SENT, "")
+
+        self.cli.side_effect = leave
+        self.assertEqual("sent", self.send()["state"])
+        self.assertEqual(["unbind", "bind"], refused)
+        delivery.perform({"action": "unbind", **BINDING}, connector_id="primary")
 
     def test_delivery_stays_readable_but_not_repeatable_after_withdrawal(self) -> None:
         self.bind()

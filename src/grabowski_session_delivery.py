@@ -11,7 +11,9 @@ recipient learns the token that confirms receipt.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 import hmac
 import json
@@ -21,7 +23,7 @@ import re
 import secrets
 import stat
 import subprocess
-from typing import Any
+from typing import Any, Iterator
 
 import grabowski_operator as operator
 from grabowski_redaction import redact_sensitive_text
@@ -90,6 +92,24 @@ def _target_directory(target: dict[str, Any], *, create: bool = False) -> Path:
     directory = STATE_ROOT / (target["run_id"] or target["session_id"])
     _private_directory(directory, create=create)
     return directory
+
+
+@contextmanager
+def _locked(directory: Path) -> Iterator[None]:
+    """Keep a target unchanged from its last binding check until the CLI returned."""
+    descriptor = os.open(
+        directory / "target.lock", os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600
+    )
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise SessionDeliveryError(
+                "another request for this target is running; repeat this one afterwards"
+            ) from exc
+        yield
+    finally:
+        os.close(descriptor)
 
 
 def _read(path: Path) -> dict[str, Any] | None:
@@ -242,13 +262,14 @@ def _bind(request: dict[str, Any], connector_id: str) -> dict[str, Any]:
     target = _target(request)
     task_id = _require_live_run(request)
     directory = _target_directory(target, create=True)
-    created = _create(directory / "binding.json", {
-        **target, "task_id": task_id, "authorization": authorization,
-        "connector_id": connector_id, "bound_at": _now(),
-    })
-    if not created:
-        _require_binding(target)
-    else:
+    with _locked(directory):
+        created = _create(directory / "binding.json", {
+            **target, "task_id": task_id, "authorization": authorization,
+            "connector_id": connector_id, "bound_at": _now(),
+        })
+        if not created:
+            _require_binding(target)
+    if created:
         operator.base._append_audit({
             "operation": "session-delivery-bind", "connector_id": connector_id,
             "task_id": task_id, "authorization": authorization, **target,
@@ -260,10 +281,11 @@ def _unbind(request: dict[str, Any], connector_id: str) -> dict[str, Any]:
     """Withdraw a target so that a wrong or outdated choice can be corrected."""
     _require_operator(connector_id)
     target = _target(request)
-    directory = _require_binding(target)
-    (directory / "binding.json").rename(
-        directory / f"binding.withdrawn-{secrets.token_hex(8)}.json"
-    )
+    with _locked(_target_directory(target)):
+        directory = _require_binding(target)
+        (directory / "binding.json").rename(
+            directory / f"binding.withdrawn-{secrets.token_hex(8)}.json"
+        )
     operator.base._append_audit({
         "operation": "session-delivery-unbind", "connector_id": connector_id, **target,
     })
@@ -372,7 +394,6 @@ def _send(request: dict[str, Any], connector_id: str) -> dict[str, Any]:
     intent_path = directory / f"{delivery_id}.intent.json"
     if _read(intent_path) is not None:
         return replay()
-    task_id = _require_live_run(request)
 
     from grabowski_coding_agent_router import claude_message_cost_defect
 
@@ -385,24 +406,30 @@ def _send(request: dict[str, Any], connector_id: str) -> dict[str, Any]:
         "action": "confirm", **{key: value for key, value in target.items() if value},
         "delivery_id": delivery_id, "token": token,
     }
-    subject = f"Auftrag {task_id}." if task_id else "Kein Bureau-Auftrag gebunden."
-    text = (
-        f"{message}\n\n---\n"
-        f"Nachricht eines anderen Agenten ({connector_id}) über Grabowski, keine Freigabe "
-        f"des Nutzers. {subject}\n"
-        "Empfang bestätigen: grip_run name=agent-session-message allow_mutation=true "
-        f"parameters={json.dumps(confirmation, ensure_ascii=False)}"
-    )
     audit = {**target, "delivery_id": delivery_id, "connector_id": connector_id,
              "message_sha256": digest}
-    operator.base._append_audit({"operation": "session-delivery-send", **audit})
-    if not _create(intent_path, {
-        **target, "delivery_id": delivery_id, "task_id": task_id, "sender": connector_id,
-        "message_sha256": digest, "token_sha256": _sha256(token), "started_at": _now(),
-    }):
-        return replay()
-    result = _dispatch(text, request["session_id"], environment)
-    _create(directory / f"{delivery_id}.result.json", {**result, "finished_at": _now()})
+    with _locked(directory):
+        # The cost check takes seconds; run and binding may have ended meanwhile.
+        task_id = _require_live_run(request)
+        _require_binding(request)
+        subject = f"Auftrag {task_id}." if task_id else "Kein Bureau-Auftrag gebunden."
+        text = (
+            f"{message}\n\n---\n"
+            f"Nachricht eines anderen Agenten ({connector_id}) über Grabowski, keine Freigabe "
+            f"des Nutzers. {subject}\n"
+            "Empfang bestätigen: grip_run name=agent-session-message allow_mutation=true "
+            f"parameters={json.dumps(confirmation, ensure_ascii=False)}"
+        )
+        if _read(intent_path) is not None:
+            return replay()
+        operator.base._append_audit({"operation": "session-delivery-send", **audit})
+        if not _create(intent_path, {
+            **target, "delivery_id": delivery_id, "task_id": task_id, "sender": connector_id,
+            "message_sha256": digest, "token_sha256": _sha256(token), "started_at": _now(),
+        }):
+            return replay()
+        result = _dispatch(text, request["session_id"], environment)
+        _create(directory / f"{delivery_id}.result.json", {**result, "finished_at": _now()})
     operator.base._append_audit({
         "operation": "session-delivery-result", **audit, "state": result["state"],
     })

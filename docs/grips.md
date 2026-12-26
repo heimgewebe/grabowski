@@ -32,7 +32,7 @@ This mode reads a protected branch as a source identity only. All existing SSH i
 1. An operator connector (`primary` or `claude-code`) authorizes the target once: `action: bind` with `authorization`, a reference to the owner instruction that names this session. The cloud connector cannot bind, because all cloud sessions share it and its own claim proves nothing. For a run, Bureau must name that worker for an open run and must not name another session.
 2. A sender uses `action: send` with the target, a `delivery_id` and the `message`. An unbound or different session, a closed or unobservable run and a login that could bill beyond the plan are refused before anything leaves the host.
 3. The recipient confirms with `action: confirm` and the token that only the delivered message contains, optionally with a `note`. This needs Grabowski in the receiving session; without it the state stays `sent`.
-4. `action: status` returns the state of one delivery. `action: unbind` withdraws a wrong or outdated target and keeps its history.
+4. `action: status` returns the state of one delivery. `action: unbind` withdraws a wrong or outdated target and keeps its history. A withdrawal during the checks of a `send` stops that message; once it is leaving, the withdrawal is refused and must be repeated.
 
 | State | Meaning |
 | --- | --- |
