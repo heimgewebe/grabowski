@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import dataclasses
+from datetime import datetime, timedelta, timezone
 import errno
 import hashlib
 from concurrent.futures import ThreadPoolExecutor
@@ -22,7 +24,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 import grabowski_agent_role as role
-from grabowski_agent_sandbox import PreparedSandboxCommand
+from grabowski_agent_sandbox import BoundedCapture, PreparedSandboxCommand
 
 
 def stream_bytes(events: list[dict]) -> bytes:
@@ -60,6 +62,15 @@ class NixOSRoleToolchainTests(unittest.TestCase):
 
 
 class GrokReviewRoleTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # Shared quota metadata of the executing account is never test state.
+        patcher = mock.patch.object(role, "_record_claude_quota_evidence")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        cost = mock.patch(
+            "grabowski_coding_agent_router.claude_review_cost_defect", return_value=None)
+        cost.start()
+        self.addCleanup(cost.stop)
 
     def test_create_only_receipt_is_private_and_cannot_be_replaced(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -990,7 +1001,8 @@ class GrokReviewRoleTests(unittest.TestCase):
         self.assertIn("exact", actual[-1].lower())
         self.assertIn("stdin", actual[-1].lower())
         self.assertNotEqual(declared[-1], actual[-1])
-        self.assertEqual("json", actual[actual.index("--output-format") + 1])
+        self.assertEqual("stream-json", actual[actual.index("--output-format") + 1])
+        self.assertIn("--verbose", actual)
         self.assertEqual("plan", actual[actual.index("--permission-mode") + 1])
         schema = json.loads(actual[actual.index("--json-schema") + 1])
         self.assertEqual(["PASS", "NEEDS_CHANGE", "BLOCK"],
@@ -1069,7 +1081,8 @@ class GrokReviewRoleTests(unittest.TestCase):
                 self.assertIn("--no-session-persistence", actual)
                 self.assertEqual("plan", actual[actual.index("--permission-mode") + 1])
                 self.assertEqual("2", actual[actual.index("--max-turns") + 1])
-                self.assertEqual("json", actual[actual.index("--output-format") + 1])
+                self.assertEqual("stream-json", actual[actual.index("--output-format") + 1])
+                self.assertIn("--verbose", actual)
                 schema = json.loads(actual[actual.index("--json-schema") + 1])
                 self.assertEqual(["verdict", "findings"], schema["required"])
                 self.assertIn(b"BEGIN UNTRUSTED REVIEW INPUT", stdin)
@@ -2549,6 +2562,280 @@ class GrokReviewRoleTests(unittest.TestCase):
             payload["error"],
             f"review document exceeds {role.MAX_REVIEW_JSON_BYTES} bytes",
         )
+
+
+class ClaudeReviewStreamTests(unittest.TestCase):
+    """Record shapes were observed with Claude Code 2.1.337 against a local mock server."""
+
+    MODEL = "claude-opus-5-5"
+
+    def setUp(self) -> None:
+        cost = mock.patch(
+            "grabowski_coding_agent_router.claude_review_cost_defect", return_value=None)
+        self.review_cost = cost.start()
+        self.addCleanup(cost.stop)
+
+    def _records(self, **event_changes: Any) -> list[dict]:
+        now = datetime.now(timezone.utc)
+        reset = int(now.timestamp())
+        result = {
+            **GrokReviewRoleTests._clean_claude_success_envelope(),
+            "session_id": "s-1", "written_at": now.isoformat(),
+        }
+        result["model_usage_since_last_result"] = result["modelUsage"]
+        return [
+            {"type": "system", "subtype": "ui_invalidate", "session_id": "s-1"},
+            {"type": "system", "subtype": "init", "session_id": "s-1",
+             "model": self.MODEL, "apiKeySource": "none"},
+            {"type": "assistant", "session_id": "s-1", "message": {"content": []}},
+            {"type": "rate_limit_event", "session_id": "s-1", "rate_limit_info": {
+                "status": "allowed", "rateLimitType": "five_hour", "resetsAt": reset + 9000,
+                "overageStatus": "rejected", "isUsingOverage": False,
+                "unifiedWindows": {
+                    "five_hour": {"utilization": 0.21, "resetsAt": reset + 9000},
+                    "seven_day": {"utilization": 0.33, "resetsAt": reset + 90000},
+                },
+                **event_changes,
+            }},
+            result,
+        ]
+
+    def test_result_line_equals_print_mode_envelope(self) -> None:
+        records = self._records()
+        envelope, parsed = role._split_claude_review_stream(stream_bytes(records))
+        expected = {
+            key: value for key, value in records[-1].items()
+            if key not in role.CLAUDE_STREAM_ONLY_RESULT_FIELDS
+        }
+        self.assertEqual(expected, json.loads(envelope))
+        self.assertEqual(records, parsed)
+        document, error, _ = role._extract_claude_review_document(
+            envelope, expected_model=self.MODEL
+        )
+        self.assertIsNone(error)
+        self.assertEqual("PASS", json.loads(document)["verdict"])
+
+    def test_malformed_or_ambiguous_streams_are_never_reduced(self) -> None:
+        records = self._records()
+        good = stream_bytes(records)
+        for raw in (
+            b"", b"not json\n" + good, good + b"{", good + b"[]\n",
+            stream_bytes([*records, records[-1]]), stream_bytes(records[:-1]),
+            good + b'{"type":"x","type":"y"}\n', good + b"\xff\n",
+            stream_bytes(records[-1:]),
+        ):
+            with self.subTest(raw=raw[-40:]):
+                self.assertIsNone(role._split_claude_review_stream(raw))
+
+    def test_divergent_usage_is_kept_visible(self) -> None:
+        records = self._records()
+        records[-1]["model_usage_since_last_result"] = {"other": {}}
+        envelope, _ = role._split_claude_review_stream(stream_bytes(records))
+        self.assertIn("model_usage_since_last_result", json.loads(envelope))
+
+    def _evidence(self, records: list[dict]) -> dict[str, Any]:
+        start = datetime.now(timezone.utc) - timedelta(seconds=30)
+        return role._claude_stream_quota_evidence(
+            records, expected_model=self.MODEL, started_at=start,
+            finished_at=datetime.now(timezone.utc) + timedelta(seconds=1),
+        )
+
+    def test_evidence_requires_subscription_model_and_session_binding(self) -> None:
+        self.assertIsNotNone(self._evidence(self._records())["info"])
+        for index, key, value in (
+            (1, "apiKeySource", "ANTHROPIC_API_KEY"), (1, "model", "claude-opus-5-6"),
+            (3, "session_id", "s-2"), (4, "session_id", "s-2"),
+        ):
+            records = self._records()
+            records[index][key] = value
+            with self.subTest(key=key, value=value):
+                evidence = self._evidence(records)
+                self.assertIsNone(evidence["info"])
+                self.assertFalse(evidence["execution_verified"])
+                # Unmeasured use counts up to the end of the run.
+                self.assertGreater(evidence["observed_at"], datetime.now(timezone.utc))
+        records = self._records()
+        records[-1]["is_error"] = True
+        self.assertFalse(self._evidence(records)["execution_verified"])
+
+    def test_event_time_outside_the_run_falls_back_to_run_start(self) -> None:
+        records = self._records()
+        written = datetime.now(timezone.utc)
+        records[3]["written_at"] = written.isoformat().replace("+00:00", "Z")
+        self.assertEqual(written, self._evidence(records)["observed_at"])
+        for value in (None, "x", "2026-01-01T00:00:00", "2099-01-01T00:00:00Z"):
+            records[3]["written_at"] = value
+            with self.subTest(value=value):
+                self.assertLess(self._evidence(records)["observed_at"], written)
+
+    def _run_main(
+        self, raw: bytes, *, accounts: list[str | None], **capture_changes: Any,
+    ) -> tuple[int, dict, mock.Mock]:
+        import grabowski_coding_agent_router_cli as router_cli
+
+        completed = dataclasses.replace(BoundedCapture(
+            returncode=0, stdout_bytes=len(raw), stderr_bytes=0,
+            stdout_sha256=hashlib.sha256(raw).hexdigest(),
+            stderr_sha256=hashlib.sha256(b"").hexdigest(),
+            stdout_tail="", stderr_tail="", stdout_content=raw,
+            stdout_content_exceeded=False, stdout_limit_exceeded=False,
+            stderr_limit_exceeded=False,
+        ), **capture_changes)
+        head, base, binding = "a" * 40, "b" * 40, "c" * 64
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(role, "current_binding", return_value=(head, binding, False)),
+            mock.patch.object(role, "committed_diff", return_value=b"diff --git a/a b/a\n"),
+            mock.patch.object(role, "_review_sandbox_argv", return_value=(
+                ["sandbox"], role.CLAUDE_REVIEW_JSON_CONTRACT, b"stdin")),
+            mock.patch.object(role, "runtime_sandbox_argv", return_value=["runtime"]),
+            mock.patch.object(role, "run_bounded_capture", return_value=completed),
+            mock.patch.object(router_cli, "claude_account_binding", side_effect=accounts),
+            mock.patch.object(router_cli, "record_claude_provider_event") as record,
+        ):
+            path = Path(temporary) / "review.json"
+            status = role.main([
+                "--role", "review", "--repository", str(ROOT),
+                "--expected-head", head, "--expected-base-head", base,
+                "--expected-diff-sha256", binding, "--expected-dirty", "false",
+                "--output", str(path), "--", "claude", "--model", self.MODEL,
+                "--effort", "high", "--permission-mode", "plan", "Review",
+            ])
+            return status, json.loads(path.read_text(encoding="utf-8")), record
+
+    def test_main_keeps_envelope_receipt_and_records_the_provider_event(self) -> None:
+        raw = stream_bytes(self._records())
+        status, receipt, record = self._run_main(raw, accounts=["d" * 64] * 2)
+        self.assertEqual((0, "PASS"), (status, receipt["verdict"]))
+        # Existing consumers verify the complete envelope from these fields.
+        tail = receipt["stdout_tail"].encode("utf-8")
+        self.assertEqual(len(tail), receipt["stdout_bytes"])
+        self.assertEqual(hashlib.sha256(tail).hexdigest(), receipt["stdout_sha256"])
+        self.assertEqual(receipt["stdout_sha256"], receipt["review_provider_envelope_sha256"])
+        self.assertEqual(hashlib.sha256(raw).hexdigest(), receipt["review_provider_stream_sha256"])
+        observation = receipt["provider_quota_observation"]
+        self.assertEqual(("available", 0.67, "seven_day"), (
+            observation["status"], observation["remaining_ratio"], observation["limiting_window"]))
+        self.assertNotIn("s-1", json.dumps(observation))
+        record.assert_called_once()
+        self.assertEqual("d" * 64, record.call_args.kwargs["account_binding_sha256"])
+        self.assertEqual("claude-code", record.call_args.kwargs["surface"])
+
+    def test_main_starts_no_review_that_could_cost_extra(self) -> None:
+        self.review_cost.return_value = "usage credits are not confirmed off for this account"
+        with (
+            mock.patch.object(role, "current_binding", return_value=("a" * 40, "c" * 64, False)),
+            mock.patch.object(role, "committed_diff", return_value=b"diff --git a/a b/a\n"),
+            mock.patch.object(role, "_review_sandbox_argv", return_value=(
+                ["sandbox"], role.CLAUDE_REVIEW_JSON_CONTRACT, b"stdin")),
+            mock.patch.object(role, "run_bounded_capture") as run,
+            tempfile.TemporaryDirectory() as temporary,
+            mock.patch.dict(os.environ, {}, clear=True),
+            self.assertRaisesRegex(RuntimeError, "could cost extra: usage credits"),
+        ):
+            role.main([
+                "--role", "review", "--repository", str(ROOT),
+                "--expected-head", "a" * 40, "--expected-base-head", "b" * 40,
+                "--expected-diff-sha256", "c" * 64, "--expected-dirty", "false",
+                "--output", str(Path(temporary) / "review.json"), "--", "claude",
+                "--model", self.MODEL, "--effort", "high", "--permission-mode", "plan", "Review",
+            ])
+        run.assert_not_called()
+
+    def test_main_drops_account_binding_after_login_change(self) -> None:
+        _, _, record = self._run_main(
+            stream_bytes(self._records()), accounts=["d" * 64, "e" * 64])
+        self.assertIsNone(record.call_args.kwargs["account_binding_sha256"])
+
+    def test_main_reports_an_unreadable_run_as_missing_evidence(self) -> None:
+        _, _, record = self._run_main(b"not a stream", accounts=["d" * 64])
+        record.assert_called_once()
+        self.assertEqual((None,), record.call_args.args)
+        self.assertFalse(record.call_args.kwargs["execution_verified"])
+
+    def test_main_keeps_the_receipt_when_the_capture_was_dropped(self) -> None:
+        raw = b"x" * 64
+        for changes in (
+            {"stdout_content_exceeded": True, "stdout_limit_exceeded": True},
+            {"stdout_content_exceeded": True},
+            {},
+        ):
+            with self.subTest(changes=changes):
+                status, receipt, record = self._run_main(
+                    raw, accounts=["d" * 64], stdout_content=None, **changes)
+                self.assertEqual((126, "INVALID", []), (
+                    status, receipt["verdict"], receipt["findings"]))
+                # The receipt still names the stream that was really captured.
+                self.assertEqual(len(raw), receipt["stdout_bytes"])
+                self.assertEqual(hashlib.sha256(raw).hexdigest(), receipt["stdout_sha256"])
+                self.assertEqual("unknown", receipt["provider_quota_observation"]["status"])
+                record.assert_called_once()
+                self.assertEqual((None,), record.call_args.args)
+                self.assertFalse(record.call_args.kwargs["execution_verified"])
+                self.assertEqual("d" * 64, record.call_args.kwargs["account_binding_sha256"])
+
+    def test_main_keeps_the_verdict_when_the_provider_event_drifts(self) -> None:
+        window = {"utilization": 10 ** 400, "resetsAt": 1}
+        streams = {
+            "window name": self._records(rateLimitType=["five_hour"]),
+            "status": self._records(status={"value": "allowed"}),
+            "utilization": self._records(unifiedWindows={"five_hour": window}),
+            "session": self._records(),
+        }
+        streams["session"][1]["session_id"] = "\ud800"
+        for name, records in streams.items():
+            with self.subTest(drift=name):
+                status, receipt, record = self._run_main(
+                    stream_bytes(records), accounts=["d" * 64] * 2)
+                self.assertEqual((0, "PASS"), (status, receipt["verdict"]))
+                self.assertEqual("unknown", receipt["provider_quota_observation"]["status"])
+                record.assert_called_once()
+
+    def test_main_turns_a_failed_projection_into_missing_evidence(self) -> None:
+        import grabowski_coding_agent_router as router
+
+        real = router.project_claude_rate_limit
+
+        def project(info: Any, **binding: Any) -> dict:
+            if info is not None:
+                raise TypeError("unprojectable")
+            return real(info, **binding)
+
+        finding = {"severity": "P2", "path": "a", "line": 1, "evidence": "e",
+                   "impact": "i", "minimal_fix": "f"}
+        with mock.patch.object(router, "project_claude_rate_limit", side_effect=project):
+            for verdict, findings in (("PASS", []), ("NEEDS_CHANGE", [finding])):
+                with self.subTest(verdict=verdict):
+                    records = self._records()
+                    records[-1]["structured_output"] = {
+                        "verdict": verdict, "findings": findings}
+                    status, receipt, record = self._run_main(
+                        stream_bytes(records), accounts=["d" * 64] * 2)
+                    self.assertEqual((0, verdict, len(findings)), (
+                        status, receipt["verdict"], len(receipt["findings"])))
+                    observation = receipt["provider_quota_observation"]
+                    self.assertEqual("unknown", observation["status"])
+                    self.assertFalse(observation["execution_verified"])
+                    record.assert_called_once()
+                    self.assertEqual((None,), record.call_args.args)
+                    self.assertFalse(record.call_args.kwargs["execution_verified"])
+
+    def test_quota_recording_failure_never_changes_the_review(self) -> None:
+        with mock.patch.object(role, "_record_claude_quota_evidence", wraps=(
+            role._record_claude_quota_evidence)):
+            import grabowski_coding_agent_router_cli as router_cli
+
+            with mock.patch.object(
+                router_cli, "record_claude_provider_event", side_effect=OSError("disk")
+            ), mock.patch("sys.stderr"):
+                role._record_claude_quota_evidence(self._evidence(self._records()))
+
+    def test_main_rejects_an_oversized_envelope(self) -> None:
+        records = self._records()
+        records[-1]["result"] = "x" * role.MAX_REVIEW_JSON_BYTES
+        status, receipt, _ = self._run_main(stream_bytes(records), accounts=[None, None])
+        self.assertEqual((126, "INVALID"), (status, receipt["verdict"]))
 
 
 if __name__ == "__main__":

@@ -110,11 +110,9 @@ def _parse_time(value: Any) -> datetime | None:
         return None
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+        return parsed.astimezone(timezone.utc) if parsed.tzinfo is not None else None
+    except (OverflowError, ValueError):
         return None
-    if parsed.tzinfo is None:
-        return None
-    return parsed.astimezone(timezone.utc)
 
 
 def _canonical_sha256(value: Any) -> str:
@@ -622,6 +620,7 @@ def _validate_catalog(catalog: dict[str, Any]) -> dict[str, Any]:
             "paid_only",
             "experimental_quality_floor_bypass",
             "primary_review_authority",
+            "session_bound",
         ):
             if role_flag in route and not isinstance(route[role_flag], bool):
                 raise CodingAgentRouterError(
@@ -636,6 +635,13 @@ def _validate_catalog(catalog: dict[str, Any]) -> dict[str, Any]:
                 f"{identifier}: live model inventory requires a subscription Codex route"
             )
         _validate_codex_review_launch_contract(route)
+        if (route.get("session_bound") is True) != (route["harness"] == "claude-code-cloud"):
+            raise CodingAgentRouterError(
+                f"{identifier}: session_bound and the claude-code-cloud harness require each other"
+            )
+        surface = CLAUDE_HARNESS_SURFACES.get(route["harness"])
+        if surface is not None and CLAUDE_EVENT_SURFACES[surface][0] not in pools:
+            raise CodingAgentRouterError(f"{identifier}: route must use its own surface quota pool")
         if route.get("model") in PAID_ONLY_MODEL_IDS:
             if route.get("paid_only") is not True:
                 raise CodingAgentRouterError(
@@ -1461,24 +1467,178 @@ def _effective_pool(
             pool.pop("reset_at", None)
         if status in {"available", "constrained"}:
             status = "unknown"
+    if pool_id in CLAUDE_EVENT_POOLS and status not in {"exhausted", "blocked", "cooldown"}:
+        # Every use re-checks the evidence behind the ratio, not only its age.
+        defect = _claude_measurement_defect(pool_id, state)
+        if defect is not None:
+            pool.pop("remaining_ratio", None)
+            pool.pop("reset_at", None)
+            if status in {"available", "constrained"}:
+                status = "unknown"
+            pool["_quota_defect"] = defect
     pool["status"] = status
     return pool
 
 
-def _bounded_opaque_claude_review(
-    route: dict[str, Any], pool_id: str, allowed: bool,
-    reasons: list[str], execution_eligible: bool,
-) -> bool:
-    """Permit only a configured read-only Claude Pro review on opaque quota."""
+def _claude_read_only_review_route(route: dict[str, Any]) -> bool:
     return (
-        allowed and not execution_eligible
-        and pool_id == "claude-pro"
-        and reasons == ["quota is opaque"]
-        and route.get("harness") == "claude"
+        route.get("harness") == "claude"
         and route.get("review_only") is True
-        and route.get("paid_only") is not True
         and _route_uses_plan_mode(route)
     )
+
+
+def _claude_cost_defect(route: dict[str, Any], state: dict[str, Any]) -> str | None:
+    """Say why a local Claude route could cost extra; an unknown quota never does."""
+    if route.get("harness") != "claude":
+        return None
+    if route.get("paid_only") is True:
+        return "route bills paid usage credits"
+    probed = state.get("catalog")
+    providers = probed.get("providers") if isinstance(probed, dict) else None
+    claude = providers.get("claude") if isinstance(providers, dict) else None
+    auth = claude.get("auth") if isinstance(claude, dict) else None
+    if (
+        not isinstance(auth, dict)
+        or auth.get("logged_in") is not True
+        or auth.get("auth_method") != "claude.ai"
+        or auth.get("subscription_type") not in {"pro", "max"}
+    ):
+        return "subscription login is not proven"
+    if auth.get("usage_credits_off_confirmed") is not True:
+        return "usage credits are not confirmed off for this account"
+    if _claude_read_only_review_route(route):
+        return None
+    if CLAUDE_EXACT_MODEL_RE.fullmatch(_configured_model_arg(route) or "") is None:
+        return "route names a model alias instead of an exact model"
+    return None
+
+
+def _claude_billing_override(names: Any) -> str | None:
+    """Name the first variable that can select another login, provider or model."""
+    found = sorted(
+        str(name) for name in names
+        if name == "CLAUDE_CONFIG_DIR" or str(name).startswith(CLAUDE_BILLING_ENV_PREFIXES)
+    )
+    return f"{found[0]} overrides the subscription login" if found else None
+
+
+def _claude_settings_cost_defect(path: Path) -> str | None:
+    """Check one Claude settings file for another login; never report its values."""
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(MAX_CLAUDE_SETTINGS_BYTES + 1)
+        settings = json.loads(raw) if len(raw) <= MAX_CLAUDE_SETTINGS_BYTES else None
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except (OSError, ValueError, RecursionError):
+        return "Claude settings are not readable"
+    environment = settings.get("env", {}) if isinstance(settings, dict) else None
+    if not isinstance(environment, dict):
+        return "Claude settings are not readable"
+    if settings.get("fastMode", False) is not False:
+        return "fast mode bills usage credits"
+    if "apiKeyHelper" in settings:
+        return "apiKeyHelper overrides the subscription login"
+    return _claude_billing_override(environment)
+
+
+def _claude_config_cost_defect(cwd: str | None) -> str | None:
+    """Check persisted choices that `claude auth status` does not report.
+
+    A print-mode run applies project settings without a trust dialog. The local
+    file belongs to the repository root, for a worktree to the main checkout.
+    """
+    root = Path(os.environ.get(CLAUDE_AUTH_ROOT_ENV, str(operator.HOME / ".claude")))
+    if cwd is None or not Path(cwd).is_absolute() or not root.is_absolute():
+        return "Claude settings locations are not known"
+    if (operator.HOME / ".config" / "anthropic").exists():
+        return "an Anthropic profile can replace the subscription login"
+    if CLAUDE_MANAGED_SETTINGS_ROOT.exists():
+        return "managed Claude settings are not checked"
+    # A task uses the login of the home folder even where reviews use another root.
+    folders = [root, operator.HOME / ".claude"]
+    try:
+        start = Path(cwd).resolve()
+        for folder in (start, *start.parents):
+            folders.append(folder / ".claude")
+            pointer = folder / ".git"
+            if pointer.is_file():
+                gitdir = folder / pointer.read_text(encoding="utf-8").removeprefix("gitdir:").strip()
+                common = gitdir / "commondir"
+                if common.is_file():
+                    shared = gitdir / common.read_text(encoding="utf-8").strip()
+                    folders.append(shared.resolve().parent / ".claude")
+    except (OSError, ValueError, RuntimeError):
+        return "Claude settings are not readable"
+    return next(filter(None, (
+        _claude_settings_cost_defect(folder / name)
+        for folder in folders for name in ("settings.json", "settings.local.json")
+    )), None)
+
+
+def _claude_login_cost_defect(
+    routes: list[dict[str, Any]], *, review: bool = False
+) -> str | None:
+    """Repeat the login check for the account that would run now.
+
+    The probed state can be an hour old, and the account can change in between.
+    Reading the sign-in status starts no model.
+    """
+    try:
+        from grabowski_coding_agent_router_cli import claude_current_auth
+
+        auth = claude_current_auth(review=review)
+    except Exception:
+        return "current Claude login is not observable"
+    current = {"catalog": {"providers": {"claude": {"auth": auth}}}}
+    return next(filter(None, (_claude_cost_defect(route, current) for route in routes)), None)
+
+
+def claude_review_cost_defect(command: list[str], cwd: str) -> str | None:
+    """Say why a bound review could cost extra right before its sandbox starts."""
+    catalog, _ = _load_catalog()
+    routes = [
+        route for route in catalog["routes"]
+        if route.get("harness") == "claude" and route.get("enabled") is True
+        and _route_prefix_matches_command(command, route.get("argv_prefix"))
+    ]
+    if not routes:
+        return "no enabled catalog route matches this review"
+    state = _load_state()
+    if any(
+        _paid_overage_possible(pool_id, state)
+        for route in routes for pool_id in _route_quota_pools(route, catalog)
+    ):
+        return "provider did not exclude paid overage"
+    return _claude_config_cost_defect(cwd) or _claude_login_cost_defect(routes, review=True)
+
+
+def _claude_launch_cost_defect(extra_argv: list[str], cwd: str | None) -> str | None:
+    """Check what a transient user unit really inherits and what follows the route prefix.
+
+    Units started by systemd-run take the user manager's environment, not ours.
+    Only variable names are inspected; values never leave this function.
+    """
+    for item in extra_argv:
+        if item == "--":
+            break
+        if item.split("=", 1)[0] in CLAUDE_COST_OPTIONS:
+            return f"{item.split('=', 1)[0]} can change the billed model or login"
+    try:
+        shown = operator._run(
+            ["systemctl", "--user", "show-environment"], cwd=operator.HOME,
+            timeout_seconds=5, max_output_bytes=256 * 1024,
+        )
+    except (OSError, RuntimeError, ValueError):
+        return "launch environment is not observable"
+    if (
+        shown.get("returncode") != 0 or shown.get("timed_out") is True
+        or shown.get("stdout_truncated") is True
+    ):
+        return "launch environment is not observable"
+    names = {line.split("=", 1)[0] for line in str(shown.get("stdout", "")).splitlines()}
+    return _claude_billing_override(names) or _claude_config_cost_defect(cwd)
 
 
 def _pool_gate(
@@ -1527,6 +1687,8 @@ def _pool_gate(
         return False, ["owner disabled this pool"], 0.0, False
     if pool.get("status") in {"blocked", "exhausted", "cooldown"}:
         return False, [f"pool status {pool.get('status')}"], 0.0, False
+    if _paid_overage_possible(pool_id, state):
+        return False, ["provider did not exclude paid overage"], 0.0, False
     if pool["active_sessions"] >= int(pool.get("max_concurrency", 1)):
         return False, ["pool concurrency is saturated"], 0.0, False
     if mode == "temporary-free-account":
@@ -1605,6 +1767,8 @@ def _route_available(
     state: dict[str, Any],
 ) -> tuple[bool, str]:
     harness = route["harness"]
+    if harness == "claude-code-cloud":
+        return False, CLOUD_ROUTE_REASON
     live_catalog = state.get("catalog", {})
     harness_state = live_catalog.get("harnesses", {}).get(harness, {})
     if harness_state.get("available") is not True:
@@ -1894,6 +2058,8 @@ def _score_route(
         capabilities = _route_capabilities(route, catalog)
     if route.get("enabled") is not True or route.get("controller") is True:
         return None, 0.0, 0.0, reasons, ["disabled or controller route"], False
+    if route.get("session_bound") is True:
+        return None, 0.0, 0.0, reasons, ["session-bound route is executed by its own cloud session and never dispatched"], False
     if route.get("paid_only") is True and not allow_paid:
         return None, 0.0, 0.0, reasons, ["paid-only route requires explicit paid authorization"], False
     available, availability_reason = _route_available(route, catalog, state)
@@ -2024,14 +2190,10 @@ def _score_route(
         )
         reasons.extend(f"{pool_id}: {reason}" for reason in pool_reasons)
         scarcity = max(scarcity, pool_scarcity)
-        # Unknown Claude Pro quota is not exhaustion. A bounded, read-only
-        # review may try the subscription; this never grants writer authority
-        # or permission to consume paid API/overage.
-        if reviewer and _bounded_opaque_claude_review(
-            route, pool_id, allowed, pool_reasons, pool_execution,
-        ):
-            pool_execution = True
-            reasons.append("claude-pro: bounded read-only review attempt allowed with opaque quota")
+        cost_defect = _claude_cost_defect(route, state)
+        if pool_execution and cost_defect is not None:
+            pool_execution = False
+            reasons.append(f"{pool_id}: {cost_defect}")
         execution_eligible = execution_eligible and pool_execution
         if not allowed:
             return (
@@ -2446,11 +2608,14 @@ def _pre_dispatch_admission_receipt(material: dict[str, Any]) -> dict[str, Any]:
     return {**material, "admission_sha256": _canonical_sha256(material)}
 
 
-def coding_agent_pre_dispatch_admission(argv: list[str]) -> dict[str, Any]:
+def coding_agent_pre_dispatch_admission(
+    argv: list[str], *, cwd: str | None = None
+) -> dict[str, Any]:
     """Revalidate one catalogued coding-agent command immediately before release.
 
     This observation-only gate narrows route-to-launch TOCTOU. It deliberately
     does not reserve provider capacity or prove that this command was routed.
+    Claude routes need the working directory, because its settings can bill.
     """
     if (
         not isinstance(argv, list)
@@ -2581,22 +2746,22 @@ def coding_agent_pre_dispatch_admission(argv: list[str]) -> dict[str, Any]:
             }
         )
 
+    claude_defect = None
+    if capacity_contract["harness"] == "claude":
+        claude_defect = next(filter(None, (
+            _claude_cost_defect(route, runtime_state) for route in enabled
+        )), None) or _claude_launch_cost_defect(
+            argv[min(len(route["argv_prefix"]) for route in enabled):], cwd
+        ) or _claude_login_cost_defect(enabled)
     pool_evidence: list[dict[str, Any]] = []
     blocked = False
     for pool_id in capacity_contract["quota_pools"]:
         allowed, reasons, scarcity, execution_eligible = _pool_gate(
             pool_id, catalog, runtime_state, critical=True
         )
-        # Score-time eligibility alone is insufficient: the exact read-only
-        # review route must also survive the last pre-dispatch pool gate.
-        if (
-            len(enabled) == 1
-            and _bounded_opaque_claude_review(
-                enabled[0], pool_id, allowed, reasons, execution_eligible,
-            )
-        ):
-            execution_eligible = True
-            reasons = [*reasons, "bounded read-only Claude Pro subscription review"]
+        if execution_eligible and claude_defect is not None:
+            execution_eligible = False
+            reasons = [*reasons, claude_defect]
         effective = _effective_pool(pool_id, catalog, runtime_state)
         pool_evidence.append(
             {
@@ -2762,6 +2927,365 @@ def review_route_execution_contract(
     )
 
 
+CLAUDE_PROVIDER_EVENT_SOURCE = "claude-code-rate-limit-event-v1"
+# One quota pool and one evidence class per executing surface. A local CLI run
+# never speaks for the cloud surface and the reverse, even under one account.
+CLAUDE_EVENT_SURFACES = {
+    "claude-code": ("claude-pro", "local-bound-run"),
+    "claude-code-cloud": ("claude-code-cloud", "executor-relay"),
+}
+CLAUDE_EVENT_POOLS = frozenset(pool for pool, _ in CLAUDE_EVENT_SURFACES.values())
+# Only a run that Grabowski launched and captured itself can carry admission.
+CLAUDE_ADMITTING_PROVENANCE = "local-bound-run"
+CLOUD_ROUTE_REASON = (
+    "session-bound cloud route: relayed provider events are advisory and never admit"
+)
+CLAUDE_HARNESS_SURFACES = {
+    "claude": "claude-code",
+    "claude-code-cloud": "claude-code-cloud",
+}
+# Logins, providers, endpoints and model remaps all live under these names. A
+# plan-login run needs none of them, so the whole family is refused.
+CLAUDE_BILLING_ENV_PREFIXES = (
+    "ANTHROPIC_", "CLAUDE_CODE_API_KEY", "CLAUDE_CODE_OAUTH_", "CLAUDE_CODE_USE_",
+)
+MAX_CLAUDE_SETTINGS_BYTES = 1024 * 1024
+CLAUDE_MANAGED_SETTINGS_ROOT = Path("/etc/claude-code")
+# Each of these moves a Claude run off the plan login or onto another model.
+CLAUDE_COST_OPTIONS = frozenset({
+    "--bare", "--fallback-model", "--model", "--setting-sources", "--settings",
+})
+CLAUDE_EXACT_MODEL_RE = re.compile(r"claude-(?:opus|sonnet|haiku)-[0-9]+(?:-[0-9]+)*")
+CLAUDE_REQUIRED_WINDOWS = ("five_hour", "seven_day")
+MAX_CLAUDE_WINDOWS = 16
+CLAUDE_UTILIZATION_TOLERANCE = 1e-6
+
+
+def _finite_measure(value: Any) -> float | None:
+    """Return a non-negative finite number, never a bool or an oversized integer."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        measure = float(value)
+    except OverflowError:
+        return None
+    return measure if math.isfinite(measure) and measure >= 0 else None
+
+
+def _bounded_utilization(value: Any) -> float | None:
+    measure = _finite_measure(value)
+    return None if measure is None else min(measure, 1.0)
+
+
+def _claude_limit_status(value: Any) -> bool:
+    return isinstance(value, str) and value in {"allowed", "allowed_warning", "rejected"}
+
+
+def _future_epoch(value: Any, after: datetime) -> datetime | None:
+    if type(value) is not int:
+        return None
+    try:
+        parsed = datetime.fromtimestamp(value, tz=timezone.utc)
+    except (OSError, OverflowError, ValueError):
+        return None
+    return parsed if parsed > after else None
+
+
+def project_claude_rate_limit(info: Any, *, surface: str, **binding: Any) -> dict[str, Any]:
+    """Project one provider event; a relayed one keeps its values as advice only."""
+    measured = _measure_claude_rate_limit(info, surface=surface, **binding)
+    if measured["provenance"] == CLAUDE_ADMITTING_PROVENANCE:
+        return measured
+    advised = ("status", "reason", "remaining_ratio", "reset_at", "limiting_window")
+    return {
+        **measured,
+        "status": "unknown", "reason": "relay_not_independently_verified",
+        "remaining_ratio": None, "reset_at": None, "limiting_window": None,
+        "execution_verified": False, "paid_fallback_excluded": False,
+        "advisory": {key: measured[key] for key in advised},
+    }
+
+
+def _measure_claude_rate_limit(
+    info: Any,
+    *,
+    surface: str,
+    model: Any,
+    session_id: Any,
+    observed_at: datetime,
+    execution_verified: bool,
+    account_binding_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Project one provider-emitted Claude rate-limit event, or fail to unknown.
+
+    Only a complete event with every window current, no overage in use and
+    overage refused by the provider yields a measured remainder. The tightest
+    window wins. Raw provider text, the session id and credentials never leave
+    this function.
+    """
+    pool, provenance = CLAUDE_EVENT_SURFACES[surface]
+    observed = observed_at.astimezone(timezone.utc)
+    exact_model = (
+        model if isinstance(model, str) and CLAUDE_EXACT_MODEL_RE.fullmatch(model) else None
+    )
+    session = (
+        hashlib.sha256(session_id.encode("utf-8")).hexdigest()
+        if isinstance(session_id, str) and session_id.isascii()
+        and 1 <= len(session_id) <= 128 else None
+    )
+    result: dict[str, Any] = {
+        "schema_version": 1,
+        "source": CLAUDE_PROVIDER_EVENT_SOURCE,
+        "surface": surface,
+        "pool": pool,
+        "provenance": provenance,
+        "status": "unknown",
+        "reason": "provider_event_missing",
+        "remaining_ratio": None,
+        "reset_at": None,
+        "limiting_window": None,
+        "windows": {},
+        "model": exact_model,
+        "session_id_sha256": session,
+        "account_binding_sha256": account_binding_sha256,
+        "execution_verified": execution_verified is True and exact_model is not None,
+        "paid_fallback_excluded": False,
+        "paid_overage": "unobserved",
+        "observed_at": observed.isoformat(),
+    }
+
+    def unknown(reason: str) -> dict[str, Any]:
+        return {**result, "reason": reason}
+
+    if not isinstance(info, dict):
+        return result
+    # Kept apart from the quota: an unusable event can still warn about costs.
+    using, overage = info.get("isUsingOverage"), info.get("overageStatus")
+    if (using is not None and using is not False) or overage not in (None, "rejected"):
+        result["paid_overage"] = "possible"
+    elif using is False and overage == "rejected":
+        result["paid_overage"] = "excluded"
+    if exact_model is None or session is None:
+        return unknown("model_or_session_unbound")
+    using_overage = info.get("isUsingOverage")
+    refused = info.get("status") == "rejected" or using_overage is True
+    refusal_reason = "paid_overage_in_use" if using_overage is True else "provider_rejected"
+
+    raw_windows = info.get("unifiedWindows")
+
+    def incomplete(reason: str) -> dict[str, Any]:
+        # A refusal stays a refusal even if other window detail is unusable.
+        refusals = [info] if refused else []
+        if isinstance(raw_windows, dict):
+            refusals += [window for window in raw_windows.values()
+                         if isinstance(window, dict) and window.get("status") == "rejected"]
+        ends = [_future_epoch(item.get("resetsAt"), observed) for item in refusals]
+        known = [end for end in ends if end is not None]
+        if not known:
+            return unknown(reason)
+        return {**result, "status": "exhausted", "reason": refusal_reason,
+                "remaining_ratio": 0.0, "reset_at": max(known).isoformat()}
+
+    if not isinstance(raw_windows, dict) or not 1 <= len(raw_windows) <= MAX_CLAUDE_WINDOWS:
+        return incomplete("rate_limit_windows_invalid")
+    windows: dict[str, tuple[float, datetime]] = {}
+    rejected: set[str] = set()
+    for name, window in raw_windows.items():
+        if (
+            not isinstance(name, str) or re.fullmatch(r"[a-z0-9_]{1,48}", name) is None
+            or not isinstance(window, dict)
+        ):
+            return incomplete("rate_limit_windows_invalid")
+        used = _bounded_utilization(window.get("utilization"))
+        reset = _future_epoch(window.get("resetsAt"), observed)
+        if used is None or reset is None:
+            return incomplete("rate_limit_window_incomplete_or_expired")
+        window_status = window.get("status")
+        if window_status is not None and not _claude_limit_status(window_status):
+            return incomplete("rate_limit_status_invalid")
+        if window_status == "rejected":
+            rejected.add(name)
+        windows[name] = (used, reset)
+    if any(name not in windows for name in CLAUDE_REQUIRED_WINDOWS):
+        return incomplete("required_window_missing")
+    # The event names the window it is about. A model-specific limit may appear
+    # only there, so it has to be measurable as well.
+    limit_type = info.get("rateLimitType")
+    if limit_type is not None and (
+        not isinstance(limit_type, str) or limit_type not in windows
+    ):
+        used = _bounded_utilization(info.get("utilization"))
+        reset = _future_epoch(info.get("resetsAt"), observed)
+        if (
+            not isinstance(limit_type, str)
+            or re.fullmatch(r"[a-z0-9_]{1,48}", limit_type) is None
+            or used is None or reset is None
+        ):
+            return incomplete("limiting_window_unmeasured")
+        windows[limit_type] = (used, reset)
+    # The event may repeat the figures of the window it names. Two different
+    # figures for one window, or figures for no window, prove no remainder. A
+    # refusal still holds and keeps the later reset.
+    named_used, named_reset = info.get("utilization"), info.get("resetsAt")
+    used, reset = _bounded_utilization(named_used), _future_epoch(named_reset, observed)
+    contradictory = False
+    if limit_type is None:
+        contradictory = named_used is not None or (
+            named_reset is not None and reset not in {end for _, end in windows.values()}
+        )
+    else:
+        window_used, window_reset = windows[limit_type]
+        contradictory = (
+            named_used is not None
+            and (used is None or abs(used - window_used) > CLAUDE_UTILIZATION_TOLERANCE)
+        ) or (named_reset is not None and reset != window_reset)
+        windows[limit_type] = (
+            max(window_used, used or 0.0), max(window_reset, reset or window_reset)
+        )
+    result["windows"] = {
+        name: {"used_ratio": round(used, 6), "reset_at": reset.isoformat()}
+        for name, (used, reset) in sorted(windows.items())
+    }
+    status = info.get("status")
+    if not _claude_limit_status(status):
+        return incomplete("rate_limit_status_invalid")
+    if refused or rejected:
+        # Paid overage in use means the included allowance no longer carries
+        # the work. The latest reset of the affected windows is conservative.
+        named = {limit_type} if limit_type in windows else set()
+        affected = rejected | named if contradictory else rejected or named
+        affected = affected or set(windows)
+        limiting = max(affected, key=lambda name: windows[name][1])
+        return {
+            **result,
+            "status": "exhausted",
+            "reason": refusal_reason,
+            "remaining_ratio": 0.0,
+            "reset_at": windows[limiting][1].isoformat(),
+            "limiting_window": limiting,
+        }
+    if contradictory:
+        return unknown("limiting_window_contradictory")
+    if using_overage is not False or info.get("overageStatus") != "rejected":
+        return unknown("paid_overage_not_excluded")
+    limiting = max(windows, key=lambda name: windows[name])
+    used, reset = windows[limiting]
+    return {
+        **result,
+        "status": "available",
+        "reason": "provider_event_measured",
+        "remaining_ratio": round(1.0 - used, 6),
+        "reset_at": reset.isoformat(),
+        "limiting_window": limiting,
+        "paid_fallback_excluded": True,
+    }
+
+
+def _claude_provider_observation(
+    pool_id: str, state: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Return the fresh stored event that the current pool state still reflects."""
+    observations = state.get("provider_quota_observations")
+    observation = observations.get(pool_id) if isinstance(observations, dict) else None
+    pool = state.get("pools", {}).get(pool_id)
+    if not isinstance(observation, dict) or not isinstance(pool, dict):
+        return None
+    observed = _parse_time(observation.get("observed_at"))
+    if (
+        observation.get("source") != CLAUDE_PROVIDER_EVENT_SOURCE
+        or observation.get("pool") != pool_id
+        or observed is None
+        or not 0 <= (_utc_now() - observed).total_seconds() <= CATALOG_FRESHNESS_SECONDS
+        or pool.get("verified_at") != observation.get("observed_at")
+        or pool.get("status") != observation.get("status")
+        or pool.get("remaining_ratio") != observation.get("remaining_ratio")
+        or pool.get("reset_at") != observation.get("reset_at")
+    ):
+        return None
+    return observation
+
+
+def _claude_windows_current(observation: dict[str, Any]) -> bool:
+    """Any window that has reset since the event leaves the remainder unmeasured."""
+    windows = observation.get("windows")
+    if not isinstance(windows, dict) or any(
+        name not in windows for name in CLAUDE_REQUIRED_WINDOWS
+    ):
+        return False
+    now = _utc_now()
+    resets = [
+        _parse_time(window.get("reset_at")) if isinstance(window, dict) else None
+        for window in windows.values()
+    ]
+    return all(reset is not None and reset > now for reset in resets)
+
+
+def _claude_measurement_defect(pool_id: str, state: dict[str, Any]) -> str | None:
+    """Say why the stored event cannot carry a positive quota right now, if so."""
+    observation = _claude_provider_observation(pool_id, state)
+    if observation is None:
+        return "no_current_provider_event"
+    if observation.get("provenance") != CLAUDE_ADMITTING_PROVENANCE:
+        return "relay_not_independently_verified"
+    if (
+        observation.get("status") != "available"
+        or observation.get("paid_fallback_excluded") is not True
+    ):
+        return "provider_event_not_positive"
+    if not _claude_windows_current(observation):
+        return "quota_window_expired"
+    probed = state.get("catalog")
+    providers = probed.get("providers") if isinstance(probed, dict) else None
+    inventory = _review_inventory(
+        providers.get("claude") if isinstance(providers, dict) else None
+    )
+    binding = observation.get("account_binding_sha256")
+    if (
+        not isinstance(binding, str)
+        or not _state_catalog_fresh(state, require_grok_auth_identity=False)
+        or inventory.get("status") != "observed"
+        or inventory.get("account_binding_sha256") != binding
+    ):
+        return "login_binding_not_current"
+    return None
+
+
+def _paid_overage_possible(pool_id: str, state: dict[str, Any]) -> bool:
+    """A provider's overage warning holds until a newer event excludes it.
+
+    A record that cannot be read counts as a warning.
+    """
+    overage = state.get("provider_paid_overage")
+    if not isinstance(overage, dict):
+        return overage is not None and pool_id in CLAUDE_EVENT_POOLS
+    record = overage.get(pool_id)
+    return record is not None and not (
+        isinstance(record, dict) and record.get("status") == "excluded"
+    )
+
+
+def _claude_relay_advisory(pool_id: str, state: dict[str, Any]) -> dict[str, Any] | None:
+    """Show a fresh relayed event without giving it any effect on admission."""
+    observations = state.get("provider_quota_observations")
+    observation = observations.get(pool_id) if isinstance(observations, dict) else None
+    advisory = observation.get("advisory") if isinstance(observation, dict) else None
+    if not isinstance(advisory, dict):
+        return None
+    observed = _parse_time(observation.get("observed_at"))
+    if (
+        observed is None
+        or not 0 <= (_utc_now() - observed).total_seconds() <= CATALOG_FRESHNESS_SECONDS
+        or not _claude_windows_current(observation)
+    ):
+        return None
+    return {
+        **{key: observation.get(key) for key in ("source", "provenance", "model", "observed_at")},
+        **{key: advisory.get(key) for key in (
+            "status", "remaining_ratio", "reset_at", "limiting_window")},
+        "admission_effect": "none",
+    }
+
+
 def _catalog_route_health(
     route: dict[str, Any], catalog: dict[str, Any], state: dict[str, Any],
     *, current: bool, grok_current: bool,
@@ -2775,6 +3299,8 @@ def _catalog_route_health(
         return result("not_applicable", "controller route; no external provider admission")
     if route.get("paid_only") is True:
         return result("unavailable", "explicit paid execution authorization required")
+    if route.get("session_bound") is True:
+        return result("degraded", CLOUD_ROUTE_REASON)
     if not current or (route["harness"] == "grok" and not grok_current):
         return result("degraded", "current route-bound provider metadata unavailable")
     try:
@@ -2792,10 +3318,13 @@ def _catalog_route_health(
                 pending.append(f"{pool_id}: " + "; ".join(reasons))
         providers = state["catalog"]["providers"]
         if route["harness"] == "claude":
-            # The picker is not a model turn or entitlement proof.
-            inventory = _review_inventory(providers.get("claude"))
-            if inventory.get("subscription_entitlement_verified") is not True:
-                pending.append("Claude exact execution entitlement unverified")
+            # Neither the picker nor a login proves model access or quota. Both
+            # only show on a regular attempt, which costs nothing extra here.
+            defect = _claude_cost_defect(route, state)
+            if defect is not None:
+                pending.append(defect)
+            elif _effective_pool("claude-pro", catalog, state).get("remaining_ratio") is None:
+                reason = "regular subscription attempt permitted; model access and quota unverified"
         if route["harness"] == "codex" and route.get("review_only") is True:
             inventory = _review_inventory(providers.get("codex"))
             if (inventory.get("status") != "observed"
@@ -2855,10 +3384,57 @@ def _quota_view(pool: dict[str, Any], receipt: Any, *, current: bool) -> dict[st
                 and stamp <= verified and receipt.get("remaining_ratio") == ratio
                 and receipt.get("reset_at") == data["reset_at"]):
             data["observed_at"] = receipt["observed_at"]
-            for key in ("source", "limiting_window", "reason"):
+            for key in ("source", "limiting_window", "reason", "surface", "provenance", "model"):
                 item = receipt.get(key)
                 if isinstance(item, str) and re.fullmatch(r"[a-zA-Z0-9._-]{1,96}", item):
                     data[key] = item
+    # A local Claude Statusline can re-render cached data without another
+    # provider response. It is useful for coordination/display only and must
+    # not alter the measured quota, account/route entitlement, or admission.
+    if (
+        current and isinstance(receipt, dict)
+        and receipt.get("source") == "claude-code-statusline-advisory-v1"
+        and receipt.get("status") == "unknown"
+        and receipt.get("advisory_only") is True
+        and receipt.get("execution_authorized") is False
+        and receipt.get("paid_fallback_authorized") is False
+    ):
+        seen = _parse_time(receipt.get("first_seen_at"))
+        model = receipt.get("model")
+        raw_windows = receipt.get("windows")
+        windows: dict[str, dict[str, Any]] = {}
+        if (
+            seen is not None and 0 <= (now - seen).total_seconds() <= ttl
+            and isinstance(model, str)
+            and re.fullmatch(r"claude-(?:opus|sonnet|haiku)-[0-9]+(?:-[0-9]+)*", model)
+            and isinstance(raw_windows, dict)
+        ):
+            for name in ("five_hour", "seven_day"):
+                value = raw_windows.get(name)
+                if not isinstance(value, dict):
+                    continue
+                used = _finite_measure(value.get("used_percentage"))
+                reset_epoch = value.get("resets_at")
+                if (
+                    used is not None and used <= 100
+                    and _future_epoch(reset_epoch, now) is not None
+                ):
+                    windows[name] = {"used_percentage": used, "resets_at": reset_epoch}
+            if windows:
+                data["statusline_advisory"] = {
+                    "source": "claude-code-statusline-advisory-v1",
+                    "model": model,
+                    "first_seen_at": seen.isoformat(),
+                    "windows": windows,
+                    "provider_observed_at": None,
+                    "execution_authorized": False,
+                    "does_not_establish": [
+                        "provider-response freshness",
+                        "account or cloud executor binding",
+                        "exact-model entitlement",
+                        "paid-fallback safety",
+                    ],
+                }
     return data
 
 
@@ -3007,8 +3583,15 @@ def grabowski_coding_agent_catalog(include_disabled: bool = False) -> dict[str, 
             if key in effective
         }
         quota_pool_runtime[pool_id].update(_quota_view(
-            effective, observations.get(pool_id), current=current
+            effective,
+            _claude_provider_observation(pool_id, state) or observations.get(pool_id),
+            current=current,
         ))
+        if effective.get("_quota_defect"):
+            quota_pool_runtime[pool_id]["reason"] = effective["_quota_defect"]
+        relayed = _claude_relay_advisory(pool_id, state) if current else None
+        if relayed is not None:
+            quota_pool_runtime[pool_id]["relay_advisory"] = relayed
     return {
         **body,
         "inventory_sha256": inventory_sha256,

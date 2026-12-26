@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -15,6 +17,7 @@ import uuid
 from typing import Any
 
 from grabowski_agent_sandbox import (
+    TAIL_BYTES,
     sandbox_python_executable,
     minimal_sandbox_argv,
     prepare_external_agent_command,
@@ -45,6 +48,10 @@ GROK_REVIEW_DISALLOWED_TOOLS = "todo_write,search_tool,use_tool,run_terminal_cmd
 GROK_REVIEW_MAX_TURNS = 2
 GROK_REVIEW_PROMPT_TARGET = Path("/tmp/grabowski-bound-review-prompt")
 CLAUDE_REVIEW_JSON_CONTRACT = "claude-headless-bound-diff-json-v1"
+# Claude Code adds these members to the result line in stream mode only. All
+# other members are identical to the single JSON envelope of print mode.
+CLAUDE_STREAM_ONLY_RESULT_FIELDS = ("written_at", "model_usage_since_last_result")
+CLAUDE_QUOTA_RECORD_WAIT_SECONDS = 60.0
 MAX_CLAUDE_REVIEW_INPUT_BYTES = 1024 * 1024
 CLAUDE_REVIEW_SCHEMA = {
     "type": "object",
@@ -1164,7 +1171,9 @@ def _claude_json_review_command(
     # delivery, no exact-head evidence may be inferred from a generic answer.
     actual = (
         *execution_prefix,
-        "--output-format", "json",
+        # Only the event stream carries the provider's rate-limit event. The
+        # result line is reduced to the unchanged JSON envelope after capture.
+        "--output-format", "stream-json", "--verbose",
         "--json-schema", json.dumps(review_schema, separators=(",", ":"), sort_keys=True),
         "--tools=",
         # Built-ins are disabled by --tools= and custom/MCP configuration by
@@ -1463,6 +1472,101 @@ def _unique_review_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
             raise DuplicateReviewJSONKey("duplicate reviewer JSON member")
         result[key] = value
     return result
+
+
+def _split_claude_review_stream(raw: bytes) -> tuple[bytes, list[dict[str, Any]]] | None:
+    """Return the print-mode envelope and all records, or None for no valid stream.
+
+    None leaves the captured bytes untouched, so the strict envelope check
+    rejects them exactly as before.
+    """
+    records: list[dict[str, Any]] = []
+    try:
+        for line in raw.decode("utf-8", errors="strict").split("\n"):
+            if not line.strip():
+                continue
+            record = json.loads(line, object_pairs_hook=_unique_review_json_object)
+            if not isinstance(record, dict) or not isinstance(record.get("type"), str):
+                return None
+            records.append(record)
+        results = [record for record in records if record["type"] == "result"]
+        if len(results) != 1 or len(records) < 2:
+            return None
+        envelope = dict(results[0])
+        if envelope.get("model_usage_since_last_result") == envelope.get("modelUsage"):
+            for field in CLAUDE_STREAM_ONLY_RESULT_FIELDS:
+                envelope.pop(field, None)
+        return json.dumps(
+            envelope, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8"), records
+    except (UnicodeError, ValueError, RecursionError):
+        return None
+
+
+def _claude_stream_quota_evidence(
+    records: list[dict[str, Any]], *, expected_model: str | None,
+    started_at: datetime, finished_at: datetime,
+) -> dict[str, Any]:
+    """Bind the last provider event to this run's model, session and billing."""
+    init = [r for r in records if r["type"] == "system" and r.get("subtype") == "init"]
+    events = [r for r in records if r["type"] == "rate_limit_event"]
+    result = next(r for r in records if r["type"] == "result")
+    session_id = init[0].get("session_id") if len(init) == 1 else None
+    bound = (
+        expected_model is not None
+        and len(init) == 1
+        and init[0].get("model") == expected_model
+        # Any API key source would be metered billing, not the subscription.
+        and init[0].get("apiKeySource") == "none"
+        and all(r.get("session_id") == session_id for r in [*events, result])
+    )
+    info = events[-1].get("rate_limit_info") if bound and events else None
+    # A measurement may not look fresher than it is. A run without one has
+    # consumed unmeasured quota up to its end.
+    observed_at = finished_at if info is None else started_at
+    if info is not None:
+        try:
+            written = datetime.fromisoformat(str(events[-1].get("written_at")).replace("Z", "+00:00"))
+            if started_at <= written <= finished_at:
+                observed_at = written
+        except (TypeError, ValueError):
+            pass
+    model_usage = result.get("modelUsage")
+    return {
+        "info": info,
+        "surface": "claude-code",
+        "model": expected_model,
+        "session_id": session_id,
+        "observed_at": observed_at,
+        "execution_verified": (
+            bound and result.get("subtype") == "success" and result.get("is_error") is False
+            and isinstance(model_usage, dict) and set(model_usage) == {expected_model}
+        ),
+    }
+
+
+def _claude_account_binding() -> str | None:
+    try:
+        from grabowski_coding_agent_router_cli import claude_account_binding
+
+        return claude_account_binding()
+    except Exception:
+        return None
+
+
+def _record_claude_quota_evidence(evidence: dict[str, Any]) -> None:
+    """Update shared quota metadata; never alter a finished review's outcome."""
+    try:
+        from grabowski_coding_agent_router_cli import record_claude_provider_event
+
+        record_claude_provider_event(
+            evidence["info"],
+            **{key: value for key, value in evidence.items() if key not in {"info", "observed_at"}},
+            observed_at=evidence["observed_at"].isoformat(),
+            wait_seconds=CLAUDE_QUOTA_RECORD_WAIT_SECONDS,
+        )
+    except Exception as exc:
+        print(f"claude quota event not recorded: {type(exc).__name__}", file=sys.stderr)
 
 
 def _extract_claude_review_document(
@@ -1998,13 +2102,65 @@ def main(argv: list[str] | None = None) -> int:
             if review_provider_contract == GROK_REVIEW_STREAM_CONTRACT
             else MAX_REVIEW_JSON_BYTES
         )
+    claude_review = review_provider_contract == CLAUDE_REVIEW_JSON_CONTRACT
+    if claude_review:
+        from grabowski_coding_agent_router import claude_review_cost_defect
+
+        cost_defect = claude_review_cost_defect(review_command, str(repo))
+        if cost_defect is not None:
+            raise RuntimeError(f"Claude review could cost extra: {cost_defect}")
+    claude_account_before = _claude_account_binding() if claude_review else None
+    started_at = datetime.now(timezone.utc)
     completed = run_bounded_capture(
         runtime_sandbox_argv(role_sandbox_argv),
         stdout_limit=MAX_ROLE_OUTPUT_BYTES,
         stderr_limit=MAX_ROLE_OUTPUT_BYTES,
-        stdout_content_limit=review_content_limit,
+        # The envelope keeps its own limit; the stream around it may be larger.
+        stdout_content_limit=MAX_ROLE_OUTPUT_BYTES if claude_review else review_content_limit,
         stdin_content=review_stdin,
     )
+    claude_quota_evidence: dict[str, Any] | None = None
+    claude_stream_metadata: dict[str, Any] = {}
+    if claude_review:
+        split = (
+            _split_claude_review_stream(completed.stdout_content)
+            if completed.stdout_content is not None else None
+        )
+        if split is None:
+            # The run may still have reached the provider: drop older evidence.
+            claude_quota_evidence = {
+                "info": None, "surface": "claude-code", "model": expected_claude_model,
+                "session_id": None, "observed_at": datetime.now(timezone.utc),
+                "execution_verified": False, "account_binding_sha256": claude_account_before,
+            }
+        else:
+            envelope, records = split
+            claude_stream_metadata = {
+                "review_provider_stream_bytes": completed.stdout_bytes,
+                "review_provider_stream_sha256": completed.stdout_sha256,
+            }
+            claude_quota_evidence = _claude_stream_quota_evidence(
+                records, expected_model=expected_claude_model,
+                started_at=started_at, finished_at=datetime.now(timezone.utc),
+            )
+            claude_account_after = _claude_account_binding()
+            claude_quota_evidence["account_binding_sha256"] = (
+                claude_account_after if claude_account_after == claude_account_before else None
+            )
+            completed = dataclasses.replace(
+                completed,
+                stdout_bytes=len(envelope),
+                stdout_sha256=hashlib.sha256(envelope).hexdigest(),
+                stdout_tail=envelope[-TAIL_BYTES:].decode("utf-8", errors="replace"),
+                stdout_content=envelope,
+            )
+        if (
+            completed.stdout_content is not None
+            and len(completed.stdout_content) > review_content_limit
+        ):
+            completed = dataclasses.replace(
+                completed, stdout_content=None, stdout_content_exceeded=True
+            )
     # The provider has already executed. A concurrent writer may remove a
     # transient untracked file between enumeration and lstat. Never lose the
     # possibly material review verdict by crashing before create-only receipt.
@@ -2045,7 +2201,25 @@ def main(argv: list[str] | None = None) -> int:
         "review_prompt_bytes": len(review_stdin) if review_stdin is not None else None,
         "review_prompt_sha256": hashlib.sha256(review_stdin).hexdigest() if review_stdin is not None else None,
         "sandbox": SANDBOX_LABEL,
+        **claude_stream_metadata,
     }
+    if claude_quota_evidence is not None:
+        from grabowski_coding_agent_router import project_claude_rate_limit
+
+        def project_quota() -> dict[str, Any]:
+            binding = {k: v for k, v in claude_quota_evidence.items() if k != "info"}
+            return project_claude_rate_limit(claude_quota_evidence["info"], **binding)
+
+        try:
+            payload["provider_quota_observation"] = project_quota()
+        except (ArithmeticError, LookupError, TypeError, ValueError):
+            # The review is already delivered. An unprojectable event only costs
+            # the measurement, and recording it as missing drops older evidence.
+            claude_quota_evidence.update(
+                info=None, session_id=None, execution_verified=False,
+                observed_at=datetime.now(timezone.utc),
+            )
+            payload["provider_quota_observation"] = project_quota()
     if check_index and postflight_error_type is None:
         payload["index_visibility"] = VALIDATION_INDEX_CHECK
     if completed.output_limit_exceeded:
@@ -2182,6 +2356,8 @@ def main(argv: list[str] | None = None) -> int:
     stable = dict(payload)
     payload["receipt_sha256"] = digest(stable)
     write_receipt(output, payload, create_only=True)
+    if claude_quota_evidence is not None:
+        _record_claude_quota_evidence(claude_quota_evidence)
     return int(payload["returncode"])
 
 

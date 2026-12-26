@@ -11,6 +11,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import selectors
 import shutil
 import signal
@@ -189,11 +190,9 @@ def parse_time(value: Any) -> datetime | None:
         return None
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+        return parsed.astimezone(timezone.utc) if parsed.tzinfo is not None else None
+    except (OverflowError, ValueError):
         return None
-    if parsed.tzinfo is None:
-        return None
-    return parsed.astimezone(timezone.utc)
 
 
 def _owned_directory(path: Path, *, label: str) -> bool:
@@ -1502,6 +1501,17 @@ def _expected_probe_pools(
     return pools
 
 
+# Written by the router itself whenever a real Claude run reports its provider
+# event, so these entries may change between two scheduler reads.
+CLAUDE_EVENT_POOLS = frozenset({"claude-pro"})
+
+
+def _without_event_pools(pools: Any) -> Any:
+    if not isinstance(pools, dict):
+        return pools
+    return {key: value for key, value in pools.items() if key not in CLAUDE_EVENT_POOLS}
+
+
 def validate_state_after_probe(
     before: dict[str, Any],
     after: dict[str, Any],
@@ -1531,7 +1541,7 @@ def validate_state_after_probe(
     expected_pools = _expected_probe_pools(
         before, probe, catalog_changed=catalog_changed
     )
-    if after.get("pools", {}) != expected_pools:
+    if _without_event_pools(after.get("pools", {})) != _without_event_pools(expected_pools):
         reason = (
             "probe did not reset pool state after catalog change"
             if catalog_changed
@@ -1665,7 +1675,7 @@ def validate_state_after_quota_update(
     if not isinstance(expected_pools, dict):
         raise ProbeSchedulerError("router pool state before quota update is invalid")
     expected_pools[pool_id] = pool_state
-    if after.get("pools") != expected_pools:
+    if _without_event_pools(after.get("pools")) != _without_event_pools(expected_pools):
         raise ProbeSchedulerError("quota update changed unrelated pool state")
 
 
@@ -1692,6 +1702,197 @@ def bounded_failure(exc: BaseException) -> dict[str, Any]:
     }
 
 
+# The Claude Code Statusline is a documented passive source. It can re-render
+# cached rate windows on UI-only events or resets, so it is advisory until a
+# separate native provider-response/account binding exists. Never call
+# set-quota or renew verified_at from this source.
+CLAUDE_QUOTA_POOL = "claude-pro"
+CLAUDE_STATUSLINE_SOURCE = "claude-code-statusline-advisory-v1"
+CLAUDE_STATUSLINE_RECEIPT_NAME = "claude-statusline-advisory.json"
+MAX_CLAUDE_STATUSLINE_BYTES = 64 * 1024
+CLAUDE_STATUSLINE_ADVISORY_TTL_SECONDS = 3600
+
+
+def claude_statusline_advisory(
+    payload: dict[str, Any], *,
+    previous: dict[str, Any] | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Project only native display metadata; never infer provider freshness."""
+    stamp = (now or utc_now()).astimezone(timezone.utc)
+    model_payload = payload.get("model")
+    model = model_payload.get("id") if isinstance(model_payload, dict) else None
+    if not isinstance(model, str) or not re.fullmatch(
+        r"claude-(?:opus|sonnet|haiku)-[0-9]+(?:-[0-9]+)*", model
+    ):
+        model = None
+    session = payload.get("session_id")
+    session_sha256 = (
+        bytes_sha256(session.encode("utf-8"))
+        if isinstance(session, str) and session.isascii() and 1 <= len(session) <= 128
+        else None
+    )
+    limits = payload.get("rate_limits")
+    windows: dict[str, dict[str, Any]] = {}
+    if isinstance(limits, dict) and model and session_sha256:
+        for name in ("five_hour", "seven_day"):
+            value = limits.get(name)
+            if not isinstance(value, dict):
+                continue
+            used = value.get("used_percentage")
+            reset = value.get("resets_at")
+            if (
+                isinstance(used, bool) or not isinstance(used, (int, float))
+                or not 0 <= used <= 100 or type(reset) is not int
+            ):
+                continue
+            try:
+                reset_at = datetime.fromtimestamp(reset, tz=timezone.utc)
+            except (OSError, OverflowError, ValueError):
+                continue
+            if reset_at <= stamp:
+                continue
+            windows[name] = {
+                "used_percentage": float(used),
+                "resets_at": reset,
+            }
+    # The fingerprint intentionally excludes the render timestamp and session
+    # ID: switching the UI to another local session cannot renew the same pool
+    # sample. A change to a window is still only a new *display* observation.
+    fingerprint = value_sha256({"model": model, "windows": windows})
+    first_seen = stamp.isoformat()
+    if isinstance(previous, dict):
+        old_seen = parse_time(previous.get("first_seen_at"))
+        if (
+            previous.get("source") == CLAUDE_STATUSLINE_SOURCE
+            and previous.get("sample_sha256") == fingerprint
+            and old_seen is not None and old_seen <= stamp
+        ):
+            first_seen = old_seen.isoformat()
+    return {
+        "schema_version": 1,
+        "pool": CLAUDE_QUOTA_POOL,
+        "status": "unknown",
+        "source": CLAUDE_STATUSLINE_SOURCE,
+        "advisory_only": True,
+        "model": model,
+        "session_id_sha256": session_sha256,
+        "windows": windows,
+        "sample_sha256": fingerprint,
+        "first_seen_at": first_seen,
+        "provider_observed_at": None,
+        "remaining_ratio": None,
+        "execution_authorized": False,
+        "paid_fallback_authorized": False,
+    }
+
+
+def collect_claude_statusline_advisory(
+    path: Path, *, now: datetime | None = None
+) -> dict[str, Any]:
+    """Read the fixed local display receipt without promoting it to quota truth."""
+    stamp = (now or utc_now()).astimezone(timezone.utc)
+    unknown = {
+        "pool": CLAUDE_QUOTA_POOL, "status": "unknown",
+        "source": CLAUDE_STATUSLINE_SOURCE, "advisory_only": True,
+        "reason": "no_fresh_native_statusline_display",
+        "execution_authorized": False, "paid_fallback_authorized": False,
+    }
+    try:
+        # Receipt is optional; refuse group/world-readable or symlink input.
+        info = path.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_mode & (0o077 | SPECIAL_PERMISSION_BITS)
+            or info.st_size > MAX_CLAUDE_STATUSLINE_BYTES
+        ):
+            return unknown
+        value, _ = read_json(path)
+        fields = {
+            "schema_version", "pool", "status", "source", "advisory_only",
+            "model", "session_id_sha256", "windows", "sample_sha256",
+            "first_seen_at", "provider_observed_at", "remaining_ratio",
+            "execution_authorized", "paid_fallback_authorized",
+        }
+        seen = parse_time(value.get("first_seen_at"))
+        model = value.get("model")
+        sid = value.get("session_id_sha256")
+        windows = value.get("windows")
+        if (
+            set(value) != fields or type(value.get("schema_version")) is not int
+            or value.get("schema_version") != 1
+            or value.get("pool") != CLAUDE_QUOTA_POOL
+            or value.get("status") != "unknown"
+            or value.get("source") != CLAUDE_STATUSLINE_SOURCE
+            or value.get("advisory_only") is not True
+            or value.get("provider_observed_at") is not None
+            or value.get("remaining_ratio") is not None
+            or value.get("execution_authorized") is not False
+            or value.get("paid_fallback_authorized") is not False
+            or not isinstance(model, str)
+            or not re.fullmatch(r"claude-(?:opus|sonnet|haiku)-[0-9]+(?:-[0-9]+)*", model)
+            or not isinstance(sid, str) or not re.fullmatch(r"[a-f0-9]{64}", sid)
+            or seen is None
+            or not 0 <= (stamp - seen).total_seconds() <= CLAUDE_STATUSLINE_ADVISORY_TTL_SECONDS
+            or not isinstance(windows, dict)
+            or not set(windows).issubset({"five_hour", "seven_day"})
+            or value.get("sample_sha256") != value_sha256({"model": model, "windows": windows})
+        ):
+            return unknown
+        # Revalidate and drop expired provider windows; never silently replace
+        # omitted windows with zero usage or set remaining_ratio.
+        projected = claude_statusline_advisory(
+            {"model": {"id": model}, "session_id": sid, "rate_limits": windows},
+            now=stamp,
+        )
+        verified_windows = projected["windows"]
+        if not verified_windows:
+            return unknown
+        return {
+            **unknown,
+            "reason": "statusline_display_not_provider_timestamp_or_account_binding",
+            "model": model, "first_seen_at": seen.isoformat(),
+            "windows": verified_windows,
+        }
+    except (
+        ArithmeticError, OSError, ProbeSchedulerError, RecursionError, TypeError, ValueError,
+    ):
+        # Optional display data must never interrupt the provider schedule.
+        return unknown
+
+
+def capture_claude_statusline() -> int:
+    """Optional Claude Code statusLine command; no model, router, or network call."""
+    path = DEFAULT_STATE_DIR / CLAUDE_STATUSLINE_RECEIPT_NAME
+    try:
+        raw = sys.stdin.buffer.read(MAX_CLAUDE_STATUSLINE_BYTES + 1)
+        if len(raw) > MAX_CLAUDE_STATUSLINE_BYTES:
+            print("Claude quota: unavailable")
+            return 0
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            print("Claude quota: unavailable")
+            return 0
+        with exclusive_lock(path.with_suffix(".lock")):
+            previous, _ = read_json(path, required=False)
+            result = claude_statusline_advisory(data, previous=previous)
+            if result != previous:
+                atomic_write_private(path, result)
+        windows = result["windows"]
+        segments = [
+            f"{label} {windows[name]['used_percentage']:.0f}% used"
+            for name, label in (("five_hour", "5h"), ("seven_day", "7d"))
+            if name in windows
+        ]
+        print("Claude quota (display): " + ", ".join(segments) if segments else "Claude quota: unavailable")
+    except (
+        ArithmeticError, LockBusy, OSError, ProbeSchedulerError, RecursionError,
+        TypeError, ValueError,
+    ):
+        print("Claude quota: unavailable")
+    return 0
+
+
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(
         description="Refresh advisory coding-agent runtime metadata without model execution."
@@ -1713,6 +1914,9 @@ def parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    effective_argv = sys.argv[1:] if argv is None else argv
+    if effective_argv == ["--capture-claude-statusline"]:
+        return capture_claude_statusline()
     arguments = parser().parse_args(argv)
     if arguments.timeout_seconds < 1 or arguments.timeout_seconds > 300:
         print("timeout-seconds must be between 1 and 300", file=sys.stderr)
@@ -1841,6 +2045,12 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 quota_observations[CODEX_SPARK_QUOTA_POOL] = spark_observation
 
+            # Advisory source only: never included in the set-quota loop below.
+            claude_advisory = collect_claude_statusline_advisory(
+                arguments.state.parent / CLAUDE_STATUSLINE_RECEIPT_NAME
+            )
+            if claude_advisory.get("windows"):
+                quota_observations[CLAUDE_QUOTA_POOL] = claude_advisory
             after = after_probe
             after_bytes = after_probe_bytes
             quota_updates: dict[str, dict[str, Any]] = {}

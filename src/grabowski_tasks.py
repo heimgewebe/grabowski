@@ -10594,7 +10594,7 @@ def grabowski_task_start(
         import grabowski_coding_agent_router as coding_agent_router
 
         candidate_admission = coding_agent_router.coding_agent_pre_dispatch_admission(
-            command
+            command, cwd=execution_identity["cwd"]
         )
         if candidate_admission.get("admitted") is not True:
             denial_audit = {
@@ -11803,7 +11803,7 @@ def grabowski_task_resume(
         import grabowski_coding_agent_router as coding_agent_router
 
         candidate_admission = coding_agent_router.coding_agent_pre_dispatch_admission(
-            command
+            command, cwd=str(record["cwd"])
         )
         if candidate_admission.get("admitted") is not True:
             denial_audit = {

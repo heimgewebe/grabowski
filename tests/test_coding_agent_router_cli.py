@@ -3,7 +3,9 @@ from __future__ import annotations
 from contextlib import redirect_stderr, redirect_stdout
 import base64
 import contextlib
+from datetime import datetime, timedelta, timezone
 import io
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -2047,6 +2049,287 @@ class CodingAgentRouterCliTests(unittest.TestCase):
             self.assertFalse(oversized["authenticated"])
             self.assertIn(oversized["status"], {"invalid", "unsafe-storage"})
 
+
+class ClaudeProviderEventRecordTests(unittest.TestCase):
+    setUp = CodingAgentRouterCliTests.setUp
+    tearDown = CodingAgentRouterCliTests.tearDown
+    _main = CodingAgentRouterCliTests._main
+    BINDING = "d" * 64
+
+    def _info(self) -> dict:
+        now = int(datetime.now(timezone.utc).timestamp())
+        return {
+            "status": "allowed", "rateLimitType": "five_hour", "resetsAt": now + 9000,
+            "overageStatus": "rejected", "isUsingOverage": False,
+            "unifiedWindows": {
+                "five_hour": {"utilization": 0.2, "resetsAt": now + 9000},
+                "seven_day": {"utilization": 0.4, "resetsAt": now + 90000},
+            },
+        }
+
+    def _seed(self, pool: dict | None = None) -> None:
+        catalog, validation = router._load_catalog()
+        now = datetime.now(timezone.utc).isoformat()
+        state = cli._default_state(str(validation["catalog_sha256"]))
+        state["catalog"] = {"providers": {"claude": {"review_model_inventory": {
+            "status": "observed", "account_binding_sha256": self.BINDING,
+            "inventory_observed_at": now, "inventory_reused": False,
+            "models": {"claude-opus-5-5": ["high"]},
+        }}}}
+        if pool is not None:
+            state["pools"]["claude-pro"] = pool
+        cli._atomic_write_private_json(self.state, state)
+
+    def _record(self, info: object = ..., **changes: object) -> dict:
+        return cli.record_claude_provider_event(
+            self._info() if info is ... else info, **{
+                "surface": "claude-code", "model": "claude-opus-5-5", "session_id": "s-1",
+                "observed_at": datetime.now(timezone.utc).isoformat(),
+                "execution_verified": True, "account_binding_sha256": self.BINDING, **changes,
+            })
+
+    def _pool(self, name: str = "claude-pro") -> dict | None:
+        return json.loads(self.state.read_text(encoding="utf-8"))["pools"].get(name)
+
+    def test_bound_event_is_stored_and_replaced_by_newer_evidence(self) -> None:
+        self._seed()
+        self.assertTrue(self._record()["recorded"])
+        pool = self._pool()
+        self.assertEqual(("available", 0.6), (pool["status"], pool["remaining_ratio"]))
+        older = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+        self.assertEqual("not_newer", self._record(observed_at=older)["reason"])
+        self.assertEqual(pool, self._pool())
+        # A later run without a usable event has consumed unmeasured quota.
+        self.assertEqual("provider_event_missing", self._record(None)["reason"])
+        self.assertEqual("unknown", self._pool()["status"])
+        self.assertNotIn("remaining_ratio", self._pool())
+
+    def test_event_from_another_login_clears_the_older_measurement(self) -> None:
+        for binding in (None, "e" * 64):
+            self._seed()
+            self._record()
+            with self.subTest(binding=binding):
+                self.assertEqual(
+                    "login_not_bound", self._record(account_binding_sha256=binding)["reason"])
+                self.assertEqual("unknown", self._pool()["status"])
+                self.assertNotIn("remaining_ratio", self._pool())
+
+    def test_missing_router_state_is_left_missing(self) -> None:
+        self.state = self.state.parent / "absent" / "state.json"
+        with mock.patch.object(router, "_state_path", return_value=self.state):
+            self.assertEqual("no_router_state", self._record(None)["reason"])
+        self.assertFalse(self.state.parent.exists())
+
+    def test_running_refusal_is_lifted_only_by_a_new_measurement(self) -> None:
+        self._seed()
+        self._record({**self._info(), "status": "rejected"})
+        refused = self._pool()
+        self.assertEqual("exhausted", refused["status"])
+        self.assertEqual("refusal_retained", self._record(None)["reason"])
+        self.assertEqual(refused, self._pool())
+        self.assertTrue(self._record()["recorded"])
+        self.assertEqual("available", self._pool()["status"])
+
+    def _overage_warning(self) -> str | None:
+        state = json.loads(self.state.read_text(encoding="utf-8"))
+        if not router._paid_overage_possible("claude-pro", state):
+            return None
+        return state["provider_paid_overage"]["claude-pro"]["observed_at"]
+
+    def test_overage_warning_holds_until_a_newer_event_excludes_it(self) -> None:
+        warning = {**self._info(), "overageStatus": "allowed"}
+        self._seed()
+        self._record(warning)
+        self.assertIsNotNone(self._overage_warning())
+        # Neither silence nor another login proves that nothing can be billed.
+        self._record(None)
+        self._record({**self._info(), "overageStatus": None})
+        self._record(account_binding_sha256="e" * 64)
+        self.assertIsNotNone(self._overage_warning())
+        _, validation = router._load_catalog()
+        moved = cli._load_mutable_state("0" * 64)
+        self.assertNotEqual("0" * 64, validation["catalog_sha256"])
+        self.assertIn("claude-pro", moved["provider_paid_overage"])
+        self._record()
+        self.assertIsNone(self._overage_warning())
+        # A retained block or refusal keeps its state and still stores the warning.
+        for pool in ({"status": "blocked", "blocked_reason": "operator"},
+                     {"status": "exhausted"}):
+            self._seed(pool)
+            self.assertFalse(self._record(warning)["recorded"])
+            self.assertEqual(pool, self._pool())
+            self.assertIsNotNone(self._overage_warning())
+        # The owner can clear it after switching usage credits off.
+        self.assertEqual(0, self._main(
+            ["set-quota", "--pool", "claude-pro", "--status", "unknown"])[0])
+        self.assertIsNone(self._overage_warning())
+
+    def test_overage_warning_is_ordered_by_event_time(self) -> None:
+        warning = {**self._info(), "overageStatus": "allowed"}
+        now = datetime.now(timezone.utc)
+        early, middle, late = (
+            (now - timedelta(minutes=minutes)).isoformat() for minutes in (9, 6, 3))
+        # The retained refusal stores no observation, so only the warning knows its time.
+        self._seed({"status": "exhausted"})
+        self.assertEqual("refusal_retained",
+                         self._record({**warning, "unifiedWindows": None},
+                                      observed_at=middle)["reason"])
+        stored = self._overage_warning()
+        self.assertIsNotNone(stored)
+        self._record(observed_at=early)
+        self.assertEqual(stored, self._overage_warning())
+        self._record(observed_at=late)
+        self.assertIsNone(self._overage_warning())
+        # A late warning does not undo a newer exclusion, but does count after silence.
+        self._record(warning, observed_at=middle)
+        self.assertIsNone(self._overage_warning())
+        self._seed()
+        self._record(None, observed_at=late)
+        self.assertEqual("not_newer", self._record(warning, observed_at=middle)["reason"])
+        self.assertIsNotNone(self._overage_warning())
+
+    def test_newer_exclusion_outlasts_silence_and_a_retained_block(self) -> None:
+        warning = {**self._info(), "overageStatus": "allowed"}
+        now = datetime.now(timezone.utc)
+        early, middle, late = (
+            (now - timedelta(minutes=minutes)).isoformat() for minutes in (9, 6, 3))
+        self._seed()
+        self.assertEqual("provider_event_measured", self._record(observed_at=middle)["reason"])
+        self.assertEqual("provider_event_missing", self._record(None, observed_at=late)["reason"])
+        self.assertEqual("not_newer", self._record(warning, observed_at=early)["reason"])
+        self.assertIsNone(self._overage_warning())
+        for pool in ({"status": "blocked", "blocked_reason": "operator"},
+                     {"status": "exhausted"}):
+            with self.subTest(pool=pool):
+                self._seed(pool)
+                exclusion = {**self._info(), "unifiedWindows": None}
+                self.assertFalse(self._record(exclusion, observed_at=middle)["recorded"])
+                self.assertFalse(self._record(warning, observed_at=early)["recorded"])
+                self.assertIsNone(self._overage_warning())
+                # The same moment is decided for the warning, in either order.
+                self._record(warning, observed_at=middle)
+                self._record(exclusion, observed_at=middle)
+                self.assertIsNotNone(self._overage_warning())
+
+    def test_owner_reset_outlasts_a_delayed_warning(self) -> None:
+        warning = {**self._info(), "overageStatus": "allowed"}
+        older = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+        reset = ["set-quota", "--pool", "claude-pro", "--status", "unknown"]
+        self._seed()
+        # A reset without a warning says nothing about cost.
+        self.assertEqual(0, self._main(reset)[0])
+        self._record(warning, observed_at=older)
+        self.assertIsNotNone(self._overage_warning())
+        self.assertEqual(0, self._main(reset)[0])
+        self._record(warning, observed_at=older)
+        self.assertIsNone(self._overage_warning())
+        self._record(warning)
+        self.assertIsNotNone(self._overage_warning())
+
+    def test_credits_off_confirmation_covers_one_account_only(self) -> None:
+        account = "00000000-0000-4000-8000-000000000001"
+        digest = hashlib.sha256(
+            b"grabowski-claude-account-v1\0" + account.encode()).hexdigest()
+        catalog = {"quota_pools": {"claude-pro": {
+            "usage_credits_off": {"account_sha256": digest}}}}
+        self.assertTrue(cli._claude_credits_off_confirmed({"orgId": account}, catalog))
+        for value, changed in (
+            ({"orgId": account[:-1] + "2"}, catalog), ({}, catalog), ({"orgId": None}, catalog),
+            ({"orgId": account}, {"quota_pools": {"claude-pro": {}}}),
+            ({"orgId": account}, {"quota_pools": {}}),
+        ):
+            with self.subTest(value=value):
+                self.assertIs(False, cli._claude_credits_off_confirmed(value, changed))
+
+    def test_current_auth_follows_the_login_and_the_execution_profile(self) -> None:
+        catalog, validation = router._load_catalog()
+        catalog = json.loads(json.dumps(catalog))
+        catalog["quota_pools"]["claude-pro"]["usage_credits_off"] = {
+            "account_sha256": hashlib.sha256(b"grabowski-claude-account-v1\0org-a").hexdigest()}
+
+        def status(ok: bool = True, **changes: object) -> dict:
+            return {"ok": ok, "returncode": 0 if ok else 1, "stdout": json.dumps({
+                "loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "pro",
+                "orgId": "org-a", **changes})}
+
+        with (
+            mock.patch.object(router, "_load_catalog", return_value=(catalog, validation)),
+            mock.patch.object(cli, "_resolve_executable", return_value="/fixture/claude"),
+            mock.patch.object(cli, "_run_metadata", return_value=status()) as home,
+            mock.patch.object(cli, "_claude_auth_metadata",
+                              return_value=status(orgId="org-b")) as sandbox,
+        ):
+            self.assertIs(True, cli.claude_current_auth(review=False)["usage_credits_off_confirmed"])
+            home.assert_called_once_with(["/fixture/claude", "auth", "status"], catalog)
+            sandbox.assert_not_called()
+            self.assertIs(False, cli.claude_current_auth(review=True)["usage_credits_off_confirmed"])
+            sandbox.assert_called_once()
+            home.return_value = status(orgId="org-b")
+            self.assertIs(False, cli.claude_current_auth(review=False)["usage_credits_off_confirmed"])
+            home.return_value = status(ok=False, loggedIn=False)
+            self.assertIs(False, cli.claude_current_auth(review=False)["logged_in"])
+            for broken in (status(ok=False), {"ok": True, "stdout": "no json"},
+                           {"ok": False, "error_type": "TimeoutExpired"}):
+                home.return_value = broken
+                self.assertEqual({}, cli.claude_current_auth(review=False))
+
+    def test_login_is_read_without_overrides_a_run_would_not_get(self) -> None:
+        catalog, _ = router._load_catalog()
+        with mock.patch.dict(os.environ, {
+            "CLAUDE_CONFIG_DIR": "/fixture", "ANTHROPIC_BASE_URL": "x", "FIXTURE_KEPT": "1",
+        }):
+            environment = cli._clean_environment(catalog)
+        self.assertEqual("1", environment["FIXTURE_KEPT"])
+        self.assertIsNone(router._claude_billing_override(environment))
+
+    def test_stale_and_future_events_are_refused(self) -> None:
+        self._seed()
+        now = datetime.now(timezone.utc)
+        for changes in (
+            {"observed_at": (now - timedelta(hours=2)).isoformat()},
+            {"observed_at": (now + timedelta(minutes=2)).isoformat()},
+            {"observed_at": "yesterday"}, {"surface": "desktop"},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(cli.CodingAgentRouterCliError):
+                self._record(**changes)
+        self.assertIsNone(self._pool())
+
+    def test_operator_block_and_running_cooldown_are_retained(self) -> None:
+        later = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        earlier = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        for pool in ({"status": "blocked", "blocked_reason": "operator"},
+                     {"status": "cooldown", "cooldown_until": later}):
+            self._seed(pool)
+            with self.subTest(pool=pool):
+                self.assertEqual("pool_block_retained", self._record()["reason"])
+                self.assertEqual(pool, self._pool())
+        self._seed({"status": "cooldown", "cooldown_until": earlier})
+        self.assertTrue(self._record()["recorded"])
+
+    def test_cloud_relay_is_stored_as_advice_without_touching_a_pool(self) -> None:
+        self._seed()
+        argv = ["record-claude-cloud-event", "--event-json", json.dumps(self._info()),
+                "--observed-at", datetime.now(timezone.utc).isoformat(),
+                "--session-id", "session-x", "--model", "claude-opus-5-6"]
+        status, output = self._main(argv)
+        self.assertEqual(0, status)
+        self.assertEqual("executor-relay", output["observation"]["provenance"])
+        self.assertNotIn("session-x", self.state.read_text(encoding="utf-8"))
+        self.assertIsNone(self._pool())
+        self.assertIsNone(self._pool("claude-code-cloud"))
+        self.assertEqual(("unknown", False, 0.6), (
+            output["observation"]["status"], output["observation"]["execution_verified"],
+            output["observation"]["advisory"]["remaining_ratio"]))
+        argv[2] = "{"
+        self.assertEqual(1, self._main(argv)[0])
+        argv[2] = json.dumps({"x": "y" * cli.MAX_CLAUDE_EVENT_BYTES})
+        self.assertEqual(1, self._main(argv)[0])
+
+    def test_busy_state_is_given_up_after_the_bounded_wait(self) -> None:
+        self._seed()
+        with cli._exclusive_state_write_lock(self.state):
+            with self.assertRaisesRegex(cli.CodingAgentRouterCliError, "busy"):
+                self._record(wait_seconds=0)
 
 
 if __name__ == "__main__":

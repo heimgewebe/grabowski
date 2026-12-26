@@ -127,6 +127,16 @@
       "mutating": true,
       "plan_mode": false,
       "structured_output": true
+    },
+    "claude-code-cloud": {
+      "async": true,
+      "binary": null,
+      "headless": false,
+      "isolated_worktree": true,
+      "kind": "remote-session-agent",
+      "mutating": true,
+      "plan_mode": false,
+      "structured_output": false
     }
   },
   "kind": "coding-agent-catalog",
@@ -748,6 +758,27 @@
         "speed": 6
       },
       "quality_prior_class": "S"
+    },
+    "claude-opus-5.6": {
+      "availability": "live-verified-via-claude-code-cloud",
+      "base_quality_rank": 92,
+      "evidence": "claude-code-cloud-session-last-served-model-claude-opus-5-6-2026-12-25; no local Claude Code CLI evidence; quality prior inherited conservatively from Opus 5.5",
+      "family": "anthropic-opus",
+      "identity_kind": "model",
+      "name": "Claude Opus 5.6",
+      "provider_family": "anthropic",
+      "quality": {
+        "architecture": 10,
+        "autonomy": 8,
+        "coding": 9,
+        "context": 10,
+        "debugging": 10,
+        "reliability": 10,
+        "review": 10,
+        "speed": 5
+      },
+      "quality_prior_class": "A",
+      "resolved_model": "claude-opus-5-6"
     }
   },
   "nonclaims": [
@@ -1118,8 +1149,12 @@
       "note": "Sonnet 5, Sonnet 5.5, Opus 5, and Opus 5.5 share one Claude Pro baseline. Opus 5 and Opus 5.5 were locally live-verified with exact model ids on Claude Code 2.1.284 on 2026-09-29; the opus alias resolved to 5.5. Sonnet 5.5 and Opus 5.5 passed exact-model structured review smokes on Claude Code 2.1.308 on 2026-11-30. This is not a proof of remaining quota or authorization to consume credits. Fable 5 returned usage-credits-required and remains explicit-paid only.",
       "payg_fallback_allowed": false,
       "quota_mode": "shared-five-hour-and-weekly-plan-limits",
-      "reserve_floor": 0.3,
-      "unknown_execution": "advisory-only",
+      "reserve_floor": 0,
+      "usage_credits_off": {
+        "account_sha256": "4d6492bdcf5dc268ac519e6638c5d0c9d5e840766a2f157ad73b3775ce102dbf",
+        "confirmed_at": "2026-12-26T08:05:24Z",
+        "source": "owner-decision"
+      },
       "automatic_overage": false,
       "credits_allowed": false,
       "excluded_cost_surfaces": [
@@ -1302,6 +1337,31 @@
       "quota_mode": "opaque-subscription-or-free-provider",
       "reserve_floor": 0.2,
       "unknown_execution": "advisory-only"
+    },
+    "claude-code-cloud": {
+      "cost_mode": "subscription_included",
+      "marginal_cost_usd": 0,
+      "max_concurrency": 1,
+      "note": "Separate evidence domain for Claude Code sessions in the vendor cloud. The vendor documents that these sessions share the account's limits with all other Claude use, but which account and model a cloud session runs on is only self-reported, so neither pool ever fills the other. The provider rate-limit event that the executing session relays about itself is shown as advice only; Grabowski cannot verify that relay, so it never admits work.",
+      "payg_fallback_allowed": false,
+      "quota_mode": "five-hour-and-weekly-plan-limits",
+      "reserve_floor": 0.3,
+      "unknown_execution": "advisory-only",
+      "automatic_overage": false,
+      "credits_allowed": false,
+      "excluded_cost_surfaces": [
+        "anthropic-api",
+        "usage-credits"
+      ],
+      "included_models_live_verified": [
+        "claude-opus-5.6"
+      ],
+      "included_surfaces": [
+        "claude-code-cloud"
+      ],
+      "overage_action": "block_and_surface",
+      "plan": "Claude subscription of the executing cloud session",
+      "plan_evidence": "cloud-session-rate-limit-event-overage-rejected-org-level-disabled-2026-12-25"
     }
   },
   "routes": [
@@ -3482,6 +3542,40 @@
       "tier": "critical",
       "contrast_only": true,
       "requires_live_model_inventory": true
+    },
+    {
+      "argv_prefix": [
+        "claude-code-cloud"
+      ],
+      "async_route": true,
+      "base_quality_rank": 92,
+      "burn_weight": 2.1,
+      "contrast_only": true,
+      "delegation_overhead_minutes": 20,
+      "effort": "high",
+      "enabled": true,
+      "harness": "claude-code-cloud",
+      "harness_quality": 9,
+      "hierarchy_exempt": true,
+      "id": "claude-opus-5.6-cloud-high",
+      "independence_group": "anthropic-claude-pro",
+      "min_duration_minutes": 20,
+      "model": "claude-opus-5.6",
+      "priority": 109,
+      "quality_class": "A",
+      "quota_pools": [
+        "claude-code-cloud"
+      ],
+      "remote": true,
+      "session_bound": true,
+      "task_classes": [
+        "architecture",
+        "complex-patch",
+        "deep-debug",
+        "migration",
+        "long-agent"
+      ],
+      "tier": "critical"
     }
   ],
   "schema_version": 2,

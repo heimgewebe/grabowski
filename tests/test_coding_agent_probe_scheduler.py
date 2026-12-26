@@ -4,6 +4,7 @@ import fcntl
 from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import signal
@@ -906,6 +907,30 @@ for line in sys.stdin:
         self.assertEqual(0, receipt["model_invocations"])
         self.assertEqual(0, receipt["paid_api_requests_authorized"])
 
+    def test_scheduler_records_claude_statusline_but_never_sets_claude_quota(self) -> None:
+        now = datetime.now(timezone.utc)
+        self.initial["pools"][SCHEDULER.CLAUDE_QUOTA_POOL] = {"status": "unknown"}
+        self.state.write_text(json.dumps(self.initial), encoding="utf-8")
+        display = SCHEDULER.claude_statusline_advisory({
+            "model": {"id": "claude-opus-5-6"}, "session_id": "local-native-fixture",
+            "rate_limits": {
+                "five_hour": {"used_percentage": 20, "resets_at": int((now + timedelta(hours=4)).timestamp())},
+                "seven_day": {"used_percentage": 40, "resets_at": int((now + timedelta(days=3)).timestamp())},
+            },
+        }, now=now)
+        SCHEDULER.atomic_write_private(self.root / SCHEDULER.CLAUDE_STATUSLINE_RECEIPT_NAME, display)
+        self.write_router()
+        self.assertEqual(0, SCHEDULER.main(self.arguments()))
+        after = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertEqual(self.initial["pools"][SCHEDULER.CLAUDE_QUOTA_POOL], after["pools"][SCHEDULER.CLAUDE_QUOTA_POOL])
+        receipt = json.loads(self.receipt.read_text(encoding="utf-8"))
+        advisory = receipt["quota_observations"][SCHEDULER.CLAUDE_QUOTA_POOL]
+        self.assertTrue(advisory["advisory_only"])
+        self.assertEqual("unknown", advisory["status"])
+        self.assertNotIn(SCHEDULER.CLAUDE_QUOTA_POOL, receipt["quota_updates"])
+        self.assertEqual(0, receipt["model_invocations"])
+        self.assertEqual(0, receipt["paid_api_requests_authorized"])
+
     def test_scheduler_clears_expired_quota_to_unknown(self) -> None:
         now = datetime.now(timezone.utc)
         self.initial["pools"][SCHEDULER.CODEX_QUOTA_POOL] = {
@@ -1110,6 +1135,24 @@ for line in sys.stdin:
             SCHEDULER.ProbeSchedulerError, "beyond verified timestamps"
         ):
             SCHEDULER.validate_state_after_probe(before, tampered, probe)
+
+        # A Claude run may report its provider event between the two reads.
+        concurrent = json.loads(json.dumps(after))
+        concurrent["pools"]["claude-pro"] = {"status": "available", "remaining_ratio": 0.6}
+        SCHEDULER.validate_state_after_probe(before, concurrent, probe)
+
+    def test_quota_update_tolerates_only_event_owned_pool_changes(self) -> None:
+        before = {"pools": {"other": {"status": "unknown"}}}
+        pool = {"status": "unknown", "verified_at": "2026-12-25T00:00:00Z",
+                "updated_at": "2026-12-25T00:00:00Z"}
+        observation = {"pool": SCHEDULER.CODEX_QUOTA_POOL, "status": "unknown"}
+        result = {"updated": True, "pool": SCHEDULER.CODEX_QUOTA_POOL, "pool_state": pool}
+        after = {"pools": {**before["pools"], SCHEDULER.CODEX_QUOTA_POOL: pool,
+                           "claude-pro": {"status": "available"}}}
+        SCHEDULER.validate_state_after_quota_update(before, after, observation, result)
+        after["pools"]["other"] = {"status": "available"}
+        with self.assertRaisesRegex(SCHEDULER.ProbeSchedulerError, "unrelated pool state"):
+            SCHEDULER.validate_state_after_quota_update(before, after, observation, result)
 
     def test_probe_validation_rejects_retired_ox_preview_verified_pool(self) -> None:
         probe = {
@@ -1555,6 +1598,147 @@ for line in sys.stdin:
         target.write_text("{}", encoding="utf-8")
         with mock.patch.object(Path, "unlink", side_effect=FileNotFoundError):
             SCHEDULER.safe_unlink(target)
+
+
+class ClaudeStatuslineAdvisoryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.now = datetime(2026, 12, 25, 20, 0, tzinfo=timezone.utc)
+        self.data = {
+            "session_id": "local-session-1",
+            "model": {"id": "claude-opus-5-6", "display_name": "Opus"},
+            "rate_limits": {
+                "five_hour": {"used_percentage": 20, "resets_at": int((self.now + timedelta(hours=4)).timestamp())},
+                "seven_day": {"used_percentage": 40, "resets_at": int((self.now + timedelta(days=3)).timestamp())},
+            },
+            "transcript_path": "/very/private/transcript.jsonl",
+            "workspace": {"current_dir": "/private/workspace"},
+            "secret": "never retained",
+        }
+
+    def test_valid_local_statusline_does_not_authorize_execution_or_expose_raw_data(self) -> None:
+        receipt = SCHEDULER.claude_statusline_advisory(self.data, now=self.now)
+        self.assertEqual("unknown", receipt["status"])
+        self.assertTrue(receipt["advisory_only"])
+        self.assertFalse(receipt["execution_authorized"])
+        self.assertFalse(receipt["paid_fallback_authorized"])
+        self.assertIsNone(receipt["provider_observed_at"])
+        self.assertIsNone(receipt["remaining_ratio"])
+        self.assertEqual(40.0, receipt["windows"]["seven_day"]["used_percentage"])
+        self.assertNotIn("local-session-1", json.dumps(receipt))
+        self.assertNotIn("private", json.dumps(receipt))
+        self.assertNotIn("never retained", json.dumps(receipt))
+        with self.assertRaises(SCHEDULER.ProbeSchedulerError):
+            SCHEDULER.quota_update_plan("router", receipt, {})
+
+    def test_rerender_and_new_session_with_same_values_cannot_refresh_first_seen(self) -> None:
+        first = SCHEDULER.claude_statusline_advisory(self.data, now=self.now)
+        again = SCHEDULER.claude_statusline_advisory(
+            {**self.data, "session_id": "other-local-session"},
+            previous=first, now=self.now + timedelta(minutes=59),
+        )
+        self.assertEqual(first["sample_sha256"], again["sample_sha256"])
+        self.assertEqual(first["first_seen_at"], again["first_seen_at"])
+        self.assertNotEqual(first["session_id_sha256"], again["session_id_sha256"])
+        with tempfile.TemporaryDirectory() as directory:
+            p = Path(directory) / "statusline.json"
+            SCHEDULER.atomic_write_private(p, again)
+            before_expiry = SCHEDULER.collect_claude_statusline_advisory(
+                p, now=self.now + timedelta(minutes=59)
+            )
+            after_expiry = SCHEDULER.collect_claude_statusline_advisory(
+                p, now=self.now + timedelta(minutes=61)
+            )
+            self.assertEqual("unknown", before_expiry["status"])
+            self.assertIn("windows", before_expiry)
+            self.assertNotIn("windows", after_expiry)
+            self.assertFalse(after_expiry["execution_authorized"])
+
+    def test_missing_invalid_or_expired_window_is_never_zero_usage(self) -> None:
+        bad_values = [True, float("nan"), -1, 101, "40", None, 10**400]
+        for bad in bad_values:
+            with self.subTest(bad=bad):
+                payload = {**self.data, "rate_limits": {
+                    "five_hour": {"used_percentage": bad, "resets_at": int((self.now + timedelta(hours=1)).timestamp())},
+                    "seven_day": {"used_percentage": 40, "resets_at": int((self.now - timedelta(seconds=1)).timestamp())},
+                }}
+                receipt = SCHEDULER.claude_statusline_advisory(payload, now=self.now)
+                self.assertEqual({}, receipt["windows"])
+                self.assertIsNone(receipt["remaining_ratio"])
+                self.assertEqual("unknown", receipt["status"])
+        self.assertEqual({}, SCHEDULER.claude_statusline_advisory(
+            {"model": {"id": "claude-opus-5-6"}, "session_id": "x"}, now=self.now
+        )["windows"])
+
+    def test_statusline_entrypoint_writes_only_private_advisory_and_calls_no_router(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            inp = io.TextIOWrapper(io.BytesIO(json.dumps(self.data).encode("utf-8")), encoding="utf-8")
+            output = io.StringIO()
+            with (mock.patch.object(SCHEDULER, "DEFAULT_STATE_DIR", root),
+                  mock.patch.object(SCHEDULER, "utc_now", return_value=self.now),
+                  mock.patch.object(SCHEDULER.sys, "stdin", inp),
+                  mock.patch.object(SCHEDULER.sys, "stdout", output),
+                  mock.patch.object(SCHEDULER, "run_json_command", side_effect=AssertionError("must not call router"))):
+                self.assertEqual(0, SCHEDULER.main(["--capture-claude-statusline"]))
+            receipt_path = root / SCHEDULER.CLAUDE_STATUSLINE_RECEIPT_NAME
+            self.assertEqual(0o600, stat.S_IMODE(receipt_path.stat().st_mode))
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            self.assertTrue(receipt["advisory_only"])
+            self.assertFalse(receipt["execution_authorized"])
+            self.assertIn("5h 20% used", output.getvalue())
+            self.assertFalse((root / "state.json").exists())
+
+    def test_malformed_display_never_interrupts_capture_or_schedule(self) -> None:
+        reset = int((self.now + timedelta(hours=1)).timestamp())
+        huge = {"five_hour": {"used_percentage": 10**400, "resets_at": reset}}
+        receipt = SCHEDULER.claude_statusline_advisory(
+            {**self.data, "session_id": "\ud800"}, now=self.now)
+        self.assertEqual((None, {}), (receipt["session_id_sha256"], receipt["windows"]))
+        raw_inputs = [json.dumps(value).encode() for value in (
+            {**self.data, "session_id": "\ud800"}, {**self.data, "rate_limits": huge},
+        )] + [b"[" * 60_000]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for raw in raw_inputs:
+                output = io.StringIO()
+                with (self.subTest(raw=raw[:40]),
+                      mock.patch.object(SCHEDULER, "DEFAULT_STATE_DIR", root),
+                      mock.patch.object(SCHEDULER.sys, "stdin", io.TextIOWrapper(io.BytesIO(raw))),
+                      mock.patch.object(SCHEDULER.sys, "stdout", output)):
+                    self.assertEqual(0, SCHEDULER.main(["--capture-claude-statusline"]))
+                    self.assertIn("unavailable", output.getvalue())
+            valid = SCHEDULER.claude_statusline_advisory(self.data, now=self.now)
+            path = root / "stored.json"
+            for changed in (
+                {"windows": huge, "sample_sha256": SCHEDULER.value_sha256(
+                    {"model": valid["model"], "windows": huge})},
+                {"first_seen_at": "0001-01-01T00:00:00+14:00"},
+            ):
+                with self.subTest(changed=list(changed)):
+                    SCHEDULER.atomic_write_private(path, {**valid, **changed})
+                    self.assertNotIn("windows", SCHEDULER.collect_claude_statusline_advisory(
+                        path, now=self.now))
+
+    def test_receipt_rejects_widened_authority_or_insecure_file(self) -> None:
+        receipt = SCHEDULER.claude_statusline_advisory(self.data, now=self.now)
+        with tempfile.TemporaryDirectory() as directory:
+            p = Path(directory) / "statusline.json"
+            for changed in (
+                {"execution_authorized": True}, {"remaining_ratio": 0.6},
+                {"provider_observed_at": self.now.isoformat()}, {"status": "available"},
+                {"paid_fallback_authorized": True}, {"sample_sha256": "0" * 64},
+            ):
+                SCHEDULER.atomic_write_private(p, {**receipt, **changed})
+                observed = SCHEDULER.collect_claude_statusline_advisory(p, now=self.now)
+                self.assertNotIn("windows", observed)
+                self.assertFalse(observed["execution_authorized"])
+            SCHEDULER.atomic_write_private(p, receipt)
+            p.chmod(0o644)
+            self.assertNotIn("windows", SCHEDULER.collect_claude_statusline_advisory(p, now=self.now))
+            p.chmod(0o600)
+            link = p.with_name("link")
+            link.symlink_to(p)
+            self.assertNotIn("windows", SCHEDULER.collect_claude_statusline_advisory(link, now=self.now))
 
 
 if __name__ == "__main__":
