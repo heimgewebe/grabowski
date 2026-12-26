@@ -2071,23 +2071,30 @@ def record_claude_provider_event(
             router._parse_time(previous.get("observed_at"))
             if isinstance(previous, dict) else None
         )
+        admitting = observation["provenance"] == router.CLAUDE_ADMITTING_PROVENANCE
+        if admitting and paid_overage != "unobserved":
+            # The warning keeps its own order: events can arrive late, and the
+            # pool below may keep a block or refusal without storing this event.
+            warnings = state.setdefault("provider_paid_overage", {})
+            if not isinstance(warnings, dict):
+                raise CodingAgentRouterCliError("provider paid overage state is invalid")
+            warned = router._parse_time(warnings.get(pool_id))
+            if paid_overage == "excluded":
+                if warned is not None and observed > warned:
+                    del warnings[pool_id]
+            elif (warned is None or observed > warned) and not (
+                previous_time is not None and observed < previous_time
+                and previous.get("paid_overage") == "excluded"
+            ):
+                warnings[pool_id] = observation["observed_at"]
+            _atomic_write_private_json(router._state_path(), state)
         if previous_time is not None and observed <= previous_time:
             return {"recorded": False, "reason": "not_newer", "observation": previous}
-        if observation["provenance"] != router.CLAUDE_ADMITTING_PROVENANCE:
+        if not admitting:
             observations[pool_id] = observation
             state["updated_at"] = _iso_now()
             _atomic_write_private_json(router._state_path(), state)
             return {"recorded": True, "reason": observation["reason"], "observation": observation}
-        warnings = state.setdefault("provider_paid_overage", {})
-        if not isinstance(warnings, dict):
-            raise CodingAgentRouterCliError("provider paid overage state is invalid")
-        if paid_overage == "possible":
-            warnings[pool_id] = observation["observed_at"]
-        elif paid_overage == "excluded":
-            warnings.pop(pool_id, None)
-        if paid_overage != "unobserved":
-            # Stored on its own, so that a retained block below cannot lose it.
-            _atomic_write_private_json(router._state_path(), state)
         pool = state["pools"].setdefault(pool_id, {})
         cooldown_until = router._parse_time(pool.get("cooldown_until"))
         if pool.get("status") == "blocked" or pool.get("blocked_reason") or (

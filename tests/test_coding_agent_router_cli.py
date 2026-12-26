@@ -2162,6 +2162,30 @@ class ClaudeProviderEventRecordTests(unittest.TestCase):
             ["set-quota", "--pool", "claude-pro", "--status", "unknown"])[0])
         self.assertIsNone(self._overage_warning())
 
+    def test_overage_warning_is_ordered_by_event_time(self) -> None:
+        warning = {**self._info(), "overageStatus": "allowed"}
+        now = datetime.now(timezone.utc)
+        early, middle, late = (
+            (now - timedelta(minutes=minutes)).isoformat() for minutes in (9, 6, 3))
+        # The retained refusal stores no observation, so only the warning knows its time.
+        self._seed({"status": "exhausted"})
+        self.assertEqual("refusal_retained",
+                         self._record({**warning, "unifiedWindows": None},
+                                      observed_at=middle)["reason"])
+        stored = self._overage_warning()
+        self.assertIsNotNone(stored)
+        self._record(observed_at=early)
+        self.assertEqual(stored, self._overage_warning())
+        self._record(observed_at=late)
+        self.assertIsNone(self._overage_warning())
+        # A late warning does not undo newer exclusion, but does count after silence.
+        self._record(warning, observed_at=middle)
+        self.assertIsNone(self._overage_warning())
+        self._seed()
+        self._record(None, observed_at=late)
+        self.assertEqual("not_newer", self._record(warning, observed_at=middle)["reason"])
+        self.assertIsNotNone(self._overage_warning())
+
     def test_credits_off_confirmation_covers_one_account_only(self) -> None:
         account = "00000000-0000-4000-8000-000000000001"
         digest = hashlib.sha256(
