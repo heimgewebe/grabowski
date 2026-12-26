@@ -8,7 +8,6 @@ running server a second time.
 from __future__ import annotations
 
 import ast
-import asyncio
 import json
 import os
 from pathlib import Path
@@ -18,14 +17,36 @@ import sys
 import tempfile
 import unittest
 
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
-
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACT = json.loads((ROOT / "config/runtime-entrypoint.json").read_text(encoding="utf-8"))
 ENTRYPOINT = CONTRACT["module"]
 SESSION = "session_01SQoZkYa9MmmiqQjK81wqDN"
+
+# Both scripts need the real MCP package. Other test modules replace it in
+# sys.modules, so each script runs in its own process.
+CLIENT = """
+import asyncio, os, sys
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+async def main():
+    server = StdioServerParameters(
+        command=sys.executable, args=["-m", "grabowski_operator"], env=dict(os.environ),
+    )
+    async with stdio_client(server) as streams, ClientSession(*streams) as session:
+        await session.initialize()
+        result = await session.call_tool("grip_run", {
+            "name": "agent-session-message", "allow_mutation": True,
+            "parameters": {
+                "action": "status", "session_id": os.environ["SESSION"], "delivery_id": "d1",
+            },
+            "reason": "layout test", "user_intent": "layout test",
+        })
+        print(result.content[0].text)
+
+asyncio.run(asyncio.wait_for(main(), 50))
+"""
 
 # Runs the real entrypoint as __main__ and, where it would start serving, drives
 # the assembled server instead. The CLI is a local stand-in; nothing is sent.
@@ -92,27 +113,18 @@ class DeployedModuleLayoutTests(unittest.TestCase):
             "PYTHONDONTWRITEBYTECODE": "1",
         }
 
+    def run_script(self, script: str, **environment: str) -> str:
+        completed = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True, timeout=60,
+            check=False, cwd=self.root,
+            env={**self.environment, "SESSION": SESSION, **environment},
+        )
+        self.assertEqual(0, completed.returncode, completed.stderr[-2000:])
+        return completed.stdout
+
     def test_mcp_call_reaches_the_grip(self) -> None:
-        async def call() -> str:
-            server = StdioServerParameters(
-                command=sys.executable, args=["-m", ENTRYPOINT],
-                env=self.environment, cwd=self.root,
-            )
-            async with stdio_client(server) as streams, ClientSession(*streams) as session:
-                await session.initialize()
-                result = await session.call_tool("grip_run", {
-                    "name": "agent-session-message", "allow_mutation": True,
-                    "parameters": {
-                        "action": "status", "session_id": SESSION, "delivery_id": "d1",
-                    },
-                    "reason": "layout test", "user_intent": "layout test",
-                })
-                return result.content[0].text
-
-        answer = asyncio.run(asyncio.wait_for(call(), 60))
-
         # A stdio client has no connector identity, so the grip itself refuses.
-        self.assertIn("an authenticated connector is required", answer)
+        self.assertIn("an authenticated connector is required", self.run_script(CLIENT))
 
     def test_message_is_delivered_and_confirmed_in_the_assembled_server(self) -> None:
         posted = self.root / "posted"
@@ -126,17 +138,11 @@ class DeployedModuleLayoutTests(unittest.TestCase):
         )
         claude.chmod(0o700)
 
-        completed = subprocess.run(
-            [sys.executable, "-c", FLOW], capture_output=True, text=True, timeout=60,
-            check=False, cwd=self.root,
-            env={
-                **self.environment, "SESSION": SESSION, "POSTED": str(posted),
-                "GRABOWSKI_CLAUDE_BIN": str(claude),
-            },
+        output = self.run_script(
+            FLOW, POSTED=str(posted), GRABOWSKI_CLAUDE_BIN=str(claude),
         )
 
-        self.assertEqual(0, completed.returncode, completed.stderr[-2000:])
-        results = json.loads(completed.stdout.split("RESULTS=", 1)[1])
+        results = json.loads(output.split("RESULTS=", 1)[1])
         self.assertEqual(["bound", "sent", "confirmed"], results[1:4])
         self.assertIn("only an operator connector", results[0])
         self.assertIn("Bureau", results[4])
