@@ -4626,32 +4626,6 @@ class TaskTests(unittest.TestCase):
                 self.assertEqual(dispatch.call_count, 2)
                 self.assertIn("linked_writer_scope", tasks._row(task_id)["launcher_json"])
 
-    def test_message_to_existing_cloud_session_claims_no_checkout(self) -> None:
-        session = "session_01SQoZkYa9MmmiqQjK81wqDN"
-        for target in (
-            ["--cloud", session], [f"--cloud=https://claude.ai/code/{session}?from=cli"],
-            ["--cloud", "cse_01SQoZkYa9MmmiqQjK81wqDN"],
-        ):
-            argv = ["/opt/claude", "-p", "Weiter", *target, "--output-format", "json"]
-            with self.subTest(target=target), patch.object(
-                tasks.fleet, "fleet_host", return_value=LOCAL_HOST
-            ), patch.object(tasks, "_validate_command", return_value=argv), patch.object(
-                tasks, "_dispatch"
-            ) as dispatch, patch.object(
-                tasks.resources, "acquire_resources"
-            ) as acquire, self.assertRaisesRegex(ValueError, "agent-session-message"):
-                tasks.grabowski_task_start("local", argv, cwd=str(self.root), runtime_seconds=60)
-            dispatch.assert_not_called()
-            acquire.assert_not_called()
-
-    def test_new_cloud_session_and_local_agents_keep_the_ordinary_rules(self) -> None:
-        for argv in (
-            ["claude", "--cloud", "Fix session_handling"], ["claude", "-p", "Weiter"],
-            ["claude", "-p", "session_01SQoZkYa9MmmiqQjK81wqDN"], ["codex", "--cloud", "session_x"],
-        ):
-            with self.subTest(argv=argv):
-                self.assertIsNone(tasks._refuse_cloud_session_message(argv))
-
     def test_mutating_codex_task_implicitly_leases_workspace(self) -> None:
         argv = ["/opt/codex", "exec", "--sandbox", "workspace-write"]
         with patch.object(tasks.fleet, "fleet_host", return_value=LOCAL_HOST), patch.object(
@@ -4688,6 +4662,49 @@ class TaskTests(unittest.TestCase):
             r"^[0-9a-f]{64}$",
         )
 
+
+    def test_session_message_needs_no_repository_that_another_writer_holds(self) -> None:
+        import grabowski_session_delivery as delivery
+
+        session = "session_01SQoZkYa9MmmiqQjK81wqDN"
+        key = f"repo:{self.root}"
+        message = ["/opt/claude", "-p", "Weiter", "--cloud", session, "--output-format", "json"]
+        with patch.object(tasks.base, "_append_audit"):
+            tasks.resources.acquire_resources("foreign-writer", [key], purpose="writer", ttl_seconds=600)
+        before = tasks.resources.inspect_resource(key)
+
+        for argv in (message, ["/opt/claude", "-p", "--permission-mode", "acceptEdits", "Weiter"]):
+            with self.subTest(argv=argv), patch.object(
+                tasks.fleet, "fleet_host", return_value=LOCAL_HOST
+            ), patch.object(tasks, "_validate_command", return_value=argv), patch.object(
+                tasks, "_dispatch"
+            ) as dispatch, patch.object(tasks.base, "_append_audit"), patch.object(
+                tasks, "_require_recovery_gate", return_value={"checked_at_unix": 150}
+            ), self.assertRaises(tasks.resources.ResourceConflict):
+                tasks.grabowski_task_start("local", argv, cwd=str(self.root), runtime_seconds=60)
+            dispatch.assert_not_called()
+
+        target = {"session_id": session}
+        answer = subprocess.CompletedProcess([], 0, json.dumps({"ok": True, **target}), "")
+        with patch.object(delivery, "STATE_ROOT", self.root / "session-delivery"), patch.object(
+            delivery.subprocess, "run", return_value=answer
+        ) as cli, patch.object(delivery.operator, "_safe_environment", return_value={}), patch.object(
+            delivery.operator.base, "_append_audit"
+        ), patch(
+            "grabowski_coding_agent_router.claude_message_cost_defect", return_value=None
+        ), patch(
+            "grabowski_coding_agent_router_cli.claude_executable", return_value="/opt/claude"
+        ):
+            delivery.perform(
+                {"action": "bind", **target, "authorization": "Auftrag"}, connector_id="primary"
+            )
+            sent = delivery.perform(
+                {"action": "send", **target, "delivery_id": "d1", "message": "Weiter"},
+                connector_id="primary",
+            )
+        self.assertEqual("sent", sent["state"])
+        cli.assert_called_once()
+        self.assertEqual(before, tasks.resources.inspect_resource(key))
 
     def test_native_task_effect_classification_covers_local_and_remote_agents(self) -> None:
         local = tasks._classify_task_effect(transport="local", argv=["/opt/codex", "exec", "--sandbox", "workspace-write"], mutating_workspace=str(self.root))

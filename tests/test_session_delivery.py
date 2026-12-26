@@ -18,6 +18,7 @@ import grabowski_session_delivery as delivery
 RUN = "BUR-RUN-20261226T153255Z-222aeff453"
 WORKER = "claude-cloud-worker"
 SESSION = "session_01SQoZkYa9MmmiqQjK81wqDN"
+OTHER = "session_" + "9" * 24
 CLOUD = "claude-code-cloud"
 BINDING = {"run_id": RUN, "worker_id": WORKER, "session_id": SESSION}
 SENT = json.dumps({"ok": True, "session_id": SESSION, "url": "https://claude.ai/code/x"})
@@ -49,8 +50,9 @@ class SessionDeliveryTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def bind(self, connector: str = CLOUD, **changes: str) -> dict:
-        return delivery.perform({"action": "bind", **BINDING, **changes}, connector_id=connector)
+    def bind(self, connector: str = "primary", **changes: str) -> dict:
+        request = {"action": "bind", **BINDING, "authorization": "Alex, 26.12."}
+        return delivery.perform({**request, **changes}, connector_id=connector)
 
     def send(self, connector: str = "primary", **changes: str) -> dict:
         request = {"action": "send", **BINDING, "delivery_id": "d1", "message": "Weiter mit #327."}
@@ -139,13 +141,12 @@ class SessionDeliveryTests(unittest.TestCase):
 
     def test_only_documented_refusals_prove_that_nothing_was_sent(self) -> None:
         self.bind()
-        other = "session_" + "9" * 24
         cases = (
             ("not_sent", 1, {"ok": False, "error": f"Session not found: {SESSION}"}),
             ("not_sent", 1, {"ok": False, "error":
                 f"cloud session {SESSION} is archived and cannot accept new messages"}),
             ("outcome_unknown", 1, {"ok": False, "error": "connection reset"}),
-            ("outcome_unknown", 0, {"ok": True, "session_id": other}),
+            ("outcome_unknown", 0, {"ok": True, "session_id": OTHER}),
             ("outcome_unknown", 1, {"ok": True, "session_id": SESSION}),
             ("outcome_unknown", 0, None),
         )
@@ -155,23 +156,107 @@ class SessionDeliveryTests(unittest.TestCase):
                 self.cli.return_value = subprocess.CompletedProcess([], code, stdout, "")
                 self.assertEqual(expected, self.send(delivery_id=f"case{index}")["state"])
 
+    def test_the_shared_cloud_connector_cannot_choose_a_target(self) -> None:
+        with self.assertRaisesRegex(delivery.SessionDeliveryError, "operator connector"):
+            self.bind(CLOUD)
+        with self.assertRaisesRegex(delivery.SessionDeliveryError, "not bound"):
+            self.send()
+        self.assertEqual("bound", self.bind()["state"])
+        with self.assertRaisesRegex(delivery.SessionDeliveryError, "operator connector"):
+            delivery.perform({"action": "unbind", **BINDING}, connector_id=CLOUD)
+        self.assertEqual("sent", self.send()["state"])
+
+    def test_session_must_match_the_one_bureau_names(self) -> None:
+        for system, identity, expected in (
+            ("claude-code-cloud", OTHER, "another session"),
+            ("cloud", f"cse_{OTHER[8:]}", "another session"),
+            ("claude-code-cloud", None, "no readable session"),
+            ("claude-code-cloud", "unknown", "no readable session"),
+        ):
+            with self.subTest(identity=identity):
+                self.run_state.update(external_system=system, external_id=identity)
+                with self.assertRaisesRegex(delivery.SessionDeliveryError, expected):
+                    self.bind()
+        for system, identity in (
+            ("claude-code-cloud", SESSION), ("claude-code-cloud", f"cse_{SESSION[8:]}"),
+            ("github-pr", "heimgewebe/grabowski#2138"),
+        ):
+            with self.subTest(identity=identity):
+                self.run_state.update(external_system=system, external_id=identity)
+                self.assertEqual("bound", self.bind()["state"])
+        self.run_state.update(external_system="claude-code-cloud", external_id=OTHER)
+        with self.assertRaisesRegex(delivery.SessionDeliveryError, "another session"):
+            self.send()
+        self.cli.assert_not_called()
+
+    def test_wrong_target_can_be_withdrawn_and_corrected(self) -> None:
+        self.bind(session_id=OTHER)
+        with self.assertRaisesRegex(delivery.SessionDeliveryError, "do not match"):
+            self.bind()
+        with self.assertRaisesRegex(delivery.SessionDeliveryError, "do not match"):
+            self.send()
+        delivery.perform(
+            {"action": "unbind", **BINDING, "session_id": OTHER}, connector_id="primary"
+        )
+        self.assertEqual("bound", self.bind()["state"])
+        self.assertEqual("sent", self.send()["state"])
+        self.assertEqual(1, len(list(self.root.rglob("binding.withdrawn-*.json"))))
+
+    def test_delivery_stays_readable_but_not_repeatable_after_withdrawal(self) -> None:
+        self.bind()
+        self.send()
+        delivery.perform({"action": "unbind", **BINDING}, connector_id="primary")
+        with self.assertRaisesRegex(delivery.SessionDeliveryError, "not bound"):
+            self.send()
+        self.assertEqual(
+            "confirmed", delivery.perform(self.confirmation(), connector_id=CLOUD)["state"]
+        )
+        self.bind(session_id=OTHER)
+        with self.assertRaisesRegex(delivery.SessionDeliveryError, "another message"):
+            self.send(session_id=OTHER)
+        self.assertEqual(1, self.cli.call_count)
+
+    def test_project_session_without_a_bureau_run_is_reached(self) -> None:
+        target = {"session_id": SESSION}
+        send = {"action": "send", **target, "delivery_id": "d1", "message": "Bitte #69 fortsetzen."}
+        with mock.patch(
+            "grabowski_bureau_pickup.grabowski_bureau_pickup_status",
+            side_effect=AssertionError("no run is involved"),
+        ):
+            with self.assertRaisesRegex(delivery.SessionDeliveryError, "not bound"):
+                delivery.perform(send, connector_id="primary")
+            delivery.perform(
+                {"action": "bind", **target, "authorization": "Familiengewebe #69"},
+                connector_id="primary",
+            )
+            self.assertEqual("sent", delivery.perform(send, connector_id="primary")["state"])
+        self.assertIn("Kein Bureau-Auftrag gebunden", self.sent_text())
+        self.assertEqual({"action", "session_id", "delivery_id", "token"}, set(self.confirmation()))
+        self.assertEqual(
+            "confirmed", delivery.perform(self.confirmation(), connector_id=CLOUD)["state"]
+        )
+        with self.assertRaisesRegex(delivery.SessionDeliveryError, "not bound"):
+            delivery.perform({**send, "session_id": OTHER}, connector_id="primary")
+
     def test_foreign_worker_session_and_connector_are_refused(self) -> None:
-        other = "session_" + "9" * 24
-        with self.assertRaisesRegex(delivery.SessionDeliveryError, "bind itself"):
-            self.bind("primary")
         with self.assertRaisesRegex(delivery.SessionDeliveryError, "does not own"):
             self.bind(worker_id="someone-else")
-        with self.assertRaisesRegex(delivery.SessionDeliveryError, "no session is bound"):
-            self.send()
         self.bind()
         self.assertTrue(self.bind()["replayed"])
-        with self.assertRaisesRegex(delivery.SessionDeliveryError, "do not match"):
-            self.bind(session_id=other)
-        for change in ({"session_id": other}, {"worker_id": "someone-else"}):
+        for change in ({"session_id": OTHER}, {"worker_id": "someone-else"}):
             with self.assertRaisesRegex(delivery.SessionDeliveryError, "do not match"):
                 self.send(**change)
         with self.assertRaisesRegex(delivery.SessionDeliveryError, "cannot send"):
             self.send("nabu")
+        self.cli.assert_not_called()
+
+    def test_unobservable_run_sends_nothing(self) -> None:
+        self.bind()
+        for status in ({}, {"coordination": {"run": None}}, RuntimeError("busy")):
+            with self.subTest(status=status), mock.patch(
+                "grabowski_bureau_pickup.grabowski_bureau_pickup_status", side_effect=[status],
+            ), self.assertRaises(delivery.SessionDeliveryError):
+                self.send()
         self.cli.assert_not_called()
 
     def test_only_the_recipient_with_the_token_can_confirm(self) -> None:
@@ -215,9 +300,18 @@ class SessionDeliveryTests(unittest.TestCase):
         for change in (
             {"action": "delete"}, {"run_id": "../x"}, {"session_id": "https://claude.ai/code/x"},
             {"delivery_id": "../binding"}, {"extra": "x"}, {"action": ["send"]},
+            {"action": "bind"},
         ):
             with self.subTest(change=change), self.assertRaises(delivery.SessionDeliveryError):
                 self.send(**change)
+        for field in ("run_id", "worker_id"):
+            with self.assertRaisesRegex(delivery.SessionDeliveryError, "belong together"):
+                delivery.perform(
+                    {"action": "status", "session_id": SESSION, "delivery_id": "d1",
+                     field: BINDING[field]}, connector_id="primary",
+                )
+        with self.assertRaisesRegex(delivery.SessionDeliveryError, "authorization"):
+            self.bind(authorization=" ")
 
     def test_shared_state_directory_is_refused(self) -> None:
         self.bind()
@@ -227,7 +321,7 @@ class SessionDeliveryTests(unittest.TestCase):
 
     def test_grip_uses_only_the_connector_the_server_authenticated(self) -> None:
         name = "agent-session-message"
-        request = {"action": "bind", **BINDING}
+        request = {"action": "bind", **BINDING, "authorization": "Alex, 26.12."}
         missing = grips.run_grip(name, request, allow_mutation=True)
         self.assertEqual("blocked", missing["status"])
         with mock.patch.object(
@@ -235,19 +329,21 @@ class SessionDeliveryTests(unittest.TestCase):
         ), mock.patch.object(
             grabowski_mcp, "_session_grip_policy_decision", return_value={"allowed": True}
         ), mock.patch.object(
-            grabowski_mcp, "_transport_connector_identity", return_value=CLOUD
+            grabowski_mcp, "_transport_connector_identity", side_effect=["primary", CLOUD, "primary"]
         ):
             forged = grabowski_mcp.grip_run(
-                name, {**request, "_server_connector_id": CLOUD}, allow_mutation=True
+                name, {**request, "_server_connector_id": "primary"}, allow_mutation=True
             )
             bound = grabowski_mcp.grip_run(name, request, allow_mutation=True)
+            self_claimed = grabowski_mcp.grip_run(name, request, allow_mutation=True)
             self.cli.side_effect = subprocess.TimeoutExpired("claude", 30)
             unknown = grabowski_mcp.grip_run(
-                name, {**request, "action": "send", "delivery_id": "d1", "message": "Hallo"},
+                name, {"action": "send", **BINDING, "delivery_id": "d1", "message": "Hallo"},
                 allow_mutation=True,
             )
         self.assertEqual("blocked", forged["status"])
         self.assertEqual("passed", bound["status"])
+        self.assertEqual("blocked", self_claimed["status"])
         self.assertEqual(("failed", "outcome_unknown"),
                          (unknown["status"], unknown["output"]["state"]))
 
