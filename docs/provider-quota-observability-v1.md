@@ -53,7 +53,18 @@ Ein Ereignis zählt nur, wenn der Lauf genau eine Initialisierung mit dem angefo
 
 **Schreibrouten.** Eine positive Quote öffnet keine Claude-Schreibroute allein. Katalogstatus, automatische Auswahl und die Prüfung unmittelbar vor dem Start verlangen dasselbe: einen frischen, verifizierten Lauf genau des konfigurierten Modells unter der aktuellen Anmeldung. Ein Ereignis eines anderen Modells oder `execution_verified = false` lässt die Route rein beratend. Die begrenzten, nur lesenden Reviewrouten im Planmodus bleiben davon unberührt. Die Sonnet-Schreibrouten nennen nur den Alias `sonnet`. Ein Alias lässt sich keinem Ereignis exakt zuordnen, deshalb werden sie derzeit nie automatisch ausgewählt.
 
-**Cloud-Sitzung, Pool `claude-code-cloud`.** Eine Claude-Code-Cloud-Sitzung liest ihr eigenes Ereignis aus dem Sitzungsprotokoll und reicht es mit `agent-route record-claude-cloud-event` weiter. Übernommen werden `rate_limit_info`, der serverseitige Zeitstempel `created_at` und das tatsächlich bediente Modell. Grabowski kann diese Weitergabe nicht unabhängig prüfen. Sie ist deshalb als `provenance = executor-relay` gekennzeichnet und reiner Hinweis: Die Werte stehen unter `relay_advisory` mit `admission_effect = none`. Der Pool bleibt `unknown`, die Route `degraded`, und eine Ausführung gilt nicht als belegt. Zulassung trägt nur `local-bound-run`, also ein Lauf, den Grabowski selbst gestartet und mitgeschnitten hat. Ob der Anbieter beide Oberflächen gemeinsam abrechnet, ist nicht belegt. Keiner der beiden Pools füllt den anderen.
+**Cloud-Sitzung, Pool `claude-code-cloud`.** Eine Claude-Code-Cloud-Sitzung liest ihr eigenes Ereignis aus dem Sitzungsprotokoll und reicht es mit `agent-route record-claude-cloud-event` weiter. Übernommen werden `rate_limit_info`, der serverseitige Zeitstempel `created_at` und das tatsächlich bediente Modell. Grabowski kann diese Weitergabe nicht unabhängig prüfen. Sie ist deshalb als `provenance = executor-relay` gekennzeichnet und reiner Hinweis: Die Werte stehen unter `relay_advisory` mit `admission_effect = none`. Der Pool bleibt `unknown`, die Route `degraded`, und eine Ausführung gilt nicht als belegt. Zulassung trägt nur `local-bound-run`, also ein Lauf, den Grabowski selbst gestartet und mitgeschnitten hat. Keiner der beiden Pools füllt den anderen.
+
+Was für eine Cloud-Sitzung belegbar ist (Stand 2026-12-26):
+
+| Aussage | Beleg | Bewertung |
+| :- | :- | :- |
+| Cloud-Sitzungen teilen sich die Limits mit aller übrigen Claude- und Claude-Code-Nutzung desselben Kontos | [Herstellerdokumentation](https://code.claude.com/docs/en/claude-code-on-the-web) | offiziell belegt |
+| Die Cloud-Sitzung läuft unter demselben Konto wie die lokale CLI | nur Angabe der Sitzung | nicht unabhängig belegt |
+| Modell, Zeitfenster und Overage-Zustand der Cloud-Sitzung | nur Angabe der Sitzung (`executor-relay`) | Hinweis, keine Zulassung |
+| Keine bezahlte Mehrnutzung | Kontoeinstellung unter *Settings > Usage*; lokal zusätzlich `overageStatus` im Ereignis | für die Cloud nur durch den Kontoinhaber bestätigbar |
+
+Eine offizielle Schnittstelle, über die Grabowski Restquote und Modell einer Cloud-Sitzung unabhängig abfragen kann, wurde nicht gefunden. Der Pool ist deshalb getrennt, weil der Ausführungsnachweis fehlt, nicht weil das Kontingent getrennt wäre. Eine lokale Messung sagt etwas über das gemeinsame Kontingent, aber nichts darüber, welches Modell die Cloud-Sitzung unter welcher Anmeldung ausführt.
 
 Die Werte werden für beide Oberflächen gleich ausgewertet:
 
