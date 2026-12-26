@@ -364,6 +364,14 @@ def _claude_observed_auth(status: dict[str, Any], catalog: dict[str, Any]) -> di
     }
 
 
+def claude_executable() -> str | None:
+    """Resolve the Claude CLI that a run or a login check would use."""
+    catalog, _ = router._load_catalog()
+    return _resolve_executable(
+        os.environ.get("GRABOWSKI_CLAUDE_BIN") or catalog["harnesses"]["claude"]["binary"]
+    )
+
+
 def claude_current_auth(*, review: bool) -> dict[str, Any]:
     """Read the login a Claude run would use right now, without starting a model.
 
@@ -371,9 +379,7 @@ def claude_current_auth(*, review: bool) -> dict[str, Any]:
     the login of the user's home. The two can be different accounts.
     """
     catalog, _ = router._load_catalog()
-    harnesses = {"claude": {"binary": _resolve_executable(
-        os.environ.get("GRABOWSKI_CLAUDE_BIN") or catalog["harnesses"]["claude"]["binary"]
-    )}}
+    harnesses = {"claude": {"binary": claude_executable()}}
     arguments = ["auth", "status"]
     status = (
         _claude_auth_metadata(harnesses, catalog, arguments) if review

@@ -4030,6 +4030,24 @@ def _mutating_agent_workspace(
     return None
 
 
+def _refuse_cloud_session_message(argv: list[str]) -> None:
+    """Route a message for an existing cloud session to its own bound delivery.
+
+    As a task it would claim the local checkout it never touches, and it could
+    reach any session. Without a session the same option starts a new one,
+    which keeps the ordinary agent rules.
+    """
+    target = _argument_value(argv, "--cloud")
+    if Path(argv[0]).name.lower() == "claude" and target is not None and re.match(
+        r"(?:session|cse)_|(?:https?://)?claude\.ai/code/", target.strip()
+    ):
+        raise ValueError(
+            "A message to an existing cloud session is not local work and starts no task. "
+            "Use grip_run with name=agent-session-message, which reaches only the session "
+            "bound to its Bureau run."
+        )
+
+
 def _validate_task_effect_profile(value: str | None) -> str | None:
     if value is None:
         return None
@@ -10096,6 +10114,7 @@ def grabowski_task_start(
         bureau_runtime_refresh_executor.reject_generic_runtime_refresh_execution(
             command, surface="grabowski_task_start"
         )
+        _refuse_cloud_session_message(command)
     recovery_gate = _require_recovery_gate(command)
     working_directory = _validate_cwd(host, cwd)
     if executor_request is not None and working_directory != str(operator.HOME):

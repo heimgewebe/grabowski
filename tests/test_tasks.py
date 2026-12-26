@@ -4626,6 +4626,32 @@ class TaskTests(unittest.TestCase):
                 self.assertEqual(dispatch.call_count, 2)
                 self.assertIn("linked_writer_scope", tasks._row(task_id)["launcher_json"])
 
+    def test_message_to_existing_cloud_session_claims_no_checkout(self) -> None:
+        session = "session_01SQoZkYa9MmmiqQjK81wqDN"
+        for target in (
+            ["--cloud", session], [f"--cloud=https://claude.ai/code/{session}?from=cli"],
+            ["--cloud", "cse_01SQoZkYa9MmmiqQjK81wqDN"],
+        ):
+            argv = ["/opt/claude", "-p", "Weiter", *target, "--output-format", "json"]
+            with self.subTest(target=target), patch.object(
+                tasks.fleet, "fleet_host", return_value=LOCAL_HOST
+            ), patch.object(tasks, "_validate_command", return_value=argv), patch.object(
+                tasks, "_dispatch"
+            ) as dispatch, patch.object(
+                tasks.resources, "acquire_resources"
+            ) as acquire, self.assertRaisesRegex(ValueError, "agent-session-message"):
+                tasks.grabowski_task_start("local", argv, cwd=str(self.root), runtime_seconds=60)
+            dispatch.assert_not_called()
+            acquire.assert_not_called()
+
+    def test_new_cloud_session_and_local_agents_keep_the_ordinary_rules(self) -> None:
+        for argv in (
+            ["claude", "--cloud", "Fix session_handling"], ["claude", "-p", "Weiter"],
+            ["claude", "-p", "session_01SQoZkYa9MmmiqQjK81wqDN"], ["codex", "--cloud", "session_x"],
+        ):
+            with self.subTest(argv=argv):
+                self.assertIsNone(tasks._refuse_cloud_session_message(argv))
+
     def test_mutating_codex_task_implicitly_leases_workspace(self) -> None:
         argv = ["/opt/codex", "exec", "--sandbox", "workspace-write"]
         with patch.object(tasks.fleet, "fleet_host", return_value=LOCAL_HOST), patch.object(

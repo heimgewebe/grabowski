@@ -3442,6 +3442,10 @@
         "source": "src/grabowski_merge_delivery_surface.py"
       },
       {
+        "module": "grabowski_session_delivery",
+        "source": "src/grabowski_session_delivery.py"
+      },
+      {
         "module": "grabowski_merge_guard",
         "source": "src/grabowski_merge_guard.py"
       },
@@ -3839,7 +3843,7 @@
     },
     "runtime_contract": {
       "path": "config/runtime-entrypoint.json",
-      "sha256": "e2431ad8e387fa31f51eff48cb60b7f27e834e17009bc495d002581d0c74fec3"
+      "sha256": "f95122db159bb0f6889fa1747bf4f60d85d74953b8e412099672dc67e73679cb"
     },
     "runtime_source_digest_contract": "mcp-tool-surface-v1",
     "runtime_sources": {
@@ -3966,6 +3970,7 @@
       "src/grabowski_self_review_execution.py": "385f343b023982111b68dc3cd197e727753120c798c5a7340e5862fad9c3260c",
       "src/grabowski_self_review_producer.py": "410aca53488069ea0b863632714e13032c7f8b5750e3422a22b05f6fa74e5735",
       "src/grabowski_serving_process.py": "6976c47f932c693f5b7a25e43354e31c3f300e48e4ec7284c66c3b6007cc7160",
+      "src/grabowski_session_delivery.py": "6de546637ab450367bd8c58d2a2696263850876b1bc8ab332b76444b78c66f9a",
       "src/grabowski_sqlite_store.py": "efad0f7cb515e6ab005edf3cbe596b5a4fbe8c097fa7c4361c46d344f9a7ec84",
       "src/grabowski_system_map.py": "cdb1aae6cce14f049160dd0ddadc29234bdc053a29b3c251a6f879079cc90cc3",
       "src/grabowski_systemkatalog.py": "3740e9245ed599123bec5a96381a102bdd77f800346be71bd956bd02f9bdbc98",
