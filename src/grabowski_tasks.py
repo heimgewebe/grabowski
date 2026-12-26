@@ -16301,6 +16301,11 @@ def grabowski_chronik_knowledge_publish(
     Use a stable record_key and original timezone-aware observation timestamp;
     replay identical inputs to check a pending record. The existing Chronik
     schema validates content. Never submit raw chats, prompts, logs or secrets.
+    Ideas and user decisions need no repository, PR or link: name a component as
+    subject and the honest origin in evidence_refs (conversation:<date>:<topic>
+    or user-decision:<date>:<topic>) with observed, hypothesis or decided.
+    An origin is not evidence: confirmed, implemented and production_verified
+    need another source. Longer text: a summary plus a reference to the full text.
     The existing import timer owns delivery: queued is NOT ledger_verified.
     An exact committed event readback can verify an identical replay without
     another capture. Historical knowledge is not authority or live truth.

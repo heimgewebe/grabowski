@@ -181,6 +181,64 @@ class PublicationTests(unittest.TestCase):
                     self.assertFalse(result["queued"])
                     self.assertNotIn(diagnostic, json.dumps(result))
 
+    def reject(self, diagnostic, **fields):
+        return self.publish(capture=lambda *_: {
+            "returncode": 2, "stdout": "",
+            "stderr": "chronik-knowledge: ValueError: " + diagnostic + "\n", **fields,
+        })
+
+    def test_actionable_rejections_name_the_way_out(self):
+        form = ("evidence_ref needs the form system:reference with only letters, digits and "
+                ":/._@#-; without a link use conversation:<date>:<topic>")
+        cases = [
+            ("statement has 901 characters, limit is 900; capture a summary and "
+             "reference the full text", "statement_length", "summary"),
+            (form, "evidence_reference_form", "conversation:"),
+        ] + [
+            (f"epistemic_status {status} needs evidence beyond user-decision: and "
+             "conversation: references", "evidence_beyond_origin", "technical source")
+            for status in ("confirmed", "implemented", "production_verified")
+        ]
+        for diagnostic, category, way_out in cases:
+            with self.subTest(diagnostic=diagnostic):
+                result = self.reject(diagnostic)
+                self.assertEqual(result["status"], "invalid_record")
+                self.assertEqual(result["validation_error"], category)
+                self.assertIn(way_out, result["validation_hint"])
+                self.assertFalse(result["outcome_unknown"])
+                self.assertFalse(result["queued"])
+                self.assertNotIn(self.record["statement"], json.dumps(result))
+
+    def test_reference_length_rejections_are_not_uncertainty(self):
+        for label, category in (
+            ("record_key", "record_key_length"),
+            ("ts", "timestamp_length"),
+            ("evidence_ref", "evidence_reference_length"),
+            ("subject.repo", "subject_reference_length"),
+        ):
+            with self.subTest(label=label):
+                result = self.reject(f"{label} has 241 characters, limit is 240")
+                self.assertEqual(result["status"], "invalid_record")
+                self.assertEqual(result["validation_error"], category)
+                self.assertNotIn("validation_hint", result)
+
+    def test_near_miss_of_new_rejections_remains_unknown(self):
+        length = "statement has 901 characters, limit is 900"
+        suffix = "; capture a summary and reference the full text"
+        for diagnostic in (
+            length, length + suffix + " (partial)", "outbox: " + length + suffix,
+            "statement has 0901 characters, limit is 900" + suffix,
+            "statement has 901 characters, limit is 900\n" + suffix,
+            "record_key has 161 characters, limit is 160" + suffix,
+            "source.system has 101 characters, limit is 100",
+            "epistemic_status observed needs evidence beyond user-decision: and "
+            "conversation: references",
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                self.assertTrue(self.reject(diagnostic)["outcome_unknown"])
+        self.assertTrue(self.reject(length + suffix, timed_out=True)["outcome_unknown"])
+        self.assertTrue(self.reject(length + suffix, stdout="partial")["outcome_unknown"])
+
     def test_unrecognized_or_truncated_capture_failure_remains_unknown(self):
         for failure in (
             {"returncode": 2, "stderr": "chronik-knowledge: ValueError: record_key contains a NUL character (partial)\n"},
