@@ -1960,8 +1960,13 @@ def _set_quota_locked(
             "reset_at",
         ):
             pool.pop(field, None)
-        if isinstance(state.get("provider_paid_overage"), dict):
-            state["provider_paid_overage"].pop(arguments.pool, None)
+        if router._paid_overage_possible(arguments.pool, state):
+            # The owner has settled it now, so a delayed older event cannot undo it.
+            if not isinstance(state["provider_paid_overage"], dict):
+                raise CodingAgentRouterCliError("provider paid overage state is invalid")
+            state["provider_paid_overage"][arguments.pool] = {
+                "status": "excluded", "observed_at": _iso_now(timespec="microseconds"),
+            }
     elif arguments.status == "constrained":
         for field in ("blocked_reason", "cooldown_until", "reset_at"):
             pool.pop(field, None)
@@ -2073,20 +2078,24 @@ def record_claude_provider_event(
         )
         admitting = observation["provenance"] == router.CLAUDE_ADMITTING_PROVENANCE
         if admitting and paid_overage != "unobserved":
-            # The warning keeps its own order: events can arrive late, and the
-            # pool below may keep a block or refusal without storing this event.
-            warnings = state.setdefault("provider_paid_overage", {})
-            if not isinstance(warnings, dict):
+            # The last explicit cost status keeps its own time: events can arrive
+            # late, and neither a quota observation nor a retained block below
+            # says when the provider last allowed or excluded paid overage.
+            overage = state.setdefault("provider_paid_overage", {})
+            if not isinstance(overage, dict):
                 raise CodingAgentRouterCliError("provider paid overage state is invalid")
-            warned = router._parse_time(warnings.get(pool_id))
-            if paid_overage == "excluded":
-                if warned is not None and observed > warned:
-                    del warnings[pool_id]
-            elif (warned is None or observed > warned) and not (
-                previous_time is not None and observed < previous_time
-                and previous.get("paid_overage") == "excluded"
+            known = overage.get(pool_id)
+            known_time = (
+                router._parse_time(known.get("observed_at")) if isinstance(known, dict) else None
+            )
+            if (
+                known is None
+                or (known_time is not None and observed > known_time)
+                or (paid_overage == "possible" and known_time in (None, observed))
             ):
-                warnings[pool_id] = observation["observed_at"]
+                overage[pool_id] = {
+                    "status": paid_overage, "observed_at": observation["observed_at"],
+                }
             _atomic_write_private_json(router._state_path(), state)
         if previous_time is not None and observed <= previous_time:
             return {"recorded": False, "reason": "not_newer", "observation": previous}

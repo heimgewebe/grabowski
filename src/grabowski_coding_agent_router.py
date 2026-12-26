@@ -3213,9 +3213,17 @@ def _claude_measurement_defect(pool_id: str, state: dict[str, Any]) -> str | Non
 
 
 def _paid_overage_possible(pool_id: str, state: dict[str, Any]) -> bool:
-    """A provider's overage warning holds until a newer event excludes it."""
-    warnings = state.get("provider_paid_overage")
-    return isinstance(warnings, dict) and warnings.get(pool_id) is not None
+    """A provider's overage warning holds until a newer event excludes it.
+
+    A record that cannot be read counts as a warning.
+    """
+    overage = state.get("provider_paid_overage")
+    if not isinstance(overage, dict):
+        return overage is not None and pool_id in CLAUDE_EVENT_POOLS
+    record = overage.get(pool_id)
+    return record is not None and not (
+        isinstance(record, dict) and record.get("status") == "excluded"
+    )
 
 
 def _claude_relay_advisory(pool_id: str, state: dict[str, Any]) -> dict[str, Any] | None:

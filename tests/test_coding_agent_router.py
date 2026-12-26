@@ -3540,7 +3540,19 @@ class ClaudeProviderEventTests(unittest.TestCase):
             with self.subTest(changes=changes):
                 self.assertEqual(verdict, self._project(self._info(**changes))["paid_overage"])
         self.assertEqual("unobserved", self._project(None)["paid_overage"])
-        self.state["provider_paid_overage"] = {"claude-pro": "2026-01-01T00:00:00+00:00"}
+        moment = "2026-01-01T00:00:00+00:00"
+        # Only a readable exclusion opens the pool; anything else counts as a warning.
+        self.assertFalse(router._paid_overage_possible("claude-pro", {"provider_paid_overage": {
+            "claude-pro": {"status": "excluded", "observed_at": moment}}}))
+        for record in (moment, {}, {"status": "unobserved"}, []):
+            with self.subTest(record=record):
+                self.assertTrue(router._paid_overage_possible(
+                    "claude-pro", {"provider_paid_overage": {"claude-pro": record}}))
+        self.assertTrue(router._paid_overage_possible("claude-pro", {"provider_paid_overage": []}))
+        self.assertFalse(router._paid_overage_possible(
+            "openai-agentic", {"provider_paid_overage": []}))
+        self.state["provider_paid_overage"] = {
+            "claude-pro": {"status": "possible", "observed_at": moment}}
         self._write_state()
         for route_id in ("claude-opus-5.5-writer-high", "claude-opus-5.5-high"):
             route = next(item for item in self.catalog["routes"] if item["id"] == route_id)

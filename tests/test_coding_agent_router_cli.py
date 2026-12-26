@@ -2132,7 +2132,9 @@ class ClaudeProviderEventRecordTests(unittest.TestCase):
 
     def _overage_warning(self) -> str | None:
         state = json.loads(self.state.read_text(encoding="utf-8"))
-        return state.get("provider_paid_overage", {}).get("claude-pro")
+        if not router._paid_overage_possible("claude-pro", state):
+            return None
+        return state["provider_paid_overage"]["claude-pro"]["observed_at"]
 
     def test_overage_warning_holds_until_a_newer_event_excludes_it(self) -> None:
         warning = {**self._info(), "overageStatus": "allowed"}
@@ -2178,12 +2180,50 @@ class ClaudeProviderEventRecordTests(unittest.TestCase):
         self.assertEqual(stored, self._overage_warning())
         self._record(observed_at=late)
         self.assertIsNone(self._overage_warning())
-        # A late warning does not undo newer exclusion, but does count after silence.
+        # A late warning does not undo a newer exclusion, but does count after silence.
         self._record(warning, observed_at=middle)
         self.assertIsNone(self._overage_warning())
         self._seed()
         self._record(None, observed_at=late)
         self.assertEqual("not_newer", self._record(warning, observed_at=middle)["reason"])
+        self.assertIsNotNone(self._overage_warning())
+
+    def test_newer_exclusion_outlasts_silence_and_a_retained_block(self) -> None:
+        warning = {**self._info(), "overageStatus": "allowed"}
+        now = datetime.now(timezone.utc)
+        early, middle, late = (
+            (now - timedelta(minutes=minutes)).isoformat() for minutes in (9, 6, 3))
+        self._seed()
+        self.assertEqual("provider_event_measured", self._record(observed_at=middle)["reason"])
+        self.assertEqual("provider_event_missing", self._record(None, observed_at=late)["reason"])
+        self.assertEqual("not_newer", self._record(warning, observed_at=early)["reason"])
+        self.assertIsNone(self._overage_warning())
+        for pool in ({"status": "blocked", "blocked_reason": "operator"},
+                     {"status": "exhausted"}):
+            with self.subTest(pool=pool):
+                self._seed(pool)
+                exclusion = {**self._info(), "unifiedWindows": None}
+                self.assertFalse(self._record(exclusion, observed_at=middle)["recorded"])
+                self.assertFalse(self._record(warning, observed_at=early)["recorded"])
+                self.assertIsNone(self._overage_warning())
+                # The same moment is decided for the warning, in either order.
+                self._record(warning, observed_at=middle)
+                self._record(exclusion, observed_at=middle)
+                self.assertIsNotNone(self._overage_warning())
+
+    def test_owner_reset_outlasts_a_delayed_warning(self) -> None:
+        warning = {**self._info(), "overageStatus": "allowed"}
+        older = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+        reset = ["set-quota", "--pool", "claude-pro", "--status", "unknown"]
+        self._seed()
+        # A reset without a warning says nothing about cost.
+        self.assertEqual(0, self._main(reset)[0])
+        self._record(warning, observed_at=older)
+        self.assertIsNotNone(self._overage_warning())
+        self.assertEqual(0, self._main(reset)[0])
+        self._record(warning, observed_at=older)
+        self.assertIsNone(self._overage_warning())
+        self._record(warning)
         self.assertIsNotNone(self._overage_warning())
 
     def test_credits_off_confirmation_covers_one_account_only(self) -> None:
