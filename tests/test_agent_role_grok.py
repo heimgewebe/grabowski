@@ -67,6 +67,10 @@ class GrokReviewRoleTests(unittest.TestCase):
         patcher = mock.patch.object(role, "_record_claude_quota_evidence")
         patcher.start()
         self.addCleanup(patcher.stop)
+        cost = mock.patch(
+            "grabowski_coding_agent_router.claude_review_cost_defect", return_value=None)
+        cost.start()
+        self.addCleanup(cost.stop)
 
     def test_create_only_receipt_is_private_and_cannot_be_replaced(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -2565,6 +2569,12 @@ class ClaudeReviewStreamTests(unittest.TestCase):
 
     MODEL = "claude-opus-5-5"
 
+    def setUp(self) -> None:
+        cost = mock.patch(
+            "grabowski_coding_agent_router.claude_review_cost_defect", return_value=None)
+        self.review_cost = cost.start()
+        self.addCleanup(cost.stop)
+
     def _records(self, **event_changes: Any) -> list[dict]:
         now = datetime.now(timezone.utc)
         reset = int(now.timestamp())
@@ -2711,6 +2721,27 @@ class ClaudeReviewStreamTests(unittest.TestCase):
         record.assert_called_once()
         self.assertEqual("d" * 64, record.call_args.kwargs["account_binding_sha256"])
         self.assertEqual("claude-code", record.call_args.kwargs["surface"])
+
+    def test_main_starts_no_review_that_could_cost_extra(self) -> None:
+        self.review_cost.return_value = "usage credits are not confirmed off for this account"
+        with (
+            mock.patch.object(role, "current_binding", return_value=("a" * 40, "c" * 64, False)),
+            mock.patch.object(role, "committed_diff", return_value=b"diff --git a/a b/a\n"),
+            mock.patch.object(role, "_review_sandbox_argv", return_value=(
+                ["sandbox"], role.CLAUDE_REVIEW_JSON_CONTRACT, b"stdin")),
+            mock.patch.object(role, "run_bounded_capture") as run,
+            tempfile.TemporaryDirectory() as temporary,
+            mock.patch.dict(os.environ, {}, clear=True),
+            self.assertRaisesRegex(RuntimeError, "could cost extra: usage credits"),
+        ):
+            role.main([
+                "--role", "review", "--repository", str(ROOT),
+                "--expected-head", "a" * 40, "--expected-base-head", "b" * 40,
+                "--expected-diff-sha256", "c" * 64, "--expected-dirty", "false",
+                "--output", str(Path(temporary) / "review.json"), "--", "claude",
+                "--model", self.MODEL, "--effort", "high", "--permission-mode", "plan", "Review",
+            ])
+        run.assert_not_called()
 
     def test_main_drops_account_binding_after_login_change(self) -> None:
         _, _, record = self._run_main(

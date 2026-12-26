@@ -2241,6 +2241,47 @@ class ClaudeProviderEventRecordTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertIs(False, cli._claude_credits_off_confirmed(value, changed))
 
+    def test_current_auth_follows_the_login_and_the_execution_profile(self) -> None:
+        catalog, validation = router._load_catalog()
+        catalog = json.loads(json.dumps(catalog))
+        catalog["quota_pools"]["claude-pro"]["usage_credits_off"] = {
+            "account_sha256": hashlib.sha256(b"grabowski-claude-account-v1\0org-a").hexdigest()}
+
+        def status(ok: bool = True, **changes: object) -> dict:
+            return {"ok": ok, "returncode": 0 if ok else 1, "stdout": json.dumps({
+                "loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "pro",
+                "orgId": "org-a", **changes})}
+
+        with (
+            mock.patch.object(router, "_load_catalog", return_value=(catalog, validation)),
+            mock.patch.object(cli, "_resolve_executable", return_value="/fixture/claude"),
+            mock.patch.object(cli, "_run_metadata", return_value=status()) as home,
+            mock.patch.object(cli, "_claude_auth_metadata",
+                              return_value=status(orgId="org-b")) as sandbox,
+        ):
+            self.assertIs(True, cli.claude_current_auth(review=False)["usage_credits_off_confirmed"])
+            home.assert_called_once_with(["/fixture/claude", "auth", "status"], catalog)
+            sandbox.assert_not_called()
+            self.assertIs(False, cli.claude_current_auth(review=True)["usage_credits_off_confirmed"])
+            sandbox.assert_called_once()
+            home.return_value = status(orgId="org-b")
+            self.assertIs(False, cli.claude_current_auth(review=False)["usage_credits_off_confirmed"])
+            home.return_value = status(ok=False, loggedIn=False)
+            self.assertIs(False, cli.claude_current_auth(review=False)["logged_in"])
+            for broken in (status(ok=False), {"ok": True, "stdout": "no json"},
+                           {"ok": False, "error_type": "TimeoutExpired"}):
+                home.return_value = broken
+                self.assertEqual({}, cli.claude_current_auth(review=False))
+
+    def test_login_is_read_without_overrides_a_run_would_not_get(self) -> None:
+        catalog, _ = router._load_catalog()
+        with mock.patch.dict(os.environ, {
+            "CLAUDE_CONFIG_DIR": "/fixture", "ANTHROPIC_BASE_URL": "x", "FIXTURE_KEPT": "1",
+        }):
+            environment = cli._clean_environment(catalog)
+        self.assertEqual("1", environment["FIXTURE_KEPT"])
+        self.assertIsNone(router._claude_billing_override(environment))
+
     def test_stale_and_future_events_are_refused(self) -> None:
         self._seed()
         now = datetime.now(timezone.utc)

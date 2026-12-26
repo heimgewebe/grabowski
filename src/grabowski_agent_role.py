@@ -2103,6 +2103,12 @@ def main(argv: list[str] | None = None) -> int:
             else MAX_REVIEW_JSON_BYTES
         )
     claude_review = review_provider_contract == CLAUDE_REVIEW_JSON_CONTRACT
+    if claude_review:
+        from grabowski_coding_agent_router import claude_review_cost_defect
+
+        cost_defect = claude_review_cost_defect(review_command, str(repo))
+        if cost_defect is not None:
+            raise RuntimeError(f"Claude review could cost extra: {cost_defect}")
     claude_account_before = _claude_account_binding() if claude_review else None
     started_at = datetime.now(timezone.utc)
     completed = run_bounded_capture(

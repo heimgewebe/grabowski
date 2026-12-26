@@ -82,8 +82,14 @@ class CodingAgentRouterTests(unittest.TestCase):
         self.managed_settings = mock.patch.object(
             router, "CLAUDE_MANAGED_SETTINGS_ROOT", self.root / "managed")
         self.managed_settings.start()
+        # By default the login that runs now is the probed one.
+        self.current_login = mock.patch(
+            "grabowski_coding_agent_router_cli.claude_current_auth",
+            side_effect=lambda *, review: self.state["catalog"]["providers"]["claude"]["auth"])
+        self.current_login_mock = self.current_login.start()
 
     def tearDown(self) -> None:
+        self.current_login.stop()
         self.managed_settings.stop()
         self.launch_environment.stop()
         self.physical_occupancy.stop()
@@ -3380,6 +3386,65 @@ class ClaudeProviderEventTests(unittest.TestCase):
             catalog["quota_pools"]["claude-pro"][field] = True
             self.assertFalse(router._pool_gate(
                 "claude-pro", catalog, self.state, critical=True)[0])
+
+    def test_login_change_after_the_probe_blocks_the_start(self) -> None:
+        self._write_state()
+        good = self.state["catalog"]["providers"]["claude"]["auth"]
+        login = "subscription login is not proven"
+        routes = [next(item for item in self.catalog["routes"] if item["id"] == route_id)
+                  for route_id in ("claude-opus-5.5-writer-high", "claude-opus-5.5-high")]
+
+        def reasons() -> list[list[str]]:
+            admissions = [router.coding_agent_pre_dispatch_admission(
+                [*route["argv_prefix"], "-p", "Work"], cwd=str(self.root)) for route in routes]
+            return [[] if item["admitted"] else item["quota_pools"][0]["reasons"]
+                    for item in admissions]
+
+        # The confirmed account starts with an unknown quota.
+        self.assertEqual([[], []], reasons())
+        self.current_login_mock.assert_called_with(review=False)
+        for current, reason in (
+            ({**good, "usage_credits_off_confirmed": False},
+             "usage credits are not confirmed off for this account"),
+            ({"logged_in": False, "auth_method": None, "subscription_type": None}, login),
+            ({**good, "auth_method": "oauth_token"}, login), ({}, login),
+        ):
+            with self.subTest(current=current):
+                self.current_login_mock.side_effect = lambda *, review: current
+                for found in reasons():
+                    self.assertIn(reason, found)
+        self.current_login_mock.side_effect = OSError("no binary")
+        for found in reasons():
+            self.assertIn("current Claude login is not observable", found)
+
+    def test_bound_review_checks_cost_for_the_sandbox_login(self) -> None:
+        self._write_state()
+        route = next(item for item in self.catalog["routes"]
+                     if item["id"] == "claude-opus-5.5-high")
+        command = [*route["argv_prefix"], "Review"]
+        good = self.state["catalog"]["providers"]["claude"]["auth"]
+
+        def defect(argv: list[str] = command) -> str | None:
+            return router.claude_review_cost_defect(argv, str(self.root))
+
+        self.assertIsNone(defect())
+        self.current_login_mock.assert_called_once_with(review=True)
+        self.assertEqual("no enabled catalog route matches this review",
+                         defect(["claude", "--model", "opus", "Review"]))
+        self.current_login_mock.side_effect = lambda *, review: {
+            **good, "usage_credits_off_confirmed": False}
+        self.assertEqual("usage credits are not confirmed off for this account", defect())
+        self.current_login_mock.side_effect = lambda *, review: good
+        settings = self.root / ".claude" / "settings.json"
+        settings.parent.mkdir(exist_ok=True)
+        settings.write_text('{"env": {"ANTHROPIC_API_KEY": "fixture-value"}}', encoding="utf-8")
+        self.assertEqual("ANTHROPIC_API_KEY overrides the subscription login", defect())
+        settings.unlink()
+        self.assertIsNone(defect())
+        self.state["provider_paid_overage"] = {"claude-pro": {
+            "status": "possible", "observed_at": datetime.now(timezone.utc).isoformat()}}
+        self._write_state()
+        self.assertEqual("provider did not exclude paid overage", defect())
 
     def test_launch_environment_and_options_cannot_leave_the_subscription(self) -> None:
         route = next(item for item in self.catalog["routes"]

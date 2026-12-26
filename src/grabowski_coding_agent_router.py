@@ -1556,7 +1556,8 @@ def _claude_config_cost_defect(cwd: str | None) -> str | None:
         return "an Anthropic profile can replace the subscription login"
     if CLAUDE_MANAGED_SETTINGS_ROOT.exists():
         return "managed Claude settings are not checked"
-    folders = [root]
+    # A task uses the login of the home folder even where reviews use another root.
+    folders = [root, operator.HOME / ".claude"]
     try:
         start = Path(cwd).resolve()
         for folder in (start, *start.parents):
@@ -1574,6 +1575,43 @@ def _claude_config_cost_defect(cwd: str | None) -> str | None:
         _claude_settings_cost_defect(folder / name)
         for folder in folders for name in ("settings.json", "settings.local.json")
     )), None)
+
+
+def _claude_login_cost_defect(
+    routes: list[dict[str, Any]], *, review: bool = False
+) -> str | None:
+    """Repeat the login check for the account that would run now.
+
+    The probed state can be an hour old, and the account can change in between.
+    Reading the sign-in status starts no model.
+    """
+    try:
+        from grabowski_coding_agent_router_cli import claude_current_auth
+
+        auth = claude_current_auth(review=review)
+    except Exception:
+        return "current Claude login is not observable"
+    current = {"catalog": {"providers": {"claude": {"auth": auth}}}}
+    return next(filter(None, (_claude_cost_defect(route, current) for route in routes)), None)
+
+
+def claude_review_cost_defect(command: list[str], cwd: str) -> str | None:
+    """Say why a bound review could cost extra right before its sandbox starts."""
+    catalog, _ = _load_catalog()
+    routes = [
+        route for route in catalog["routes"]
+        if route.get("harness") == "claude" and route.get("enabled") is True
+        and _route_prefix_matches_command(command, route.get("argv_prefix"))
+    ]
+    if not routes:
+        return "no enabled catalog route matches this review"
+    state = _load_state()
+    if any(
+        _paid_overage_possible(pool_id, state)
+        for route in routes for pool_id in _route_quota_pools(route, catalog)
+    ):
+        return "provider did not exclude paid overage"
+    return _claude_config_cost_defect(cwd) or _claude_login_cost_defect(routes, review=True)
 
 
 def _claude_launch_cost_defect(extra_argv: list[str], cwd: str | None) -> str | None:
@@ -2714,7 +2752,7 @@ def coding_agent_pre_dispatch_admission(
             _claude_cost_defect(route, runtime_state) for route in enabled
         )), None) or _claude_launch_cost_defect(
             argv[min(len(route["argv_prefix"]) for route in enabled):], cwd
-        )
+        ) or _claude_login_cost_defect(enabled)
     pool_evidence: list[dict[str, Any]] = []
     blocked = False
     for pool_id in capacity_contract["quota_pools"]:

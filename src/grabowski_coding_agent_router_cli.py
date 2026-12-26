@@ -127,6 +127,9 @@ def _clean_environment(catalog: dict[str, Any]) -> dict[str, str]:
     environment = dict(os.environ)
     for name in catalog["policy"].get("forbidden_api_key_env", []):
         environment.pop(name, None)
+    # A Claude run starts without these, so its login is read without them too.
+    for name in [name for name in environment if router._claude_billing_override([name])]:
+        del environment[name]
     environment["NO_COLOR"] = "1"
     return environment
 
@@ -340,6 +343,43 @@ def _claude_credits_off_confirmed(value: dict[str, Any], catalog: dict[str, Any]
             b"grabowski-claude-account-v1\0" + account.encode("utf-8", "replace")
         ).hexdigest()
     )
+
+
+def _claude_observed_auth(status: dict[str, Any], catalog: dict[str, Any]) -> dict[str, Any]:
+    if status.get("ok") is not True and status.get("returncode") != 1:
+        return {}
+    try:
+        value = json.loads(str(status.get("stdout", "")))
+    except json.JSONDecodeError:
+        return {}
+    # The CLI deliberately exits 1 when signed out. A transport failure
+    # or malformed payload must not be interpreted as a known sign-out.
+    if not isinstance(value, dict) or not isinstance(value.get("loggedIn"), bool):
+        return {}
+    if status.get("ok") is not True and value["loggedIn"] is True:
+        return {}
+    return {
+        **_claude_auth_summary(value),
+        "usage_credits_off_confirmed": _claude_credits_off_confirmed(value, catalog),
+    }
+
+
+def claude_current_auth(*, review: bool) -> dict[str, Any]:
+    """Read the login a Claude run would use right now, without starting a model.
+
+    A review uses the login selected for the review sandbox; any other run uses
+    the login of the user's home. The two can be different accounts.
+    """
+    catalog, _ = router._load_catalog()
+    harnesses = {"claude": {"binary": _resolve_executable(
+        os.environ.get("GRABOWSKI_CLAUDE_BIN") or catalog["harnesses"]["claude"]["binary"]
+    )}}
+    arguments = ["auth", "status"]
+    status = (
+        _claude_auth_metadata(harnesses, catalog, arguments) if review
+        else _run_harness_metadata(harnesses, "claude", arguments, catalog)
+    )
+    return _claude_observed_auth(status, catalog)
 
 
 def _claude_signin_lifetime(
@@ -1258,19 +1298,7 @@ def _probe(
     claude_executable = harnesses.get("claude", {}).get("binary")
     claude_binding_before = _claude_review_binding(claude_executable) if routine else None
     claude_status = _claude_auth_metadata(harnesses, catalog, ["auth", "status"])
-    claude_auth: dict[str, Any] = {}
-    if claude_status.get("ok") is True or claude_status.get("returncode") == 1:
-        try:
-            value = json.loads(str(claude_status.get("stdout", "")))
-        except json.JSONDecodeError:
-            value = None
-        # The CLI deliberately exits 1 when signed out. A transport failure
-        # or malformed payload must not be interpreted as a known sign-out.
-        if isinstance(value, dict) and isinstance(value.get("loggedIn"), bool):
-            if claude_status.get("ok") is True or value["loggedIn"] is False:
-                claude_auth = _claude_auth_summary(value)
-                claude_auth["usage_credits_off_confirmed"] = _claude_credits_off_confirmed(
-                    value, catalog)
+    claude_auth = _claude_observed_auth(claude_status, catalog)
     claude_lifetime = _claude_native_signin_status(
         harnesses, catalog, claude_status, claude_auth
     )
