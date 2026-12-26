@@ -5,6 +5,7 @@ import base64
 import contextlib
 from datetime import datetime, timedelta, timezone
 import io
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -2128,6 +2129,53 @@ class ClaudeProviderEventRecordTests(unittest.TestCase):
         self.assertEqual(refused, self._pool())
         self.assertTrue(self._record()["recorded"])
         self.assertEqual("available", self._pool()["status"])
+
+    def _overage_warning(self) -> str | None:
+        state = json.loads(self.state.read_text(encoding="utf-8"))
+        return state.get("provider_paid_overage", {}).get("claude-pro")
+
+    def test_overage_warning_holds_until_a_newer_event_excludes_it(self) -> None:
+        warning = {**self._info(), "overageStatus": "allowed"}
+        self._seed()
+        self._record(warning)
+        self.assertIsNotNone(self._overage_warning())
+        # Neither silence nor another login proves that nothing can be billed.
+        self._record(None)
+        self._record({**self._info(), "overageStatus": None})
+        self._record(account_binding_sha256="e" * 64)
+        self.assertIsNotNone(self._overage_warning())
+        _, validation = router._load_catalog()
+        moved = cli._load_mutable_state("0" * 64)
+        self.assertNotEqual("0" * 64, validation["catalog_sha256"])
+        self.assertIn("claude-pro", moved["provider_paid_overage"])
+        self._record()
+        self.assertIsNone(self._overage_warning())
+        # A retained block or refusal keeps its state and still stores the warning.
+        for pool in ({"status": "blocked", "blocked_reason": "operator"},
+                     {"status": "exhausted"}):
+            self._seed(pool)
+            self.assertFalse(self._record(warning)["recorded"])
+            self.assertEqual(pool, self._pool())
+            self.assertIsNotNone(self._overage_warning())
+        # The owner can clear it after switching usage credits off.
+        self.assertEqual(0, self._main(
+            ["set-quota", "--pool", "claude-pro", "--status", "unknown"])[0])
+        self.assertIsNone(self._overage_warning())
+
+    def test_credits_off_confirmation_covers_one_account_only(self) -> None:
+        account = "00000000-0000-4000-8000-000000000001"
+        digest = hashlib.sha256(
+            b"grabowski-claude-account-v1\0" + account.encode()).hexdigest()
+        catalog = {"quota_pools": {"claude-pro": {
+            "usage_credits_off": {"account_sha256": digest}}}}
+        self.assertTrue(cli._claude_credits_off_confirmed({"orgId": account}, catalog))
+        for value, changed in (
+            ({"orgId": account[:-1] + "2"}, catalog), ({}, catalog), ({"orgId": None}, catalog),
+            ({"orgId": account}, {"quota_pools": {"claude-pro": {}}}),
+            ({"orgId": account}, {"quota_pools": {}}),
+        ):
+            with self.subTest(value=value):
+                self.assertIs(False, cli._claude_credits_off_confirmed(value, changed))
 
     def test_stale_and_future_events_are_refused(self) -> None:
         self._seed()

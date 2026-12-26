@@ -9,13 +9,15 @@ not present entitlement. Automatic review and hard-case advisory selection
 must not use Grok or the xAI API. Claude Pro remains the only automatic
 external subscription-review provider.
 
-For the read-only `claude-opus-5.5-high` reviewer, an opaque remaining
-Claude Pro quota permits one bounded attempt on a signed first-party
-PR revision. Explicitly exhausted, blocked, unauthenticated, or
-cooldown states still exclude execution. This does not change writer
-routing or authorize purchased credits. A failed or missing provider
-review does not change the independent reviewer requirement from
-`false` to `true`.
+An unknown remaining Claude Pro quota does not block a regular local
+attempt, for reviewers or exact-model writers. Cost safety does: writers need a
+`claude.ai` Pro or Max login whose account the owner confirmed as having usage
+credits off, and no local Claude route may carry an API-key or other login
+override into the launch. Explicitly exhausted, blocked, unauthenticated, or
+cooldown states still exclude execution, exhaustion only until its reset. This
+does not authorize purchased credits; a possible paid overage closes the
+routes. A failed or missing provider review does not change the independent
+reviewer requirement from `false` to `true`.
 
 ## Decision
 

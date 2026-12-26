@@ -74,8 +74,14 @@ class CodingAgentRouterTests(unittest.TestCase):
             },
         )
         self.physical_occupancy.start()
+        self.launch_environment = mock.patch.object(
+            router.operator, "_run",
+            return_value={"returncode": 0, "stdout": "HOME=/home/fixture\nLANG=C\n"},
+        )
+        self.launch_environment_mock = self.launch_environment.start()
 
     def tearDown(self) -> None:
+        self.launch_environment.stop()
         self.physical_occupancy.stop()
         self.environment.stop()
         self.grok_auth_identity.stop()
@@ -154,6 +160,7 @@ class CodingAgentRouterTests(unittest.TestCase):
                             "logged_in": True,
                             "auth_method": "claude.ai",
                             "subscription_type": "pro",
+                            "usage_credits_off_confirmed": True,
                         },
                         "models": [
                             "claude-fable-5",
@@ -539,7 +546,9 @@ class CodingAgentRouterTests(unittest.TestCase):
             self.assertEqual("unavailable", selected[route]["runtime_admission"]["status"])
         self.assertTrue(selected["codex-sol-v62-review-high"]["enabled"])
         self.assertEqual("available", selected["codex-sol-v62-review-high"]["runtime_admission"]["status"])
-        self.assertEqual("degraded", selected["claude-sonnet-5.5-review-high"]["runtime_admission"]["status"])
+        self.assertEqual("available", selected["claude-sonnet-5.5-review-high"]["runtime_admission"]["status"])
+        self.assertIn("model access and quota unverified",
+                      selected["claude-sonnet-5.5-review-high"]["runtime_admission"]["reason"])
 
         providers["codex"]["review_model_inventory"] = {
             "status": "unavailable", "reason": "remote_quota_exhausted",
@@ -1538,7 +1547,7 @@ class CodingAgentRouterTests(unittest.TestCase):
         self.assertRegex(admission["admission_sha256"], r"^[0-9a-f]{64}$")
         self.assertNotIn("prompt", json.dumps(admission, sort_keys=True))
 
-    def test_opaque_claude_pro_review_admitted_but_writer_and_exhaustion_blocked(
+    def test_opaque_claude_pro_review_admitted_but_alias_writer_and_exhaustion_blocked(
         self,
     ) -> None:
         opus = next(
@@ -1552,17 +1561,7 @@ class CodingAgentRouterTests(unittest.TestCase):
         self.assertEqual(admission["reason_code"], "admitted")
         self.assertEqual(admission["quota_pools"][0]["pool_id"], "claude-pro")
         self.assertTrue(admission["quota_pools"][0]["execution_eligible"])
-        self.assertIn(
-            "bounded read-only Claude Pro subscription review",
-            admission["quota_pools"][0]["reasons"],
-        )
-        equivalent = dict(opus)
-        equivalent["argv_prefix"] = [
-            *opus["argv_prefix"][:-2], "--permission-mode=plan"
-        ]
-        self.assertTrue(router._bounded_opaque_claude_review(
-            equivalent, "claude-pro", True, ["quota is opaque"], False,
-        ))
+        self.assertEqual(["quota is opaque"], admission["quota_pools"][0]["reasons"])
 
         sonnet = next(
             route for route in self.catalog["routes"]
@@ -1574,6 +1573,8 @@ class CodingAgentRouterTests(unittest.TestCase):
         self.assertFalse(writer["admitted"])
         self.assertEqual(writer["reason_code"], "quota_pool_blocked")
         self.assertFalse(writer["quota_pools"][0]["execution_eligible"])
+        self.assertIn("route names a model alias instead of an exact model",
+                      writer["quota_pools"][0]["reasons"])
 
         self.state["pools"]["claude-pro"] = {"status": "exhausted"}
         self._write_state()
@@ -3296,15 +3297,6 @@ class ClaudeProviderEventTests(unittest.TestCase):
                     observed["status"], observed["remaining_ratio"], observed["reason"]))
                 self.assertIsNotNone(observed["reset_at"])
 
-    def test_fresh_local_event_qualifies_only_its_exact_model(self) -> None:
-        self._probe_claude_login()
-        self.assertEqual("degraded", self._health("claude-opus-5.5-writer-high")["status"])
-        self._store(self._project(self._info()))
-        self.assertEqual("available", self._health("claude-opus-5.5-writer-high")["status"])
-        for other in ("claude-sonnet-5.5-review-high", "claude-sonnet-5-high"):
-            self.assertEqual("degraded", self._health(other)["status"])
-        self.assertEqual("degraded", self._health("claude-opus-5.6-cloud-high")["status"])
-
     def _writer(self, task_class: str) -> dict:
         ranked, _ = router._rank_routes(
             task_class, self.catalog, self.state, changed_files=3, duration_minutes=60,
@@ -3319,32 +3311,139 @@ class ClaudeProviderEventTests(unittest.TestCase):
         return router.coding_agent_pre_dispatch_admission(
             [*route["argv_prefix"], "-p", "Edit files"])
 
-    def test_writer_selection_needs_the_same_exact_execution(self) -> None:
-        # A positive quota alone, or one measured on another model, is not enough.
+    def _assert_writer(self, admitted: bool, reason: str | None = None) -> None:
+        """Selection, the last gate before the start and the catalog agree."""
+        for task_class in ("architecture", "complex-patch", "deep-debug", "migration"):
+            writer = self._writer(task_class)
+            self.assertEqual("scoped-writer", writer["route_role"])
+            self.assertIs(admitted, writer["execution_eligible_if_separately_authorized"])
+            exclusion = router._automatic_scoped_writer_exclusion_reason(writer)
+            self.assertIs(admitted, exclusion is None)
+        admission = self._writer_admission()
+        self.assertIs(admitted, admission["admitted"], admission)
+        self.assertEqual("available" if admitted else "degraded",
+                         self._health("claude-opus-5.5-writer-high")["status"])
+        if reason is not None:
+            self.assertIn(reason, admission["quota_pools"][0]["reasons"])
+
+    def test_unknown_quota_permits_a_cost_safe_exact_model_attempt(self) -> None:
+        self.assertEqual((True, ["quota is opaque"], 0.55, True), self._gate())
+        self._assert_writer(True)
+        self.assertIn("quota unverified", self._health("claude-opus-5.5-writer-high")["reason"])
+        view = router.grabowski_coding_agent_catalog()["quota_pool_runtime"]["claude-pro"]
+        self.assertEqual(("unknown", None), (view["quota_status"], view["remaining_ratio"]))
+        # Neither the model behind an event nor a low remainder decides any more.
         self._probe_claude_login()
         info = self._info()
-        for changes, proven in (
-            ({"model": "claude-sonnet-5-5"}, False),
-            ({"execution_verified": False}, False),
-            ({}, True),
+        info["unifiedWindows"]["five_hour"]["utilization"] = 0.95
+        for changes in ({}, {"model": "claude-sonnet-5-5"}, {"execution_verified": False}):
+            with self.subTest(changes=changes):
+                self._store(self._project(info, **changes))
+                self.assertEqual((True, ["remaining=0.05"]), self._gate()[:2])
+                self._assert_writer(True)
+
+    def test_unproven_cost_safety_blocks_the_writer_despite_ample_quota(self) -> None:
+        self._probe_claude_login()
+        self._store(self._project(self._info()))
+        self._assert_writer(True)
+        claude = self.state["catalog"]["providers"]["claude"]
+        good = claude["auth"]
+        login = "subscription login is not proven"
+        credits = "usage credits are not confirmed off for this account"
+        for change, reason in (
+            ({"auth_method": "oauth_token"}, login),
+            ({"subscription_type": "team"}, login),
+            ({"usage_credits_off_confirmed": False}, credits),
+            ({"usage_credits_off_confirmed": None}, credits),
         ):
-            self._store(self._project(info, **changes))
-            self.assertEqual((True, ["remaining=0.55"]), self._gate()[:2])
-            for task_class in ("architecture", "complex-patch", "deep-debug", "migration"):
-                with self.subTest(changes=changes, task_class=task_class):
-                    writer = self._writer(task_class)
-                    self.assertEqual("scoped-writer", writer["route_role"])
-                    self.assertIs(
-                        proven, writer["execution_eligible_if_separately_authorized"])
-                    exclusion = router._automatic_scoped_writer_exclusion_reason(writer)
-                    self.assertIs(proven, exclusion is None)
-            with self.subTest(changes=changes, stage="pre-dispatch"):
-                admission = self._writer_admission()
-                self.assertIs(proven, admission["admitted"], admission)
-                self.assertIs(
-                    not proven,
-                    router.CLAUDE_UNPROVEN_WRITER_REASON
-                    in admission["quota_pools"][0]["reasons"])
+            with self.subTest(change=change):
+                claude["auth"] = {**good, **change}
+                self._assert_writer(False, reason)
+        claude["auth"] = {**good, "auth_method": None}
+        self.assertFalse(self._writer_admission()["admitted"])
+        for field in ("automatic_overage", "credits_allowed", "payg_fallback_allowed"):
+            catalog = json.loads(json.dumps(self.catalog))
+            catalog["quota_pools"]["claude-pro"][field] = True
+            self.assertFalse(router._pool_gate(
+                "claude-pro", catalog, self.state, critical=True)[0])
+
+    def test_launch_environment_and_options_cannot_leave_the_subscription(self) -> None:
+        route = next(item for item in self.catalog["routes"]
+                     if item["id"] == "claude-opus-5.5-writer-high")
+        review = next(item for item in self.catalog["routes"]
+                      if item["id"] == "claude-opus-5.5-high")
+
+        def reasons(prefix: list[str], *extra: str) -> list[str]:
+            admission = router.coding_agent_pre_dispatch_admission([*prefix, *extra])
+            self.assertFalse(admission["admitted"], extra)
+            return admission["quota_pools"][0]["reasons"]
+
+        for name in sorted(router.CLAUDE_BILLING_ENV):
+            self.launch_environment_mock.return_value = {
+                "returncode": 0, "stdout": f"LANG=C\n{name}=fixture-value\n"}
+            for prefix in (route["argv_prefix"], review["argv_prefix"]):
+                with self.subTest(name=name, prefix=prefix[-1]):
+                    found = reasons(prefix, "-p", "Edit files")
+                    self.assertIn(f"{name} overrides the subscription login", found)
+                    self.assertNotIn("fixture-value", json.dumps(found))
+        for observed in ({"returncode": 1, "stdout": ""}, {"returncode": 0, "timed_out": True},
+                         {"returncode": 0, "stdout": "", "stdout_truncated": True}):
+            self.launch_environment_mock.return_value = observed
+            self.assertIn("launch environment is not observable",
+                          reasons(route["argv_prefix"], "-p", "Edit files"))
+        self.launch_environment_mock.side_effect = OSError("no user manager")
+        self.assertIn("launch environment is not observable",
+                      reasons(route["argv_prefix"], "-p", "Edit files"))
+        self.launch_environment_mock.side_effect = None
+        self.launch_environment_mock.return_value = {"returncode": 0, "stdout": "LANG=C\n"}
+        for extra in (["--model", "claude-fable-5"], ["--model=claude-fable-5"], ["--bare"],
+                      ["--settings", "{}"], ["--fallback-model", "claude-fable-5"]):
+            with self.subTest(extra=extra):
+                reasons(route["argv_prefix"], *extra, "-p", "Edit files")
+        self.assertTrue(router.coding_agent_pre_dispatch_admission(
+            [*route["argv_prefix"], "-p", "--", "--model"])["admitted"])
+        paid = next(item for item in self.catalog["routes"]
+                    if item["id"] == "claude-fable-5-review-high")
+        self._probe_claude_login()
+        self._store(self._project(self._info()))
+        self._write_state()
+        self.assertIn("route bills paid usage credits", reasons(paid["argv_prefix"], "Review"))
+
+    def test_exhaustion_defers_until_the_reset_and_then_resumes(self) -> None:
+        refusal = self._project(self._info(status="rejected"))
+        self._store(refusal)
+        self.assertEqual("exhausted", refusal["status"])
+        self.assertFalse(self._writer_admission()["admitted"])
+        self.assertEqual("unavailable", self._health("claude-opus-5.5-writer-high")["status"])
+        reset = datetime.fromisoformat(refusal["reset_at"])
+        # Only the pool clock moves; login and catalog stay as fresh as before.
+        for offset, admitted in ((-1, False), (1, True)):
+            with self.subTest(offset=offset), mock.patch.object(
+                router, "_utc_now", return_value=reset + timedelta(seconds=offset)
+            ), mock.patch.object(router, "_state_catalog_fresh", return_value=True):
+                self.assertIs(admitted, self._gate(critical=True)[0])
+                self.assertIs(admitted, self._gate(critical=True)[3])
+
+    def test_possible_paid_overage_closes_every_claude_route(self) -> None:
+        for changes, verdict in (
+            ({}, "excluded"), ({"overageStatus": "allowed"}, "possible"),
+            ({"isUsingOverage": True}, "possible"), ({"isUsingOverage": "no"}, "possible"),
+            ({"overageStatus": ["rejected"]}, "possible"),
+            ({"overageStatus": "allowed", "unifiedWindows": None}, "possible"),
+            ({"overageStatus": None}, "unobserved"), ({"isUsingOverage": None}, "unobserved"),
+        ):
+            with self.subTest(changes=changes):
+                self.assertEqual(verdict, self._project(self._info(**changes))["paid_overage"])
+        self.assertEqual("unobserved", self._project(None)["paid_overage"])
+        self.state["provider_paid_overage"] = {"claude-pro": "2026-01-01T00:00:00+00:00"}
+        self._write_state()
+        for route_id in ("claude-opus-5.5-writer-high", "claude-opus-5.5-high"):
+            route = next(item for item in self.catalog["routes"] if item["id"] == route_id)
+            admission = router.coding_agent_pre_dispatch_admission(
+                [*route["argv_prefix"], "-p", "Work"])
+            self.assertFalse(admission["admitted"])
+            self.assertEqual(["provider did not exclude paid overage"],
+                             admission["quota_pools"][0]["reasons"])
 
     def test_other_model_event_keeps_the_read_only_review(self) -> None:
         self._probe_claude_login()
@@ -3356,13 +3455,13 @@ class ClaudeProviderEventTests(unittest.TestCase):
             [*review["argv_prefix"], "-p", "Review"])
         self.assertTrue(admission["admitted"], admission)
 
-    def test_contradictory_figures_for_one_window_never_admit(self) -> None:
+    def test_contradictory_figures_for_one_window_measure_nothing(self) -> None:
         self._probe_claude_login()
         info = self._info()
         own, weekly = (info["unifiedWindows"][name] for name in ("five_hour", "seven_day"))
         matching = self._info(utilization=0.43)
         self._store(self._project(matching))
-        self.assertTrue(self._writer_admission()["admitted"])
+        self.assertEqual((True, ["remaining=0.55"]), self._gate()[:2])
         cases = [self._info(utilization=value) for value in (0.99, 0.01, "0.43", 10**400)]
         cases += [self._info(resetsAt=value) for value in (own["resetsAt"] + 60, 1, "soon")]
         cases += [self._info(rateLimitType=None, utilization=0.99),
@@ -3373,14 +3472,12 @@ class ClaudeProviderEventTests(unittest.TestCase):
                 self.assertEqual("limiting_window_contradictory", observed["reason"])
                 self._store(observed)
                 self._assert_unknown("provider_event_not_positive")
-                self.assertFalse(self._writer_admission()["admitted"])
         odd = self._info()
         odd["unifiedWindows"]["seven_day"]["status"] = ["rejected"]
         observed = self._project(odd)
         self.assertEqual("rate_limit_status_invalid", observed["reason"])
         self._store(observed)
         self._assert_unknown("provider_event_not_positive")
-        self.assertFalse(self._writer_admission()["admitted"])
 
     def test_contradiction_never_softens_a_refusal(self) -> None:
         later = self._info()["resetsAt"] + 600
@@ -3402,10 +3499,10 @@ class ClaudeProviderEventTests(unittest.TestCase):
                     reset, datetime.fromisoformat(observed["reset_at"]).timestamp())
 
     def _assert_unknown(self, reason: str) -> None:
-        opaque = (True, ["quota is opaque"], 0.55, False)
+        opaque = (True, ["quota is opaque"], 0.55, True)
         self.assertEqual(opaque, self._gate())
         self.assertEqual(opaque, self._gate(critical=True))
-        self.assertEqual("degraded", self._health("claude-opus-5.5-writer-high")["status"])
+        self.assertIn("quota unverified", self._health("claude-opus-5.5-writer-high")["reason"])
         self._write_state()
         view = router.grabowski_coding_agent_catalog()["quota_pool_runtime"]["claude-pro"]
         self.assertEqual(("unknown", None, "unknown", reason), (
@@ -3432,7 +3529,7 @@ class ClaudeProviderEventTests(unittest.TestCase):
     def test_login_change_ends_the_measurement_with_unchanged_windows(self) -> None:
         self._probe_claude_login()
         self._store(self._project(self._info()))
-        self.assertTrue(self._gate()[3])
+        self.assertEqual(["remaining=0.55"], self._gate()[1])
         self._probe_claude_login("e" * 64)
         self._assert_unknown("login_binding_not_current")
         claude = self.state["catalog"]["providers"]["claude"]
@@ -3445,12 +3542,12 @@ class ClaudeProviderEventTests(unittest.TestCase):
         self._store(self._project(self._info(), account_binding_sha256=None))
         self._assert_unknown("login_binding_not_current")
         self._store(self._project(self._info()))
-        self.assertTrue(self._gate()[3])
+        self.assertEqual(["remaining=0.55"], self._gate()[1])
         old = datetime.now(timezone.utc) - timedelta(seconds=router.CATALOG_FRESHNESS_SECONDS + 5)
         self.state["catalog"]["observed_at"] = old.isoformat()
-        self.assertFalse(self._gate()[3])
+        self.assertEqual(["quota is opaque"], self._gate()[1])
 
-    def test_ratio_without_a_usable_provider_event_never_admits(self) -> None:
+    def test_ratio_without_a_usable_provider_event_stays_unmeasured(self) -> None:
         self._probe_claude_login()
         self.state["pools"]["claude-pro"] = {
             "status": "available", "remaining_ratio": 0.9,
@@ -3462,20 +3559,14 @@ class ClaudeProviderEventTests(unittest.TestCase):
         self._store(self._project(self._info(status="rejected")))
         self.assertFalse(self._gate()[0])
 
-    def test_reserve_staleness_and_mismatch_close_the_route(self) -> None:
+    def test_stale_or_mismatching_events_measure_nothing(self) -> None:
         self._probe_claude_login()
-        info = self._info()
-        info["unifiedWindows"]["five_hour"]["utilization"] = 0.7
-        self._store(self._project(info))
-        self.assertEqual("unavailable", self._health("claude-opus-5.5-writer-high")["status"])
         old = datetime.now(timezone.utc) - timedelta(seconds=router.CATALOG_FRESHNESS_SECONDS + 5)
         self._store(self._project(self._info(), observed_at=old))
-        self.assertEqual("degraded", self._health("claude-opus-5.5-writer-high")["status"])
+        self.assertEqual(["quota is opaque"], self._gate()[1])
         self._store(self._project(self._info()))
         self.state["pools"]["claude-pro"]["remaining_ratio"] = 0.99
-        self.assertEqual("degraded", self._health("claude-opus-5.5-writer-high")["status"])
-        self._store(self._project(self._info(), execution_verified=False))
-        self.assertEqual("degraded", self._health("claude-opus-5.5-writer-high")["status"])
+        self.assertEqual(["quota is opaque"], self._gate()[1])
 
     def test_relayed_cloud_event_is_advice_and_never_admits(self) -> None:
         route = "claude-opus-5.6-cloud-high"

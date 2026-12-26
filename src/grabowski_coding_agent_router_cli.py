@@ -330,6 +330,18 @@ def _claude_auth_summary(value: Any) -> dict[str, Any]:
 
 
 
+def _claude_credits_off_confirmed(value: dict[str, Any], catalog: dict[str, Any]) -> bool:
+    """Match the login to the one account whose owner confirmed usage credits off."""
+    confirmed = catalog["quota_pools"].get("claude-pro", {}).get("usage_credits_off")
+    account = value.get("orgId")
+    return (
+        isinstance(confirmed, dict) and isinstance(account, str) and account != ""
+        and confirmed.get("account_sha256") == hashlib.sha256(
+            b"grabowski-claude-account-v1\0" + account.encode("utf-8", "replace")
+        ).hexdigest()
+    )
+
+
 def _claude_signin_lifetime(
     status: dict[str, Any], *, now: datetime
 ) -> dict[str, Any]:
@@ -1257,6 +1269,8 @@ def _probe(
         if isinstance(value, dict) and isinstance(value.get("loggedIn"), bool):
             if claude_status.get("ok") is True or value["loggedIn"] is False:
                 claude_auth = _claude_auth_summary(value)
+                claude_auth["usage_credits_off_confirmed"] = _claude_credits_off_confirmed(
+                    value, catalog)
     claude_lifetime = _claude_native_signin_status(
         harnesses, catalog, claude_status, claude_auth
     )
@@ -1457,8 +1471,9 @@ def _load_mutable_state(
     if value.get("catalog_sha256") != catalog_sha256:
         reset = _default_state(catalog_sha256)
         reset["history"] = value["history"]
-        if "provider_auth_attention" in value:
-            reset["provider_auth_attention"] = value["provider_auth_attention"]
+        for key in ("provider_auth_attention", "provider_paid_overage"):
+            if key in value:
+                reset[key] = value[key]
         return reset
     return value
 
@@ -1945,6 +1960,8 @@ def _set_quota_locked(
             "reset_at",
         ):
             pool.pop(field, None)
+        if isinstance(state.get("provider_paid_overage"), dict):
+            state["provider_paid_overage"].pop(arguments.pool, None)
     elif arguments.status == "constrained":
         for field in ("blocked_reason", "cooldown_until", "reset_at"):
             pool.pop(field, None)
@@ -2031,6 +2048,7 @@ def record_claude_provider_event(
     _, validation = router._load_catalog()
     with _exclusive_state_write_lock(router._state_path(), wait_seconds=wait_seconds):
         state = _load_mutable_state(str(validation["catalog_sha256"]))
+        paid_overage = observation["paid_overage"]
         if surface == "claude-code":
             inventory = router._review_inventory(
                 state["catalog"].get("providers", {}).get("claude")
@@ -2044,6 +2062,7 @@ def record_claude_provider_event(
                     ),
                     "reason": "login_not_bound",
                 }
+                paid_overage = "possible" if paid_overage == "possible" else "unobserved"
         observations = state.setdefault("provider_quota_observations", {})
         if not isinstance(observations, dict):
             raise CodingAgentRouterCliError("provider quota observations are invalid")
@@ -2059,6 +2078,16 @@ def record_claude_provider_event(
             state["updated_at"] = _iso_now()
             _atomic_write_private_json(router._state_path(), state)
             return {"recorded": True, "reason": observation["reason"], "observation": observation}
+        warnings = state.setdefault("provider_paid_overage", {})
+        if not isinstance(warnings, dict):
+            raise CodingAgentRouterCliError("provider paid overage state is invalid")
+        if paid_overage == "possible":
+            warnings[pool_id] = observation["observed_at"]
+        elif paid_overage == "excluded":
+            warnings.pop(pool_id, None)
+        if paid_overage != "unobserved":
+            # Stored on its own, so that a retained block below cannot lose it.
+            _atomic_write_private_json(router._state_path(), state)
         pool = state["pools"].setdefault(pool_id, {})
         cooldown_until = router._parse_time(pool.get("cooldown_until"))
         if pool.get("status") == "blocked" or pool.get("blocked_reason") or (

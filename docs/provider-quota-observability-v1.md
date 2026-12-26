@@ -53,9 +53,18 @@ Ein Ereignis zählt nur, wenn der Lauf genau eine Initialisierung mit dem angefo
 
 Nennt das Ereignis für sein Zeitfenster zusätzlich eigene Werte für Verbrauch oder Reset, müssen sie mit dem Eintrag in `unifiedWindows` übereinstimmen. Widersprechen sie sich oder lassen sie sich keinem Fenster zuordnen, bleibt die Quote `unknown`. Eine Ablehnung des Anbieters gilt trotzdem und behält den späteren Reset.
 
-**Schreibrouten.** Eine positive Quote öffnet keine Claude-Schreibroute allein. Katalogstatus, automatische Auswahl und die Prüfung unmittelbar vor dem Start verlangen dasselbe: einen frischen, verifizierten Lauf genau des konfigurierten Modells unter der aktuellen Anmeldung. Ein Ereignis eines anderen Modells oder `execution_verified = false` lässt die Route rein beratend. Die begrenzten, nur lesenden Reviewrouten im Planmodus bleiben davon unberührt. Die Sonnet-Schreibrouten nennen nur den Alias `sonnet`. Ein Alias lässt sich keinem Ereignis exakt zuordnen, deshalb werden sie derzeit nie automatisch ausgewählt.
+**Zulassung: Kosten hart, Kontingent weich.** Eine unbekannte Restquote sperrt keinen lokalen Claude-Lauf, und `claude-pro` hält keine Mindestreserve mehr zurück. Das Kontingent bestimmt nur noch die Reihenfolge. Meldet der Anbieter Erschöpfung oder Ablehnung, wartet der Pool bis zur gemeldeten Resetzeit und ist danach wieder `unknown`, also offen. Hart gesperrt bleibt dagegen alles, was zusätzliche Kosten auslösen könnte. Auswahl, Katalogstatus und die Prüfung unmittelbar vor dem Start wenden dieselben Regeln an:
 
-**Cloud-Sitzung, Pool `claude-code-cloud`.** Eine Claude-Code-Cloud-Sitzung liest ihr eigenes Ereignis aus dem Sitzungsprotokoll und reicht es mit `agent-route record-claude-cloud-event` weiter. Übernommen werden `rate_limit_info`, der serverseitige Zeitstempel `created_at` und das tatsächlich bediente Modell. Grabowski kann diese Weitergabe nicht unabhängig prüfen. Sie ist deshalb als `provenance = executor-relay` gekennzeichnet und reiner Hinweis: Die Werte stehen unter `relay_advisory` mit `admission_effect = none`. Der Pool bleibt `unknown`, die Route `degraded`, und eine Ausführung gilt nicht als belegt. Zulassung trägt nur `local-bound-run`, also ein Lauf, den Grabowski selbst gestartet und mitgeschnitten hat. Keiner der beiden Pools füllt den anderen.
+- Die Schreibroute nennt ein exaktes Modell. Die Sonnet-Schreibrouten nennen nur den Alias `sonnet` und werden deshalb nie automatisch ausgewählt.
+- Die Zugangssonde zeigt eine Anmeldung über `claude.ai` mit Pro- oder Max-Abo. Die CLI meldet einen API-Schlüssel, ein `apiKeyHelper` oder einen Drittanbieter als andere Anmeldeart.
+- Für genau dieses Konto hat der Owner bestätigt, dass Usage Credits aus sind. Der Katalog hält dazu unter `usage_credits_off` nur den Hash der Konto-ID, die Sonde speichert nur das Ergebnis des Vergleichs.
+- `paid_only`-Routen bleiben gesperrt.
+- Unmittelbar vor dem Start darf die Umgebung des systemd-User-Managers, die der Lauf erbt, keine Variable für einen anderen Zugang enthalten. Geprüft werden nur Namen. Optionen wie `--model` oder `--settings` hinter dem Routenpräfix sperren ebenfalls. Das gilt auch für Reviewrouten.
+- Schließt ein Anbieterereignis bezahlte Mehrnutzung nicht aus, sperrt das alle lokalen Claude-Routen, bis ein neueres Ereignis sie ausschließt oder der Owner den Pool mit `set-quota --status unknown` freigibt.
+
+Die Beobachtung bleibt von der Zulassung getrennt: Eine offene Route belegt weder Restquote noch Modellzugang. Beides zeigt erst der reguläre Lauf. Bei gebundenen Reviews hält Grabowski das Ergebnis selbst fest, bei Schreibläufen über `agent-route observe`.
+
+**Cloud-Sitzung, Pool `claude-code-cloud`.** Eine Claude-Code-Cloud-Sitzung liest ihr eigenes Ereignis aus dem Sitzungsprotokoll und reicht es mit `agent-route record-claude-cloud-event` weiter. Übernommen werden `rate_limit_info`, der serverseitige Zeitstempel `created_at` und das tatsächlich bediente Modell. Grabowski kann diese Weitergabe nicht unabhängig prüfen. Sie ist deshalb als `provenance = executor-relay` gekennzeichnet und reiner Hinweis: Die Werte stehen unter `relay_advisory` mit `admission_effect = none`. Der Pool bleibt `unknown`, die Route `degraded`, und eine Ausführung gilt nicht als belegt. Eine gemessene Restquote trägt nur `local-bound-run`, also ein Lauf, den Grabowski selbst gestartet und mitgeschnitten hat. Keiner der beiden Pools füllt den anderen.
 
 Was für eine Cloud-Sitzung belegbar ist (Stand 2026-12-26):
 
@@ -100,7 +109,7 @@ Die passive Anzeige belegt weder die exakte Cloud-Sitzung noch die konkrete Mode
 - keine Aussage über Quote nach dem Beobachtungszeitpunkt
 - keine Provider-Authentizitätsbehauptung über die ownergebundene lokale Receipt-Ablage hinaus
 
-Ein beobachteter Restwert unterhalb der statischen `reserve_floor` sperrt nichtkritische externe Nutzung über die bestehende Routerlogik. Kritische Ausnahmen behalten ihre bisherigen, separat geprüften Regeln.
+Ein beobachteter Restwert unterhalb der statischen `reserve_floor` (für `claude-pro` null) sperrt nichtkritische externe Nutzung über die bestehende Routerlogik. Kritische Ausnahmen behalten ihre bisherigen, separat geprüften Regeln.
 
 ## Betriebsfolge
 
