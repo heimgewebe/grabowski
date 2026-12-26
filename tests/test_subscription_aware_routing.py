@@ -59,7 +59,9 @@ class SubscriptionAwareRoutingTests(unittest.TestCase):
                 allowed, _, _, execution = router._pool_gate(
                     name, self.catalog, state, critical=False,
                 )
-                self.assertTrue(allowed and execution)
+                self.assertTrue(allowed)
+                # Claude additionally needs the bound provider event behind the ratio.
+                self.assertEqual(execution, name != "claude-pro")
 
     def test_subscription_baselines_never_authorize_overage_or_api_payg(self) -> None:
         expected_plans = {

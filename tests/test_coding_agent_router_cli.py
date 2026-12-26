@@ -2103,11 +2103,30 @@ class ClaudeProviderEventRecordTests(unittest.TestCase):
         self.assertEqual("unknown", self._pool()["status"])
         self.assertNotIn("remaining_ratio", self._pool())
 
-    def test_foreign_login_stale_and_future_events_are_refused(self) -> None:
+    def test_event_from_another_login_clears_the_older_measurement(self) -> None:
+        for binding in (None, "e" * 64):
+            self._seed()
+            self._record()
+            with self.subTest(binding=binding):
+                self.assertEqual(
+                    "login_not_bound", self._record(account_binding_sha256=binding)["reason"])
+                self.assertEqual("unknown", self._pool()["status"])
+                self.assertNotIn("remaining_ratio", self._pool())
+
+    def test_running_refusal_is_lifted_only_by_a_new_measurement(self) -> None:
+        self._seed()
+        self._record({**self._info(), "status": "rejected"})
+        refused = self._pool()
+        self.assertEqual("exhausted", refused["status"])
+        self.assertEqual("refusal_retained", self._record(None)["reason"])
+        self.assertEqual(refused, self._pool())
+        self.assertTrue(self._record()["recorded"])
+        self.assertEqual("available", self._pool()["status"])
+
+    def test_stale_and_future_events_are_refused(self) -> None:
         self._seed()
         now = datetime.now(timezone.utc)
         for changes in (
-            {"account_binding_sha256": None}, {"account_binding_sha256": "e" * 64},
             {"observed_at": (now - timedelta(hours=2)).isoformat()},
             {"observed_at": (now + timedelta(minutes=2)).isoformat()},
             {"observed_at": "yesterday"}, {"surface": "desktop"},
@@ -2128,7 +2147,7 @@ class ClaudeProviderEventRecordTests(unittest.TestCase):
         self._seed({"status": "cooldown", "cooldown_until": earlier})
         self.assertTrue(self._record()["recorded"])
 
-    def test_cloud_relay_fills_only_the_cloud_pool(self) -> None:
+    def test_cloud_relay_is_stored_as_advice_without_touching_a_pool(self) -> None:
         self._seed()
         argv = ["record-claude-cloud-event", "--event-json", json.dumps(self._info()),
                 "--observed-at", datetime.now(timezone.utc).isoformat(),
@@ -2138,7 +2157,10 @@ class ClaudeProviderEventRecordTests(unittest.TestCase):
         self.assertEqual("executor-relay", output["observation"]["provenance"])
         self.assertNotIn("session-x", self.state.read_text(encoding="utf-8"))
         self.assertIsNone(self._pool())
-        self.assertEqual(0.6, self._pool("claude-code-cloud")["remaining_ratio"])
+        self.assertIsNone(self._pool("claude-code-cloud"))
+        self.assertEqual(("unknown", False, 0.6), (
+            output["observation"]["status"], output["observation"]["execution_verified"],
+            output["observation"]["advisory"]["remaining_ratio"]))
         argv[2] = "{"
         self.assertEqual(1, self._main(argv)[0])
         argv[2] = json.dumps({"x": "y" * cli.MAX_CLAUDE_EVENT_BYTES})

@@ -1520,8 +1520,11 @@ def _claude_stream_quota_evidence(
         and init[0].get("apiKeySource") == "none"
         and all(r.get("session_id") == session_id for r in [*events, result])
     )
-    observed_at = started_at
-    if events:
+    info = events[-1].get("rate_limit_info") if bound and events else None
+    # A measurement may not look fresher than it is. A run without one has
+    # consumed unmeasured quota up to its end.
+    observed_at = finished_at if info is None else started_at
+    if info is not None:
         try:
             written = datetime.fromisoformat(str(events[-1].get("written_at")).replace("Z", "+00:00"))
             if started_at <= written <= finished_at:
@@ -1530,7 +1533,7 @@ def _claude_stream_quota_evidence(
             pass
     model_usage = result.get("modelUsage")
     return {
-        "info": events[-1].get("rate_limit_info") if bound and events else None,
+        "info": info,
         "surface": "claude-code",
         "model": expected_model,
         "session_id": session_id,
@@ -2112,9 +2115,19 @@ def main(argv: list[str] | None = None) -> int:
     )
     claude_quota_evidence: dict[str, Any] | None = None
     claude_stream_metadata: dict[str, Any] = {}
-    if claude_review and completed.stdout_content is not None:
-        split = _split_claude_review_stream(completed.stdout_content)
-        if split is not None:
+    if claude_review:
+        split = (
+            _split_claude_review_stream(completed.stdout_content)
+            if completed.stdout_content is not None else None
+        )
+        if split is None:
+            # The run may still have reached the provider: drop older evidence.
+            claude_quota_evidence = {
+                "info": None, "surface": "claude-code", "model": expected_claude_model,
+                "session_id": None, "observed_at": datetime.now(timezone.utc),
+                "execution_verified": False, "account_binding_sha256": claude_account_before,
+            }
+        else:
             envelope, records = split
             claude_stream_metadata = {
                 "review_provider_stream_bytes": completed.stdout_bytes,

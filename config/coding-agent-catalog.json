@@ -1338,7 +1338,7 @@
       "cost_mode": "subscription_included",
       "marginal_cost_usd": 0,
       "max_concurrency": 1,
-      "note": "Separate evidence domain for Claude Code sessions in the vendor cloud. Whether the provider meters it together with the local Claude Pro login is not established, so neither pool ever fills the other. Measured only by the provider rate-limit event that the executing session relays about itself; Grabowski cannot verify that relay independently.",
+      "note": "Separate evidence domain for Claude Code sessions in the vendor cloud. Whether the provider meters it together with the local Claude Pro login is not established, so neither pool ever fills the other. The provider rate-limit event that the executing session relays about itself is shown as advice only; Grabowski cannot verify that relay, so it never admits work.",
       "payg_fallback_allowed": false,
       "quota_mode": "five-hour-and-weekly-plan-limits",
       "reserve_floor": 0.3,

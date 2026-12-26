@@ -1469,6 +1469,15 @@ def _effective_pool(
             pool.pop("reset_at", None)
         if status in {"available", "constrained"}:
             status = "unknown"
+    if pool_id in CLAUDE_EVENT_POOLS and status not in {"exhausted", "blocked", "cooldown"}:
+        # Every use re-checks the evidence behind the ratio, not only its age.
+        defect = _claude_measurement_defect(pool_id, state)
+        if defect is not None:
+            pool.pop("remaining_ratio", None)
+            pool.pop("reset_at", None)
+            if status in {"available", "constrained"}:
+                status = "unknown"
+            pool["_quota_defect"] = defect
     pool["status"] = status
     return pool
 
@@ -1614,10 +1623,7 @@ def _route_available(
 ) -> tuple[bool, str]:
     harness = route["harness"]
     if harness == "claude-code-cloud":
-        # No local binary, login or probe can speak for a cloud session.
-        if _claude_exact_execution_proven(route, catalog, state):
-            return True, "exact model served in a cloud session with a fresh provider quota event"
-        return False, "no fresh cloud-session provider event for this exact model"
+        return False, CLOUD_ROUTE_REASON
     live_catalog = state.get("catalog", {})
     harness_state = live_catalog.get("harnesses", {}).get(harness, {})
     if harness_state.get("available") is not True:
@@ -2784,6 +2790,12 @@ CLAUDE_EVENT_SURFACES = {
     "claude-code": ("claude-pro", "local-bound-run"),
     "claude-code-cloud": ("claude-code-cloud", "executor-relay"),
 }
+CLAUDE_EVENT_POOLS = frozenset(pool for pool, _ in CLAUDE_EVENT_SURFACES.values())
+# Only a run that Grabowski launched and captured itself can carry admission.
+CLAUDE_ADMITTING_PROVENANCE = "local-bound-run"
+CLOUD_ROUTE_REASON = (
+    "session-bound cloud route: relayed provider events are advisory and never admit"
+)
 CLAUDE_HARNESS_SURFACES = {
     "claude": "claude-code",
     "claude-code-cloud": "claude-code-cloud",
@@ -2812,7 +2824,22 @@ def _future_epoch(value: Any, after: datetime) -> datetime | None:
     return parsed if parsed > after else None
 
 
-def project_claude_rate_limit(
+def project_claude_rate_limit(info: Any, *, surface: str, **binding: Any) -> dict[str, Any]:
+    """Project one provider event; a relayed one keeps its values as advice only."""
+    measured = _measure_claude_rate_limit(info, surface=surface, **binding)
+    if measured["provenance"] == CLAUDE_ADMITTING_PROVENANCE:
+        return measured
+    advised = ("status", "reason", "remaining_ratio", "reset_at", "limiting_window")
+    return {
+        **measured,
+        "status": "unknown", "reason": "relay_not_independently_verified",
+        "remaining_ratio": None, "reset_at": None, "limiting_window": None,
+        "execution_verified": False, "paid_fallback_excluded": False,
+        "advisory": {key: measured[key] for key in advised},
+    }
+
+
+def _measure_claude_rate_limit(
     info: Any,
     *,
     surface: str,
@@ -2969,27 +2996,90 @@ def _claude_provider_observation(
     return observation
 
 
-def _claude_exact_execution_proven(
-    route: dict[str, Any], catalog: dict[str, Any], state: dict[str, Any],
-) -> bool:
-    """Require a fresh real turn of this exact model on this exact surface."""
+def _claude_windows_current(observation: dict[str, Any]) -> bool:
+    """Any window that has reset since the event leaves the remainder unmeasured."""
+    windows = observation.get("windows")
+    if not isinstance(windows, dict) or any(
+        name not in windows for name in CLAUDE_REQUIRED_WINDOWS
+    ):
+        return False
+    now = _utc_now()
+    resets = [
+        _parse_time(window.get("reset_at")) if isinstance(window, dict) else None
+        for window in windows.values()
+    ]
+    return all(reset is not None and reset > now for reset in resets)
+
+
+def _claude_measurement_defect(pool_id: str, state: dict[str, Any]) -> str | None:
+    """Say why the stored event cannot carry a positive quota right now, if so."""
+    observation = _claude_provider_observation(pool_id, state)
+    if observation is None:
+        return "no_current_provider_event"
+    if observation.get("provenance") != CLAUDE_ADMITTING_PROVENANCE:
+        return "relay_not_independently_verified"
+    if (
+        observation.get("status") != "available"
+        or observation.get("paid_fallback_excluded") is not True
+    ):
+        return "provider_event_not_positive"
+    if not _claude_windows_current(observation):
+        return "quota_window_expired"
+    probed = state.get("catalog")
+    providers = probed.get("providers") if isinstance(probed, dict) else None
+    inventory = _review_inventory(
+        providers.get("claude") if isinstance(providers, dict) else None
+    )
+    binding = observation.get("account_binding_sha256")
+    if (
+        not isinstance(binding, str)
+        or not _state_catalog_fresh(state, require_grok_auth_identity=False)
+        or inventory.get("status") != "observed"
+        or inventory.get("account_binding_sha256") != binding
+    ):
+        return "login_binding_not_current"
+    return None
+
+
+def _claude_exact_execution_proven(route: dict[str, Any], state: dict[str, Any]) -> bool:
+    """Require a fresh real turn of this exact model under the current login."""
     surface = CLAUDE_HARNESS_SURFACES.get(route.get("harness"))
     if surface is None:
         return False
-    observation = _claude_provider_observation(CLAUDE_EVENT_SURFACES[surface][0], state)
-    if (
-        observation is None
-        or observation.get("surface") != surface
-        or observation.get("status") != "available"
-        or observation.get("execution_verified") is not True
-        or observation.get("paid_fallback_excluded") is not True
-    ):
+    pool_id = CLAUDE_EVENT_SURFACES[surface][0]
+    if _claude_measurement_defect(pool_id, state) is not None:
         return False
-    if surface == "claude-code-cloud":
-        model = catalog["models"][route["model"]].get("resolved_model")
-    else:
-        model = _configured_model_arg(route)
-    return isinstance(model, str) and observation.get("model") == model
+    observation = _claude_provider_observation(pool_id, state)
+    model = _configured_model_arg(route)
+    return (
+        observation is not None
+        and observation.get("surface") == surface
+        and observation.get("execution_verified") is True
+        and isinstance(model, str)
+        and observation.get("model") == model
+    )
+
+
+def _claude_relay_advisory(pool_id: str, state: dict[str, Any]) -> dict[str, Any] | None:
+    """Show a fresh relayed event without giving it any effect on admission."""
+    observations = state.get("provider_quota_observations")
+    observation = observations.get(pool_id) if isinstance(observations, dict) else None
+    advisory = observation.get("advisory") if isinstance(observation, dict) else None
+    if not isinstance(advisory, dict):
+        return None
+    observed = _parse_time(observation.get("observed_at"))
+    if (
+        observed is None
+        or not 0 <= (_utc_now() - observed).total_seconds() <= CATALOG_FRESHNESS_SECONDS
+        or not _claude_windows_current(observation)
+    ):
+        return None
+    return {
+        **{key: observation.get(key) for key in ("source", "provenance", "model", "observed_at")},
+        **{key: advisory.get(key) for key in (
+            "status", "remaining_ratio", "reset_at", "limiting_window")},
+        "admission_effect": "none",
+    }
 
 
 def _catalog_route_health(
@@ -3005,6 +3095,8 @@ def _catalog_route_health(
         return result("not_applicable", "controller route; no external provider admission")
     if route.get("paid_only") is True:
         return result("unavailable", "explicit paid execution authorization required")
+    if route.get("session_bound") is True:
+        return result("degraded", CLOUD_ROUTE_REASON)
     if not current or (route["harness"] == "grok" and not grok_current):
         return result("degraded", "current route-bound provider metadata unavailable")
     try:
@@ -3024,7 +3116,7 @@ def _catalog_route_health(
         if route["harness"] == "claude":
             # The picker is not a model turn or entitlement proof.
             inventory = _review_inventory(providers.get("claude"))
-            if _claude_exact_execution_proven(route, catalog, state):
+            if _claude_exact_execution_proven(route, state):
                 reason = "exact model executed under the subscription with a fresh provider quota event"
             elif inventory.get("subscription_entitlement_verified") is not True:
                 pending.append("Claude exact execution entitlement unverified")
@@ -3299,6 +3391,11 @@ def grabowski_coding_agent_catalog(include_disabled: bool = False) -> dict[str, 
             _claude_provider_observation(pool_id, state) or observations.get(pool_id),
             current=current,
         ))
+        if effective.get("_quota_defect"):
+            quota_pool_runtime[pool_id]["reason"] = effective["_quota_defect"]
+        relayed = _claude_relay_advisory(pool_id, state) if current else None
+        if relayed is not None:
+            quota_pool_runtime[pool_id]["relay_advisory"] = relayed
     return {
         **body,
         "inventory_sha256": inventory_sha256,

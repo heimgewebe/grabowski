@@ -1505,7 +1505,7 @@ def _expected_probe_pools(
 
 # Written by the router itself whenever a real Claude run reports its provider
 # event, so these entries may change between two scheduler reads.
-CLAUDE_EVENT_POOLS = frozenset({"claude-pro", "claude-code-cloud"})
+CLAUDE_EVENT_POOLS = frozenset({"claude-pro"})
 
 
 def _without_event_pools(pools: Any) -> Any:

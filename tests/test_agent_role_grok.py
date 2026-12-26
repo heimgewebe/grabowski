@@ -2636,6 +2636,8 @@ class ClaudeReviewStreamTests(unittest.TestCase):
                 evidence = self._evidence(records)
                 self.assertIsNone(evidence["info"])
                 self.assertFalse(evidence["execution_verified"])
+                # Unmeasured use counts up to the end of the run.
+                self.assertGreater(evidence["observed_at"], datetime.now(timezone.utc))
         records = self._records()
         records[-1]["is_error"] = True
         self.assertFalse(self._evidence(records)["execution_verified"])
@@ -2706,6 +2708,12 @@ class ClaudeReviewStreamTests(unittest.TestCase):
         _, _, record = self._run_main(
             stream_bytes(self._records()), accounts=["d" * 64, "e" * 64])
         self.assertIsNone(record.call_args.kwargs["account_binding_sha256"])
+
+    def test_main_reports_an_unreadable_run_as_missing_evidence(self) -> None:
+        _, _, record = self._run_main(b"not a stream", accounts=["d" * 64])
+        record.assert_called_once()
+        self.assertEqual((None,), record.call_args.args)
+        self.assertFalse(record.call_args.kwargs["execution_verified"])
 
     def test_quota_recording_failure_never_changes_the_review(self) -> None:
         with mock.patch.object(role, "_record_claude_quota_evidence", wraps=(

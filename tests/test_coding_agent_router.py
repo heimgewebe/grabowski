@@ -81,6 +81,38 @@ class CodingAgentRouterTests(unittest.TestCase):
         self.grok_auth_identity.stop()
         self.temporary.cleanup()
 
+    CLAUDE_LOGIN = "d" * 64
+
+    def _probe_claude_login(self, binding: str = CLAUDE_LOGIN) -> None:
+        self.state["catalog"]["providers"]["claude"]["review_model_inventory"] = {
+            "status": "observed", "account_binding_sha256": binding,
+            "inventory_observed_at": datetime.now(timezone.utc).isoformat(),
+            "inventory_reused": False,
+            "models": {
+                model: ["low", "medium", "high"]
+                for model in ("claude-opus-5-5", "claude-sonnet-5-5")
+            },
+        }
+
+    def _store_claude_event(self, observation: dict) -> None:
+        pool = {key: observation[key] for key in ("status", "remaining_ratio", "reset_at")
+                if observation[key] is not None}
+        pool["verified_at"] = pool["updated_at"] = observation["observed_at"]
+        self.state["pools"][observation["pool"]] = pool
+        self.state.setdefault("provider_quota_observations", {})[observation["pool"]] = observation
+
+    def _measure_claude(self) -> None:
+        """Seed a proven provider event; a bare ratio no longer admits Claude."""
+        now = datetime.now(timezone.utc)
+        window = {"utilization": 0.1, "resetsAt": int(now.timestamp()) + 9000}
+        self._probe_claude_login()
+        self._store_claude_event(router.project_claude_rate_limit(
+            {"status": "allowed", "overageStatus": "rejected", "isUsingOverage": False,
+             "unifiedWindows": {"five_hour": window, "seven_day": window}},
+            surface="claude-code", model="claude-opus-5-5", session_id="s-1",
+            observed_at=now, execution_verified=True, account_binding_sha256=self.CLAUDE_LOGIN,
+        ))
+
     def _fresh_state(self) -> dict:
         routes = self.catalog["routes"]
         agy_models: list[str] = []
@@ -2109,7 +2141,7 @@ class CodingAgentRouterTests(unittest.TestCase):
     def test_disabled_gemini_pro_review_route_preserves_scoped_writer_review_gap(self) -> None:
         for harness, state in self.state["catalog"]["harnesses"].items():
             state["available"] = harness in {"claude", "antigravity"}
-        self.state["pools"]["claude-pro"] = {"remaining_ratio": 0.9}
+        self._measure_claude()
         self._write_state()
 
         result = self._route(
@@ -2168,7 +2200,7 @@ class CodingAgentRouterTests(unittest.TestCase):
         self.state = self._fresh_state()
         for harness, state in self.state["catalog"]["harnesses"].items():
             state["available"] = harness in {"claude", "codex"}
-        self.state["pools"]["claude-pro"] = {"remaining_ratio": 0.9}
+        self._measure_claude()
         self.state["pools"]["openai-agentic"] = {"remaining_ratio": 0.9}
         self._write_state()
 
@@ -2199,7 +2231,7 @@ class CodingAgentRouterTests(unittest.TestCase):
         # Positive delivery admission must survive retirement of Gemini Pro.
         for harness, state in self.state["catalog"]["harnesses"].items():
             state["available"] = harness in {"claude", "codex"}
-        self.state["pools"]["claude-pro"] = {"remaining_ratio": 0.9}
+        self._measure_claude()
         self.state["pools"]["openai-agentic"] = {"remaining_ratio": 0.9}
         self._write_state()
 
@@ -2239,7 +2271,7 @@ class CodingAgentRouterTests(unittest.TestCase):
     ) -> None:
         for harness, state in self.state["catalog"]["harnesses"].items():
             state["available"] = harness == "claude"
-        self.state["pools"]["claude-pro"] = {"remaining_ratio": 0.9}
+        self._measure_claude()
         self._write_state()
 
         result = self._route(
@@ -2411,7 +2443,7 @@ class CodingAgentRouterTests(unittest.TestCase):
     def test_known_quota_reenables_automatic_scoped_writer(self) -> None:
         for harness, state in self.state["catalog"]["harnesses"].items():
             state["available"] = harness == "claude"
-        self.state["pools"]["claude-pro"] = {"remaining_ratio": 0.9}
+        self._measure_claude()
         self._write_state()
 
         result = self._route(
@@ -2486,7 +2518,7 @@ class CodingAgentRouterTests(unittest.TestCase):
     ) -> None:
         for harness, state in self.state["catalog"]["harnesses"].items():
             state["available"] = harness == "claude"
-        self.state["pools"]["claude-pro"] = {"remaining_ratio": 0.9}
+        self._measure_claude()
         self._write_state()
         original_rank_routes = router._rank_routes
 
@@ -2556,7 +2588,7 @@ class CodingAgentRouterTests(unittest.TestCase):
     def test_delivery_effect_profile_fails_closed_when_independent_model_is_disabled(self) -> None:
         for harness, state in self.state["catalog"]["harnesses"].items():
             state["available"] = harness in {"claude", "antigravity"}
-        self.state["pools"]["claude-pro"] = {"remaining_ratio": 0.9}
+        self._measure_claude()
         self.state["pools"]["antigravity-gemini"] = {"remaining_ratio": 0.9}
         self.state["pools"]["antigravity-account"] = {"remaining_ratio": 0.9}
         self._write_state()
@@ -2972,7 +3004,7 @@ class CodingAgentRouterTests(unittest.TestCase):
     def test_delivery_requires_an_available_independent_reviewer(self) -> None:
         for harness, state in self.state["catalog"]["harnesses"].items():
             state["available"] = harness == "claude"
-        self.state["pools"]["claude-pro"] = {"remaining_ratio": 0.9}
+        self._measure_claude()
         self._write_state()
         with self.assertRaisesRegex(
             router.CodingAgentRouterError, "available independent reviewer"
@@ -2988,7 +3020,7 @@ class CodingAgentRouterTests(unittest.TestCase):
     def test_delivery_rejects_advisory_only_independent_reviewer(self) -> None:
         for harness, state in self.state["catalog"]["harnesses"].items():
             state["available"] = harness in {"claude", "antigravity"}
-        self.state["pools"]["claude-pro"] = {"remaining_ratio": 0.9}
+        self._measure_claude()
         self._write_state()
         original_rank_routes = router._rank_routes
 
@@ -3049,7 +3081,7 @@ class CodingAgentRouterTests(unittest.TestCase):
     def test_recommendation_keeps_controller_integration_authoritative(
         self,
     ) -> None:
-        self.state["pools"]["claude-pro"] = {"remaining_ratio": 0.9}
+        self._measure_claude()
         self._write_state()
         result = self._route("complex-patch")
         self.assertEqual(result["decision"], "controller")
@@ -3163,6 +3195,9 @@ class ClaudeProviderEventTests(unittest.TestCase):
     tearDown = CodingAgentRouterTests.tearDown
     _fresh_state = CodingAgentRouterTests._fresh_state
     _write_state = CodingAgentRouterTests._write_state
+    _probe_claude_login = CodingAgentRouterTests._probe_claude_login
+    _store = CodingAgentRouterTests._store_claude_event
+    LOGIN = CodingAgentRouterTests.CLAUDE_LOGIN
 
     def _info(self, **changes: object) -> dict:
         now = int(datetime.now(timezone.utc).timestamp())
@@ -3179,15 +3214,12 @@ class ClaudeProviderEventTests(unittest.TestCase):
     def _project(self, info: object, **changes: object) -> dict:
         return router.project_claude_rate_limit(info, **{
             "surface": "claude-code", "model": "claude-opus-5-5", "session_id": "s-1",
-            "observed_at": datetime.now(timezone.utc), "execution_verified": True, **changes,
+            "observed_at": datetime.now(timezone.utc), "execution_verified": True,
+            "account_binding_sha256": self.LOGIN, **changes,
         })
 
-    def _store(self, observation: dict) -> None:
-        pool = {key: observation[key] for key in ("status", "remaining_ratio", "reset_at")
-                if observation[key] is not None}
-        pool["verified_at"] = pool["updated_at"] = observation["observed_at"]
-        self.state["pools"][observation["pool"]] = pool
-        self.state.setdefault("provider_quota_observations", {})[observation["pool"]] = observation
+    def _gate(self, *, critical: bool = False) -> tuple:
+        return router._pool_gate("claude-pro", self.catalog, self.state, critical=critical)
 
     def _health(self, route_id: str) -> dict:
         route = next(item for item in self.catalog["routes"] if item["id"] == route_id)
@@ -3242,14 +3274,77 @@ class ClaudeProviderEventTests(unittest.TestCase):
                 self.assertIsNotNone(observed["reset_at"])
 
     def test_fresh_local_event_qualifies_only_its_exact_model(self) -> None:
+        self._probe_claude_login()
         self.assertEqual("degraded", self._health("claude-opus-5.5-writer-high")["status"])
         self._store(self._project(self._info()))
         self.assertEqual("available", self._health("claude-opus-5.5-writer-high")["status"])
         for other in ("claude-sonnet-5.5-review-high", "claude-sonnet-5-high"):
             self.assertEqual("degraded", self._health(other)["status"])
-        self.assertEqual("unavailable", self._health("claude-opus-5.6-cloud-high")["status"])
+        self.assertEqual("degraded", self._health("claude-opus-5.6-cloud-high")["status"])
+
+    def _assert_unknown(self, reason: str) -> None:
+        opaque = (True, ["quota is opaque"], 0.55, False)
+        self.assertEqual(opaque, self._gate())
+        self.assertEqual(opaque, self._gate(critical=True))
+        self.assertEqual("degraded", self._health("claude-opus-5.5-writer-high")["status"])
+        self._write_state()
+        view = router.grabowski_coding_agent_catalog()["quota_pool_runtime"]["claude-pro"]
+        self.assertEqual(("unknown", None, "unknown", reason), (
+            view["quota_status"], view["remaining_ratio"], view["status"], view["reason"]))
+
+    def test_reset_of_any_window_ends_the_measurement(self) -> None:
+        # The limiting weekly window is still valid; only the other one has reset.
+        self._probe_claude_login()
+        event = self._project(
+            self._info(), observed_at=datetime.now(timezone.utc) - timedelta(seconds=120))
+        self._store(event)
+        self.assertEqual((True, ["remaining=0.55"]), self._gate()[:2])
+        past = (datetime.now(timezone.utc) - timedelta(seconds=60)).isoformat()
+        for windows in (
+            {**event["windows"], "five_hour": {"used_ratio": 0.1, "reset_at": past}},
+            {**event["windows"], "seven_day_opus": {"used_ratio": 0.1, "reset_at": past}},
+            {**event["windows"], "five_hour": {"used_ratio": 0.1}},
+            {"seven_day": event["windows"]["seven_day"]}, None,
+        ):
+            with self.subTest(windows=windows):
+                self._store({**event, "windows": windows})
+                self._assert_unknown("quota_window_expired")
+
+    def test_login_change_ends_the_measurement_with_unchanged_windows(self) -> None:
+        self._probe_claude_login()
+        self._store(self._project(self._info()))
+        self.assertTrue(self._gate()[3])
+        self._probe_claude_login("e" * 64)
+        self._assert_unknown("login_binding_not_current")
+        claude = self.state["catalog"]["providers"]["claude"]
+        self._probe_claude_login()
+        claude["review_model_inventory"]["inventory_observed_at"] = "2026-01-01T00:00:00Z"
+        self._assert_unknown("login_binding_not_current")
+        del claude["review_model_inventory"]
+        self._assert_unknown("login_binding_not_current")
+        self._probe_claude_login()
+        self._store(self._project(self._info(), account_binding_sha256=None))
+        self._assert_unknown("login_binding_not_current")
+        self._store(self._project(self._info()))
+        self.assertTrue(self._gate()[3])
+        old = datetime.now(timezone.utc) - timedelta(seconds=router.CATALOG_FRESHNESS_SECONDS + 5)
+        self.state["catalog"]["observed_at"] = old.isoformat()
+        self.assertFalse(self._gate()[3])
+
+    def test_ratio_without_a_usable_provider_event_never_admits(self) -> None:
+        self._probe_claude_login()
+        self.state["pools"]["claude-pro"] = {
+            "status": "available", "remaining_ratio": 0.9,
+            "verified_at": datetime.now(timezone.utc).isoformat()}
+        self._assert_unknown("no_current_provider_event")
+        self._store(self._project(None))
+        self._assert_unknown("provider_event_not_positive")
+        # A refusal is kept: missing evidence must not relax a block.
+        self._store(self._project(self._info(status="rejected")))
+        self.assertFalse(self._gate()[0])
 
     def test_reserve_staleness_and_mismatch_close_the_route(self) -> None:
+        self._probe_claude_login()
         info = self._info()
         info["unifiedWindows"]["five_hour"]["utilization"] = 0.7
         self._store(self._project(info))
@@ -3263,22 +3358,38 @@ class ClaudeProviderEventTests(unittest.TestCase):
         self._store(self._project(self._info(), execution_verified=False))
         self.assertEqual("degraded", self._health("claude-opus-5.5-writer-high")["status"])
 
-    def test_cloud_route_needs_cloud_evidence_and_is_never_dispatched(self) -> None:
+    def test_relayed_cloud_event_is_advice_and_never_admits(self) -> None:
         route = "claude-opus-5.6-cloud-high"
-        self._store(self._project(self._info(), model="claude-opus-5-6"))
-        self.assertEqual("unavailable", self._health(route)["status"])
-        self._store(self._project(self._info(), surface="claude-code-cloud"))
-        self.assertEqual("unavailable", self._health(route)["status"])
-        self._store(self._project(
-            self._info(), surface="claude-code-cloud", model="claude-opus-5-6"))
-        self.assertEqual("available", self._health(route)["status"])
+        self._probe_claude_login()
+        event = self._project(self._info(), surface="claude-code-cloud", model="claude-opus-5-6")
+        self.assertEqual(("unknown", None, False, False), (
+            event["status"], event["remaining_ratio"], event["execution_verified"],
+            event["paid_fallback_excluded"]))
+        self.state["provider_quota_observations"] = {"claude-code-cloud": event}
+        # Even a pool that claims the relayed value must not open anything.
+        for pool in (None, {"status": "available", "remaining_ratio": 0.55,
+                            "verified_at": event["observed_at"]}):
+            if pool is not None:
+                self.state["pools"]["claude-code-cloud"] = pool
+            with self.subTest(pool=pool):
+                self.assertEqual("degraded", self._health(route)["status"])
+                gate = router._pool_gate(
+                    "claude-code-cloud", self.catalog, self.state, critical=True)
+                self.assertEqual((["quota is opaque"], False), (gate[1], gate[3]))
         self._write_state()
         selected = router.select_contrast_routes(
             "architecture", duration_minutes=240, max_candidates=2)
         self.assertNotIn(route, json.dumps(selected.get("candidates", selected.get("routes"))))
         view = router.grabowski_coding_agent_catalog()["quota_pool_runtime"]["claude-code-cloud"]
-        self.assertEqual(("measured", 0.55, "executor-relay", "claude-opus-5-6"), (
-            view["quota_status"], view["remaining_ratio"], view["provenance"], view["model"]))
+        self.assertEqual(("unknown", None), (view["quota_status"], view["remaining_ratio"]))
+        advice = view["relay_advisory"]
+        self.assertEqual(("none", 0.55, "executor-relay", "claude-opus-5-6"), (
+            advice["admission_effect"], advice["remaining_ratio"], advice["provenance"],
+            advice["model"]))
+        event["windows"]["five_hour"]["reset_at"] = "2026-01-01T00:00:00+00:00"
+        self._write_state()
+        view = router.grabowski_coding_agent_catalog()["quota_pool_runtime"]["claude-code-cloud"]
+        self.assertNotIn("relay_advisory", view)
 
     def test_catalog_rejects_mixed_surfaces(self) -> None:
         for route_id, change in (

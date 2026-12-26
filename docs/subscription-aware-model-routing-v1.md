@@ -81,7 +81,7 @@ Provider diversity is used only when it improves independence or technical cover
 - `antigravity-gemini-pro-review-high`: **disabled**; the configured `agy --model gemini-3.1-pro-high` was rejected by the installed CLI. No Google-Pro independent review can be claimed through this route until an authenticated exact-model and review-quality verification is recorded.
 - `grok-4.6-review-high`: independent xAI review through SuperGrok; one turn, no web search, no subagents, no memory, no tools, and schema-constrained structured output.
 - `codex-sol-review-high`: GPT-5.6 Sol review through the ChatGPT Pro Codex baseline; it is a real reviewer route, but same-OpenAI-provider work is excluded by the existing independence gate.
-- `claude-opus-5.6-cloud-high`: status of Claude Opus 5.6 in Claude Code Cloud. It has its own quota pool, is session-bound and is never selected or dispatched by the router. The model was served in a cloud session on 2026-12-25; there is no local CLI evidence for it.
+- `claude-opus-5.6-cloud-high`: visibility of Claude Opus 5.6 in Claude Code Cloud. It has its own quota pool, is session-bound and is never selected or dispatched by the router. Its relayed provider events are advisory, so the route stays degraded and never serves as admission evidence. The model was served in a cloud session on 2026-12-25; there is no local CLI evidence for it.
 
 All direct Claude Pro routes use the same `anthropic-claude-pro` independence group. Two Claude models therefore never satisfy a two-provider independence requirement.
 

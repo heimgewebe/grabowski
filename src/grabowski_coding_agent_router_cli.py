@@ -2006,9 +2006,11 @@ def record_claude_provider_event(
 ) -> dict[str, Any]:
     """Store one provider event for its own surface pool; newest evidence wins.
 
-    An unusable event clears an older measurement, because the run behind it
-    has consumed quota that nobody measured. Operator blocks and running
-    cooldowns are never lifted from here.
+    An unusable event, or one from another login than the probed one, clears an
+    older measurement, because the run behind it has consumed quota that nobody
+    measured. Operator blocks and running cooldowns are never lifted from here,
+    and a running provider refusal is lifted only by a new measurement. A
+    relayed event is stored as advice and never touches its pool.
     """
     if surface not in router.CLAUDE_EVENT_SURFACES:
         raise CodingAgentRouterCliError("unknown Claude surface")
@@ -2032,9 +2034,13 @@ def record_claude_provider_event(
             )
             expected = inventory.get("account_binding_sha256")
             if not isinstance(expected, str) or expected != account_binding_sha256:
-                raise CodingAgentRouterCliError(
-                    "provider event is not bound to the currently probed Claude login"
-                )
+                observation = {
+                    **router.project_claude_rate_limit(
+                        None, surface=surface, model=model, session_id=session_id,
+                        observed_at=observed, execution_verified=False,
+                    ),
+                    "reason": "login_not_bound",
+                }
         observations = state.setdefault("provider_quota_observations", {})
         if not isinstance(observations, dict):
             raise CodingAgentRouterCliError("provider quota observations are invalid")
@@ -2045,6 +2051,11 @@ def record_claude_provider_event(
         )
         if previous_time is not None and observed <= previous_time:
             return {"recorded": False, "reason": "not_newer", "observation": previous}
+        if observation["provenance"] != router.CLAUDE_ADMITTING_PROVENANCE:
+            observations[pool_id] = observation
+            state["updated_at"] = _iso_now()
+            _atomic_write_private_json(router._state_path(), state)
+            return {"recorded": True, "reason": observation["reason"], "observation": observation}
         pool = state["pools"].setdefault(pool_id, {})
         cooldown_until = router._parse_time(pool.get("cooldown_until"))
         if pool.get("status") == "blocked" or pool.get("blocked_reason") or (
@@ -2052,6 +2063,12 @@ def record_claude_provider_event(
             and (cooldown_until is None or cooldown_until > router._utc_now())
         ):
             return {"recorded": False, "reason": "pool_block_retained", "observation": observation}
+        exhausted_until = router._parse_time(pool.get("reset_at"))
+        if (
+            observation["status"] == "unknown" and pool.get("status") == "exhausted"
+            and (exhausted_until is None or exhausted_until > router._utc_now())
+        ):
+            return {"recorded": False, "reason": "refusal_retained", "observation": observation}
         for field in ("cooldown_until", "remaining_ratio", "reset_at"):
             pool.pop(field, None)
         pool["status"] = observation["status"]
@@ -2077,7 +2094,7 @@ def _record_claude_cloud_event(arguments: argparse.Namespace) -> dict[str, Any]:
     return record_claude_provider_event(
         info, surface="claude-code-cloud", model=arguments.model,
         session_id=arguments.session_id, observed_at=arguments.observed_at,
-        execution_verified=True,
+        execution_verified=False,
     )
 
 
@@ -2140,7 +2157,7 @@ def parser() -> argparse.ArgumentParser:
 
     cloud = commands.add_parser(
         "record-claude-cloud-event",
-        help="Relay this cloud session's own rate_limit_info; never a local or guessed value.",
+        help="Relay this cloud session's own rate_limit_info as advice without admission effect.",
     )
     cloud.add_argument("--event-json", required=True)
     cloud.add_argument("--observed-at", required=True, help="Server-side event created_at.")

@@ -1148,7 +1148,7 @@ for line in sys.stdin:
         observation = {"pool": SCHEDULER.CODEX_QUOTA_POOL, "status": "unknown"}
         result = {"updated": True, "pool": SCHEDULER.CODEX_QUOTA_POOL, "pool_state": pool}
         after = {"pools": {**before["pools"], SCHEDULER.CODEX_QUOTA_POOL: pool,
-                           "claude-code-cloud": {"status": "available"}}}
+                           "claude-pro": {"status": "available"}}}
         SCHEDULER.validate_state_after_quota_update(before, after, observation, result)
         after["pools"]["other"] = {"status": "available"}
         with self.assertRaisesRegex(SCHEDULER.ProbeSchedulerError, "unrelated pool state"):
