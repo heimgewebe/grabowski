@@ -2,7 +2,7 @@
   "capability_source": "src/grabowski_capabilities.py",
   "capability_source_sha256": "a201f3ec689a9eb0e6fff341a1cf383ded2bee47374b9cd4ce8f274cde08a60a",
   "contract": "config/runtime-entrypoint.json",
-  "contract_sha256": "e2431ad8e387fa31f51eff48cb60b7f27e834e17009bc495d002581d0c74fec3",
+  "contract_sha256": "f95122db159bb0f6889fa1747bf4f60d85d74953b8e412099672dc67e73679cb",
   "integrity": {
     "duplicate_tools": [],
     "missing_declarations": [],

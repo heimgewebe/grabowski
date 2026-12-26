@@ -15427,6 +15427,7 @@ def _grip_run_core(
             "_server_transport_client_scope",
             "_server_transport_runtime_binding",
             "_server_retirement_binding",
+            "_server_connector_id",
         }.intersection(raw_parameters)
     )
     if reserved_server_parameters:
@@ -15654,6 +15655,15 @@ def _grip_run_core(
                 name,
                 raw_parameters,
                 f"retirement binding unavailable: {type(exc).__name__}",
+            )
+    if name == "agent-session-message":
+        try:
+            dispatch_parameters["_server_connector_id"] = _transport_connector_identity(ctx)
+        except (RuntimeError, TypeError, ValueError) as exc:
+            return grabowski_grips._blocked_surface_receipt(
+                name,
+                raw_parameters,
+                f"connector identity unavailable: {type(exc).__name__}",
             )
     if name == "connector-snapshot-bind":
         deployment = _deployment_metadata()

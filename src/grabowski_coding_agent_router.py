@@ -1494,6 +1494,16 @@ def _claude_cost_defect(route: dict[str, Any], state: dict[str, Any]) -> str | N
         return None
     if route.get("paid_only") is True:
         return "route bills paid usage credits"
+    defect = _claude_account_cost_defect(state)
+    if defect is not None or _claude_read_only_review_route(route):
+        return defect
+    if CLAUDE_EXACT_MODEL_RE.fullmatch(_configured_model_arg(route) or "") is None:
+        return "route names a model alias instead of an exact model"
+    return None
+
+
+def _claude_account_cost_defect(state: dict[str, Any]) -> str | None:
+    """Say why the signed-in account could be billed beyond its plan."""
     probed = state.get("catalog")
     providers = probed.get("providers") if isinstance(probed, dict) else None
     claude = providers.get("claude") if isinstance(providers, dict) else None
@@ -1507,10 +1517,6 @@ def _claude_cost_defect(route: dict[str, Any], state: dict[str, Any]) -> str | N
         return "subscription login is not proven"
     if auth.get("usage_credits_off_confirmed") is not True:
         return "usage credits are not confirmed off for this account"
-    if _claude_read_only_review_route(route):
-        return None
-    if CLAUDE_EXACT_MODEL_RE.fullmatch(_configured_model_arg(route) or "") is None:
-        return "route names a model alias instead of an exact model"
     return None
 
 
@@ -1612,6 +1618,28 @@ def claude_review_cost_defect(command: list[str], cwd: str) -> str | None:
     ):
         return "provider did not exclude paid overage"
     return _claude_config_cost_defect(cwd) or _claude_login_cost_defect(routes, review=True)
+
+
+def claude_message_cost_defect(environment: dict[str, str]) -> str | None:
+    """Say why a message to a cloud session could cost extra.
+
+    The message starts no local model, but the session it reaches runs on the
+    account that is signed in here.
+    """
+    if _paid_overage_possible("claude-pro", _load_state()):
+        return "provider did not exclude paid overage"
+    defect = _claude_billing_override(environment) or _claude_config_cost_defect(
+        str(operator.HOME)
+    )
+    if defect is not None:
+        return defect
+    try:
+        from grabowski_coding_agent_router_cli import claude_current_auth
+
+        auth = claude_current_auth(review=False)
+    except Exception:
+        return "current Claude login is not observable"
+    return _claude_account_cost_defect({"catalog": {"providers": {"claude": {"auth": auth}}}})
 
 
 def _claude_launch_cost_defect(extra_argv: list[str], cwd: str | None) -> str | None:

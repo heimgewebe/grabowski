@@ -617,6 +617,18 @@ GRIP_SPECS: dict[str, GripSpec] = {
         ),
         runner="connector_snapshot_bind",
     ),
+    "agent-session-message": GripSpec(
+        name="agent-session-message",
+        version="1.0",
+        summary=(
+            "Name one existing Claude Code cloud session as an authorized target, deliver one message to "
+            "exactly that session without a local task or lease, and record the recipient's confirmation."
+        ),
+        effect=MUTATING,
+        required_parameters=("action", "session_id"),
+        acceptance_ids=("server-principal-bound", "target-bound", "delivery-outcome-explicit"),
+        runner="agent_session_message",
+    ),
     "reposkop-retirement-surface-observe": GripSpec(
         name="reposkop-retirement-surface-observe",
         version="1.0",
@@ -1146,6 +1158,7 @@ GRIP_SURFACE_ALLOWLIST = frozenset(
         "browser-semantic-observe",
         "browser-semantic-act",
         "connector-snapshot-bind",
+        "agent-session-message",
         "reposkop-retirement-surface-observe",
         "n8n-workflow-edge-verify",
         "n8n-workflow-edge-apply",
@@ -1209,6 +1222,7 @@ GRIP_SURFACE_TARGETS = {
     "browser-semantic-observe": "one canonical semantic browser observation",
     "browser-semantic-act": "one snapshot-bound canonical semantic browser action",
     "connector-snapshot-bind": "one connector client snapshot receipt",
+    "agent-session-message": "one existing Claude Code cloud session named by an operator connector",
     "reposkop-retirement-surface-observe": (
         "one ChatGPT Reposkop retirement observation bound to server connector identity"
     ),
@@ -1307,6 +1321,10 @@ GRIP_RECOVERY_PATHS_BY_NAME = {
         "retry only after a named status change or use bureau-pickup-release after terminal readback"
     ),
     "bureau-pickup-status": "rerun the same read-only status grip against the exact run id",
+    "agent-session-message": (
+        "read action=status for the same delivery_id; repeating the same send never posts again; "
+        "use a new delivery_id only after not_sent, because outcome_unknown may have arrived"
+    ),
     "bureau-pickup-release": (
         "read bureau-pickup-status for the exact run and inspect the release receipt; "
         "never substitute generic resource release or force-release"
@@ -1401,6 +1419,15 @@ GRIP_CONDITIONAL_PRECONDITIONS = {
         "convergence_required=true requires reason=systemic plus the exact passed convergence-assess grip result with a v2 terminally_closed assessment; its receipt, output, parameters, request file, protocol head, assessment id and closure_id=operator-obligation:<obligation_id> are revalidated before the create-only close",
         "when system_convergence_plan is supplied it is recomputed by the canonical convergence module, not by obligation code; systemic plan and assessment protocol heads must match",
         "blocked and delegated outcomes may not carry closure_classification",
+    ),
+    "agent-session-message": (
+        "action is bind, unbind, send, confirm or status; only primary or claude-code may bind and unbind, "
+        "bind needs authorization, a reference to the owner instruction that names this session",
+        "run_id and worker_id are optional together; when given, Bureau must name that worker for an open run "
+        "and no other session, and the same pair is repeated in every later action",
+        "send adds delivery_id and message, confirm adds delivery_id, the token from the message and an optional note, "
+        "status adds delivery_id",
+        "a message grants no approval, write access or lease; any repository write by the recipient keeps its own gates",
     ),
     "reposkop-retirement-surface-observe": (
         "surface_id is never caller-supplied; the MCP wrapper derives it from the enrolled connector capability",
@@ -4955,6 +4982,35 @@ def _run_connector_snapshot_bind(
         output["decision"] = "blocked"
         output["blocked_reasons"] = ["connector_snapshot_mismatch"]
     return output
+
+
+def _run_agent_session_message(
+    spec: GripSpec,
+    parameters: dict[str, Any],
+    receipt: Receipt,
+    runner: CommandRunner,
+) -> dict[str, Any]:
+    del spec, runner
+    import grabowski_session_delivery as delivery
+
+    request = dict(parameters)
+    connector_id = request.pop("_server_connector_id", None)
+    if not isinstance(connector_id, str) or not connector_id:
+        _check(receipt, "server-principal-bound", "fail", "missing")
+        raise GripPreflightError("an authenticated connector is required")
+    _check(receipt, "server-principal-bound", "pass", connector_id)
+    try:
+        output = delivery.perform(request, connector_id=connector_id)
+    except delivery.SessionDeliveryError as exc:
+        _check(receipt, "target-bound", "fail", str(exc))
+        raise GripPreflightError(str(exc)) from exc
+    _check(receipt, "target-bound", "pass", str(output["session_id"]))
+    undelivered = output["action"] == "send" and output["state"] not in {"sent", "confirmed"}
+    _check(
+        receipt, "delivery-outcome-explicit", "fail" if undelivered else "pass",
+        str(output["state"]),
+    )
+    return {**output, "receipt_status": "failed"} if undelivered else output
 
 
 def _reposkop_retirement_server_binding(parameters: dict[str, Any]) -> dict[str, Any]:
@@ -20230,6 +20286,7 @@ _RUNNERS = {
     "task_attention_decision": _run_task_attention_decision,
     "task_attention_reconciliation": _run_task_attention_reconciliation,
     "task_closeout_archive": _run_task_closeout_archive,
+    "agent_session_message": _run_agent_session_message,
     "bureau_pickup_execute": _run_bureau_pickup_execute,
     "bureau_pickup_status": _run_bureau_pickup_status,
     "bureau_pickup_release": _run_bureau_pickup_release,

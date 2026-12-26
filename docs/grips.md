@@ -24,3 +24,23 @@ The grips do not establish task verification, workspace cleanup authority, permi
 `remote-head-materialize` normally rejects protected remote branches. If an isolated, clean, non-protected writer lane needs the exact commit advertised by `origin/main` or `origin/master`, explicitly select `source_role: protected-base-object-only` together with the existing `repo`, `lane_id`, `remote_branch`, `expected_local_head` and `expected_remote_head` bindings.
 
 This mode reads a protected branch as a source identity only. All existing SSH identity, exact remote-head, ancestry, live lease and lane-lock checks apply. The fetch writes only Git objects, not refs, tracking refs, tags, FETCH_HEAD, the index or any checkout. The lane remains at its original head; acquire a successor lane at the imported commit. It never grants authority to advance protected branches, publish, merge or deploy. A protected lane branch, missing opt-in or invalid role is refused. Protected checkout synchronization continues to use `post-merge-sync-apply`.
+
+## Messages to an existing Claude Code cloud session
+
+`agent-session-message` hands one follow-up to an existing cloud session. It writes nothing in a local checkout, so it creates no task, lease, worktree or session. Every action names the target: `session_id`, and for a session that works a Bureau run also `run_id` and `worker_id`. A project session without a run needs only `session_id`; no write job has to be invented for it.
+
+1. An operator connector (`primary` or `claude-code`) authorizes the target once: `action: bind` with `authorization`, a reference to the owner instruction that names this session. The cloud connector cannot bind, because all cloud sessions share it and its own claim proves nothing. For a run, Bureau must name that worker for an open run and must not name another session.
+2. A sender uses `action: send` with the target, a `delivery_id` and the `message`. An unbound or different session, a closed or unobservable run and a login that could bill beyond the plan are refused before anything leaves the host.
+3. The recipient confirms with `action: confirm` and the token that only the delivered message contains, optionally with a `note`. This needs Grabowski in the receiving session; without it the state stays `sent`.
+4. `action: status` returns the state of one delivery. `action: unbind` withdraws a wrong or outdated target and keeps its history. A withdrawal during the checks of a `send` stops that message; once it is leaving, the withdrawal is refused and must be repeated.
+
+| State | Meaning |
+| --- | --- |
+| `sent` | The Claude CLI accepted the message for exactly this session. |
+| `confirmed` | The recipient returned the token. |
+| `not_sent` | The CLI did not start, or it named the session as missing or archived. A new `delivery_id` is safe. |
+| `outcome_unknown` | Timeout, interruption or an unclear answer. The message may have arrived; it is never posted again. |
+
+Repeating a `send` with the same `delivery_id` returns the stored state. A message is not an approval by the owner and grants no write access; `confirmed` shows receipt, not that the work was done.
+
+Starting `claude -p --cloud <session>` as a task still works under the ordinary rules for local agents. It asks for the repository of its working directory and is therefore blocked while another writer holds it. It also lacks the target, cost and repeat checks above, so prefer the grip.
