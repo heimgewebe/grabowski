@@ -1654,7 +1654,7 @@ class ClaudeStatuslineAdvisoryTests(unittest.TestCase):
             self.assertFalse(after_expiry["execution_authorized"])
 
     def test_missing_invalid_or_expired_window_is_never_zero_usage(self) -> None:
-        bad_values = [True, float("nan"), -1, 101, "40", None]
+        bad_values = [True, float("nan"), -1, 101, "40", None, 10**400]
         for bad in bad_values:
             with self.subTest(bad=bad):
                 payload = {**self.data, "rate_limits": {
@@ -1687,6 +1687,37 @@ class ClaudeStatuslineAdvisoryTests(unittest.TestCase):
             self.assertFalse(receipt["execution_authorized"])
             self.assertIn("5h 20% used", output.getvalue())
             self.assertFalse((root / "state.json").exists())
+
+    def test_malformed_display_never_interrupts_capture_or_schedule(self) -> None:
+        reset = int((self.now + timedelta(hours=1)).timestamp())
+        huge = {"five_hour": {"used_percentage": 10**400, "resets_at": reset}}
+        receipt = SCHEDULER.claude_statusline_advisory(
+            {**self.data, "session_id": "\ud800"}, now=self.now)
+        self.assertEqual((None, {}), (receipt["session_id_sha256"], receipt["windows"]))
+        raw_inputs = [json.dumps(value).encode() for value in (
+            {**self.data, "session_id": "\ud800"}, {**self.data, "rate_limits": huge},
+        )] + [b"[" * 60_000]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for raw in raw_inputs:
+                output = io.StringIO()
+                with (self.subTest(raw=raw[:40]),
+                      mock.patch.object(SCHEDULER, "DEFAULT_STATE_DIR", root),
+                      mock.patch.object(SCHEDULER.sys, "stdin", io.TextIOWrapper(io.BytesIO(raw))),
+                      mock.patch.object(SCHEDULER.sys, "stdout", output)):
+                    self.assertEqual(0, SCHEDULER.main(["--capture-claude-statusline"]))
+                    self.assertIn("unavailable", output.getvalue())
+            valid = SCHEDULER.claude_statusline_advisory(self.data, now=self.now)
+            path = root / "stored.json"
+            for changed in (
+                {"windows": huge, "sample_sha256": SCHEDULER.value_sha256(
+                    {"model": valid["model"], "windows": huge})},
+                {"first_seen_at": "0001-01-01T00:00:00+14:00"},
+            ):
+                with self.subTest(changed=list(changed)):
+                    SCHEDULER.atomic_write_private(path, {**valid, **changed})
+                    self.assertNotIn("windows", SCHEDULER.collect_claude_statusline_advisory(
+                        path, now=self.now))
 
     def test_receipt_rejects_widened_authority_or_insecure_file(self) -> None:
         receipt = SCHEDULER.claude_statusline_advisory(self.data, now=self.now)

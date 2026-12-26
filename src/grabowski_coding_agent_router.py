@@ -110,11 +110,9 @@ def _parse_time(value: Any) -> datetime | None:
         return None
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+        return parsed.astimezone(timezone.utc) if parsed.tzinfo is not None else None
+    except (OverflowError, ValueError):
         return None
-    if parsed.tzinfo is None:
-        return None
-    return parsed.astimezone(timezone.utc)
 
 
 def _canonical_sha256(value: Any) -> str:
@@ -2829,16 +2827,27 @@ CLAUDE_HARNESS_SURFACES = {
 CLAUDE_EXACT_MODEL_RE = re.compile(r"claude-(?:opus|sonnet|haiku)-[0-9]+(?:-[0-9]+)*")
 CLAUDE_REQUIRED_WINDOWS = ("five_hour", "seven_day")
 MAX_CLAUDE_WINDOWS = 16
+CLAUDE_UTILIZATION_TOLERANCE = 1e-6
 
 
-def _bounded_utilization(value: Any) -> float | None:
+def _finite_measure(value: Any) -> float | None:
+    """Return a non-negative finite number, never a bool or an oversized integer."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     try:
-        ratio = float(value)
+        measure = float(value)
     except OverflowError:
         return None
-    return min(ratio, 1.0) if math.isfinite(ratio) and ratio >= 0 else None
+    return measure if math.isfinite(measure) and measure >= 0 else None
+
+
+def _bounded_utilization(value: Any) -> float | None:
+    measure = _finite_measure(value)
+    return None if measure is None else min(measure, 1.0)
+
+
+def _claude_limit_status(value: Any) -> bool:
+    return isinstance(value, str) and value in {"allowed", "allowed_warning", "rejected"}
 
 
 def _future_epoch(value: Any, after: datetime) -> datetime | None:
@@ -2924,15 +2933,21 @@ def _measure_claude_rate_limit(
     refused = info.get("status") == "rejected" or using_overage is True
     refusal_reason = "paid_overage_in_use" if using_overage is True else "provider_rejected"
 
+    raw_windows = info.get("unifiedWindows")
+
     def incomplete(reason: str) -> dict[str, Any]:
-        # A refusal stays a refusal even if its window detail is unusable.
-        reset = _future_epoch(info.get("resetsAt"), observed) if refused else None
-        if reset is None:
+        # A refusal stays a refusal even if other window detail is unusable.
+        refusals = [info] if refused else []
+        if isinstance(raw_windows, dict):
+            refusals += [window for window in raw_windows.values()
+                         if isinstance(window, dict) and window.get("status") == "rejected"]
+        ends = [_future_epoch(item.get("resetsAt"), observed) for item in refusals]
+        known = [end for end in ends if end is not None]
+        if not known:
             return unknown(reason)
         return {**result, "status": "exhausted", "reason": refusal_reason,
-                "remaining_ratio": 0.0, "reset_at": reset.isoformat()}
+                "remaining_ratio": 0.0, "reset_at": max(known).isoformat()}
 
-    raw_windows = info.get("unifiedWindows")
     if not isinstance(raw_windows, dict) or not 1 <= len(raw_windows) <= MAX_CLAUDE_WINDOWS:
         return incomplete("rate_limit_windows_invalid")
     windows: dict[str, tuple[float, datetime]] = {}
@@ -2947,7 +2962,10 @@ def _measure_claude_rate_limit(
         reset = _future_epoch(window.get("resetsAt"), observed)
         if used is None or reset is None:
             return incomplete("rate_limit_window_incomplete_or_expired")
-        if window.get("status") == "rejected":
+        window_status = window.get("status")
+        if window_status is not None and not _claude_limit_status(window_status):
+            return incomplete("rate_limit_status_invalid")
+        if window_status == "rejected":
             rejected.add(name)
         windows[name] = (used, reset)
     if any(name not in windows for name in CLAUDE_REQUIRED_WINDOWS):
@@ -2967,17 +2985,38 @@ def _measure_claude_rate_limit(
         ):
             return incomplete("limiting_window_unmeasured")
         windows[limit_type] = (used, reset)
+    # The event may repeat the figures of the window it names. Two different
+    # figures for one window, or figures for no window, prove no remainder. A
+    # refusal still holds and keeps the later reset.
+    named_used, named_reset = info.get("utilization"), info.get("resetsAt")
+    used, reset = _bounded_utilization(named_used), _future_epoch(named_reset, observed)
+    contradictory = False
+    if limit_type is None:
+        contradictory = named_used is not None or (
+            named_reset is not None and reset not in {end for _, end in windows.values()}
+        )
+    else:
+        window_used, window_reset = windows[limit_type]
+        contradictory = (
+            named_used is not None
+            and (used is None or abs(used - window_used) > CLAUDE_UTILIZATION_TOLERANCE)
+        ) or (named_reset is not None and reset != window_reset)
+        windows[limit_type] = (
+            max(window_used, used or 0.0), max(window_reset, reset or window_reset)
+        )
     result["windows"] = {
         name: {"used_ratio": round(used, 6), "reset_at": reset.isoformat()}
         for name, (used, reset) in sorted(windows.items())
     }
     status = info.get("status")
-    if not isinstance(status, str) or status not in {"allowed", "allowed_warning", "rejected"}:
-        return unknown("rate_limit_status_invalid")
+    if not _claude_limit_status(status):
+        return incomplete("rate_limit_status_invalid")
     if refused or rejected:
         # Paid overage in use means the included allowance no longer carries
         # the work. The latest reset of the affected windows is conservative.
-        affected = rejected or ({limit_type} if limit_type in windows else set(windows))
+        named = {limit_type} if limit_type in windows else set()
+        affected = rejected | named if contradictory else rejected or named
+        affected = affected or set(windows)
         limiting = max(affected, key=lambda name: windows[name][1])
         return {
             **result,
@@ -2987,6 +3026,8 @@ def _measure_claude_rate_limit(
             "reset_at": windows[limiting][1].isoformat(),
             "limiting_window": limiting,
         }
+    if contradictory:
+        return unknown("limiting_window_contradictory")
     if using_overage is not False or info.get("overageStatus") != "rejected":
         return unknown("paid_overage_not_excluded")
     limiting = max(windows, key=lambda name: windows[name])
@@ -3238,22 +3279,13 @@ def _quota_view(pool: dict[str, Any], receipt: Any, *, current: bool) -> dict[st
                 value = raw_windows.get(name)
                 if not isinstance(value, dict):
                     continue
-                used = value.get("used_percentage")
+                used = _finite_measure(value.get("used_percentage"))
                 reset_epoch = value.get("resets_at")
                 if (
-                    isinstance(used, bool) or not isinstance(used, (int, float))
-                    or not math.isfinite(float(used)) or not 0 <= float(used) <= 100
-                    or type(reset_epoch) is not int
+                    used is not None and used <= 100
+                    and _future_epoch(reset_epoch, now) is not None
                 ):
-                    continue
-                try:
-                    reset_time = datetime.fromtimestamp(reset_epoch, tz=timezone.utc)
-                except (OSError, OverflowError, ValueError):
-                    continue
-                if reset_time > now:
-                    windows[name] = {
-                        "used_percentage": float(used), "resets_at": reset_epoch,
-                    }
+                    windows[name] = {"used_percentage": used, "resets_at": reset_epoch}
             if windows:
                 data["statusline_advisory"] = {
                     "source": "claude-code-statusline-advisory-v1",

@@ -190,11 +190,9 @@ def parse_time(value: Any) -> datetime | None:
         return None
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+        return parsed.astimezone(timezone.utc) if parsed.tzinfo is not None else None
+    except (OverflowError, ValueError):
         return None
-    if parsed.tzinfo is None:
-        return None
-    return parsed.astimezone(timezone.utc)
 
 
 def _owned_directory(path: Path, *, label: str) -> bool:
@@ -1731,7 +1729,8 @@ def claude_statusline_advisory(
     session = payload.get("session_id")
     session_sha256 = (
         bytes_sha256(session.encode("utf-8"))
-        if isinstance(session, str) and 1 <= len(session) <= 128 else None
+        if isinstance(session, str) and session.isascii() and 1 <= len(session) <= 128
+        else None
     )
     limits = payload.get("rate_limits")
     windows: dict[str, dict[str, Any]] = {}
@@ -1744,8 +1743,7 @@ def claude_statusline_advisory(
             reset = value.get("resets_at")
             if (
                 isinstance(used, bool) or not isinstance(used, (int, float))
-                or not math.isfinite(float(used)) or not 0 <= float(used) <= 100
-                or type(reset) is not int
+                or not 0 <= used <= 100 or type(reset) is not int
             ):
                 continue
             try:
@@ -1856,7 +1854,10 @@ def collect_claude_statusline_advisory(
             "model": model, "first_seen_at": seen.isoformat(),
             "windows": verified_windows,
         }
-    except (OSError, ProbeSchedulerError, ValueError, TypeError):
+    except (
+        ArithmeticError, OSError, ProbeSchedulerError, RecursionError, TypeError, ValueError,
+    ):
+        # Optional display data must never interrupt the provider schedule.
         return unknown
 
 
@@ -1884,7 +1885,10 @@ def capture_claude_statusline() -> int:
             if name in windows
         ]
         print("Claude quota (display): " + ", ".join(segments) if segments else "Claude quota: unavailable")
-    except (LockBusy, OSError, ProbeSchedulerError, ValueError, TypeError, UnicodeError):
+    except (
+        ArithmeticError, LockBusy, OSError, ProbeSchedulerError, RecursionError,
+        TypeError, ValueError,
+    ):
         print("Claude quota: unavailable")
     return 0
 

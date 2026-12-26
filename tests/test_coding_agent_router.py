@@ -3191,6 +3191,10 @@ class ClaudeStatuslineRouterAdvisoryTests(unittest.TestCase):
             {"first_seen_at": (self.now - timedelta(hours=2)).isoformat()},
             {"first_seen_at": (self.now + timedelta(seconds=1)).isoformat()},
             {"windows": {"five_hour": {"used_percentage": False, "resets_at": 1}}},
+            {"windows": {"five_hour": {
+                "used_percentage": 10**400,
+                "resets_at": int((self.now + timedelta(hours=4)).timestamp())}}},
+            {"first_seen_at": "0001-01-01T00:00:00+14:00"},
         ):
             with self.subTest(changed=changed), mock.patch.object(router, "_utc_now", return_value=self.now):
                 data = router._quota_view(self.pool, {**self.receipt, **changed}, current=True)
@@ -3351,6 +3355,51 @@ class ClaudeProviderEventTests(unittest.TestCase):
         admission = router.coding_agent_pre_dispatch_admission(
             [*review["argv_prefix"], "-p", "Review"])
         self.assertTrue(admission["admitted"], admission)
+
+    def test_contradictory_figures_for_one_window_never_admit(self) -> None:
+        self._probe_claude_login()
+        info = self._info()
+        own, weekly = (info["unifiedWindows"][name] for name in ("five_hour", "seven_day"))
+        matching = self._info(utilization=0.43)
+        self._store(self._project(matching))
+        self.assertTrue(self._writer_admission()["admitted"])
+        cases = [self._info(utilization=value) for value in (0.99, 0.01, "0.43", 10**400)]
+        cases += [self._info(resetsAt=value) for value in (own["resetsAt"] + 60, 1, "soon")]
+        cases += [self._info(rateLimitType=None, utilization=0.99),
+                  self._info(rateLimitType=None, resetsAt=weekly["resetsAt"] + 60)]
+        for case in cases:
+            with self.subTest(case=str(case)[:160]):
+                observed = self._project(case)
+                self.assertEqual("limiting_window_contradictory", observed["reason"])
+                self._store(observed)
+                self._assert_unknown("provider_event_not_positive")
+                self.assertFalse(self._writer_admission()["admitted"])
+        odd = self._info()
+        odd["unifiedWindows"]["seven_day"]["status"] = ["rejected"]
+        observed = self._project(odd)
+        self.assertEqual("rate_limit_status_invalid", observed["reason"])
+        self._store(observed)
+        self._assert_unknown("provider_event_not_positive")
+        self.assertFalse(self._writer_admission()["admitted"])
+
+    def test_contradiction_never_softens_a_refusal(self) -> None:
+        later = self._info()["resetsAt"] + 600
+        windows = self._info()["unifiedWindows"]
+        refused_window = {**windows["seven_day"], "status": "rejected"}
+        for info, reset in (
+            (self._info(status="rejected", utilization=0.1, resetsAt=later), later),
+            (self._info(unifiedWindows={
+                "seven_day": refused_window, "five_hour": {"utilization": None}}),
+             refused_window["resetsAt"]),
+            (self._info(status=[], unifiedWindows={**windows, "seven_day": refused_window}),
+             refused_window["resetsAt"]),
+        ):
+            with self.subTest(info=info):
+                observed = self._project(info)
+                self.assertEqual(("exhausted", 0.0), (
+                    observed["status"], observed["remaining_ratio"]))
+                self.assertEqual(
+                    reset, datetime.fromisoformat(observed["reset_at"]).timestamp())
 
     def _assert_unknown(self, reason: str) -> None:
         opaque = (True, ["quota is opaque"], 0.55, False)
