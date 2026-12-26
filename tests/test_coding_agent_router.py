@@ -79,8 +79,12 @@ class CodingAgentRouterTests(unittest.TestCase):
             return_value={"returncode": 0, "stdout": "HOME=/home/fixture\nLANG=C\n"},
         )
         self.launch_environment_mock = self.launch_environment.start()
+        self.managed_settings = mock.patch.object(
+            router, "CLAUDE_MANAGED_SETTINGS_ROOT", self.root / "managed")
+        self.managed_settings.start()
 
     def tearDown(self) -> None:
+        self.managed_settings.stop()
         self.launch_environment.stop()
         self.physical_occupancy.stop()
         self.environment.stop()
@@ -1528,7 +1532,7 @@ class CodingAgentRouterTests(unittest.TestCase):
         with mock.patch.object(
             router, "_pool_gate", return_value=(True, ["remaining=0.80"], 0.20, True)
         ):
-            admission = router.coding_agent_pre_dispatch_admission(argv)
+            admission = router.coding_agent_pre_dispatch_admission(argv, cwd=str(self.root))
 
         self.assertTrue(admission["applicable"])
         self.assertTrue(admission["admitted"])
@@ -1555,7 +1559,7 @@ class CodingAgentRouterTests(unittest.TestCase):
             if route["id"] == "claude-opus-5.5-high"
         )
         review_argv = [*opus["argv_prefix"], "-p", "Review frozen diff"]
-        admission = router.coding_agent_pre_dispatch_admission(review_argv)
+        admission = router.coding_agent_pre_dispatch_admission(review_argv, cwd=str(self.root))
         self.assertTrue(admission["applicable"])
         self.assertTrue(admission["admitted"])
         self.assertEqual(admission["reason_code"], "admitted")
@@ -1568,7 +1572,8 @@ class CodingAgentRouterTests(unittest.TestCase):
             if route["id"] == "claude-sonnet-5-high"
         )
         writer = router.coding_agent_pre_dispatch_admission(
-            [*sonnet["argv_prefix"], "-p", "Edit files"]
+            [*sonnet["argv_prefix"], "-p", "Edit files"],
+            cwd=str(self.root),
         )
         self.assertFalse(writer["admitted"])
         self.assertEqual(writer["reason_code"], "quota_pool_blocked")
@@ -1578,7 +1583,7 @@ class CodingAgentRouterTests(unittest.TestCase):
 
         self.state["pools"]["claude-pro"] = {"status": "exhausted"}
         self._write_state()
-        exhausted = router.coding_agent_pre_dispatch_admission(review_argv)
+        exhausted = router.coding_agent_pre_dispatch_admission(review_argv, cwd=str(self.root))
         self.assertFalse(exhausted["admitted"])
         self.assertEqual(exhausted["reason_code"], "quota_pool_blocked")
 
@@ -1601,7 +1606,7 @@ class CodingAgentRouterTests(unittest.TestCase):
             "_pool_gate",
             return_value=(True, ["quota is opaque"], 0.55, False),
         ):
-            admission = router.coding_agent_pre_dispatch_admission(argv)
+            admission = router.coding_agent_pre_dispatch_admission(argv, cwd=str(self.root))
 
         self.assertTrue(admission["applicable"])
         self.assertFalse(admission["admitted"])
@@ -1620,7 +1625,7 @@ class CodingAgentRouterTests(unittest.TestCase):
         with mock.patch.object(
             router, "_pool_gate", return_value=(True, ["remaining=0.80"], 0.20, True)
         ):
-            self.assertTrue(router.coding_agent_pre_dispatch_admission(argv)["admitted"])
+            self.assertTrue(router.coding_agent_pre_dispatch_admission(argv, cwd=str(self.root))["admitted"])
         saturated = {
             "status": "current",
             "observed_at_unix": 456,
@@ -1643,7 +1648,7 @@ class CodingAgentRouterTests(unittest.TestCase):
         with mock.patch.object(
             router, "_physical_pool_occupancy", return_value=saturated
         ):
-            admission = router.coding_agent_pre_dispatch_admission(argv)
+            admission = router.coding_agent_pre_dispatch_admission(argv, cwd=str(self.root))
         self.assertTrue(admission["applicable"])
         self.assertFalse(admission["admitted"])
         self.assertEqual(admission["reason_code"], "quota_pool_blocked")
@@ -1670,7 +1675,7 @@ class CodingAgentRouterTests(unittest.TestCase):
         with mock.patch.object(
             router, "_physical_pool_occupancy", return_value=degraded
         ):
-            admission = router.coding_agent_pre_dispatch_admission(argv)
+            admission = router.coding_agent_pre_dispatch_admission(argv, cwd=str(self.root))
         self.assertFalse(admission["admitted"])
         self.assertEqual(admission["reason_code"], "quota_pool_blocked")
         self.assertIn(
@@ -1680,7 +1685,8 @@ class CodingAgentRouterTests(unittest.TestCase):
 
     def test_pre_dispatch_admission_leaves_non_catalog_agent_command_ungated(self) -> None:
         admission = router.coding_agent_pre_dispatch_admission(
-            ["/opt/codex", "exec", "--sandbox", "workspace-write", "prompt"]
+            ["/opt/codex", "exec", "--sandbox", "workspace-write", "prompt"],
+            cwd=str(self.root),
         )
         self.assertFalse(admission["applicable"])
         self.assertTrue(admission["admitted"])
@@ -3309,7 +3315,7 @@ class ClaudeProviderEventTests(unittest.TestCase):
         route = next(item for item in self.catalog["routes"]
                      if item["id"] == "claude-opus-5.5-writer-high")
         return router.coding_agent_pre_dispatch_admission(
-            [*route["argv_prefix"], "-p", "Edit files"])
+            [*route["argv_prefix"], "-p", "Edit files"], cwd=str(self.root))
 
     def _assert_writer(self, admitted: bool, reason: str | None = None) -> None:
         """Selection, the last gate before the start and the catalog agree."""
@@ -3363,7 +3369,7 @@ class ClaudeProviderEventTests(unittest.TestCase):
                 review = next(item for item in self.catalog["routes"]
                               if item["id"] == "claude-opus-5.5-high")
                 admission = router.coding_agent_pre_dispatch_admission(
-                    [*review["argv_prefix"], "-p", "Review"])
+                    [*review["argv_prefix"], "-p", "Review"], cwd=str(self.root))
                 self.assertFalse(admission["admitted"])
                 if admission["quota_pools"]:
                     self.assertIn(reason, admission["quota_pools"][0]["reasons"])
@@ -3382,7 +3388,7 @@ class ClaudeProviderEventTests(unittest.TestCase):
                       if item["id"] == "claude-opus-5.5-high")
 
         def reasons(prefix: list[str], *extra: str) -> list[str]:
-            admission = router.coding_agent_pre_dispatch_admission([*prefix, *extra])
+            admission = router.coding_agent_pre_dispatch_admission([*prefix, *extra], cwd=str(self.root))
             self.assertFalse(admission["admitted"], extra)
             return admission["quota_pools"][0]["reasons"]
 
@@ -3418,7 +3424,7 @@ class ClaudeProviderEventTests(unittest.TestCase):
             with self.subTest(extra=extra):
                 reasons(route["argv_prefix"], *extra, "-p", "Edit files")
         self.assertTrue(router.coding_agent_pre_dispatch_admission(
-            [*route["argv_prefix"], "-p", "--", "--model"])["admitted"])
+            [*route["argv_prefix"], "-p", "--", "--model"], cwd=str(self.root))["admitted"])
         paid = next(item for item in self.catalog["routes"]
                     if item["id"] == "claude-fable-5-review-high")
         self._probe_claude_login()
@@ -3437,7 +3443,7 @@ class ClaudeProviderEventTests(unittest.TestCase):
 
         def check(admitted: bool, reason: str = "") -> None:
             for prefix in prefixes:
-                admission = router.coding_agent_pre_dispatch_admission([*prefix, "-p", "Work"])
+                admission = router.coding_agent_pre_dispatch_admission([*prefix, "-p", "Work"], cwd=str(self.root))
                 self.assertIs(admitted, admission["admitted"], admission["quota_pools"])
                 if not admitted:
                     self.assertIn(reason, admission["quota_pools"][0]["reasons"])
@@ -3450,9 +3456,9 @@ class ClaudeProviderEventTests(unittest.TestCase):
                 ('{"fastMode": true}', "fast mode bills usage credits"),
                 ('{"apiKeyHelper": "fixture-value"}', f"apiKeyHelper {login}"),
                 ('{"env": {"ANTHROPIC_BASE_URL": "fixture-value"}}', f"ANTHROPIC_BASE_URL {login}"),
-                ('{"env": []}', "Claude user settings are not readable"),
-                ("[]", "Claude user settings are not readable"),
-                ("{", "Claude user settings are not readable"),
+                ('{"env": []}', "Claude settings are not readable"),
+                ("[]", "Claude settings are not readable"),
+                ("{", "Claude settings are not readable"),
             ):
                 with self.subTest(text=text):
                     settings.write_text(text, encoding="utf-8")
@@ -3463,6 +3469,50 @@ class ClaudeProviderEventTests(unittest.TestCase):
             check(True)
             (Path(home) / ".config" / "anthropic").mkdir(parents=True)
             check(False, "an Anthropic profile can replace the subscription login")
+
+    def test_project_settings_cannot_leave_the_subscription(self) -> None:
+        route = next(item for item in self.catalog["routes"]
+                     if item["id"] == "claude-opus-5.5-writer-high")
+        self._probe_claude_login()
+        self._store(self._project(self._info()))
+        self._write_state()
+        repo, other = self.root / "repo", self.root / "other"
+        worktree = self.root / "worktrees" / "lane"
+        gitdir = repo / ".git" / "worktrees" / "lane"
+        for folder in (repo / "sub", worktree, gitdir, other):
+            folder.mkdir(parents=True)
+        (worktree / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+        (gitdir / "commondir").write_text("../..\n", encoding="utf-8")
+
+        def check(cwd: Path | str | None, reason: str | None) -> None:
+            admission = router.coding_agent_pre_dispatch_admission(
+                [*route["argv_prefix"], "-p", "Work"], cwd=None if cwd is None else str(cwd))
+            self.assertIs(reason is None, admission["admitted"], admission["quota_pools"])
+            if reason is not None:
+                self.assertIn(reason, admission["quota_pools"][0]["reasons"])
+            self.assertNotIn("fixture-value", json.dumps(admission))
+
+        key = "ANTHROPIC_API_KEY overrides the subscription login"
+        for name in ("settings.json", "settings.local.json"):
+            settings = repo / ".claude" / name
+            settings.parent.mkdir(exist_ok=True)
+            for cwd in (repo, repo / "sub", worktree):
+                with self.subTest(name=name, cwd=cwd):
+                    check(cwd, None)
+                    settings.write_text(
+                        '{"env": {"ANTHROPIC_API_KEY": "fixture-value"}}', encoding="utf-8")
+                    check(cwd, key)
+                    check(other, None)
+                    settings.write_text(
+                        " " * (router.MAX_CLAUDE_SETTINGS_BYTES + 1), encoding="utf-8")
+                    check(cwd, "Claude settings are not readable")
+                    settings.unlink()
+        for cwd in (None, "relative/run"):
+            check(cwd, "Claude settings locations are not known")
+        with mock.patch.dict(os.environ, {router.CLAUDE_AUTH_ROOT_ENV: "relative/claude"}):
+            check(repo, "Claude settings locations are not known")
+        (self.root / "managed").mkdir()
+        check(repo, "managed Claude settings are not checked")
 
     def test_exhaustion_defers_until_the_reset_and_then_resumes(self) -> None:
         refusal = self._project(self._info(status="rejected"))
@@ -3495,7 +3545,7 @@ class ClaudeProviderEventTests(unittest.TestCase):
         for route_id in ("claude-opus-5.5-writer-high", "claude-opus-5.5-high"):
             route = next(item for item in self.catalog["routes"] if item["id"] == route_id)
             admission = router.coding_agent_pre_dispatch_admission(
-                [*route["argv_prefix"], "-p", "Work"])
+                [*route["argv_prefix"], "-p", "Work"], cwd=str(self.root))
             self.assertFalse(admission["admitted"])
             self.assertEqual(["provider did not exclude paid overage"],
                              admission["quota_pools"][0]["reasons"])
@@ -3507,7 +3557,7 @@ class ClaudeProviderEventTests(unittest.TestCase):
         review = next(item for item in self.catalog["routes"]
                       if item["id"] == "claude-opus-5.5-high")
         admission = router.coding_agent_pre_dispatch_admission(
-            [*review["argv_prefix"], "-p", "Review"])
+            [*review["argv_prefix"], "-p", "Review"], cwd=str(self.root))
         self.assertTrue(admission["admitted"], admission)
 
     def test_contradictory_figures_for_one_window_measure_nothing(self) -> None:

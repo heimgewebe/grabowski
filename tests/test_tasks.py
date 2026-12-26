@@ -3467,7 +3467,7 @@ class TaskTests(unittest.TestCase):
             ):
                 tasks.grabowski_task_resume(task_id)
 
-        admission.assert_called_once_with(argv)
+        admission.assert_called_once_with(argv, cwd=str(self.root))
         renew.assert_not_called()
         acquire.assert_not_called()
         launch.assert_not_called()
@@ -4530,7 +4530,7 @@ class TaskTests(unittest.TestCase):
                 tasks.grabowski_task_start(
                     "local", argv, cwd=str(self.root), runtime_seconds=60
                 )
-        admission.assert_called_once_with(argv)
+        admission.assert_called_once_with(argv, cwd=str(self.root))
         dispatch.assert_not_called()
         acquire.assert_not_called()
         denial_audits = [

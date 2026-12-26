@@ -1523,20 +1523,19 @@ def _claude_billing_override(names: Any) -> str | None:
     return f"{found[0]} overrides the subscription login" if found else None
 
 
-def _claude_user_config_cost_defect() -> str | None:
-    """Check persisted choices `claude auth status` does not report; never their values."""
-    if (operator.HOME / ".config" / "anthropic").exists():
-        return "an Anthropic profile can replace the subscription login"
-    root = Path(os.environ.get(CLAUDE_AUTH_ROOT_ENV, str(operator.HOME / ".claude")))
+def _claude_settings_cost_defect(path: Path) -> str | None:
+    """Check one Claude settings file for another login; never report its values."""
     try:
-        settings = json.loads((root / "settings.json").read_text(encoding="utf-8"))
-    except FileNotFoundError:
+        with path.open("rb") as handle:
+            raw = handle.read(MAX_CLAUDE_SETTINGS_BYTES + 1)
+        settings = json.loads(raw) if len(raw) <= MAX_CLAUDE_SETTINGS_BYTES else None
+    except (FileNotFoundError, NotADirectoryError):
         return None
-    except (OSError, ValueError):
-        return "Claude user settings are not readable"
+    except (OSError, ValueError, RecursionError):
+        return "Claude settings are not readable"
     environment = settings.get("env", {}) if isinstance(settings, dict) else None
     if not isinstance(environment, dict):
-        return "Claude user settings are not readable"
+        return "Claude settings are not readable"
     if settings.get("fastMode", False) is not False:
         return "fast mode bills usage credits"
     if "apiKeyHelper" in settings:
@@ -1544,7 +1543,40 @@ def _claude_user_config_cost_defect() -> str | None:
     return _claude_billing_override(environment)
 
 
-def _claude_launch_cost_defect(extra_argv: list[str]) -> str | None:
+def _claude_config_cost_defect(cwd: str | None) -> str | None:
+    """Check persisted choices that `claude auth status` does not report.
+
+    A print-mode run applies project settings without a trust dialog. The local
+    file belongs to the repository root, for a worktree to the main checkout.
+    """
+    root = Path(os.environ.get(CLAUDE_AUTH_ROOT_ENV, str(operator.HOME / ".claude")))
+    if cwd is None or not Path(cwd).is_absolute() or not root.is_absolute():
+        return "Claude settings locations are not known"
+    if (operator.HOME / ".config" / "anthropic").exists():
+        return "an Anthropic profile can replace the subscription login"
+    if CLAUDE_MANAGED_SETTINGS_ROOT.exists():
+        return "managed Claude settings are not checked"
+    folders = [root]
+    try:
+        start = Path(cwd).resolve()
+        for folder in (start, *start.parents):
+            folders.append(folder / ".claude")
+            pointer = folder / ".git"
+            if pointer.is_file():
+                gitdir = folder / pointer.read_text(encoding="utf-8").removeprefix("gitdir:").strip()
+                common = gitdir / "commondir"
+                if common.is_file():
+                    shared = gitdir / common.read_text(encoding="utf-8").strip()
+                    folders.append(shared.resolve().parent / ".claude")
+    except (OSError, ValueError, RuntimeError):
+        return "Claude settings are not readable"
+    return next(filter(None, (
+        _claude_settings_cost_defect(folder / name)
+        for folder in folders for name in ("settings.json", "settings.local.json")
+    )), None)
+
+
+def _claude_launch_cost_defect(extra_argv: list[str], cwd: str | None) -> str | None:
     """Check what a transient user unit really inherits and what follows the route prefix.
 
     Units started by systemd-run take the user manager's environment, not ours.
@@ -1568,7 +1600,7 @@ def _claude_launch_cost_defect(extra_argv: list[str]) -> str | None:
     ):
         return "launch environment is not observable"
     names = {line.split("=", 1)[0] for line in str(shown.get("stdout", "")).splitlines()}
-    return _claude_billing_override(names) or _claude_user_config_cost_defect()
+    return _claude_billing_override(names) or _claude_config_cost_defect(cwd)
 
 
 def _pool_gate(
@@ -2538,11 +2570,14 @@ def _pre_dispatch_admission_receipt(material: dict[str, Any]) -> dict[str, Any]:
     return {**material, "admission_sha256": _canonical_sha256(material)}
 
 
-def coding_agent_pre_dispatch_admission(argv: list[str]) -> dict[str, Any]:
+def coding_agent_pre_dispatch_admission(
+    argv: list[str], *, cwd: str | None = None
+) -> dict[str, Any]:
     """Revalidate one catalogued coding-agent command immediately before release.
 
     This observation-only gate narrows route-to-launch TOCTOU. It deliberately
     does not reserve provider capacity or prove that this command was routed.
+    Claude routes need the working directory, because its settings can bill.
     """
     if (
         not isinstance(argv, list)
@@ -2678,7 +2713,7 @@ def coding_agent_pre_dispatch_admission(argv: list[str]) -> dict[str, Any]:
         claude_defect = next(filter(None, (
             _claude_cost_defect(route, runtime_state) for route in enabled
         )), None) or _claude_launch_cost_defect(
-            argv[min(len(route["argv_prefix"]) for route in enabled):]
+            argv[min(len(route["argv_prefix"]) for route in enabled):], cwd
         )
     pool_evidence: list[dict[str, Any]] = []
     blocked = False
@@ -2876,6 +2911,8 @@ CLAUDE_HARNESS_SURFACES = {
 CLAUDE_BILLING_ENV_PREFIXES = (
     "ANTHROPIC_", "CLAUDE_CODE_API_KEY", "CLAUDE_CODE_OAUTH_", "CLAUDE_CODE_USE_",
 )
+MAX_CLAUDE_SETTINGS_BYTES = 1024 * 1024
+CLAUDE_MANAGED_SETTINGS_ROOT = Path("/etc/claude-code")
 # Each of these moves a Claude run off the plan login or onto another model.
 CLAUDE_COST_OPTIONS = frozenset({
     "--bare", "--fallback-model", "--model", "--setting-sources", "--settings",
