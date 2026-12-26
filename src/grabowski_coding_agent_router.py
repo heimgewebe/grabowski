@@ -2832,12 +2832,13 @@ MAX_CLAUDE_WINDOWS = 16
 
 
 def _bounded_utilization(value: Any) -> float | None:
-    if (
-        isinstance(value, bool) or not isinstance(value, (int, float))
-        or not math.isfinite(float(value)) or float(value) < 0
-    ):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return min(float(value), 1.0)
+    try:
+        ratio = float(value)
+    except OverflowError:
+        return None
+    return min(ratio, 1.0) if math.isfinite(ratio) and ratio >= 0 else None
 
 
 def _future_epoch(value: Any, after: datetime) -> datetime | None:
@@ -2889,7 +2890,8 @@ def _measure_claude_rate_limit(
     )
     session = (
         hashlib.sha256(session_id.encode("utf-8")).hexdigest()
-        if isinstance(session_id, str) and 1 <= len(session_id) <= 128 else None
+        if isinstance(session_id, str) and session_id.isascii()
+        and 1 <= len(session_id) <= 128 else None
     )
     result: dict[str, Any] = {
         "schema_version": 1,
@@ -2953,7 +2955,9 @@ def _measure_claude_rate_limit(
     # The event names the window it is about. A model-specific limit may appear
     # only there, so it has to be measurable as well.
     limit_type = info.get("rateLimitType")
-    if limit_type is not None and limit_type not in windows:
+    if limit_type is not None and (
+        not isinstance(limit_type, str) or limit_type not in windows
+    ):
         used = _bounded_utilization(info.get("utilization"))
         reset = _future_epoch(info.get("resetsAt"), observed)
         if (
@@ -2968,7 +2972,7 @@ def _measure_claude_rate_limit(
         for name, (used, reset) in sorted(windows.items())
     }
     status = info.get("status")
-    if status not in {"allowed", "allowed_warning", "rejected"}:
+    if not isinstance(status, str) or status not in {"allowed", "allowed_warning", "rejected"}:
         return unknown("rate_limit_status_invalid")
     if refused or rejected:
         # Paid overage in use means the included allowance no longer carries

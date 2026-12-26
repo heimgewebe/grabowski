@@ -2148,7 +2148,10 @@ def main(argv: list[str] | None = None) -> int:
                 stdout_tail=envelope[-TAIL_BYTES:].decode("utf-8", errors="replace"),
                 stdout_content=envelope,
             )
-        if len(completed.stdout_content) > review_content_limit:
+        if (
+            completed.stdout_content is not None
+            and len(completed.stdout_content) > review_content_limit
+        ):
             completed = dataclasses.replace(
                 completed, stdout_content=None, stdout_content_exceeded=True
             )

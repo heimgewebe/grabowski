@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 from datetime import datetime, timedelta, timezone
 import errno
 import hashlib
@@ -2657,17 +2658,19 @@ class ClaudeReviewStreamTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertLess(self._evidence(records)["observed_at"], written)
 
-    def _run_main(self, raw: bytes, *, accounts: list[str | None]) -> tuple[int, dict, mock.Mock]:
+    def _run_main(
+        self, raw: bytes, *, accounts: list[str | None], **capture_changes: Any,
+    ) -> tuple[int, dict, mock.Mock]:
         import grabowski_coding_agent_router_cli as router_cli
 
-        completed = BoundedCapture(
+        completed = dataclasses.replace(BoundedCapture(
             returncode=0, stdout_bytes=len(raw), stderr_bytes=0,
             stdout_sha256=hashlib.sha256(raw).hexdigest(),
             stderr_sha256=hashlib.sha256(b"").hexdigest(),
             stdout_tail="", stderr_tail="", stdout_content=raw,
             stdout_content_exceeded=False, stdout_limit_exceeded=False,
             stderr_limit_exceeded=False,
-        )
+        ), **capture_changes)
         head, base, binding = "a" * 40, "b" * 40, "c" * 64
         with (
             tempfile.TemporaryDirectory() as temporary,
@@ -2719,6 +2722,44 @@ class ClaudeReviewStreamTests(unittest.TestCase):
         record.assert_called_once()
         self.assertEqual((None,), record.call_args.args)
         self.assertFalse(record.call_args.kwargs["execution_verified"])
+
+    def test_main_keeps_the_receipt_when_the_capture_was_dropped(self) -> None:
+        raw = b"x" * 64
+        for changes in (
+            {"stdout_content_exceeded": True, "stdout_limit_exceeded": True},
+            {"stdout_content_exceeded": True},
+            {},
+        ):
+            with self.subTest(changes=changes):
+                status, receipt, record = self._run_main(
+                    raw, accounts=["d" * 64], stdout_content=None, **changes)
+                self.assertEqual((126, "INVALID", []), (
+                    status, receipt["verdict"], receipt["findings"]))
+                # The receipt still names the stream that was really captured.
+                self.assertEqual(len(raw), receipt["stdout_bytes"])
+                self.assertEqual(hashlib.sha256(raw).hexdigest(), receipt["stdout_sha256"])
+                self.assertEqual("unknown", receipt["provider_quota_observation"]["status"])
+                record.assert_called_once()
+                self.assertEqual((None,), record.call_args.args)
+                self.assertFalse(record.call_args.kwargs["execution_verified"])
+                self.assertEqual("d" * 64, record.call_args.kwargs["account_binding_sha256"])
+
+    def test_main_keeps_the_verdict_when_the_provider_event_drifts(self) -> None:
+        window = {"utilization": 10 ** 400, "resetsAt": 1}
+        streams = {
+            "window name": self._records(rateLimitType=["five_hour"]),
+            "status": self._records(status={"value": "allowed"}),
+            "utilization": self._records(unifiedWindows={"five_hour": window}),
+            "session": self._records(),
+        }
+        streams["session"][1]["session_id"] = "\ud800"
+        for name, records in streams.items():
+            with self.subTest(drift=name):
+                status, receipt, record = self._run_main(
+                    stream_bytes(records), accounts=["d" * 64] * 2)
+                self.assertEqual((0, "PASS"), (status, receipt["verdict"]))
+                self.assertEqual("unknown", receipt["provider_quota_observation"]["status"])
+                record.assert_called_once()
 
     def test_quota_recording_failure_never_changes_the_review(self) -> None:
         with mock.patch.object(role, "_record_claude_quota_evidence", wraps=(

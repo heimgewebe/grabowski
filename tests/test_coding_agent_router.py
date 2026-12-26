@@ -3258,8 +3258,9 @@ class ClaudeProviderEventTests(unittest.TestCase):
                  self._info(unifiedWindows={"five_hour": window}),
                  self._info(rateLimitType="seven_day_opus"),
                  self._info(overageStatus="allowed"), self._info(overageStatus=None),
-                 self._info(isUsingOverage=None)]
-        for value in (None, True, "0.1", -0.1, float("nan")):
+                 self._info(isUsingOverage=None), self._info(status=["allowed"]),
+                 self._info(rateLimitType=["five_hour"]), self._info(rateLimitType={})]
+        for value in (None, True, "0.1", -0.1, float("nan"), 10**400):
             cases.append(self._info(unifiedWindows={
                 "five_hour": {**window, "utilization": value}, "seven_day": window}))
         for value in (None, past, 1.5, True, 10**20):
@@ -3271,7 +3272,8 @@ class ClaudeProviderEventTests(unittest.TestCase):
                 self.assertEqual(("unknown", None, False), (
                     observed["status"], observed["remaining_ratio"],
                     observed["paid_fallback_excluded"]))
-        for changes in ({"model": "opus"}, {"model": None}, {"session_id": None}):
+        for changes in ({"model": "opus"}, {"model": None}, {"session_id": None},
+                        {"session_id": "\ud800"}):
             with self.subTest(changes=changes):
                 self.assertEqual("unknown", self._project(self._info(), **changes)["status"])
 
