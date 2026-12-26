@@ -2113,6 +2113,12 @@ class ClaudeProviderEventRecordTests(unittest.TestCase):
                 self.assertEqual("unknown", self._pool()["status"])
                 self.assertNotIn("remaining_ratio", self._pool())
 
+    def test_missing_router_state_is_left_missing(self) -> None:
+        self.state = self.state.parent / "absent" / "state.json"
+        with mock.patch.object(router, "_state_path", return_value=self.state):
+            self.assertEqual("no_router_state", self._record(None)["reason"])
+        self.assertFalse(self.state.parent.exists())
+
     def test_running_refusal_is_lifted_only_by_a_new_measurement(self) -> None:
         self._seed()
         self._record({**self._info(), "status": "rejected"})

@@ -2025,6 +2025,9 @@ def record_claude_provider_event(
         execution_verified=execution_verified, account_binding_sha256=account_binding_sha256,
     )
     pool_id = observation["pool"]
+    if not router._state_path().exists():
+        # Without a probe there is no login to bind to and nothing to clear.
+        return {"recorded": False, "reason": "no_router_state", "observation": observation}
     _, validation = router._load_catalog()
     with _exclusive_state_write_lock(router._state_path(), wait_seconds=wait_seconds):
         state = _load_mutable_state(str(validation["catalog_sha256"]))

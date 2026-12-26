@@ -61,6 +61,11 @@ class NixOSRoleToolchainTests(unittest.TestCase):
 
 
 class GrokReviewRoleTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # Shared quota metadata of the executing account is never test state.
+        patcher = mock.patch.object(role, "_record_claude_quota_evidence")
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_create_only_receipt_is_private_and_cannot_be_replaced(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
