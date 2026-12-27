@@ -352,7 +352,8 @@ class FlowlinesObservabilityTests(unittest.IsolatedAsyncioTestCase):
                     result, tool, {"argv": ["sed", "-n", expr, path], "reason": "read"},
                     classify=lambda event: event["kind"], manager=manager, alternative_allowed=check,
                 )
-                nav = decorated.structuredContent["failure_navigation"]
+                self.assertEqual(decorated.structuredContent, reported)
+                nav = decorated.meta["grabowski/failure_navigation"]
                 self.assertEqual(nav["error_code"], expected)
                 eligible = readonly and expected == "typed-read-route-required"
                 if eligible:
