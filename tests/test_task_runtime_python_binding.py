@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
+import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import types
@@ -205,6 +209,135 @@ class RuntimePythonBindingTests(unittest.TestCase):
             },
         ):
             self.assertFalse(tasks._is_local_grabowski_checkout("/tmp/other"))
+
+
+class TaskContextTests(unittest.TestCase):
+    command = ["python3", "-B", "-m", "unittest", "discover", "-s", "tests", "-p", "test_one.py"]
+    invocation = "ab" * 16
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        (self.root / "tests").mkdir()
+        (self.root / "tests" / "test_one.py").touch()
+        self.record = {
+            "launcher_json": json.dumps({"stderr": "invocation ID: " + self.invocation}),
+            "attempt": 2, "state": "failed", "runtime_seconds": 180, "cwd": str(self.root),
+        }
+
+    def test_select_only_head_bound_literal_local_discovery(self):
+        def choose(argv, host="local", head="a"*40):
+            return tasks._native_test_runtime(
+                argv, str(self.root), {"transport": host}, {"repository_head": head},
+            )
+
+        git = {"returncode": 0, "stdout": f"{self.root}\n{'a'*40}\n"}
+        with (
+            patch.object(tasks, "_is_local_grabowski_checkout", return_value=True) as checkout,
+            patch.object(tasks.operator, "_run", return_value=git),
+        ):
+            self.assertFalse(choose(self.command, "ssh"))
+            self.assertFalse(choose([*self.command[:-1], "test_*.py"]))
+            self.assertFalse(choose([*self.command[:-1], "../test_one.py"]))
+            self.assertFalse(choose(["/bin/python3", *self.command[1:]]))
+            checkout.assert_not_called()
+            self.assertTrue(choose(self.command))
+            self.assertFalse(choose(self.command, head="b"*40))
+            checkout.return_value = False
+            self.assertFalse(choose(self.command))
+            checkout.return_value = True
+            test = self.root / "tests" / "test_one.py"
+            test.unlink()
+            test.symlink_to(Path(__file__))
+            self.assertFalse(choose(self.command))
+
+    def test_mcp_keeps_explicit_false_and_readback_never_resolves_again(self):
+        args = {"host": "local", "argv": self.command, "cwd": str(self.root)}
+        with (
+            patch.object(tasks.operator, "_require_operator_capability"),
+            patch.object(tasks, "grabowski_task_start", return_value={}) as start,
+            patch.object(tasks, "_recover_task_start", return_value={}) as lookup,
+        ):
+            for mode in (None, False, True):
+                options = {} if mode is None else {"runtime_python": mode}
+                asyncio.run(tasks._grabowski_task_start_tool(**args, **options))
+                self.assertIs(start.call_args.args[15], mode)
+                asyncio.run(tasks._grabowski_task_start_tool(
+                    **args, **options, operation_identity={"readback": {}},
+                ))
+                self.assertIs(lookup.call_args.args[-1], mode)
+            self.assertEqual(start.call_count, 3)
+            self.assertEqual(lookup.call_count, 3)
+
+    def test_capture_is_private_attempt_bound_and_measures_the_child(self):
+        try:
+            os.setxattr(self.root, "user.grabowski.probe", b"")
+        except OSError as exc:
+            self.skipTest(str(exc))
+        directory = self.root / "attempt"
+        child = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", tasks.TASK_OUTPUT_CAPTURE_CODE,
+             str(directory), "8192", "1024", sys.executable, "-I", "-B", "-c",
+             "print('private-argv-marker')"],
+            env={**os.environ, "INVOCATION_ID": self.invocation},
+            capture_output=True, timeout=30, check=True,
+        )
+        self.assertEqual((child.stdout, child.stderr), (b"", b""))
+        with (directory / "stderr.log").open("rb") as stream:
+            sample = tasks._task_phase_sample(stream.fileno(), self.record)
+            self.assertNotIn("private-argv-marker", str(sample))
+            self.assertEqual("exited", sample["last_phase"])
+            self.assertEqual(0, sample["child_returncode"])
+            self.assertGreater(sample["child_pid"], 0)
+            self.assertGreater(sample["child_elapsed_ns"], 0)
+            self.assertEqual(sample["capture_elapsed_ns"],
+                             sample["spawn_elapsed_ns"] + sample["child_elapsed_ns"])
+            self.record["launcher_json"] = self.record["launcher_json"].replace("ab", "cd")
+            self.assertEqual({}, tasks._task_phase_sample(stream.fileno(), self.record))
+
+    def test_partial_samples_are_not_child_outcomes(self):
+        def parse(line):
+            data = (self.invocation + " " + line).encode()
+            with patch.object(os, "getxattr", return_value=data):
+                return tasks._task_phase_sample(1, self.record)
+
+        self.assertEqual(2, parse("spawn_error 0 2 50 0 60")["spawn_errno"])
+        self.assertNotIn("child_returncode", parse("running 123 0 50 55 60"))
+        self.assertEqual(-15, parse("exited 123 -15 50 55 60")["child_returncode"])
+        for bad in ("running 123 3 50 55 60", "exited 123 1 50 62 60",
+                    "launch 123 0 50 0 60", "exited 0 1 50 55 60", "x"*512):
+            self.assertEqual({}, parse(bad))
+        with patch.object(os, "getxattr", side_effect=OSError):
+            self.assertEqual({}, tasks._task_phase_sample(1, self.record))
+
+    def test_legacy_tail_recovers_hint_without_expanding_requested_log(self):
+        directory = self.root / "output" / "attempt"
+        directory.parent.mkdir(mode=0o700)
+        directory.mkdir(mode=0o700)
+        paths = {"directory": directory}
+        for name in ("stdout", "stderr"):
+            paths[name] = directory / (name + ".log")
+            paths[name].touch(mode=0o600)
+        paths["stderr"].write_text(
+            "private-marker\n    from mcp.server.fastmcp import FastMCP\n"
+            "ModuleNotFoundError: No module named 'mcp'\nFAILED\n", encoding="utf-8",
+        )
+        with patch.object(tasks, "_task_output_paths", return_value=paths):
+            result = tasks._read_local_task_output_files(self.record, 1)
+        self.assertEqual("FAILED\n", result["stderr"])
+        self.assertNotIn("private-marker", str(result))
+        context = result["worker"]
+        self.assertEqual("fastmcp_import_missing_mcp", context["stderr_hint"])
+        self.assertEqual("unknown", context["last_phase"])
+        self.assertEqual(180, context["runtime_limit_seconds"])
+        self.assertEqual(str(self.root), context["cwd"])
+        self.assertNotIn("child_elapsed_ns", context)
+        self.assertNotIn("observed_timeout", context)
+        self.record["last_observation_json"] = '{"properties":{"Result":"timeout"}}'
+        self.assertEqual("systemd", tasks._task_diagnostic_context(
+            self.record, {}, "",
+        )["observed_timeout"])
 
 
 if __name__ == "__main__":
