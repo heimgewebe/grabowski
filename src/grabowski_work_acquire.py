@@ -4974,8 +4974,50 @@ def _materialize_exact_remote_object(
     runner = grips._default_command_runner
     remote = grips._validate_remote_materialization_target(repo, "origin", receipt, runner)
     shallow = runner(repo, ["rev-parse", "--is-shallow-repository"])
-    if shallow.get("returncode") != 0 or str(shallow.get("stdout", "")).strip() != "false":
+    shallow_state = str(shallow.get("stdout", "")).strip()
+    if (
+        shallow.get("returncode") != 0 or shallow.get("timed_out") is True
+        or shallow.get("stdout_truncated") is True or shallow_state not in {"false", "true"}
+    ):
+        raise RuntimeError("exact object import shallow state unavailable")
+    if shallow_state == "true" and source_branch != "main":
         raise RuntimeError("exact object import requires a non-shallow repository")
+
+    def shallow_boundary() -> tuple[Path, bytes]:
+        observed = runner(repo, ["rev-parse", "--path-format=absolute", "--git-path", "shallow"])
+        path = Path(str(observed.get("stdout", "")).strip())
+        if (
+            observed.get("returncode") != 0 or observed.get("timed_out") is True
+            or observed.get("stdout_truncated") is True or not path.is_absolute()
+            or path.is_symlink() or not path.is_file()
+        ):
+            raise RuntimeError("exact object import shallow boundary unavailable")
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise RuntimeError("exact object import shallow boundary unavailable")
+            content = stream.read(1024 * 1024 + 1)
+        if not content or len(content) > 1024 * 1024 or any(
+            SHA40_RE.fullmatch(line.decode("ascii")) is None for line in content.splitlines()
+        ):
+            raise RuntimeError("exact object import shallow boundary invalid")
+        return path, content
+
+    # Fresh protected-main materialization needs object identity, not a
+    # full-ancestry assertion. Preserve the existing shallow boundary exactly
+    # as the published-head object importer does; successor handoff remains
+    # restricted to full repositories.
+    boundary_before = shallow_boundary() if shallow_state == "true" else None
+
+    def verify_shallow_boundary() -> None:
+        after = runner(repo, ["rev-parse", "--is-shallow-repository"])
+        if (
+            after.get("returncode") != 0 or after.get("timed_out") is True
+            or after.get("stdout_truncated") is True
+            or str(after.get("stdout", "")).strip() != shallow_state
+            or (boundary_before is not None and shallow_boundary() != boundary_before)
+        ):
+            raise RuntimeError("exact object import shallow boundary changed or unverified")
+
     observed_head = grips._remote_materialization_head(
         repo, remote, branch, receipt, runner, "remote_head_before", head,
     )
@@ -4992,8 +5034,10 @@ def _materialize_exact_remote_object(
             "-c", "gc.auto=0",
             "-c", "maintenance.auto=false",
             "fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
-            "--no-prune", "--refmap=", "--upload-pack=git-upload-pack", pinned, head,
+            "--no-prune", "--no-prune-tags", "--no-update-shallow", "--refmap=",
+            "--upload-pack=git-upload-pack", pinned, head,
         ])
+        verify_shallow_boundary()
         if fetch.get("returncode") != 0 or fetch.get("timed_out") is True:
             raise RuntimeError("exact object import failed")
         if not _exact_import_object_present(repo, head):
@@ -5003,6 +5047,7 @@ def _materialize_exact_remote_object(
         effect_started=True,
     ) != head:
         raise RuntimeError("exact object import remote head changed during fetch")
+    verify_shallow_boundary()
 
 
 def _import_same_checkout_successor_object(
