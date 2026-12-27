@@ -2984,6 +2984,30 @@ class CommonserverRunStatusTests(unittest.TestCase):
             self.assertEqual((missing["status"], missing["runs"]), ("snapshot_only", []))
         self.assertEqual(intake.grabowski_bureau_task_find("demo", state="ready")["status"], "frontier_required")
 
+    def test_verifying_filters_runs_before_limit_on_both_hosts(self):
+        running = dict(self.row, run_id="R0", state="running")
+        other = dict(self.row, external_id="github-pr:heimgewebe/other#2", run_id="X")
+        self.write(runs={"active": [running, other, self.row, dict(self.row, run_id="R2")],
+                         "recent": [dict(self.row, run_id="R0"), self.row]})
+        for host in ("heim-pc", "commonserver"):
+            with self.subTest(host=host), mock.patch.object(intake.socket, "gethostname", return_value=host):
+                find = intake.grabowski_bureau_task_find
+                answer = find("repo.demo", state="verifying", limit=1)
+                self.assertEqual((answer["status"], answer["run_state"]), ("snapshot_only", "verifying"))
+                self.assertTrue(answer["more_matches"])
+                self.assertTrue(answer["partial"])
+                self.assertEqual(answer["tasks"], [])
+                self.assertEqual([r["run_id"] for r in answer["runs"]], ["R1"])
+                self.assertEqual(find("demo", state="verifying", query="r0")["runs"], [])
+                self.assertEqual(find("demo", state="verifying", task_id="T2")["runs"], [])
+                self.assertEqual(find("demo", state="verifying", query="r2")["returned_count"], 1)
+
+    def test_primary_verifying_without_capsule_is_not_an_empty_frontier(self):
+        with mock.patch.object(intake.socket, "gethostname", return_value="heim-pc"):
+            answer = intake.grabowski_bureau_task_find("demo", state="verifying")
+        self.assertEqual(answer["status"], "snapshot_unavailable")
+        self.assertEqual(answer["reason"], "missing_or_invalid")
+
     def test_rejects_missing_stale_future_wrong_scope_and_corrupt(self):
         from datetime import timedelta
 
