@@ -191,9 +191,10 @@ def _render_agent_instructions() -> str:
             f"(schema {AGENT_INSTRUCTIONS_SCHEMA_VERSION})."
         )
     ]
+    # Keep identifiers internal. Rule numbers correspond to the published contract.
     lines.extend(
-        f"{index}. [{identifier}] {text}"
-        for index, (identifier, text) in enumerate(AGENT_INSTRUCTION_RULES, start=1)
+        f"{index}. {text}"
+        for index, (_, text) in enumerate(AGENT_INSTRUCTION_RULES, start=1)
     )
     rendered = "\n".join(lines)
     size = len(rendered.encode("utf-8"))
