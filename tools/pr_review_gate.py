@@ -118,6 +118,7 @@ BOOTSTRAP_EXPECTED_CHECK_NAMES_BY_REPO = {
     "heimgewebe/gegner": ("pytest",),
     "heimgewebe/hauski": ("Detect changes",),
     "heimgewebe/hauski-audio": ("scan",),
+    "heimgewebe/heim-pc-dashboard-chatgpt-app": ("test",),
     "heimgewebe/infra": ("validate",),
     "hall-of-memory/hall-of-memory": ("verify",),
     "alexdermohr/beziehungsgestaltung-okja": ("Inhalte und Navigation",),
