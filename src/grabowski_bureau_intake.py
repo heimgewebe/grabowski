@@ -1387,8 +1387,8 @@ def grabowski_bureau_candidate_record(
     return {**payload, "adapter_request_sha256": request_id}
 
 
-def _commonserver_run_status(repo: str, task_id: str, query: str, state: str, limit: int) -> dict[str, Any]:
-    """The secondary host has a partial run history, never a task frontier."""
+def _capsule_run_status(repo: str, task_id: str, query: str, state: str, limit: int) -> dict[str, Any]:
+    """The local status capsule is a partial run history, never a task frontier."""
     result = {
         "schema_version": 1, "kind": "grabowski_bureau_task_find",
         "repo": repo, "resource": f"repo.{repo}", "read_only": True, "advisory_only": True,
@@ -1396,7 +1396,10 @@ def _commonserver_run_status(repo: str, task_id: str, query: str, state: str, li
         "next_action": "Use primary Grabowski for task state, absent entries or claims.",
         "does_not_establish": ["task_absence", "task_verification", "claim_authority", "live_frontier"],
     }
-    if state:
+    if state == "verifying":
+        result["run_state"] = state
+        result["next_action"] = "Read the original run on primary Bureau for current acceptance progress."
+    elif state:
         return {**result, "status": "frontier_required"}
     path = Path.home() / ".local/state/bureau-readonly/status-capsule.json"
     try:
@@ -1434,6 +1437,9 @@ def _commonserver_run_status(repo: str, task_id: str, query: str, state: str, li
             if (task_id and task_id != tid) or (query and query not in f"{tid} {rid}".casefold()):
                 continue
             seen.add(rid)
+            # Active rows precede history. A newer non-match must suppress stale duplicates.
+            if state and row["state"] != state:
+                continue
             matches.append({key: row[key] for key in ("run_id", "task_id", "state", "updated_at")})
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
         return {**result, "status": "snapshot_unavailable", "reason": "missing_or_invalid"}
@@ -1453,6 +1459,9 @@ def grabowski_bureau_task_find(
     limit: StrictInt = 10,
 ) -> dict[str, Any]:
     """Find StateStore-effective Bureau tasks in one repository.
+
+    state="verifying" selects runs from the partial status capsule on either host.
+    state="verified" selects tasks on the primary. A missing run proves no absence.
 
     This is a bounded read-only projection, not an atomic claim or live PR/lease
     assessment. Use grabowski_bureau_pickup_execute for claim authority.
@@ -1485,13 +1494,13 @@ def grabowski_bureau_task_find(
         "cancelled",
         "superseded",
     }
-    if not isinstance(state, str) or state not in states:
-        raise ValueError("state must be one known Bureau task state")
+    if not isinstance(state, str) or (state not in states and state != "verifying"):
+        raise ValueError("state must be a known Bureau task state or the run state verifying")
     if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 25:
         raise ValueError("limit must be an integer between 1 and 25")
 
-    if socket.gethostname() == "commonserver":
-        return _commonserver_run_status(selected_repo, selected_id, selected_query, state, limit)
+    if state == "verifying" or socket.gethostname() == "commonserver":
+        return _capsule_run_status(selected_repo, selected_id, selected_query, state, limit)
 
     arguments = ["--json", "--json-envelope", "frontier", "--resource", resource]
     for capability in (
