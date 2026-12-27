@@ -1069,6 +1069,7 @@ def _connector_request_identity_sha256(payload: dict[str, Any]) -> str | None:
         normalized_rpc_request_id = rpc_request_id
     elif (
         isinstance(rpc_request_id, str)
+        and rpc_request_id.isascii()
         and rpc_request_id.isdigit()
         and len(rpc_request_id) <= 20
     ):
@@ -1356,14 +1357,75 @@ def _journal_response_lifecycle_lookback_probe(unit: str, *, scope: str = "user"
         "stderr_preview": _bounded_summary_text(result.get("stderr"), max_chars=240),
     }
 
+
+def _rejection_contexts(
+    records: list[dict[str, Any]], events: list[dict[str, Any]],
+    discovery_rows: set[int], *, complete: bool,
+) -> dict[int, str]:
+    """Recover dispatcher context within this journal tail only. Never infer effects."""
+    contexts = {
+        i: "unattributed" for i, event in enumerate(events)
+        if event["response_lifecycle_signal"] == "response_already_fulfilled_or_unknown"
+    }
+    if not contexts or not complete:
+        return contexts
+
+    # RPC ids can be text or negative, and can be reused. Group on the strong
+    # request scope first so conflicting RPC ids cannot hide duplicate stages.
+    groups: dict[tuple[str, ...], list[int]] = {}
+    for i, (record, event) in enumerate(zip(records, events, strict=True)):
+        if not (event["activity"] or event["response_lifecycle_signal"]):
+            continue
+        payload = _journal_record_payload(record)
+        key = (
+            record.get("_BOOT_ID"), event["invocation_id"], payload.get("tunnel_id"),
+            payload.get("client_instance_id"), payload.get("cmd_request_id"),
+            payload.get("request_id"),
+        )
+        if all(isinstance(v, str) and v.strip() and len(v) <= 512 for v in key):
+            groups.setdefault(key, []).append(i)
+
+    for indices in groups.values():
+        if len(indices) != 2:
+            continue
+        pair = [i for i in indices if i in contexts]
+        if len(pair) != 1:
+            continue
+        warning = pair[0]
+        other = indices[1] if indices[0] == warning else indices[0]
+        if (
+            events[warning]["component"] != "controlplane"
+            or events[other]["component"] != "dispatcher"
+        ):
+            continue
+        left = _journal_record_payload(records[warning])
+        right = _journal_record_payload(records[other])
+        rpc = left.get("rpc_request_id")
+        if not (type(rpc) is int or (isinstance(rpc, str) and rpc.strip() and len(rpc) <= 512)):
+            continue
+        if type(rpc) is not type(right.get("rpc_request_id")) or rpc != right["rpc_request_id"]:
+            continue
+        if "tunnel_request_id" in right:
+            tunnel_request = right["tunnel_request_id"]
+            if not isinstance(tunnel_request, str) or not tunnel_request.strip():
+                continue
+            if tunnel_request != left.get("tunnel_request_id"):
+                continue
+        if other in discovery_rows:
+            contexts[warning] = "discovery_http_400"
+        elif events[other]["activity"] == "forwarded_to_mcp":
+            contexts[warning] = "forwarded_effect_unknown"
+    return contexts
+
+
 def _poll_and_discovery_evidence(
     records: list[dict[str, Any]], events: list[dict[str, Any]],
-) -> tuple[int, dict[str, Any] | None]:
-    """Separate an answered compatibility probe from a control-plane poll gap."""
-    rejected = 0
+) -> tuple[set[int], dict[str, Any] | None]:
+    """Separate answered compatibility probes from a control-plane poll gap."""
+    rejected: set[int] = set()
     last = None
     pending = None
-    for record, event in zip(records, events, strict=True):
+    for i, (record, event) in enumerate(zip(records, events, strict=True)):
         payload = _journal_record_payload(record)
         message = payload.get("msg")
         if (
@@ -1376,7 +1438,7 @@ def _poll_and_discovery_evidence(
             and event["http_statuses"] == [400]
             and event["error_domains"] == ["client_http"]
         ):
-            rejected += 1
+            rejected.add(i)
         if event["component"] != "controlplane":
             continue
         invocation = event["invocation_id"]
@@ -1499,7 +1561,16 @@ def _journal_transport_probe(unit: str, max_lines: int, *, scope: str = "user") 
         ):
             ttl_by_request[request_identity] = event_microseconds
 
-    for event in events:
+    journal_window_complete = bool(
+        result["returncode"] == 0
+        and not result["timed_out"]
+        and not result["stdout_truncated"]
+        and not result["stderr_truncated"]
+        and invalid_json_records == 0
+    )
+    discovery_rows, last_poll_backoff = _poll_and_discovery_evidence(parsed, events)
+    contexts = _rejection_contexts(parsed, events, discovery_rows, complete=journal_window_complete)
+    for i, event in enumerate(events):
         domains = set(event["error_domains"])
         lifecycle_class: str | None = None
         lifecycle_signal = event["response_lifecycle_signal"]
@@ -1533,6 +1604,7 @@ def _journal_transport_probe(unit: str, max_lines: int, *, scope: str = "user") 
                     "component": event["component"],
                     "classification": lifecycle_class,
                     "request_identity_sha256": request_identity,
+                    **({"dispatcher_context": contexts[i]} if i in contexts else {}),
                 })
         event["error_domains"] = sorted(domains)
         if event["activity"]:
@@ -1609,13 +1681,6 @@ def _journal_transport_probe(unit: str, max_lines: int, *, scope: str = "user") 
         forwarded_request_identities - terminal_delivery_request_identities
     )
     terminal_delivery_count = sum(terminal_delivery_counts.values())
-    journal_window_complete = bool(
-        result["returncode"] == 0
-        and not result["timed_out"]
-        and not result["stdout_truncated"]
-        and not result["stderr_truncated"]
-        and invalid_json_records == 0
-    )
     if terminal_delivery_count > 0:
         delivery_evidence_state = "terminal_delivery_observed"
     elif not journal_window_complete:
@@ -1637,7 +1702,7 @@ def _journal_transport_probe(unit: str, max_lines: int, *, scope: str = "user") 
     else:
         window_state = "errors_without_later_activity"
 
-    discovery_rejections, last_poll_backoff = _poll_and_discovery_evidence(parsed, events)
+    discovery_rejections = len(discovery_rows)
     # A returned discovery error proves a response path, not tool availability.
     # Preserve the raw error counts and never infer recovery from an error reply.
     if window_state == "errors_without_later_activity" and (
@@ -1719,6 +1784,7 @@ def _journal_transport_probe(unit: str, max_lines: int, *, scope: str = "user") 
             "unpaired_response_rejection_count": response_lifecycle_counts[
                 "duplicate_or_unknown_response"
             ],
+            "rejection_context_counts": dict(sorted(Counter(contexts.values()).items())),
             "samples": response_lifecycle_samples,
             "samples_truncated": (
                 sum(response_lifecycle_counts.values()) > len(response_lifecycle_samples)
