@@ -81,6 +81,16 @@ class AgentInstructionsTests(unittest.TestCase):
             grabowski_mcp.AGENT_INSTRUCTIONS,
         )
 
+    def test_wire_payload_preserves_all_rules_and_reserves_headroom(self) -> None:
+        instructions = grabowski_mcp.mcp._mcp_server.instructions
+        expected = [
+            f"{number}. {text}"
+            for number, (_, text) in enumerate(grabowski_mcp.AGENT_INSTRUCTION_RULES, 1)
+        ]
+        self.assertEqual(instructions.splitlines()[1:], expected)
+        remaining = grabowski_mcp.AGENT_INSTRUCTIONS_MAX_BYTES - len(instructions.encode("utf-8"))
+        self.assertGreaterEqual(remaining, 384)
+
     def test_mandatory_outcome_tool_is_available_in_core_profile(self) -> None:
         profiles = json.loads(
             (ROOT / "contracts/publication-profiles.v1.json").read_text(encoding="utf-8")
