@@ -19,6 +19,7 @@
   ],
   "properties": {
     "schema_version": {"const": 1},
+    "repo_head": {"type": "string", "pattern": "^[0-9a-f]{40}$", "maxLength": 40},
     "event_id": {"type": "string", "pattern": "^[0-9a-f]{32}$"},
     "recorded_at_unix": {"type": "integer", "minimum": 0},
     "kind": {
