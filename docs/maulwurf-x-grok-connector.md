@@ -183,6 +183,45 @@ Intake-Schritt. Erweiterungen der Lese- oder Schreiboberfläche erfolgen ebenfal
 nur als eigener Policy-Schritt mit engeren Argumentgrenzen statt durch bloßes
 Ergänzen von Toolnamen.
 
+### Lokaler, fester Credential-Lifecycle für Maulwurf X
+
+Die typisierten Operations-Namen sind `maulwurf-x-enroll` (Confirmation
+`enroll-maulwurf-x`) und `maulwurf-x-revoke` (Confirmation
+`revoke-maulwurf-x`). Nur der authentisierte, enrollte Primary-Owner mit
+erzwungener Policy, aktivem Mutation-/Secret-/Datei-Capability-Vertrag und
+intakter Auditkette kann sie ausführen. Pfade, Principal, Secretwerte und
+Toollisten sind nicht aufruferwählbar. Der Enrollment-Pfad liest die vorhandene
+Repository-Vorlage `config/maulwurf-x-tools.json` und akzeptiert ausschließlich
+deren Schema-2-Status-/Proposal-Vertrag.
+
+Enrollment verlangt die bereits geladenen, unveränderlichen nativen Units
+`grabowski-transport-ingress-maulwurf-x.service` und
+`grabowski-external-connector-maulwurf-x.service`. Es installiert oder startet
+keinen Dienst, bindet keinen Listener und verändert weder Funnel noch DNS. Nach
+dieser Vorprüfung erzeugt es unabhängige interne und externe Credentials, die
+feste Policy sowie bei Bedarf den privaten Finding-Store. Policy und externes
+Credential werden vor der internen Capability create-only veröffentlicht. Ein
+vollständig vorhandener, exakt passender Zustand wird ohne Rotation idempotent
+bestätigt; Credential-/Policy-Teilstände und Policy-Drift blockieren ohne
+implizite Reparatur.
+
+Bei einem eindeutigen Fehler werden nur die durch denselben Aufruf erzeugten
+Dateien und ein durch ihn erzeugter, noch leerer Finding-Store anhand ihrer
+Dateiidentität zurückgenommen. Unvollständiger Rollback wird explizit auditiert
+und verlangt Readback vor einer neuen Aktion. Revoke entfernt zuerst die interne
+Capability, danach externes Credential und Policy. Bereits vorhandene Findings
+bleiben als private Proposal-Evidenz erhalten. Weder Enrollment noch Revoke
+behaupten Aktivierung, Dienststopp, öffentliche Erreichbarkeit oder erfolgreiche
+Grok-Authentisierung.
+
+Grok verlangt für einen Custom-MCP-Connector weiterhin eine öffentlich
+erreichbare Server-URL und die tatsächlich konfigurierte Authentisierung. Ein
+Tunnel oder Funnel stellt nur die Erreichbarkeit her; daraus folgt weder
+erfolgreiche Authentisierung noch ein beobachteter Connector-Zustand in der
+Grok-Oberfläche. Maßgeblich sind die aktuellen offiziellen Seiten
+`https://docs.grok.com/grok/connectors` und
+`https://docs.grok.com/grok/connectors/custom-mcp-tunneling`.
+
 ## Separater Muse-Operator (vorbereiteter Transportvertrag)
 
 Der persönliche Muse ist ein weiterer Client der kanonischen Grabowski-Runtime,

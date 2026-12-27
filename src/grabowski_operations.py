@@ -57,6 +57,30 @@ _MUSE_OPERATOR_WRITE_TOOLS = ("grabowski_friction_record",)
 _MUSE_PRINCIPAL = "muse-operator"
 _MUSE_UNITS = ("grabowski-transport-ingress-muse-operator.service",
                "grabowski-external-connector-muse-operator.service")
+MAULWURF_X_ENROLLMENT_OPERATION = "maulwurf-x-enroll"
+MAULWURF_X_REVOCATION_OPERATION = "maulwurf-x-revoke"
+_MAULWURF_X_CONFIRMATIONS = {
+    MAULWURF_X_ENROLLMENT_OPERATION: "enroll-maulwurf-x",
+    MAULWURF_X_REVOCATION_OPERATION: "revoke-maulwurf-x",
+}
+_MAULWURF_X_PRINCIPAL = "maulwurf-x"
+_MAULWURF_X_UNITS = (
+    "grabowski-transport-ingress-maulwurf-x.service",
+    "grabowski-external-connector-maulwurf-x.service",
+)
+def _maulwurf_x_policy_template(module_path: Path) -> Path:
+    module_path = module_path.resolve()
+    store_root = Path("/nix/store")
+    if module_path.is_relative_to(store_root):
+        # The native Nix package installs config below share/grabowski,
+        # not next to its Python site-packages. Never fall back to a checkout
+        # or an environment-controlled path from the installed runtime.
+        package = store_root / module_path.relative_to(store_root).parts[0]
+        return package / "share" / "grabowski" / "config" / "maulwurf-x-tools.json"
+    return module_path.parent.parent / "config" / "maulwurf-x-tools.json"
+
+
+_MAULWURF_X_POLICY_TEMPLATE = _maulwurf_x_policy_template(Path(__file__))
 BACKUP_NTFS_CHECK_OPERATION = "backup-ntfs-check"
 BACKUP_NTFS_CLEAR_DIRTY_OPERATION = "backup-ntfs-clear-dirty"
 BACKUP_SMART_READ_OPERATION = "backup-smart-read"
@@ -127,6 +151,7 @@ RESERVED_TYPED_OPERATIONS = frozenset(
         NATIVE_CHRONIK_RELEASE_OPERATION,
         NATIVE_CHRONIK_CONVERGE_OPERATION,
         *_MUSE_CONFIRMATIONS,
+        *_MAULWURF_X_CONFIRMATIONS,
         BLOCKADE_AUTHORITY_HARDEN_OPERATION,
         ROOTBROKER_AUTHORITY_REFRESH_OPERATION,
         PLATFORM_CONNECTOR_CAPTURE_OPERATION,
@@ -1998,6 +2023,484 @@ def _run_muse_lifecycle(operation: str, parameters: dict[str, str] | None,
         os.close(descriptor)
 
 
+def _maulwurf_x_lifecycle_plan(
+    operation: str, parameters: dict[str, str] | None
+) -> dict[str, Any]:
+    expected = {"confirmation": _MAULWURF_X_CONFIRMATIONS[operation]}
+    if parameters is not None and parameters != expected:
+        raise ValueError("Maulwurf X operation requires its exact fixed confirmation")
+    enroll = operation == MAULWURF_X_ENROLLMENT_OPERATION
+    description = {
+        MAULWURF_X_ENROLLMENT_OPERATION: (
+            "Enroll Maulwurf X with the fixed status-plane and local proposal policy."
+        ),
+        MAULWURF_X_REVOCATION_OPERATION: (
+            "Revoke only the separate Maulwurf X principal's credentials and policy."
+        ),
+    }
+    return {
+        "name": operation,
+        "description": description[operation],
+        "parameter_names": ["confirmation"],
+        "confirmation": expected["confirmation"],
+        "effect": "fixed_principal_credential_lifecycle",
+        "steps": [
+            "authenticate enrolled primary owner",
+            "validate existing private roots and enforced fixed policy",
+            (
+                "require existing native units and publish complete credentials atomically"
+                if enroll
+                else "remove internal capability before external credential and policy"
+            ),
+        ],
+        "principal": _MAULWURF_X_PRINCIPAL,
+        "does_not_establish": [
+            "service activation",
+            "public endpoint availability",
+            "remote client authentication",
+            "Grok connector configuration",
+            "service shutdown",
+        ],
+    }
+
+
+def _require_maulwurf_x_owner_admission(
+    operation: str, parameters: dict[str, str], ctx: base.Context | None
+) -> None:
+    if ctx is None:
+        raise PermissionError("Maulwurf X lifecycle requires authenticated primary owner")
+    authorization = base._transport_authorize_connector_tool(
+        ctx,
+        "grabowski_operation_run",
+        {"operation": operation, "parameters": parameters},
+    )
+    if (
+        not isinstance(authorization, dict)
+        or authorization.get("connector_id") != "primary"
+        or authorization.get("read_only_only") is not False
+        or authorization.get("policy_enforced") is not True
+        or authorization.get("policy_mode") not in {"unrestricted", "allowlist"}
+        or operator._trusted_owner_mode() is not True
+    ):
+        raise PermissionError("Maulwurf X lifecycle requires authenticated primary owner")
+    operator._require_operator_mutation("terminal_execute", host="heim-pc")
+    base._require_capability("file_write")
+    base._require_capability("secret_use")
+
+
+def _maulwurf_x_paths() -> tuple[Path, Path, Path, Path]:
+    root = base._TRANSPORT_CONNECTOR_IDENTITY_ROOT
+    if root != HOME / ".local/state/grabowski/transport-connectors":
+        raise PermissionError("Maulwurf X enrollment requires canonical connector root")
+    external = root.parent / "external-connectors"
+    connector_policy._validate_private_root(root)
+    connector_policy._validate_private_root(external)
+    if not connector_policy.enforcement_required(root):
+        raise PermissionError("Maulwurf X enrollment requires enforced connector policies")
+    return (
+        root / f"{_MAULWURF_X_PRINCIPAL}.token",
+        external / f"{_MAULWURF_X_PRINCIPAL}.token",
+        root / f"{_MAULWURF_X_PRINCIPAL}{connector_policy.POLICY_SUFFIX}",
+        external / "maulwurf-x-findings",
+    )
+
+
+def _require_maulwurf_x_native_units() -> None:
+    # Installation, activation, listener binding and Funnel ownership stay in
+    # the existing native deployment path. Enrollment only verifies them.
+    import grabowski_read_surface as read_surface
+
+    for unit in _MAULWURF_X_UNITS:
+        result = read_surface._run_read(
+            [
+                "systemctl",
+                "--user",
+                "show",
+                unit,
+                "--no-pager",
+                "--property=LoadState",
+                "--property=FragmentPath",
+                "--property=DropInPaths",
+            ],
+            cwd=HOME,
+            timeout_seconds=30,
+        )
+        properties = operator._parse_show(result.get("stdout", ""))
+        if result.get("returncode") != 0 or properties.get("LoadState") != "loaded":
+            raise RuntimeError("native Maulwurf X units are not loaded")
+        fragment = properties.get("FragmentPath")
+        if not fragment:
+            raise RuntimeError("native Maulwurf X unit has no versioned fragment")
+        for value in [fragment, *properties.get("DropInPaths", "").split()]:
+            path = Path(value).resolve(strict=True)
+            observed = path.stat()
+            if (
+                not path.is_relative_to(Path("/nix/store"))
+                or not stat.S_ISREG(observed.st_mode)
+                or observed.st_uid != 0
+                or observed.st_mode & 0o022
+            ):
+                raise RuntimeError(
+                    "Maulwurf X unit binding is not immutable native configuration"
+                )
+
+
+def _maulwurf_x_policy_document() -> dict[str, Any]:
+    try:
+        payload = _MAULWURF_X_POLICY_TEMPLATE.read_bytes()
+    except OSError as exc:
+        raise RuntimeError("Maulwurf X policy template is unavailable") from exc
+    if len(payload) > connector_policy.MAX_POLICY_BYTES:
+        raise RuntimeError("Maulwurf X policy template exceeds its size bound")
+    try:
+        document = json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError("Maulwurf X policy template is invalid") from exc
+    expected_keys = {
+        "schema_version",
+        "connector_id",
+        "mode",
+        "read_only_only",
+        "allowed_tools",
+        "gateway_tools",
+    }
+    if (
+        not isinstance(document, dict)
+        or set(document) != expected_keys
+        or document.get("schema_version") != 2
+        or document.get("connector_id") != _MAULWURF_X_PRINCIPAL
+        or document.get("mode") != "allowlist"
+        or document.get("read_only_only") is not True
+        or document.get("gateway_tools") != ["maulwurfx_propose_finding"]
+        or not isinstance(document.get("allowed_tools"), list)
+        or not document["allowed_tools"]
+        or any(not isinstance(name, str) or not name for name in document["allowed_tools"])
+        or len(document["allowed_tools"]) != len(set(document["allowed_tools"]))
+    ):
+        raise RuntimeError("Maulwurf X policy template does not match the fixed contract")
+    manager = getattr(base.mcp, "_tool_manager", None)
+    registered = base._transport_registered_tool_names()
+    for name in document["allowed_tools"]:
+        if (
+            manager is None
+            or name not in registered
+            or base._transport_tool_read_only_hint(manager.get_tool(name)) is not True
+        ):
+            raise RuntimeError(f"Maulwurf X tool registration or effect mismatch: {name}")
+    return document
+
+
+def _maulwurf_x_private_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or stat.S_IMODE(info.st_mode) != 0o600
+        or info.st_nlink != 1
+    ):
+        raise RuntimeError("Maulwurf X credential entry is unsafe")
+    return info.st_dev, info.st_ino
+
+
+def _maulwurf_x_finding_store_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or stat.S_IMODE(info.st_mode) != 0o700
+        or path.resolve(strict=True) != path
+    ):
+        raise RuntimeError("Maulwurf X finding store is unsafe")
+    return info.st_dev, info.st_ino
+
+
+def _maulwurf_x_publish_private(
+    path: Path, payload: bytes, created: list[tuple[Path, tuple[int, int]]]
+) -> None:
+    from grabowski_text_artifact_reconcile import _rename_entry_noreplace
+    import tempfile
+
+    descriptor = os.open(
+        path.parent,
+        os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0),
+    )
+    try:
+        with tempfile.TemporaryDirectory(
+            prefix="maulwurf-x-enrollment-", dir=path.parent
+        ) as stage:
+            temporary = Path(stage) / "credential.pending"
+            base._write_private_create_only(temporary, payload)
+            identity = _maulwurf_x_private_identity(temporary)
+            if identity is None:
+                raise RuntimeError("Maulwurf X credential staging failed")
+            source_descriptor = os.open(
+                stage,
+                os.O_RDONLY
+                | os.O_DIRECTORY
+                | os.O_CLOEXEC
+                | getattr(os, "O_NOFOLLOW", 0),
+            )
+            try:
+                _rename_entry_noreplace(
+                    source_descriptor, temporary.name, descriptor, path.name
+                )
+                created.append((path, identity))
+                os.fsync(descriptor)
+            finally:
+                os.close(source_descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _maulwurf_x_remove_private(path: Path, identity: tuple[int, int]) -> None:
+    if _maulwurf_x_private_identity(path) != identity:
+        raise RuntimeError("Maulwurf X credential entry changed; reconcile before retry")
+    path.unlink()
+    base._fsync_directory(path.parent)
+
+
+def _maulwurf_x_prepare_finding_store(
+    path: Path, created: list[tuple[Path, tuple[int, int]]]
+) -> tuple[int, int]:
+    identity = _maulwurf_x_finding_store_identity(path)
+    if identity is not None:
+        return identity
+    os.mkdir(path, 0o700)
+    identity = _maulwurf_x_finding_store_identity(path)
+    if identity is None:
+        raise RuntimeError("Maulwurf X finding store creation failed")
+    # Record ownership before durability readback can fail so rollback still
+    # knows which newly created directory it may remove safely.
+    created.append((path, identity))
+    base._fsync_directory(path.parent)
+    return identity
+
+
+def _maulwurf_x_remove_finding_store(
+    path: Path, identity: tuple[int, int]
+) -> None:
+    if _maulwurf_x_finding_store_identity(path) != identity:
+        raise RuntimeError("Maulwurf X finding store changed; reconcile before retry")
+    path.rmdir()
+    base._fsync_directory(path.parent)
+
+
+def _maulwurf_x_readback(
+    paths: tuple[Path, Path, Path, Path], document: dict[str, Any]
+) -> None:
+    internal, external, policy, finding_store = paths
+    if _maulwurf_x_finding_store_identity(finding_store) is None:
+        raise RuntimeError("Maulwurf X finding store is missing")
+    observed = connector_policy.load_policy(
+        policy.parent,
+        _MAULWURF_X_PRINCIPAL,
+        registered_tools=base._transport_registered_tool_names(),
+    )
+    if observed != {**document, "enforced": True}:
+        raise RuntimeError("Maulwurf X policy readback mismatch")
+    try:
+        external_value = connector_policy._read_private_file(
+            external, maximum_bytes=256
+        ).decode("ascii").removesuffix("\n")
+        internal_value = connector_policy._read_private_file(
+            internal, maximum_bytes=256
+        ).decode("ascii").removesuffix("\n")
+    except (UnicodeDecodeError, OSError) as exc:
+        raise RuntimeError("Maulwurf X credential readback failed") from exc
+    enrolled = dict(base._transport_enrolled_connector_capabilities())
+    if (
+        base._TRANSPORT_CONNECTOR_TOKEN_RE.fullmatch(internal_value) is None
+        or base._TRANSPORT_CONNECTOR_TOKEN_RE.fullmatch(external_value) is None
+        or internal_value == external_value
+        or enrolled.get(_MAULWURF_X_PRINCIPAL) != internal_value
+        or external_value in enrolled.values()
+    ):
+        raise RuntimeError("Maulwurf X credential readback mismatch")
+
+
+class _MaulwurfXEnrollmentRollbackError(RuntimeError):
+    """Some owned Maulwurf X entries could not safely be rolled back."""
+
+
+def _maulwurf_x_enroll(paths: tuple[Path, Path, Path, Path]) -> dict[str, Any]:
+    internal, external, policy, finding_store = paths
+    if not base._transport_connector_identity_required():
+        raise PermissionError("Maulwurf X enrollment requires enforced transport identity")
+    document = _maulwurf_x_policy_document()
+    _require_maulwurf_x_native_units()
+    identities = [_maulwurf_x_private_identity(path) for path in paths[:3]]
+    if all(identity is not None for identity in identities):
+        _maulwurf_x_readback(paths, document)
+        return {
+            "credentials_provisioned": False,
+            "already_enrolled": True,
+            "read_only_only": True,
+            "allowed_tools": document["allowed_tools"],
+            "gateway_tools": document["gateway_tools"],
+            "finding_store_ready": True,
+            "service_activation_performed": False,
+        }
+    if any(identity is not None for identity in identities):
+        raise RuntimeError(
+            "Maulwurf X credential state is partial; no implicit replacement or retry"
+        )
+    enrolled = {token for _, token in base._transport_enrolled_connector_capabilities()}
+    internal_value = secrets.token_urlsafe(48)
+    external_value = secrets.token_urlsafe(48)
+    if internal_value == external_value or {internal_value, external_value} & enrolled:
+        raise RuntimeError("Maulwurf X credential independence check failed")
+    created_stores: list[tuple[Path, tuple[int, int]]] = []
+    created: list[tuple[Path, tuple[int, int]]] = []
+    try:
+        _maulwurf_x_prepare_finding_store(finding_store, created_stores)
+        for path, data in (
+            (policy, base._canonical_json_line(document)),
+            (external, (external_value + "\n").encode("ascii")),
+            (internal, (internal_value + "\n").encode("ascii")),
+        ):
+            _maulwurf_x_publish_private(path, data, created)
+        _maulwurf_x_readback(paths, document)
+    except Exception as failure:
+        incomplete = []
+        for path, identity in reversed(created):
+            kind = (
+                "internal"
+                if path == internal
+                else "external"
+                if path == external
+                else "policy"
+            )
+            try:
+                if path == policy and _maulwurf_x_private_identity(internal) is not None:
+                    raise RuntimeError("Maulwurf X internal credential remains")
+                _maulwurf_x_remove_private(path, identity)
+            except Exception:
+                incomplete.append(kind)
+        for path, identity in reversed(created_stores):
+            try:
+                _maulwurf_x_remove_finding_store(path, identity)
+            except Exception:
+                incomplete.append("finding_store")
+        if incomplete:
+            raise _MaulwurfXEnrollmentRollbackError(
+                "Maulwurf X enrollment rollback incomplete: "
+                + ", ".join(incomplete)
+                + "; reconcile before retry"
+            ) from failure
+        raise
+    return {
+        "credentials_provisioned": True,
+        "already_enrolled": False,
+        "read_only_only": True,
+        "allowed_tools": document["allowed_tools"],
+        "gateway_tools": document["gateway_tools"],
+        "finding_store_ready": True,
+        "service_activation_performed": False,
+    }
+
+
+def _maulwurf_x_revoke(paths: tuple[Path, Path, Path, Path]) -> dict[str, Any]:
+    internal, external, policy, finding_store = paths
+    store_identity = _maulwurf_x_finding_store_identity(finding_store)
+    entries = [(path, _maulwurf_x_private_identity(path)) for path in paths[:3]]
+    entry_status = {}
+    for kind, (path, identity) in zip(("internal", "external", "policy"), entries):
+        if identity is not None:
+            _maulwurf_x_remove_private(path, identity)
+            entry_status[kind] = "removed"
+        else:
+            entry_status[kind] = "already_absent"
+    if any(_maulwurf_x_private_identity(path) is not None for path in paths[:3]):
+        raise RuntimeError("Maulwurf X revocation readback mismatch")
+    if any(
+        principal == _MAULWURF_X_PRINCIPAL
+        for principal, _ in base._transport_enrolled_connector_capabilities()
+    ):
+        raise RuntimeError("Maulwurf X internal authority is still enrolled")
+    return {
+        "credentials_revoked": "removed" in entry_status.values(),
+        "credentials_absent": True,
+        "credential_entries": entry_status,
+        "finding_store": "retained" if store_identity is not None else "already_absent",
+        "service_shutdown_performed": False,
+        "requires_native_service_shutdown_and_client_revocation_readback": True,
+    }
+
+
+def _run_maulwurf_x_lifecycle(
+    operation: str, parameters: dict[str, str] | None, ctx: base.Context | None
+) -> dict[str, Any]:
+    plan = _maulwurf_x_lifecycle_plan(operation, parameters)
+    if parameters != {"confirmation": plan["confirmation"]}:
+        raise ValueError("Maulwurf X operation requires its exact fixed confirmation")
+    _require_maulwurf_x_owner_admission(operation, parameters, ctx)
+    paths = _maulwurf_x_paths()
+    for path in paths:
+        base._require_blockade_allows_mutation("file_write", path=str(path))
+    lock_path = paths[0].parent / ".maulwurf-x-enrollment.lock"
+    descriptor = os.open(
+        lock_path,
+        os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        opened = os.fstat(descriptor)
+        linked = _maulwurf_x_private_identity(lock_path)
+        if linked != (opened.st_dev, opened.st_ino) or opened.st_size != 0:
+            raise RuntimeError("Maulwurf X enrollment lock is unsafe")
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        base._append_audit(
+            {
+                "operation": operation,
+                "principal": _MAULWURF_X_PRINCIPAL,
+                "phase": "admitted",
+                "timestamp_unix": int(time.time()),
+            }
+        )
+        try:
+            outcome = (
+                _maulwurf_x_revoke(paths)
+                if operation == MAULWURF_X_REVOCATION_OPERATION
+                else _maulwurf_x_enroll(paths)
+            )
+        except Exception as failure:
+            audit = {
+                "operation": operation,
+                "principal": _MAULWURF_X_PRINCIPAL,
+                "phase": "failed",
+                "timestamp_unix": int(time.time()),
+            }
+            if isinstance(failure, _MaulwurfXEnrollmentRollbackError):
+                audit["rollback_status"] = "incomplete"
+            base._append_audit(audit)
+            raise
+        base._append_audit(
+            {
+                "operation": operation,
+                "principal": _MAULWURF_X_PRINCIPAL,
+                "phase": "complete",
+                "timestamp_unix": int(time.time()),
+                **outcome,
+            }
+        )
+        return {
+            "operation": operation,
+            "principal": _MAULWURF_X_PRINCIPAL,
+            **outcome,
+            "success": True,
+            "secret_material_returned": False,
+            "does_not_establish": plan["does_not_establish"],
+        }
+    finally:
+        os.close(descriptor)
+
+
 @mcp.tool(name="grabowski_operation_list", annotations=READ_ONLY)
 def grabowski_operation_list() -> dict[str, Any]:
     """List validated named operations."""
@@ -2088,6 +2591,15 @@ def grabowski_operation_list() -> dict[str, Any]:
                             "parameters": muse_plan["parameter_names"],
                             "step_count": len(muse_plan["steps"]), "typed_builtin": True,
                             "effect": muse_plan["effect"]}
+    for name in _MAULWURF_X_CONFIRMATIONS:
+        maulwurf_x_plan = _maulwurf_x_lifecycle_plan(name, None)
+        operations[name] = {
+            "description": maulwurf_x_plan["description"],
+            "parameters": maulwurf_x_plan["parameter_names"],
+            "step_count": len(maulwurf_x_plan["steps"]),
+            "typed_builtin": True,
+            "effect": maulwurf_x_plan["effect"],
+        }
     operations[FLEET_MUTATION_OPERATION] = {
         "description": "Atomically mutate one validated Fleet host with CAS, receipt and readback.",
         "parameters": [
@@ -2188,6 +2700,8 @@ def grabowski_operation_plan(operation: str,
         return chronik_release.converge_plan(parameters)
     if operation in _MUSE_CONFIRMATIONS:
         return _muse_lifecycle_plan(operation, parameters)
+    if operation in _MAULWURF_X_CONFIRMATIONS:
+        return _maulwurf_x_lifecycle_plan(operation, parameters)
     if operation == FLEET_MUTATION_OPERATION:
         return fleet_mutation.plan_registry_mutation(parameters)["public"]
     if operation == BLOCKADE_AUTHORITY_HARDEN_OPERATION:
@@ -2285,6 +2799,8 @@ def grabowski_operation_run(operation: str,
         return chronik_release.converge(operator)
     if operation in _MUSE_CONFIRMATIONS:
         return _run_muse_lifecycle(operation, parameters, ctx)
+    if operation in _MAULWURF_X_CONFIRMATIONS:
+        return _run_maulwurf_x_lifecycle(operation, parameters, ctx)
     if operation == FLEET_MUTATION_OPERATION:
         return _run_fleet_registry_mutation(parameters)
     if operation == BLOCKADE_AUTHORITY_HARDEN_OPERATION:

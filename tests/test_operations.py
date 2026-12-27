@@ -334,6 +334,354 @@ class MuseCredentialLifecycleTests(unittest.TestCase):
         self.assertEqual(self.primary_path.read_text(), self.primary)
 
 
+class MaulwurfXCredentialLifecycleTests(unittest.TestCase):
+    def test_policy_template_uses_native_nix_share_not_python_library(self):
+        package = Path("/nix/store/00000000000000000000000000000000-grabowski-operator-test")
+        module = package / "lib/python3.12/site-packages/grabowski_operations.py"
+        self.assertEqual(
+            operations._maulwurf_x_policy_template(module),
+            package / "share/grabowski/config/maulwurf-x-tools.json",
+        )
+        source = self.home / "repo/src/grabowski_operations.py"
+        self.assertEqual(
+            operations._maulwurf_x_policy_template(source),
+            self.home / "repo/config/maulwurf-x-tools.json",
+        )
+
+    def setUp(self):
+        from contextlib import ExitStack
+        from types import SimpleNamespace
+
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        self.home = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        self.root = self.home / ".local/state/grabowski/transport-connectors"
+        self.external = self.root.parent / "external-connectors"
+        self.root.mkdir(parents=True, mode=0o700)
+        self.external.mkdir(mode=0o700)
+        self.internal = self.root / "maulwurf-x.token"
+        self.external_token = self.external / "maulwurf-x.token"
+        self.policy = self.root / "maulwurf-x.tools.json"
+        self.findings = self.external / "maulwurf-x-findings"
+        self.paths = (self.internal, self.external_token, self.policy, self.findings)
+        self.primary = "P" * 64
+        self.primary_path = self.root / "primary.token"
+        self._write(self.primary_path, self.primary)
+        self._write(self.root / "require-identity", "required-v1")
+        self._write(self.root / "require-tool-policy", "required-v1")
+        self._write(
+            self.root / "primary.tools.json",
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "connector_id": "primary",
+                    "mode": "allowlist",
+                    "allowed_tools": ["grabowski_operation_run", "grabowski_status"],
+                    "read_only_only": False,
+                    "gateway_tools": [],
+                }
+            ),
+        )
+        self.muse = "M" * 64
+        self.muse_path = self.root / "muse-operator.token"
+        self._write(self.muse_path, self.muse)
+        self._write(
+            self.root / "muse-operator.tools.json",
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "connector_id": "muse-operator",
+                    "mode": "allowlist",
+                    "allowed_tools": ["grabowski_status"],
+                    "read_only_only": True,
+                    "gateway_tools": [],
+                }
+            ),
+        )
+        self.primary_ctx = SimpleNamespace(
+            request_context=SimpleNamespace(
+                request=SimpleNamespace(
+                    headers={
+                        operations.base._TRANSPORT_CONNECTOR_CAPABILITY_HEADER: self.primary
+                    }
+                )
+            )
+        )
+        for module, name, value in (
+            (operations, "HOME", self.home),
+            (operations.base, "_TRANSPORT_CONNECTOR_IDENTITY_ROOT", self.root),
+            (
+                operations.base,
+                "_TRANSPORT_CONNECTOR_ENFORCEMENT_MARKER",
+                self.root / "require-identity",
+            ),
+        ):
+            self.stack.enter_context(patch.object(module, name, value))
+        policy = json.loads(operations._MAULWURF_X_POLICY_TEMPLATE.read_text())
+        registry = {
+            "grabowski_operation_run": SimpleNamespace(
+                annotations=SimpleNamespace(readOnlyHint=False)
+            ),
+            **{
+                name: SimpleNamespace(annotations=SimpleNamespace(readOnlyHint=True))
+                for name in policy["allowed_tools"]
+            },
+        }
+        self.registry = registry
+        self.stack.enter_context(
+            patch.object(
+                operations.base,
+                "mcp",
+                SimpleNamespace(
+                    _tool_manager=SimpleNamespace(
+                        _tools=registry, get_tool=registry.get
+                    )
+                ),
+            )
+        )
+        self.stack.enter_context(
+            patch.object(operations.operator, "_trusted_owner_mode", return_value=True)
+        )
+        self.stack.enter_context(
+            patch.object(operations.operator, "_require_operator_mutation")
+        )
+        self.stack.enter_context(patch.object(operations.base, "_require_capability"))
+        self.stack.enter_context(
+            patch.object(operations.base, "_require_blockade_allows_mutation")
+        )
+        self.audit = self.stack.enter_context(
+            patch.object(operations.base, "_append_audit")
+        )
+        self.native = self.stack.enter_context(
+            patch.object(operations, "_require_maulwurf_x_native_units")
+        )
+
+    @staticmethod
+    def _write(path, value):
+        path.write_text(value, encoding="ascii")
+        path.chmod(0o600)
+
+    def enroll(self):
+        with patch.object(
+            operations.secrets,
+            "token_urlsafe",
+            side_effect=["I" * 64, "E" * 64],
+        ):
+            return operations.grabowski_operation_run(
+                operations.MAULWURF_X_ENROLLMENT_OPERATION,
+                {"confirmation": "enroll-maulwurf-x"},
+                self.primary_ctx,
+            )
+
+    def revoke(self):
+        return operations.grabowski_operation_run(
+            operations.MAULWURF_X_REVOCATION_OPERATION,
+            {"confirmation": "revoke-maulwurf-x"},
+            self.primary_ctx,
+        )
+
+    def test_exact_enrollment_is_idempotent_and_reuses_status_proposal_policy(self):
+        from types import SimpleNamespace
+
+        primary_before = self.primary_path.read_bytes()
+        muse_before = self.muse_path.read_bytes()
+        result = self.enroll()
+        self.assertTrue(result["credentials_provisioned"])
+        self.assertFalse(result["already_enrolled"])
+        self.assertTrue(result["read_only_only"])
+        self.assertEqual(result["gateway_tools"], ["maulwurfx_propose_finding"])
+        self.assertFalse(result["secret_material_returned"])
+        self.assertFalse(result["service_activation_performed"])
+        self.assertEqual([p.stat().st_mode & 0o777 for p in self.paths[:3]], [0o600] * 3)
+        self.assertEqual(self.findings.stat().st_mode & 0o777, 0o700)
+        template = json.loads(operations._MAULWURF_X_POLICY_TEMPLATE.read_text())
+        self.assertEqual(json.loads(self.policy.read_text()), template)
+        self.assertNotIn("I" * 64, repr(result) + repr(self.audit.call_args_list))
+        self.assertNotIn("E" * 64, repr(result) + repr(self.audit.call_args_list))
+        maulwurf_x = SimpleNamespace(
+            request_context=SimpleNamespace(
+                request=SimpleNamespace(
+                    headers={
+                        operations.base._TRANSPORT_CONNECTOR_CAPABILITY_HEADER: "I" * 64
+                    }
+                )
+            )
+        )
+        for name in template["allowed_tools"]:
+            authorization = operations.base._transport_authorize_connector_tool(
+                maulwurf_x, name
+            )
+            self.assertEqual(authorization["connector_id"], "maulwurf-x")
+            self.assertIs(authorization["read_only_only"], True)
+        for name in (
+            "grabowski_operation_run",
+            "grabowski_secret_get",
+            "grabowski_bureau_task_propose",
+            "maulwurfx_propose_finding",
+        ):
+            with self.assertRaises((PermissionError, RuntimeError)):
+                operations.base._transport_authorize_connector_tool(maulwurf_x, name)
+        with patch.object(operations.secrets, "token_urlsafe") as generate:
+            repeated = operations.grabowski_operation_run(
+                operations.MAULWURF_X_ENROLLMENT_OPERATION,
+                {"confirmation": "enroll-maulwurf-x"},
+                self.primary_ctx,
+            )
+            generate.assert_not_called()
+        self.assertFalse(repeated["credentials_provisioned"])
+        self.assertTrue(repeated["already_enrolled"])
+        self.assertEqual(self.internal.read_text().strip(), "I" * 64)
+        self.assertEqual(self.external_token.read_text().strip(), "E" * 64)
+        self.assertEqual(self.primary_path.read_bytes(), primary_before)
+        self.assertEqual(self.muse_path.read_bytes(), muse_before)
+
+    def test_only_primary_owner_and_exact_confirmation_can_enroll(self):
+        from types import SimpleNamespace
+
+        muse_ctx = SimpleNamespace(
+            request_context=SimpleNamespace(
+                request=SimpleNamespace(
+                    headers={
+                        operations.base._TRANSPORT_CONNECTOR_CAPABILITY_HEADER: self.muse
+                    }
+                )
+            )
+        )
+        with patch.object(operations.secrets, "token_urlsafe") as generate:
+            for ctx, params in (
+                (None, {"confirmation": "enroll-maulwurf-x"}),
+                (muse_ctx, {"confirmation": "enroll-maulwurf-x"}),
+                (self.primary_ctx, {"confirmation": "enroll-muse-read-only"}),
+                (
+                    self.primary_ctx,
+                    {"confirmation": "enroll-maulwurf-x", "principal": "primary"},
+                ),
+            ):
+                with self.subTest(params=params), self.assertRaises(
+                    (PermissionError, ValueError, RuntimeError)
+                ):
+                    operations.grabowski_operation_run(
+                        operations.MAULWURF_X_ENROLLMENT_OPERATION, params, ctx
+                    )
+            generate.assert_not_called()
+        self.assertTrue(all(not path.exists() for path in self.paths))
+        self.assertEqual(self.primary_path.read_text(), self.primary)
+        self.assertEqual(self.muse_path.read_text(), self.muse)
+
+    def test_partial_or_policy_drift_fails_without_rotation(self):
+        self._write(self.external_token, "E" * 64)
+        with patch.object(operations.secrets, "token_urlsafe") as generate:
+            with self.assertRaisesRegex(RuntimeError, "state is partial"):
+                operations.grabowski_operation_run(
+                    operations.MAULWURF_X_ENROLLMENT_OPERATION,
+                    {"confirmation": "enroll-maulwurf-x"},
+                    self.primary_ctx,
+                )
+            generate.assert_not_called()
+        self.assertFalse(self.internal.exists())
+        self.assertFalse(self.policy.exists())
+        self.assertFalse(self.findings.exists())
+        self.assertEqual(self.external_token.read_text(), "E" * 64)
+
+        self.external_token.unlink()
+        self.enroll()
+        policy = json.loads(self.policy.read_text())
+        policy["gateway_tools"] = []
+        self._write(self.policy, json.dumps(policy))
+        with patch.object(operations.secrets, "token_urlsafe") as generate:
+            with self.assertRaisesRegex(RuntimeError, "policy readback mismatch"):
+                operations.grabowski_operation_run(
+                    operations.MAULWURF_X_ENROLLMENT_OPERATION,
+                    {"confirmation": "enroll-maulwurf-x"},
+                    self.primary_ctx,
+                )
+            generate.assert_not_called()
+        self.assertEqual(self.internal.read_text().strip(), "I" * 64)
+        self.assertEqual(self.external_token.read_text().strip(), "E" * 64)
+
+    def test_native_and_tool_policy_checks_precede_secret_generation(self):
+        self.native.side_effect = RuntimeError("native units unavailable")
+        with patch.object(operations.secrets, "token_urlsafe") as generate:
+            with self.assertRaisesRegex(RuntimeError, "native units unavailable"):
+                operations.grabowski_operation_run(
+                    operations.MAULWURF_X_ENROLLMENT_OPERATION,
+                    {"confirmation": "enroll-maulwurf-x"},
+                    self.primary_ctx,
+                )
+            generate.assert_not_called()
+        self.native.side_effect = None
+        missing = next(
+            name
+            for name in json.loads(
+                operations._MAULWURF_X_POLICY_TEMPLATE.read_text()
+            )["allowed_tools"]
+            if name != "grabowski_status"
+        )
+        del self.registry[missing]
+        with patch.object(operations.secrets, "token_urlsafe") as generate:
+            with self.assertRaisesRegex(RuntimeError, f"effect mismatch: {missing}"):
+                operations.grabowski_operation_run(
+                    operations.MAULWURF_X_ENROLLMENT_OPERATION,
+                    {"confirmation": "enroll-maulwurf-x"},
+                    self.primary_ctx,
+                )
+            generate.assert_not_called()
+        self.assertTrue(all(not path.exists() for path in self.paths))
+
+    def test_partial_publication_rolls_back_credentials_and_new_store(self):
+        publish = operations._maulwurf_x_publish_private
+
+        def fail_internal(path, payload, created):
+            if path == self.internal:
+                raise RuntimeError("synthetic publish failure")
+            return publish(path, payload, created)
+
+        with patch.object(
+            operations, "_maulwurf_x_publish_private", side_effect=fail_internal
+        ):
+            with self.assertRaisesRegex(RuntimeError, "synthetic publish failure"):
+                self.enroll()
+        self.assertTrue(all(not path.exists() for path in self.paths))
+        self.assertEqual(self.primary_path.read_text(), self.primary)
+        self.assertEqual(self.muse_path.read_text(), self.muse)
+
+    def test_finding_store_fsync_failure_rolls_back_created_directory(self):
+        sync = operations.base._fsync_directory
+
+        def fail_first_store_sync(path):
+            if path == self.external and self.findings.exists():
+                raise OSError("synthetic finding-store fsync failure")
+            return sync(path)
+
+        with patch.object(
+            operations.base, "_fsync_directory", side_effect=fail_first_store_sync
+        ):
+            with self.assertRaisesRegex(OSError, "finding-store fsync failure"):
+                self.enroll()
+        self.assertTrue(all(not path.exists() for path in self.paths))
+        self.assertEqual(self.primary_path.read_text(), self.primary)
+        self.assertEqual(self.muse_path.read_text(), self.muse)
+
+    def test_existing_finding_store_is_reused_and_retained_on_revoke(self):
+        self.findings.mkdir(mode=0o700)
+        record = self.findings / "existing.json"
+        self._write(record, "{}")
+        self.enroll()
+        revoked = self.revoke()
+        self.assertTrue(revoked["credentials_revoked"])
+        self.assertTrue(revoked["credentials_absent"])
+        self.assertEqual(revoked["finding_store"], "retained")
+        self.assertEqual(record.read_text(), "{}")
+        self.assertTrue(all(not path.exists() for path in self.paths[:3]))
+        absent = self.revoke()
+        self.assertFalse(absent["credentials_revoked"])
+        self.assertEqual(
+            absent["credential_entries"],
+            dict.fromkeys(("internal", "external", "policy"), "already_absent"),
+        )
+        self.assertEqual(absent["finding_store"], "retained")
+
+
 class NativeChronikReleaseAdmissionTests(unittest.TestCase):
     def test_only_authenticated_primary_can_dispatch_typed_release(self):
         import grabowski_chronik_outbox_release as release
@@ -857,6 +1205,8 @@ class BackupNtfsOperationTests(unittest.TestCase):
                         operations.MUSE_ENROLLMENT_OPERATION,
                         operations.MUSE_READ_WRITE_ENROLLMENT_OPERATION,
                         operations.MUSE_REVOCATION_OPERATION,
+                        operations.MAULWURF_X_ENROLLMENT_OPERATION,
+                        operations.MAULWURF_X_REVOCATION_OPERATION,
                     },
                     set(missing["operations"]),
                 )
