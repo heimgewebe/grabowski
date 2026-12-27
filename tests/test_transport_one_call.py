@@ -359,6 +359,25 @@ class TransportAssertionTests(unittest.TestCase):
 
 
 class TransportIngressTests(unittest.TestCase):
+    def test_ingress_drain_finishes_inside_service_stop_budget(self) -> None:
+        import configparser
+
+        unit = configparser.ConfigParser(interpolation=None)
+        unit.read(ROOT / "systemd/grabowski-transport-ingress.service.example")
+        budget = unit.getint("Service", "TimeoutStopSec")
+        run = mock.Mock()
+        with (
+            mock.patch.dict(sys.modules, {"uvicorn": SimpleNamespace(run=run)}),
+            mock.patch.object(sys, "argv", ["grabowski_transport_ingress"]),
+            mock.patch.object(ingress, "_read_private_token", return_value=SECRET),
+            mock.patch.object(ingress, "build_app"),
+        ):
+            ingress.main()
+        run.assert_called_once()
+        grace = run.call_args.kwargs["timeout_graceful_shutdown"]
+        self.assertGreater(grace, 0)
+        self.assertLessEqual(grace, budget - 2)
+
     class FakeRequest:
         def __init__(
             self,

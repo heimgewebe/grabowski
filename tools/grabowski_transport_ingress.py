@@ -1010,7 +1010,11 @@ def main() -> None:
         selector_file=Path(args.selector_file).expanduser(),
     )
     uvicorn.run(
-        app, host=args.host, port=args.port, log_level="warning", access_log=False
+        # The user unit has TimeoutStopSec=20. Leave time to cancel pending
+        # streams and finish lifespan shutdown before systemd sends SIGKILL.
+        # This applies only on shutdown, never as a live tool deadline.
+        app, host=args.host, port=args.port, log_level="warning", access_log=False,
+        timeout_graceful_shutdown=18,
     )
 
 
