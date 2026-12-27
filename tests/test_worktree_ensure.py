@@ -2664,6 +2664,97 @@ class WorktreeEnsureTests(unittest.TestCase):
                     self.assertEqual(head, self._git(target, "rev-parse", "HEAD").stdout.strip())
                     self.assertEqual("new protected base normal\n", (target / "README.md").read_text())
 
+    def test_native_shallow_pending_replay_requires_original_boundary(self) -> None:
+        import grabowski_work_acquire as acquire
+
+        provider = self.repo
+        repo = self.root / "shallow-replay-repo"
+        self._git(provider, "commit", "--allow-empty", "-m", "shallow seed")
+        self._git(provider, "clone", "--depth=1", provider.as_uri(), str(repo))
+        boundary_path = repo / ".git" / "shallow"
+        boundary = boundary_path.read_bytes()
+        (provider / "README.md").write_text("protected next head\n")
+        self._git(provider, "commit", "-am", "protected next head")
+        head = self._git(provider, "rev-parse", "HEAD").stdout.strip()
+        target = self.worktree_root / "shallow-replay"
+        params = {
+            "source_kind": "github_issue", "source_id": "test/repo#41",
+            "controller_actor": "test:controller", "repo": str(repo),
+            "base_head": head, "branch": "feat/shallow-replay",
+            "target_path": str(target), "purpose": "shallow native replay fixture",
+            "artifact_class": "implementation-worktree",
+            "retention_until_unix": self.retention_until,
+            "idempotency_key": "fresh-shallow-replay-boundary", "ttl_seconds": 3600,
+        }
+        original_runner = grips._default_command_runner
+        fetches = []
+
+        def fixture_transport(path, argv, **kwargs):
+            result = subprocess.run(
+                ["git", "-C", str(path), *argv], capture_output=True, text=True, check=False,
+            )
+            if "fetch" in argv:
+                self.assertEqual(0, result.returncode, result.stderr)
+                fetches.append(argv)
+                boundary_path.write_bytes(boundary + head.encode("ascii") + b"\n")
+            return {"returncode": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
+
+        def ensure(parameters, runner, inspect_resource, **kwargs):
+            return worktree_ensure.ensure_worktree(
+                parameters, runner, inspect_resource,
+                assess_admission=lambda **kw: {
+                    "decision": "execute",
+                    "system_convergence_plan": worktree_ensure.work_admission.plan_system_convergence(
+                        parameters["system_convergence"]
+                    ),
+                },
+                record_friction=self._record_friction, resolve_friction=self._resolve_friction,
+                **kwargs,
+            )
+
+        with patch.dict(os.environ, {
+            "GRABOWSKI_WORK_LANE_ROOT": str(self.root / "lanes"),
+            "GRABOWSKI_WORKTREE_ENSURE_RECEIPT_ROOT": str(self.receipt_root),
+            "GROSSER_ADLER_STATE_ROOT": str(self.root / "adler-native"),
+        }), patch.object(
+            grips, "_validate_remote_materialization_target", return_value=str(provider),
+        ), patch.object(grips, "_default_command_runner", side_effect=fixture_transport):
+            def invoke():
+                return acquire.acquire_work(params, ensure_worktree_fn=ensure, runner=original_runner)
+
+            first = invoke()
+            self.assertEqual("outcome_unknown", first["state"], first)
+            self.assertIn("shallow boundary changed", first["error"])
+            self.assertEqual("pending", first["object_import"]["state"])
+            snapshot = first["object_import"]["preimage"]["shallow_snapshot"]
+            self.assertEqual("true", snapshot["state"])
+            self.assertTrue(acquire._exact_import_object_present(repo, head))
+            self.assertFalse(target.exists())
+
+            # The exact object is already available, but the boundary differs.
+            # The pending replay must not skip the durable baseline comparison.
+            second = invoke()
+            self.assertEqual("outcome_unknown", second["state"], second)
+            self.assertIn("preimage drifted", second["error"])
+            self.assertEqual(first["object_import"], second["object_import"])
+            self.assertFalse(target.exists())
+            self.assertEqual(1, len(fetches))
+
+            # A legacy preimage can recover a full repository only.
+            legacy = dict(first["object_import"]["preimage"])
+            legacy.pop("shallow_snapshot")
+            self.assertFalse(acquire._fresh_base_import_scope_matches(legacy, first["object_import"]["preimage"]))
+            self.assertTrue(acquire._fresh_base_import_scope_matches(legacy, {**legacy, "shallow_snapshot": {"state": "false"}}))
+
+            # Fixture-only restoration of the original boundary demonstrates
+            # that the legitimate object-presence replay does not refetch.
+            boundary_path.write_bytes(boundary)
+            restored = invoke()
+            self.assertEqual("ready", restored["state"], restored)
+            self.assertEqual(head, self._git(target, "rev-parse", "HEAD").stdout.strip())
+            self.assertEqual(boundary, boundary_path.read_bytes())
+            self.assertEqual(1, len(fetches))
+
     def test_native_fresh_lane_materializes_exact_protected_base_object(self) -> None:
         import grabowski_work_acquire as acquire
 

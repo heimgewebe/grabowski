@@ -4961,6 +4961,41 @@ class _FreshBaseImportObsolete(RuntimeError):
         self.resolution = resolution
 
 
+def _exact_import_shallow_snapshot(
+    repo: Path, runner: Callable[..., dict[str, Any]],
+) -> dict[str, Any]:
+    """Bind the shallow boundary for both immediate checks and pending replay."""
+    shallow = runner(repo, ["rev-parse", "--is-shallow-repository"])
+    state = str(shallow.get("stdout", "")).strip()
+    if (
+        shallow.get("returncode") != 0 or shallow.get("timed_out") is True
+        or shallow.get("stdout_truncated") is True or state not in {"false", "true"}
+    ):
+        raise RuntimeError("exact object import shallow state unavailable")
+    if state == "false":
+        return {"state": state}
+    observed = runner(repo, ["rev-parse", "--path-format=absolute", "--git-path", "shallow"])
+    path = Path(str(observed.get("stdout", "")).strip())
+    if (
+        observed.get("returncode") != 0 or observed.get("timed_out") is True
+        or observed.get("stdout_truncated") is True or not path.is_absolute()
+        or path.is_symlink() or not path.is_file()
+    ):
+        raise RuntimeError("exact object import shallow boundary unavailable")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise RuntimeError("exact object import shallow boundary unavailable")
+        content = stream.read(1024 * 1024 + 1)
+    if not content or len(content) > 1024 * 1024 or any(
+        SHA40_RE.fullmatch(line.decode("ascii")) is None for line in content.splitlines()
+    ):
+        raise RuntimeError("exact object import shallow boundary invalid")
+    return {
+        "state": state, "path": str(path), "sha256": hashlib.sha256(content).hexdigest(),
+        "bytes": len(content),
+    }
+
+
 def _materialize_exact_remote_object(
     inputs: dict[str, Any], *, source_branch: str,
     before_fetch: Callable[[], None], reuse_present: bool = False,
@@ -4973,49 +5008,15 @@ def _materialize_exact_remote_object(
     receipt: dict[str, Any] = {"checks": []}
     runner = grips._default_command_runner
     remote = grips._validate_remote_materialization_target(repo, "origin", receipt, runner)
-    shallow = runner(repo, ["rev-parse", "--is-shallow-repository"])
-    shallow_state = str(shallow.get("stdout", "")).strip()
-    if (
-        shallow.get("returncode") != 0 or shallow.get("timed_out") is True
-        or shallow.get("stdout_truncated") is True or shallow_state not in {"false", "true"}
-    ):
-        raise RuntimeError("exact object import shallow state unavailable")
-    if shallow_state == "true" and source_branch != "main":
+    boundary_before = _exact_import_shallow_snapshot(repo, runner)
+    if boundary_before["state"] == "true" and source_branch != "main":
         raise RuntimeError("exact object import requires a non-shallow repository")
 
-    def shallow_boundary() -> tuple[Path, bytes]:
-        observed = runner(repo, ["rev-parse", "--path-format=absolute", "--git-path", "shallow"])
-        path = Path(str(observed.get("stdout", "")).strip())
-        if (
-            observed.get("returncode") != 0 or observed.get("timed_out") is True
-            or observed.get("stdout_truncated") is True or not path.is_absolute()
-            or path.is_symlink() or not path.is_file()
-        ):
-            raise RuntimeError("exact object import shallow boundary unavailable")
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-                raise RuntimeError("exact object import shallow boundary unavailable")
-            content = stream.read(1024 * 1024 + 1)
-        if not content or len(content) > 1024 * 1024 or any(
-            SHA40_RE.fullmatch(line.decode("ascii")) is None for line in content.splitlines()
-        ):
-            raise RuntimeError("exact object import shallow boundary invalid")
-        return path, content
-
     # Fresh protected-main materialization needs object identity, not a
-    # full-ancestry assertion. Preserve the existing shallow boundary exactly
-    # as the published-head object importer does; successor handoff remains
-    # restricted to full repositories.
-    boundary_before = shallow_boundary() if shallow_state == "true" else None
-
+    # full-ancestry assertion. Preserve the existing shallow boundary exactly;
+    # successor handoff remains restricted to full repositories.
     def verify_shallow_boundary() -> None:
-        after = runner(repo, ["rev-parse", "--is-shallow-repository"])
-        if (
-            after.get("returncode") != 0 or after.get("timed_out") is True
-            or after.get("stdout_truncated") is True
-            or str(after.get("stdout", "")).strip() != shallow_state
-            or (boundary_before is not None and shallow_boundary() != boundary_before)
-        ):
+        if _exact_import_shallow_snapshot(repo, runner) != boundary_before:
             raise RuntimeError("exact object import shallow boundary changed or unverified")
 
     observed_head = grips._remote_materialization_head(
@@ -5112,16 +5113,22 @@ def _fresh_base_import_preimage(inputs: dict[str, Any]) -> dict[str, Any]:
         "physical_checkout": physical_checkout.capture_physical_checkout_identity(repo),
         "canonical_head": read(["rev-parse", "--verify", "HEAD"]).strip(),
         "target_path": str(target), "branch": branch,
+        "shallow_snapshot": _exact_import_shallow_snapshot(repo, _git_runner),
     }
 
 
 def _fresh_base_import_scope_matches(left: dict[str, Any], right: dict[str, Any]) -> bool:
-    # The canonical HEAD is historical observation, not checkout identity.
-    # Retain it in the original journal without binding recovery to its value.
-    return (
-        {key: value for key, value in left.items() if key != "canonical_head"}
-        == {key: value for key, value in right.items() if key != "canonical_head"}
-    )
+    # Canonical HEAD is historical observation, not checkout identity.
+    # Bind shallow metadata before a fetch so pending replay cannot bless a
+    # changed boundary merely because the requested object is now present.
+    # Legacy journals predate shallow admission and therefore bind full
+    # repositories only; a missing field is never accepted for shallow state.
+    def normalized(value: dict[str, Any]) -> dict[str, Any]:
+        scope = {key: item for key, item in value.items() if key != "canonical_head"}
+        scope.setdefault("shallow_snapshot", {"state": "false"})
+        return scope
+
+    return normalized(left) == normalized(right)
 
 
 def _fresh_base_import_has_inner_receipt(
