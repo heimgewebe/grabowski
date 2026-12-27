@@ -316,8 +316,14 @@ def _selector_lock(
 ):
     _validate_private_parent(path, create=create_parent)
     lock_path = path.parent / f".{path.name}.lock"
-    flags = os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
-    descriptor = os.open(lock_path, flags, 0o600)
+    # The publisher creates the private lock; ingress readers only need a
+    # shared flock on that same inode, including on a read-only mount.
+    access = (os.O_RDWR | os.O_CREAT) if exclusive else os.O_RDONLY
+    flags = access | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(lock_path, flags, 0o600)
+    except OSError as exc:
+        raise IngressConfigurationError("routing selector lock unavailable") from exc
     try:
         metadata = os.fstat(descriptor)
         if (
