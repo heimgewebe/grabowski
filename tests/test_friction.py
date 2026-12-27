@@ -2251,6 +2251,70 @@ class FrictionFailureRuntimeTests(unittest.TestCase):
         self.assertEqual(probe["completed_stop_invocation_count"], 1)
         self.assertEqual(probe["qualified_planned_stop_invocation_count"], 0)
 
+    def test_response_warning_dispatcher_context_is_scoped_and_effect_free(self) -> None:
+        module = self._load_module()
+        scope = dict(tunnel_id="private-tunnel", client_instance_id="private-client",
+                     cmd_request_id="private-command", request_id="private-request",
+                     rpc_request_id="openai-mcp-discover", tunnel_request_id="private-channel")
+        warning = dict(component="controlplane", msg="response already fulfilled or unknown request")
+        reply = dict(
+            component="dispatcher",
+            msg="dispatcher received MCP upstream error; posted error response to control plane",
+            rpc_method="server/discover", failure_source="target_http", upstream_status=400,
+            upstream_response_received=True, status_code=400,
+        )
+        forward = dict(component="dispatcher", msg="dispatcher forwarded command to MCP server")
+
+        def row(payload, boot="a", invocation="b"):
+            return {"_BOOT_ID": boot * 32, "_SYSTEMD_INVOCATION_ID": invocation * 32,
+                    "MESSAGE": json.dumps({**scope, **payload})}
+
+        def probe(*rows, truncated=False):
+            module._run_diagnostic_command = lambda *args, **kwargs: {
+                "returncode": 0, "timed_out": False, "stderr": "",
+                "stdout": "".join(json.dumps(r) + "\n" for r in rows),
+                "stdout_truncated": truncated, "stderr_truncated": False,
+            }
+            result = module._journal_transport_probe("tunnel-client-grabowski.service", 25)
+            self.assertNotIn("private-", json.dumps(result))
+            return result
+
+        w, d = row(warning), row(reply)
+        result = probe(w, d)
+        self.assertEqual(result["discovery_rejections"], 1)
+        self.assertEqual(result["transport_error_count"], 2)
+        self.assertEqual(result["transport_health_state"], "unavailable_suspected")
+        lifecycle = result["response_lifecycle"]
+        self.assertEqual(lifecycle["classification_counts"], {"duplicate_or_unknown_response": 1})
+        self.assertEqual(lifecycle["samples"][0]["dispatcher_context"], "discovery_http_400")
+        self.assertEqual(lifecycle["rejection_context_counts"], {"discovery_http_400": 1})
+
+        for rpc in (1, -1):
+            sent = {**scope, **forward, "rpc_request_id": rpc}
+            del sent["tunnel_request_id"]
+            f = {**row({}), "MESSAGE": json.dumps(sent)}
+            result = probe(f, row(dict(warning, rpc_request_id=rpc)))
+            self.assertEqual(result["response_lifecycle"]["rejection_context_counts"],
+                             {"forwarded_effect_unknown": 1})
+            self.assertEqual(result["response_delivery"]["terminal_delivery_count"], 0)
+
+        for rows in (
+            (w,), (d, w, d), (w, d, row(forward)), (w, row(reply, boot="c")),
+            (w, row(reply, invocation="c")), (w, row(dict(reply, rpc_method="tools/call"))),
+            (w, row(dict(reply, upstream_response_received=False))),
+            (row(dict(warning, rpc_request_id=1)), row(dict(forward, rpc_request_id=True))),
+            (row(dict(warning, rpc_request_id=1)), row(dict(forward, rpc_request_id="1"))),
+            (row(dict(warning, rpc_request_id="²")), d),
+            *((w, row({**reply, field: "other"})) for field in scope),
+            *((row({**warning, field: ""}), row({**reply, field: ""})) for field in scope),
+        ):
+            self.assertEqual(probe(*rows)["response_lifecycle"]["rejection_context_counts"],
+                             {"unattributed": 1})
+        self.assertEqual(probe(w, d, truncated=True)["response_lifecycle"]["rejection_context_counts"],
+                         {"unattributed": 1})
+        self.assertEqual(probe(w, d, w)["response_lifecycle"]["rejection_context_counts"],
+                         {"unattributed": 2})
+
     def test_discovery_replies_and_poll_backoff_have_distinct_evidence(self) -> None:
         module = self._load_module()
 
