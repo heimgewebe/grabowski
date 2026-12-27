@@ -203,6 +203,76 @@ def _fake_resources() -> types.ModuleType:
 
 
 class UserServiceCoordinationTests(unittest.TestCase):
+    def test_ingress_drain_returns_before_completion_and_reconciles_without_replay(self) -> None:
+        unit = "grabowski-transport-ingress.service"
+        for action in ("stop", "restart"):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as root:
+                fragment = str(Path(root) / unit)
+                keys = [f"service:user-systemd:{unit}", f"path:{fragment}"]
+                before = _reconciliation(fragment=fragment) + "InvocationID=old\nMainPID=12\nResult=success\n"
+                pending = _reconciliation(fragment=fragment, job="42", active_state="deactivating")
+                final = _reconciliation(
+                    fragment=fragment, active_state="inactive" if action == "stop" else "active",
+                ) + ("InvocationID=\nMainPID=0\nResult=success\n" if action == "stop"
+                     else "InvocationID=new\nMainPID=34\nResult=success\n")
+                with (
+                    patch.object(real_resources, "RESOURCE_DB", Path(root) / "resources.sqlite3"),
+                    patch.dict(sys.modules, {"grabowski_resources": real_resources}),
+                    patch.object(operator, "_require_operator_capability"),
+                    patch.object(operator, "_require_operator_mutation") as admission,
+                    patch.object(operator, "_run", side_effect=[
+                        _result(stdout=fragment + "\n"), _result(stdout=before), _result(),
+                        _result(stdout=pending), _result(stdout=final), _result(stdout=final),
+                    ]) as run,
+                ):
+                    result = operator.grabowski_user_service(unit, action)
+                    admission.assert_any_call("user_service_control", service=unit)
+                    self.assertEqual(run.call_count, 3)
+                    self.assertEqual(run.call_args.args[0],
+                                     ["systemctl", "--user", action, "--no-block", unit])
+                    self.assertIsNone(result["returncode"])
+                    self.assertTrue(result["outcome_unknown"])
+                    coord = result["user_service_coordination"]
+                    self.assertEqual(coord["status"], "ingress_job_submitted")
+                    self.assertFalse(coord["action_result_observed"])
+                    self.assertFalse(coord["retry_allowed"])
+                    self.assertEqual(coord["pre_action_state"]["InvocationID"], "old")
+                    self.assertEqual(coord["lease_release_state"], "released")
+                    self.assertFalse(real_resources.inspect_resources(keys))
+                    self.assertEqual(real_resources.user_systemd_uncertainty_status(keys)["fence_id"],
+                                     coord["uncertainty_fence_id"])
+                    readback = coord["readback"]
+                    self.assertEqual(operator.grabowski_user_service(**readback)["status"], "blocked")
+                    self.assertIsNotNone(real_resources.user_systemd_uncertainty_status(keys))
+                    observed = operator.grabowski_user_service(**readback)
+                    self.assertEqual(observed["status"], "reconciled")
+                    self.assertFalse(observed["service_action_dispatched"])
+                    state = observed["fence_reconciliation"]["reconciliation"]
+                    self.assertEqual(state["Result"], "success")
+                    self.assertIsNone(real_resources.user_systemd_uncertainty_status(keys))
+                    again = operator.grabowski_user_service(**readback)
+                    self.assertEqual(again["status"], "no_active_fence_observed")
+                    self.assertEqual(again["current_unit_state"], state)
+                    self.assertTrue(all(c.args[0][2] == "show" for c in run.call_args_list[3:]))
+                    self.assertIn("--property=InvocationID", run.call_args.args[0])
+
+    def test_ingress_failed_submission_is_not_queued_success(self) -> None:
+        unit = "grabowski-transport-ingress.service"
+        fragment = "/tmp/" + unit
+        with (
+            patch.dict(sys.modules, {"grabowski_resources": _fake_resources()}),
+            patch.object(operator, "_require_operator_capability"),
+            patch.object(operator, "_require_operator_mutation"),
+            patch.object(operator, "_run", side_effect=[
+                _result(stdout=fragment + "\n"), _result(stdout=_reconciliation(fragment=fragment)),
+                _result(returncode=1), _result(stdout=_reconciliation(fragment=fragment)),
+            ]) as run,
+        ):
+            result = operator.grabowski_user_service(unit, "restart")
+        self.assertEqual(result["returncode"], 1)
+        self.assertNotEqual(result["user_service_coordination"]["status"], "ingress_job_submitted")
+        self.assertEqual(sum("restart" in c.args[0] for c in run.call_args_list), 1)
+
     def test_normal_mutation_acquires_unit_and_fragment_before_effect(self) -> None:
         fragment = "/home/alex/.config/systemd/user/demo.service"
         resources = _fake_resources()

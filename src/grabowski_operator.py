@@ -9767,7 +9767,11 @@ def _user_systemd_fragment_path(name: str) -> Path | None:
     return _normalize_user_systemd_fragment_path(name, stdout)
 
 
+_PRIMARY_USER_INGRESS = "grabowski-transport-ingress.service"
+
+
 def _user_systemd_reconciliation_state(name: str) -> dict[str, str]:
+    extra = ("InvocationID", "MainPID", "Result") if name == _PRIMARY_USER_INGRESS else ()
     result = _run(
         [
             "systemctl",
@@ -9782,6 +9786,7 @@ def _user_systemd_reconciliation_state(name: str) -> dict[str, str]:
             "--property=UnitFileState",
             "--property=Job",
             "--property=FragmentPath",
+            *(f"--property={key}" for key in extra),
         ],
         cwd=HOME,
         timeout_seconds=_USER_SYSTEMD_RECONCILIATION_TIMEOUT_SECONDS,
@@ -9805,7 +9810,8 @@ def _user_systemd_reconciliation_state(name: str) -> dict[str, str]:
         )
     return {
         property_name: properties[property_name]
-        for property_name in _USER_SYSTEMD_RECONCILIATION_PROPERTIES
+        for property_name in (*_USER_SYSTEMD_RECONCILIATION_PROPERTIES, *extra)
+        if property_name in properties
     }
 
 
@@ -10544,7 +10550,13 @@ def _run_mutating_user_systemd_unit(
             },
         )
 
+    # Waiting for the ingress to drain can wait on this very MCP response.
+    # Ask the manager for admission only. Keep the existing durable fence until
+    # a subsequent reconciliation observes the terminal job.
+    deferred = name == _PRIMARY_USER_INGRESS and action in {"restart", "stop"}
     action_argv = ["systemctl", "--user", action]
+    if deferred:
+        action_argv.append("--no-block")
     if replace_pending_job:
         action_argv.append("--job-mode=replace")
     action_argv.append(name)
@@ -10567,6 +10579,29 @@ def _run_mutating_user_systemd_unit(
         or action_result.get("timed_out") is True
         or action_result.get("returncode") != 0
     )
+    if deferred and not uncertain_transport:
+        return _user_systemd_release_after_unknown_outcome(
+            resources,
+            owner_id=owner_id,
+            resource_keys=resource_keys,
+            lease_snapshots=lease_snapshots,
+            result=_user_systemd_unknown_result(None),
+            coordination={
+                "status": "ingress_job_submitted",
+                "dispatch_accepted": True,
+                "action_result_observed": False,
+                "retry_allowed": False,
+                "requires_readback_before_next_attempt": True,
+                "durable_fence_active": True,
+                "uncertainty_fence_id": fence["fence_id"],
+                "lease_owner_id": owner_id,
+                "resource_keys": list(resource_keys),
+                "pre_action_state": pre_action_state,
+                "stop_replaced_pending_job": replace_pending_job,
+                "handoff": "durable_fence_requires_terminal_systemd_readback",
+                "readback": {"unit": name, "action": "reconcile"},
+            },
+        )
     requires_terminal_reconciliation = uncertain_transport or replace_pending_job
     if not requires_terminal_reconciliation:
         assert action_result is not None
@@ -10791,6 +10826,10 @@ def grabowski_user_service(
                 ),
                 "service_action_dispatched": False,
                 "fence_reconciliation": prior,
+                # A lost response can be read back again after the fence cleared.
+                # A current observation alone does not prove a previous action.
+                **({"current_unit_state": _user_systemd_reconciliation_state(name)}
+                   if name == _PRIMARY_USER_INGRESS and prior is None else {}),
             }
         return _run_mutating_user_systemd_unit(name, action)
 
