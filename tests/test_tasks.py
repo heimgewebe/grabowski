@@ -15972,6 +15972,59 @@ class TaskTests(unittest.TestCase):
                         self.assertEqual("outcome_unknown", lookup(resource_keys=["host:heim-pc"])["status"])
                 dispatch.assert_called_once()
 
+    def test_lost_start_readback_separates_original_from_verified_retry(self) -> None:
+        identity = self._operation_identity_fixture()
+        args = dict(host="local", argv=["/bin/echo", "build"], cwd=str(self.root))
+        start = dict(**args, resume_policy="manual", operation_identity=identity)
+
+        def recover(**changes):
+            return asyncio.run(tasks._grabowski_task_start_tool(
+                **{**args, **changes}, operation_identity={"readback": identity}, view="compact",
+            ))
+
+        with (
+            patch.object(tasks.fleet, "fleet_host", return_value=LOCAL_HOST),
+            patch.object(tasks, "_dispatch", return_value=_launcher()) as dispatch,
+            patch.object(tasks.base, "_append_audit"),
+            patch.object(tasks, "_require_recovery_gate", return_value={"checked_at_unix": 123}),
+        ):
+            original = tasks.grabowski_task_start(**start)["task"]["task_id"]
+            tasks._set_state(original, "signalled", observation={
+                "state": "signalled", "observed_at_unix": tasks._now(),
+            })
+            retry = tasks.grabowski_task_start(
+                **start, supersedes_task_id=original, force_new_reason="prior boot ended",
+            )["task"]["task_id"]
+            self.assertEqual("ambiguous", recover()["reason"])
+            completed = tasks._set_state(retry, "completed", observation={
+                "state": "completed", "observed_at_unix": tasks._now(),
+            })
+            with patch.object(tasks, "grabowski_task_start", side_effect=AssertionError):
+                reply = recover()
+                self.assertEqual("original_task_with_completed_retry", reply["status"])
+                self.assertEqual(original, reply["task"]["task_id"])
+                self.assertEqual("signalled", reply["task"]["state"])
+                self.assertEqual({"task_id": retry, "state": "completed", "attempt": 1,
+                                  "lifecycle_receipt_sha256": completed["lifecycle_receipt_sha256"]},
+                                 reply["completed_retry"])
+                self.assertTrue(reply["no_process_started"])
+                self.assertFalse(reply["retry_authorized"])
+                self.assertEqual("outcome_unknown", recover(argv=["/bin/echo", "other"])["status"])
+                source, result = tasks._row_raw(original), tasks._row_raw(retry)
+                for key in ("start_input_sha256", "operation_retry_binding"):
+                    launcher = json.loads(result["launcher_json"])
+                    launcher.pop(key)
+                    drift = dict(result, launcher_json=json.dumps(launcher))
+                    with patch.object(tasks, "_task_readonly_snapshot") as snapshot:
+                        rows = snapshot.return_value.__enter__.return_value.execute.return_value
+                        rows.fetchall.return_value = [drift, source]
+                        self.assertEqual("ambiguous", recover()["reason"])
+                with patch.object(tasks, "_task_readonly_snapshot") as snapshot:
+                    rows = snapshot.return_value.__enter__.return_value.execute.return_value
+                    rows.fetchall.return_value = [result, source, result]
+                    self.assertEqual("ambiguous", recover()["reason"])
+            self.assertEqual(2, dispatch.call_count)
+
     def test_lost_start_readback_refuses_ambiguous_snapshot(self) -> None:
         with (
             patch.object(tasks.fleet, "fleet_host", return_value=LOCAL_HOST),

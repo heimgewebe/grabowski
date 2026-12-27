@@ -15466,6 +15466,56 @@ def _start_input_digest(
     })
 
 
+def _completed_readback_pair(
+    rows: list[sqlite3.Row], identity: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Recognize only a single receipt-bound retry of the identical request."""
+    from grabowski_task_attention import terminal_closeout_plan
+
+    if identity["purpose"].startswith("bureau-dispatch:"):
+        return None
+    original, successor = map(dict, rows)
+    if original.get("state") == "completed":
+        original, successor = successor, original
+    if (original.get("state") not in {"failed", "signalled", "timed_out"}
+            or successor.get("state") != "completed"
+            or original["task_id"] == successor["task_id"]):
+        return None
+    for row in (original, successor):
+        if row["attempt"] != 1 or _persisted_task_operation_identity(row) != identity:
+            return None
+        closeout = terminal_closeout_plan(row)
+        if (not SHA256.fullmatch(str(row.get("lifecycle_receipt_sha256")))
+                or closeout.get("lifecycle_evidence_valid") is not True
+                or closeout.get("outcome_receipt_sha256") != row["lifecycle_receipt_sha256"]):
+            return None
+    before, after = (json.loads(row["launcher_json"]) for row in (original, successor))
+    # An identity alone can be reused with a different command. Require the
+    # stored request, effective argv and actual resource scope to match too.
+    if (before.get("operation_retry_binding") is not None
+            or any(row.get("retry_binding") is not None for row in (before, after))
+            or not before.get("start_input_sha256")
+            or before["start_input_sha256"] != after.get("start_input_sha256")
+            or any(original[key] != successor[key] for key in
+                   ("host", "cwd", "argv_sha256", "argv_json"))
+            or _record_resource_keys(original) != _record_resource_keys(successor)):
+        return None
+    binding = after.get("operation_retry_binding")
+    if not isinstance(binding, dict):
+        return None
+    material = dict(binding)
+    binding_digest = material.pop("binding_sha256", None)
+    if (binding_digest != _sha256_json(material)
+            or material.get("schema_version") != 1
+            or material.get("kind") != "grabowski_operation_identity_retry"
+            or material.get("source_task_id") != original["task_id"]
+            or material.get("source_state") != original["state"]
+            or material.get("source_lifecycle_receipt_sha256") != original["lifecycle_receipt_sha256"]
+            or material.get("source_operation_identity_sha256") != identity["operation_identity_sha256"]):
+        return None
+    return original, successor
+
+
 def _recover_task_start(
     host: str, argv: list[str], cwd: str | None, resource_keys: list[str] | None,
     request: dict[str, Any], view: TaskConsumerView, runtime_python: bool,
@@ -15492,13 +15542,20 @@ def _recover_task_start(
             return connection.execute(
                 "SELECT * FROM tasks WHERE json_valid(launcher_json) AND "
                 "json_extract(launcher_json, '$.operation_identity.operation_identity_sha256')=? "
-                "LIMIT 2", (digest,),
+                "LIMIT 3", (digest,),
             ).fetchall()
 
     rows = matches()
-    if len(rows) != 1:
+    if len(rows) == 2:
+        pair = _completed_readback_pair(rows, identity)
+        if pair is None:
+            return unresolved("ambiguous")
+        record, successor = pair
+    elif len(rows) == 1:
+        record = dict(rows[0])
+        successor = None
+    else:
         return unresolved("ambiguous" if rows else "not_observed")
-    record = dict(rows[0])
     if (_persisted_task_operation_identity(record) != identity
             or record["host"] != host or record["cwd"] != directory
             or record["attempt"] != 1):
@@ -15525,6 +15582,14 @@ def _recover_task_start(
             return unresolved("attempt_changed")
     else:
         task = _public(record)
+    if successor is not None:
+        _require_reused_task_target_identity(successor)
+        # Keep the original outcome intact. Never present a retry as attempt one
+        # of the lost request or return the retry's launcher or command.
+        return {**envelope, "status": "original_task_with_completed_retry",
+                "task": _task_consumer_projection(task, view),
+                "completed_retry": {key: successor[key] for key in
+                                    ("task_id", "state", "attempt", "lifecycle_receipt_sha256")}}
     return {**envelope, "status": "original_task",
             "task": _task_consumer_projection(task, view)}
 
