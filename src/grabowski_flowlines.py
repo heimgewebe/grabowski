@@ -600,7 +600,7 @@ def _failure_navigation(
             elif (tool_name == "grabowski_terminal_run"
                   and message.startswith("typed read route required before mutation transport: ")):
                 # Accept only the producer's exact redirect for this same command.
-                from grabowski_operator import _terminal_typed_read_redirect
+                from grabowski_operator_core import _terminal_typed_read_redirect
 
                 supplied = {k: v for k, v in arguments.items() if k not in ("reason", "user_intent")}
                 route = _terminal_typed_read_redirect(tool_name, supplied)
