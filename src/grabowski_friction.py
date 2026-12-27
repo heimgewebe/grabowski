@@ -1531,6 +1531,8 @@ def _journal_transport_probe(unit: str, max_lines: int, *, scope: str = "user") 
     forwarded_request_identities: set[str] = set()
     terminal_delivery_request_identities: set[str] = set()
     transport_error_count = 0
+    upstream_phases: Counter[str] = Counter()
+    last_upstream_failure = None
     planned_lifecycle_issue_count = 0
     last_transport_error_microseconds: int | None = None
     activity_events: list[tuple[int | None, str]] = []
@@ -1652,6 +1654,36 @@ def _journal_transport_probe(unit: str, max_lines: int, *, scope: str = "user") 
         if not event["error_domains"]:
             continue
         transport_error_count += 1
+        # The bounded sample list may already be full of discovery rejections.
+        # Attribute a phase to this reply only, never to a neighbouring request.
+        if "upstream_http" in domains:
+            payload = _journal_record_payload(parsed[i])
+            status = payload.get("upstream_status")
+            if (
+                event["component"] == "dispatcher"
+                and payload.get("msg") == "dispatcher received MCP upstream error; posted error response to control plane"
+                and payload.get("failure_source") == "target_http"
+                and payload.get("upstream_response_received") is True
+                and type(status) is int and 500 <= status <= 599
+                and type(payload.get("status_code")) is int and payload["status_code"] == status
+                and event["http_statuses"] == [status]
+            ):
+                method = payload.get("rpc_method")
+                phase = method if method in ("server/discover", "initialize", "tools/list", "tools/call") else "unattributed"
+                upstream_phases[phase] += 1
+                last_upstream_failure = {
+                    "phase": phase,
+                    "http_status": status,
+                    "realtime_microseconds": event["realtime_microseconds"],
+                    "invocation_id": event["invocation_id"],
+                    "request_identity_sha256": event["request_identity_sha256"],
+                    "next_action": (
+                        "Read back the original operation before considering any retry."
+                        if phase in ("tools/call", "unattributed")
+                        else "Verify connector readiness. This reply does not determine the outcome of a tool call."
+                    ),
+                    "retry_authorized": False,
+                }
         event_microseconds = event["realtime_microseconds"]
         if event_microseconds is not None:
             last_transport_error_microseconds = max(
@@ -1726,6 +1758,8 @@ def _journal_transport_probe(unit: str, max_lines: int, *, scope: str = "user") 
         "parsed_records": len(parsed),
         "invalid_json_records": invalid_json_records,
         "discovery_rejections": discovery_rejections,
+        "upstream_5xx_phase_counts": dict(sorted(upstream_phases.items())),
+        "last_upstream_5xx": last_upstream_failure,
         "last_poll_backoff": last_poll_backoff,
         "transport_error_count": transport_error_count,
         "journal_window_complete": journal_window_complete,

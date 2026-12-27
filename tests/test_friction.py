@@ -2381,6 +2381,36 @@ class FrictionFailureRuntimeTests(unittest.TestCase):
         self.assertEqual(mixed["transport_health_state"], "unavailable_suspected")
         self.assertEqual(mixed["discovery_rejections"], 1)
 
+        def upstream(**overrides):
+            fields = dict(component="dispatcher", rpc_method="initialize", status_code=503,
+                          failure_source="target_http", upstream_status=503, upstream_response_received=True)
+            return row(800, "dispatcher received MCP upstream error; posted error response to control plane",
+                       **{**fields, **overrides})
+
+        # A rare bootstrap failure must survive saturation by ordinary 400s.
+        full = probe(*([discovery] * module.CONNECTOR_DIAGNOSTIC_SAMPLE_LIMIT), upstream(), discovery)
+        self.assertTrue(full["error_samples_truncated"])
+        self.assertEqual(full["upstream_5xx_phase_counts"], {"initialize": 1})
+        self.assertEqual(full["transport_error_count"], module.CONNECTOR_DIAGNOSTIC_SAMPLE_LIMIT + 2)
+        last = full["last_upstream_5xx"]
+        self.assertEqual((last["http_status"], last["phase"]), (503, "initialize"))
+        self.assertIn("readiness", last["next_action"])
+        self.assertFalse(last["retry_authorized"])
+        self.assertEqual(full["transport_health_state"], "unavailable_suspected")
+        for bad in ({"failure_source": "other"}, {"status_code": 502}, {"upstream_status": "503"},
+                    {"upstream_response_received": False}, {"component": "other"}, {"http": {"status_code": 504}}):
+            with self.subTest(bad=bad):
+                rejected = probe(upstream(**bad))
+                self.assertIsNone(rejected["last_upstream_5xx"])
+                self.assertEqual(rejected["upstream_5xx_phase_counts"], {})
+                self.assertGreater(rejected["transport_error_count"], 0)
+        calls = probe(upstream(rpc_method=["private"]), upstream(rpc_method="private"),
+                      upstream(rpc_method="tools/call", status_code=504, upstream_status=504))
+        self.assertEqual(calls["upstream_5xx_phase_counts"], {"tools/call": 1, "unattributed": 2})
+        self.assertNotIn("private", json.dumps(calls))
+        self.assertIn("original operation", calls["last_upstream_5xx"]["next_action"])
+        self.assertFalse(calls["last_upstream_5xx"]["retry_authorized"])
+
         failure = row(1000, "poll failed; backing off", retry_in_ms=60000,
                       status_code=504, error_message="do-not-emit")
         recovered = "poller recovered; polling operational"
