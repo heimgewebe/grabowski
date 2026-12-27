@@ -2369,22 +2369,28 @@ def propose_next_grip_from_friction(events: list[dict[str, Any]]) -> dict[str, A
     # Unidentified reports remain diagnostic, but cannot satisfy recurrence.
     # Exclude contradictory IDs from all proposal patterns.
     observations = distinct + unidentified
-    grouped: dict[str, list[dict[str, Any]]] = {
-        pattern: [] for pattern in FRICTION_PROPOSAL_PATTERNS
-    }
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
     matched_event_count = 0
     for event in observations:
         failure_class = classify_friction_event(event)
         patterns = _proposal_pattern_hits(event, failure_class)
         if patterns:
             matched_event_count += 1
+        # A pattern is not an incident identity. Keep unversioned history
+        # separate and never expose free-form report text in the grouping key.
+        context = ""
+        if event.get("repo_head"):
+            context = hashlib.sha256(json.dumps([
+                event.get("repo_head"), event.get("surface"), event.get("operation"),
+                event.get("failure_code") or event.get("symptom"),
+                event.get("effect_phase"), event.get("caller"),
+            ], sort_keys=True).encode()).hexdigest()
         for pattern in patterns:
-            grouped[pattern].append(event)
+            grouped.setdefault((pattern, context), []).append(event)
 
     groups = [
         _proposal_group(pattern, grouped_events)
-        for pattern, grouped_events in grouped.items()
-        if grouped_events
+        for (pattern, _), grouped_events in grouped.items()
     ]
     recommendations = [
         recommendation
@@ -2529,6 +2535,15 @@ def record_friction_event(
         "resolved": bool(resolved),
         "notes": _clean_notes(notes),
     }
+    # Bind the actual serving process, never infer a past version from disk.
+    identity = getattr(base, "serving_process_identity", None)
+    if callable(identity):
+        try:
+            head = identity().get("process_repo_head")
+        except (OSError, RuntimeError, ValueError):
+            head = None
+        if isinstance(head, str) and re.fullmatch(r"[a-f0-9]{40}", head):
+            event["repo_head"] = head
     _append_jsonl(FRICTION_LOG, event)
     base._append_audit({
         "timestamp_unix": event["recorded_at_unix"],

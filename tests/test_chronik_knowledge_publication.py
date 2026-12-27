@@ -145,6 +145,28 @@ class PublicationTests(unittest.TestCase):
                 self.assertFalse(result["outcome_unknown"])
                 self.assertEqual(self.capture_calls, 0)
 
+    def test_capture_diagnostic_requires_a_complete_prewrite_refusal(self):
+        diagnostic = dict(kind="chronik.capture.rejected.v1", phase="before_write",
+                          code="statement_length", field="statement", limit=900)
+
+        def publish(error, **changes):
+            execution = dict(returncode=2, stdout="", stderr=json.dumps(error) + "\n")
+            return self.publish(capture=lambda *_: {**execution, **changes})
+
+        self.assertEqual(publish(diagnostic)["validation_error"], "statement_length")
+        self.assertEqual(publish(dict(diagnostic, code="record_key", field="record_key",
+                                      limit=None))["validation_error"], "record_key")
+        for changed in (dict(phase="unknown"), dict(kind="unknown"), dict(code="unknown"),
+                        dict(field="record_key"), dict(limit=True), dict(limit=None), dict(limit=901),
+                        dict(extra="private")):
+            result = publish({**diagnostic, **changed})
+            self.assertTrue(result["outcome_unknown"])
+            self.assertNotIn("private", json.dumps(result))
+        duplicate = '{"phase":"unknown",' + json.dumps(diagnostic)[1:] + "\n"
+        for change in (dict(timed_out=True), dict(stderr_truncated=True), dict(stderr=duplicate),
+                       dict(stdout="partial"), dict(returncode=1)):
+            self.assertTrue(publish(diagnostic, **change)["outcome_unknown"])
+
     def test_exact_canonical_validation_error_is_not_uncertainty(self):
         for diagnostic in ("invalid subject reference", "invalid evidence reference",
                            "subject.repo contains forbidden raw or credential-like data"):

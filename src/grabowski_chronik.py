@@ -1684,6 +1684,46 @@ def _knowledge_capture_validation_error(execution: Any) -> str | None:
     stderr = execution.get("stderr")
     if not isinstance(stderr, str):
         return None
+    if stderr.startswith("{"):
+        # A partial, contradictory or unknown refusal still requires readback.
+        if len(stderr) > 512 or stderr.count("\n") != 1 or not stderr.endswith("\n"):
+            return None
+        try:
+            pairs = json.loads(stderr, object_pairs_hook=list)
+            if (not isinstance(pairs, list) or len(pairs) != 5
+                    or not all(isinstance(p, tuple) for p in pairs)):
+                return None
+            error = dict(pairs)
+        except (ValueError, RecursionError):
+            return None
+        if (not isinstance(error, dict)
+                or set(error) != {"kind", "phase", "code", "field", "limit"}
+                or error["kind"] != "chronik.capture.rejected.v1"
+                or error["phase"] != "before_write"
+                or not isinstance(error["code"], str) or not isinstance(error["field"], str)):
+            return None
+        code, field, limit = error["code"], error["field"], error["limit"]
+        if limit is not None:
+            if type(limit) is not int or not 1 <= limit <= 16384:
+                return None
+            if (code, field, limit) == ("record_size", "record", 16384):
+                return code
+            if code == "statement_length" and limit != 900:
+                return None
+            return code if _KNOWLEDGE_LENGTH_CATEGORIES.get(field) == code else None
+        if field.startswith("subject.") and field[8:] in ChronikKnowledgeSubject.__annotations__:
+            if code == "subject_reference":
+                return code
+        fields = {
+            "record_key": "record_key", "timestamp": "ts", "statement": "statement",
+            "knowledge_type": "knowledge_type", "epistemic_status": "epistemic_status",
+            "evidence_references": "evidence_refs", "evidence_reference": "evidence_ref",
+            "evidence_reference_form": "evidence_ref", "evidence_beyond_origin": "evidence_refs",
+            "subject_pr_number": "subject.pr_number", "subject_component": "subject.component",
+            "subject_fields": "subject", "relations": "relations",
+        }
+        return code if fields.get(code) == field else None
+    # Compatibility with the exact legacy CLI diagnostics during rolling upgrades.
     prefix = "chronik-knowledge: ValueError: "
     if not stderr.startswith(prefix) or not stderr.endswith("\n"):
         return None

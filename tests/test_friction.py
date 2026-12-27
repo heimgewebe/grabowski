@@ -209,6 +209,32 @@ class FrictionFailureRuntimeTests(unittest.TestCase):
         self.assertIsNone(evidence["provider_decision_verified"])
         self.assertIsNone(evidence["runtime_ingress_verified"])
 
+    def test_proposal_recurrence_is_scoped_to_its_serving_context(self) -> None:
+        module = self._load_module()
+        module.base.serving_process_identity = lambda: {
+            "process_repo_head": "a" * 40, "manifest_repo_head": "b" * 40}
+        module.record_friction_event(kind="operator_bug", surface="runtime",
+                                     operation="captain receipt", symptom="missing receipt field")
+        first = json.loads(module.FRICTION_LOG.read_text().splitlines()[-1])
+        self.assertEqual(first["repo_head"], "a" * 40)
+        from jsonschema import Draft202012Validator
+
+        schema = json.loads((ROOT / "contracts/operator-friction-event.v1.schema.json").read_text())
+        validator = Draft202012Validator(schema)
+        validator.validate(first)
+        validator.validate({k: v for k, v in first.items() if k != "repo_head"})
+        for invalid in ("a" * 8, "z" * 40, "a" * 40 + "\n", None):
+            self.assertFalse(validator.is_valid(dict(first, repo_head=invalid)))
+        self.assertFalse(validator.is_valid(dict(first, unknown=True)))
+        other = dict(first, event_id="other")
+        proposals = module.propose_next_grip_from_friction
+        self.assertTrue(proposals([first, other])["has_recommendations"])
+        for mismatch in ({"repo_head": "b" * 40}, {"repo_head": None},
+                         {"operation": "other receipt"}, {"caller": "different"},
+                         {"failure_code": "other"}, {"effect_phase": "after_write"},
+                         {"symptom": "different receipt failure"}):
+            self.assertFalse(proposals([first, {**other, **mismatch}])["has_recommendations"])
+
     def test_exact_duplicate_reports_cannot_create_recurrence(self) -> None:
         module = self._load_module()
         event = {

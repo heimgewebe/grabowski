@@ -16316,6 +16316,7 @@ def grabowski_chronik_knowledge_publish(
     def capture_executor(argv: list[str], cwd: Path) -> dict[str, Any]:
         return operator._run(
             argv, cwd=cwd, timeout_seconds=CHRONIK_CLI_TIMEOUT_SECONDS,
+            environment={**operator._safe_environment(), "CHRONIK_CAPTURE_DIAGNOSTICS": "json-v1"},
             max_output_bytes=CHRONIK_CLI_MAX_OUTPUT_BYTES,
         )
 
