@@ -2897,6 +2897,92 @@ class NativeAppReleaseTests(unittest.TestCase):
                                                        retry_reason="different conditions"))
             start.assert_not_called()
 
+    def test_build_shutdown_requires_nested_manager_jobs_in_previous_boot(self):
+        unit = f"grabowski-task-{TASK_ID}-a1.service"
+        invocation = "e" * 32
+        proof = dict(source="systemd-journal-terminal-v1", unit=unit, argv_sha256=IDENTITY,
+                     invocation_id=invocation, service_result="success", exit_code="killed", exit_status="TERM")
+        task = dict(task_id=TASK_ID, attempt=1, host="heim-pc", systemd_scope="user",
+                    authoritative_unit=unit, argv_sha256=IDENTITY, last_observation={"exit_evidence": proof})
+        manager = f"user@{native.os.getuid()}.service"
+        rows = []
+        for pid, name, job, kind, done in [
+                ("1", manager, 1, "start", True),
+                ("42", unit, 10, "start", False), ("42", unit, 10, "start", True),
+                ("1", manager, 8, "stop", False), ("42", unit, 21, "stop", False),
+                ("42", unit, 21, "stop", True), ("42", "shutdown.target", 20, "start", True),
+                ("1", manager, 8, "stop", True), ("1", "reboot.target", 7, "start", True)]:
+            row = {"_PID": pid, "_BOOT_ID": "f" * 32, "__MONOTONIC_TIMESTAMP": str(len(rows)),
+                   "JOB_TYPE": kind, "JOB_ID": str(job), "UNIT" if pid == "1" else "USER_UNIT": name}
+            if name == unit:
+                row["USER_INVOCATION_ID"] = invocation
+            if done:
+                row["JOB_RESULT"] = "done"
+            rows.append(row)
+
+        def classify(records):
+            data = b"\n".join(json.dumps(row).encode() for row in records)
+            with patch.object(native.subprocess, "run", return_value=Mock(stdout=data)) as run:
+                result = native._build_shutdown(task)
+                self.assertIn("--boot=-1", run.call_args.args[0])
+                return result
+
+        self.assertEqual("f" * 32, classify(rows))
+        for index in range(1, len(rows)):
+            self.assertIsNone(classify(rows[:index] + rows[index+1:]))
+        for index, field, value in [(4, "USER_INVOCATION_ID", "b"*32), (5, "JOB_ID", "22"),
+                                    (6, "JOB_ID", "23"), (7, "JOB_RESULT", "failed"),
+                                    (8, "_BOOT_ID", "a"*32), (8, "JOB_ID", "9")]:
+            with patch.dict(rows[index], {field: value}):
+                self.assertIsNone(classify(rows))
+        with patch.object(native.subprocess, "run", side_effect=OSError):
+            self.assertIsNone(native._build_shutdown(task))
+        with patch.dict(proof, exit_status="KILL"):
+            self.assertIsNone(native._build_shutdown(task))
+
+    def test_only_one_bound_shutdown_rebuild_and_no_release_retry(self):
+        _, _, automatic, _ = self.run_release(parameters={"automatic": "true"})
+        kwargs = automatic.call_args.kwargs
+        self.assertTrue(callable(kwargs["recovery_ready"]))
+        _, _, manual, _ = self.run_release()
+        self.assertIsNone(manual.call_args.kwargs["recovery_ready"])
+        _, _, release, _ = self.run_release(package=self.package, parameters={"automatic": "true"})
+        self.assertNotIn("recovery_ready", release.call_args.kwargs)
+        ready = kwargs["recovery_ready"] = Mock(return_value=True)
+        identity = {"purpose": kwargs["purpose"]}
+        identity.update(repository_head=REV, source_fingerprint_sha256=IDENTITY,
+                        scope_sha256=native._canonical_digest(kwargs["keys"]))
+        launcher = {"operation_identity": native.tasks._normalize_task_operation_identity(
+            identity, cwd=str(self.repo))}
+        prior = dict(task_id=TASK_ID, resume_policy="manual", launcher_json=json.dumps(launcher))
+        observed = dict(task_id=TASK_ID, state="signalled", argv=["build"], cwd=str(self.repo),
+                        resource_keys=kwargs["keys"], runtime_seconds=5700)
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(native.tasks, "_latest_task_for_operation_identity", return_value=prior))
+            stack.enter_context(patch.object(native.tasks, "grabowski_task_status", return_value=observed))
+            proof = stack.enter_context(patch.object(native, "_build_shutdown", return_value=None))
+            start = stack.enter_context(patch.object(native.tasks, "grabowski_task_start",
+                                                     return_value={"task": {"state": "running"}}))
+            self.assertEqual(observed, native._app_task(self.op, **kwargs))
+            proof.return_value = "f"*32
+            ready.return_value = False
+            self.assertEqual(observed, native._app_task(self.op, **kwargs))
+            ready.return_value = True
+            for change in ({"start_allowed": False}, {"recovery_ready": None},
+                           {"purpose": "native operator application release"}, {"argv": ["other"]}):
+                self.assertEqual(observed, native._app_task(self.op, **{**kwargs, **change}))
+            start.assert_not_called()
+            self.assertEqual("running", native._app_task(self.op, **kwargs)["state"])
+            self.assertEqual(TASK_ID, start.call_args.kwargs["supersedes_task_id"])
+            self.assertEqual(native._BOOT_RETRY, start.call_args.kwargs["force_new_reason"])
+            self.assertNotIn("supersedes_receipt_sha256", start.call_args.kwargs)
+            launcher["operation_retry_binding"] = {"force_new_reason": native._BOOT_RETRY}
+            prior["launcher_json"] = json.dumps(launcher)
+            for state in ("failed", "signalled", "running", "completed", "outcome_unknown"):
+                observed["state"] = state
+                self.assertEqual(observed, native._app_task(self.op, **kwargs))
+            start.assert_called_once()
+
     def test_native_app_release_retry_intent_is_semantic_and_optional(self):
         self.assertEqual("", native._app_retry_reason({}))
         self.assertEqual("corrected package build", native._app_retry_reason(

@@ -2799,10 +2799,78 @@ def _app_build_package(plan: dict[str, Any]) -> Path | None:
     return package
 
 
+_BOOT_RETRY = "one native package rebuild after verified system shutdown"
+
+
+def _build_shutdown(task: dict[str, Any]) -> str | None:
+    """Require the exact invocation inside the previous boot's manager teardown."""
+    unit = f"grabowski-task-{task['task_id']}-a1.service"
+    proof = (task.get("last_observation") or {}).get("exit_evidence") or {}
+    invocation = proof.get("invocation_id")
+    if (task.get("attempt") != 1 or task.get("host") != "heim-pc"
+            or task.get("authoritative_unit") != unit or task.get("systemd_scope") != "user"
+            or proof.get("source") != "systemd-journal-terminal-v1" or proof.get("unit") != unit
+            or not task.get("argv_sha256") or proof.get("argv_sha256") != task["argv_sha256"]
+            or not isinstance(invocation, str) or not re.fullmatch("[0-9a-f]{32}", invocation)
+            or (proof.get("service_result"), proof.get("exit_code"), proof.get("exit_status"))
+            != ("success", "killed", "TERM")):
+        return None
+    uid = os.getuid()
+    manager = f"user@{uid}.service"
+    # No free-form logs, wall-clock proximity, or guessed task IDs. Require
+    # both managers, completed stop jobs and the system shutdown transaction.
+    try:
+        log = subprocess.run([
+            "/run/current-system/sw/bin/journalctl", "--boot=-1", "--no-pager", "-n", "32",
+            "-o", "json", "--output-fields=_PID,UNIT,USER_UNIT,USER_INVOCATION_ID,JOB_ID,JOB_TYPE,JOB_RESULT",
+            "_PID=1", "UNIT=" + manager, "UNIT=reboot.target", "UNIT=poweroff.target",
+            "+", "_COMM=systemd", f"_UID={uid}", "_SYSTEMD_UNIT=" + manager,
+            "_SYSTEMD_USER_UNIT=init.scope", "USER_UNIT=" + unit, "USER_UNIT=shutdown.target",
+        ], capture_output=True, check=True, timeout=8)
+        rows = [json.loads(line) for line in log.stdout.splitlines()]
+        jobs = [row for row in rows if row.get("JOB_TYPE")
+                and not (row.get("UNIT") == manager and row["JOB_TYPE"] == "start")]
+        if len(rows) >= 32 or len(jobs) != 8:
+            return None
+        begin, running, down, stopping, stopped, shutdown, gone, end = jobs
+        boot = begin["_BOOT_ID"]
+        if (not re.fullmatch("[0-9a-f]{32}", boot)
+                or any(row["_BOOT_ID"] != boot for row in jobs)
+                or any(int(a["__MONOTONIC_TIMESTAMP"]) >= int(b["__MONOTONIC_TIMESTAMP"])
+                       for a, b in zip(jobs, jobs[1:]))):
+            return None
+        if any(row["_PID"] != "1" for row in (down, gone, end)):
+            return None
+        if any(row["_PID"] != begin["_PID"] or row["USER_UNIT"] != unit
+               or row["USER_INVOCATION_ID"] != invocation for row in (begin, running, stopping, stopped)):
+            return None
+        if (shutdown["_PID"] != begin["_PID"] or shutdown["USER_UNIT"] != "shutdown.target"
+                or down["UNIT"] != manager or gone["UNIT"] != manager
+                or end["UNIT"] not in ("reboot.target", "poweroff.target")):
+            return None
+        for first, last, action in ((begin, running, "start"), (down, gone, "stop"),
+                                    (stopping, stopped, "stop")):
+            if (not first["JOB_ID"] or first["JOB_ID"] != last["JOB_ID"]
+                    or first["JOB_TYPE"] != action or last["JOB_TYPE"] != action
+                    or "JOB_RESULT" in first or last["JOB_RESULT"] != "done"):
+                return None
+        if any(row["JOB_TYPE"] != "start" or row["JOB_RESULT"] != "done" for row in (shutdown, end)):
+            return None
+        # Both shutdown jobs must already have been allocated before their
+        # corresponding stop jobs. Reject a stop queued before teardown.
+        if not (int(begin["JOB_ID"]) < int(shutdown["JOB_ID"]) < int(stopping["JOB_ID"])
+                and int(end["JOB_ID"]) < int(down["JOB_ID"])):
+            return None
+        return boot
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
+        return None
+
+
 def _app_task(operator: Any, *, argv: list[str], cwd: Path, keys: list[str],
               revision: str, fingerprint: str, purpose: str,
               runtime_seconds: int, start_allowed: bool = True,
-              retry_reason: str = "") -> dict[str, Any] | None:
+              retry_reason: str = "",
+              recovery_ready: Callable[[], bool] | None = None) -> dict[str, Any] | None:
     # Keep one existing Task identity per exact phase. Do not rely on the
     # generic short successful-reuse window for a lost release response.
     # An explicit retry uses the Task owner's existing predecessor-bound
@@ -2814,16 +2882,24 @@ def _app_task(operator: Any, *, argv: list[str], cwd: Path, keys: list[str],
     retry = {}
     if prior is not None:
         observed = tasks.grabowski_task_status(str(prior["task_id"]))
-        if (not start_allowed or not retry_reason or observed["state"] != "failed"
-                or prior.get("resume_policy") != "manual"):
+        if not start_allowed or not retry_reason or prior.get("resume_policy") != "manual":
             return observed
-        # The same explanation must not authorize repeated failed attempts.
-        # The existing Task owner binds the original terminal receipt and
-        # verified lease release under its mutation lock.
         launcher = json.loads(prior.get("launcher_json") or "{}")
         previous_retry = launcher.get("operation_retry_binding") or {}
-        if previous_retry.get("force_new_reason") == retry_reason:
+        if observed["state"] == "signalled" and recovery_ready is not None:
+            if (purpose != "native operator package build" or previous_retry
+                    or launcher.get("retry_binding") or launcher.get("operation_identity") != normalized
+                    or observed.get("task_id") != prior["task_id"] or observed.get("argv") != argv
+                    or observed.get("cwd") != str(cwd) or observed.get("resource_keys") != keys
+                    or observed.get("runtime_seconds") != runtime_seconds
+                    or not _build_shutdown(observed) or not recovery_ready()):
+                return observed
+            retry_reason = _BOOT_RETRY
+        elif (observed["state"] != "failed" or previous_retry.get("force_new_reason") == retry_reason
+              or (recovery_ready is not None and previous_retry.get("force_new_reason") == _BOOT_RETRY)):
             return observed
+        # Task owner verifies terminal receipt, lease release and latest
+        # predecessor under the mutation lock, including stale concurrent retries.
         retry = {"supersedes_task_id": observed["task_id"], "force_new_reason": retry_reason}
     if not start_allowed:
         return None
@@ -3039,12 +3115,27 @@ def app_release(operator: Any, parameters: dict[str, str] | None,
             argv, plan = _app_build_plan(repo, revision, target, desired)
             package = _app_build_package(plan)
             if package is None:
+                def recovery_ready() -> bool:
+                    # Revalidate after the journal read. Never retry activation,
+                    # rollback, an already realized output or a changed plan.
+                    if (_protected_app_revision(operator) != target or _protected_revision(operator) != revision
+                            or _live_boot_identity() != live or _APP_PROFILE.resolve(strict=True) != profile
+                            or _app_rollback_hold() is not None or _app_release_manager(live, automatic=True) != manager
+                            or not _checkout_matches(operator, repo, revision)):
+                        return False
+                    command, fresh = _app_build_plan(repo, revision, target, desired)
+                    return (command == argv and fresh["identity_sha256"] == plan["identity_sha256"]
+                            and not fresh["blocked"] and _app_build_package(fresh) is None
+                            and _app_realized_desired_package(live, desired, deriver, target) is None
+                            and not os.path.lexists(fence))
+
                 build = _app_task(operator, argv=argv, cwd=repo,
                                   keys=sorted(["path:" + str(repo), "path:" + plan["state_root"]]),
                                   revision=revision, fingerprint=plan["identity_sha256"],
                                   purpose="native operator package build", runtime_seconds=5700,
                                   start_allowed=not plan["blocked"] and not os.path.lexists(plan["active_fence"]),
-                                  retry_reason=retry_reason)
+                                  retry_reason=retry_reason,
+                                  recovery_ready=recovery_ready if automatic else None)
                 if build is None:
                     return result("build_budget_blocked" if plan["blocked"] else "build_reconciliation_required")
                 if build["state"] in _ACTIVE:
