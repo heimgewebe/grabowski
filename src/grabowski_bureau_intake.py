@@ -1562,6 +1562,9 @@ def grabowski_bureau_task_find(
             )) or (" conflicts with " in reason and " held by " in reason)
             for reason in normalized_reasons
         )
+        interactive = "execution is interactive-agent/review-before-effect" in normalized_reasons
+        missing = [reason.removeprefix("missing capabilities: ") for reason in normalized_reasons
+                   if reason.startswith("missing capabilities: ")]
         if effective_state in {"verified", "cancelled", "superseded"}:
             next_action = "terminal; do not claim"
         elif "invalid acceptance contract" in reason_text:
@@ -1572,6 +1575,10 @@ def grabowski_bureau_task_find(
             next_action = "inspect reported contention before atomic pickup"
         elif effective_state == "ready" and pr_observation == "unavailable":
             next_action = "inspect reported PR observation failure before atomic pickup"
+        elif effective_state == "ready" and (interactive or missing):
+            role = "interactive agent for review before effect" if interactive else "authorized worker"
+            needs = " with capabilities " + ", ".join(missing)[:200] if missing else ""
+            next_action = f"route to {role}{needs} for fresh PR/lease checks before pickup"
         elif effective_state == "ready":
             next_action = "attempt task-bound atomic pickup with fresh PR/lease checks"
         else:
