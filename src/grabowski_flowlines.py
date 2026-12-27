@@ -597,6 +597,48 @@ def _failure_navigation(
             elif message.startswith(("Resource is leased: ", "Resource is durably fenced by uncertain user-systemd state: ")):
                 kind, code = "fail_closed_gate", "resource-conflict"
                 action = "Inspect the exact blocking resource and its owner before continuing."
+            elif (tool_name == "grabowski_terminal_run"
+                  and message.startswith("typed read route required before mutation transport: ")):
+                # Accept only the producer's exact redirect for this same command.
+                from grabowski_operator import _terminal_typed_read_redirect
+
+                supplied = {k: v for k, v in arguments.items() if k not in ("reason", "user_intent")}
+                route = _terminal_typed_read_redirect(tool_name, supplied)
+                if route and message == (
+                    "typed read route required before mutation transport: "
+                    + json.dumps(route, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                ):
+                    kind, code = "ci_contract", "typed-read-route-required"
+                    action = "Check access to the indicated read route. Do not retry the terminal command."
+                    name = route["typed_tool"]
+                    tool = manager.get_tool(name) if manager is not None else None
+                    if (getattr(getattr(tool, "annotations", None), "readOnlyHint", None) is True
+                            and alternative_allowed is not None
+                            and alternative_allowed(name, route["typed_arguments"])):
+                        alternative = name
+                        action = "Use the typed read and exact range in the original diagnostic."
+            elif (
+                tool_name == "grabowski_task_start"
+                and arguments.get("runtime_python") is True
+                and message in (
+                    "runtime_python=True requires local transport; select a remote interpreter explicitly",
+                    "runtime_python=True requires the operator home or a local Grabowski checkout; "
+                    "select the project interpreter explicitly",
+                    "Grabowski runtime Python is unavailable",
+                )
+            ):
+                kind = "execution_context"
+                if message.startswith("runtime_python=True requires local transport"):
+                    code = "runtime-python-remote"
+                    action = "Verify the interpreter on the remote host. Keep the requested host and worktree."
+                elif message.startswith("runtime_python=True requires the operator home"):
+                    code = "runtime-python-project"
+                    action = "Use the project interpreter in this checkout. Select runtime_python=false for the host Python."
+                else:
+                    code = "runtime-python-unavailable"
+                    action = "Check the installed Grabowski runtime before launching a dependent task."
+                if arguments.get("operation_identity") is not None:
+                    action = "Reconcile the original operation with unchanged inputs before changing interpreter."
             elif (
                 tool_name == "grabowski_task_start"
                 and message == "Task argv appears to contain secret material"
