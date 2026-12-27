@@ -171,6 +171,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 
 directory = sys.argv[1]
 limit = int(sys.argv[2])
@@ -294,15 +295,36 @@ def pump(pipe, descriptor, stream):
     finally:
         pipe.close()
 
+# Same lifetime and permissions as private output. Never an exit receipt.
+def mark(phase, pid=0, status=0):
+    try:
+        invocation = os.environ.get("INVOCATION_ID", "")
+        if len(invocation) != 32:
+            return
+        data = f"{invocation} {phase} {pid} {status} {started} {spawned} {time.monotonic_ns()}"
+        os.setxattr(stderr_fd, "user.grabowski.phase.v1", data.encode("ascii"))
+    except (OSError, AttributeError, UnicodeError):
+        pass
+
+
+started = time.monotonic_ns()
+spawned = 0
 try:
-    child = subprocess.Popen(
-        command,
-        stdin=None,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        bufsize=0,
-        close_fds=True,
-    )
+    mark("launch")
+    try:
+        child = subprocess.Popen(
+            command,
+            stdin=None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+            close_fds=True,
+        )
+    except OSError as exc:
+        mark("spawn_error", status=exc.errno or 0)
+        raise
+    spawned = time.monotonic_ns()
+    mark("running", child.pid)
     stdout_thread = threading.Thread(
         target=pump, args=(child.stdout, stdout_fd, "stdout")
     )
@@ -312,6 +334,7 @@ try:
     stdout_thread.start()
     stderr_thread.start()
     returncode = child.wait()
+    mark("exited", child.pid, returncode)
     stdout_thread.join()
     stderr_thread.join()
     if errors:
@@ -3349,6 +3372,36 @@ def _unqualified_python_index(command: list[str]) -> int | None:
             continue
         return index if item in {"python", "python3"} else None
     return None
+
+
+def _native_test_request(argv: list[str]) -> bool:
+    return (
+        len(argv) == 9
+        and argv[:-1] == ["python3", "-B", "-m", "unittest", "discover", "-s", "tests", "-p"]
+        and re.fullmatch(r"test_[a-zA-Z0-9_]+\.py", argv[-1]) is not None
+    )
+
+
+def _native_test_runtime(
+    argv: list[str], cwd: str, target: dict[str, Any], identity: dict[str, Any] | None,
+) -> bool:
+    """Resolve the project's MCP dependency before discovery can import test code."""
+    if (not _native_test_request(argv) or target.get("transport") != "local"
+            or not isinstance(identity, dict) or not _is_local_grabowski_checkout(cwd)):
+        return False
+    root = Path(cwd)
+    test = root / "tests" / argv[-1]
+    if test.parent.is_symlink() or test.is_symlink() or not test.is_file():
+        return False
+    result = operator._run(
+        ["git", "-C", cwd, "rev-parse", "--show-toplevel", "HEAD"],
+        cwd=operator.HOME, timeout_seconds=5, max_output_bytes=4096,
+    )
+    return (
+        result.get("returncode") == 0 and not result.get("timed_out")
+        and not result.get("stdout_truncated")
+        and str(result.get("stdout", "")).splitlines() == [cwd, identity.get("repository_head")]
+    )
 
 
 def _bind_grabowski_runtime_python(
@@ -6837,6 +6890,67 @@ def _revalidate_local_task_output_root(
         raise RuntimeError("task output parent changed identity during read")
 
 
+def _task_phase_sample(descriptor: int, record: dict[str, Any]) -> dict[str, Any]:
+    """Bounded diagnostic hint only. The child shares our UID, never infer authority."""
+    try:
+        data = os.getxattr(descriptor, "user.grabowski.phase.v1")
+        if len(data) > 160:
+            return {}
+        sample = re.fullmatch(
+            rb"([0-9a-f]{32}) (launch|spawn_error|running|exited) ([0-9]{1,10}) "
+            rb"(-?[0-9]{1,5}) ([0-9]{1,19}) ([0-9]{1,19}) ([0-9]{1,19})", data,
+        )
+        launcher = json.loads(record.get("launcher_json") or "{}")
+        ids = re.findall(r"invocation ID: ([0-9a-fA-F]{32})\b", launcher.get("stderr", ""))
+        if not sample or len(ids) != 1 or ids[0] == "0"*32 or ids[0].lower() != sample[1].decode():
+            return {}
+        phase = sample[2].decode()
+        pid, status, start, spawned, last = map(int, sample.groups()[2:])
+        if not 0 < start <= last:
+            return {}
+        result = {"invocation_id": ids[0].lower(), "last_phase": phase,
+                  "capture_elapsed_ns": last - start}
+        if phase in {"launch", "spawn_error"}:
+            if pid or spawned or not 0 <= status <= 4095 or bool(status) != (phase == "spawn_error"):
+                return {}
+            return {**result, "spawn_errno": status} if status else result
+        if not (0 < pid <= 4194304 and start <= spawned <= last):
+            return {}
+        if not -64 <= status <= 255 or (phase == "running" and status):
+            return {}
+        result.update(child_pid=pid, spawn_elapsed_ns=spawned - start)
+        if phase == "exited":
+            result.update(child_returncode=status, child_elapsed_ns=last - spawned)
+        return result
+    except (OSError, AttributeError, TypeError, ValueError):
+        return {}
+
+
+def _task_diagnostic_context(
+    record: dict[str, Any], sample: dict[str, Any], stderr: str,
+) -> dict[str, Any]:
+    """Separate worker context from log reader timing. Never replay a command."""
+    context = {
+        "attempt": record.get("attempt"), "state": record.get("state"),
+        "cwd": operator._redact(str(record.get("cwd", ""))),
+        "runtime_limit_seconds": record.get("runtime_seconds"),
+        "last_phase": "unknown", **sample,
+    }
+    try:
+        observation = json.loads(record.get("last_observation_json") or "{}")
+        if (observation.get("properties", {}).get("Result") == "timeout"
+                or observation.get("exit_evidence", {}).get("service_result") == "timeout"):
+            context["observed_timeout"] = "systemd"
+    except (ValueError, TypeError, AttributeError):
+        pass
+    if record.get("state") == "failed" and (
+        "from mcp.server.fastmcp import FastMCP\nModuleNotFoundError: No module named 'mcp'"
+        in stderr
+    ):
+        context["stderr_hint"] = "fastmcp_import_missing_mcp"
+    return context
+
+
 def _read_local_task_output_files(
     record: dict[str, Any], max_lines: int
 ) -> dict[str, Any] | None:
@@ -6878,6 +6992,7 @@ def _read_local_task_output_files(
                 or opened_directory.st_nlink < 1
             ):
                 raise RuntimeError("task output directory identity is unsafe")
+            sample = {}
             captured: dict[str, tuple[str, bool]] = {}
             for stream in ("stdout", "stderr"):
                 path = paths[stream]
@@ -6914,6 +7029,11 @@ def _read_local_task_output_files(
                             f"task {stream} output identity is unsafe"
                         )
                     value = _task_output_tail_fd(descriptor, max_lines)
+                    if stream == "stderr":
+                        sample = _task_phase_sample(descriptor, record)
+                        diagnostic_tail = value[0]
+                        if max_lines < 32 and value[1] and record.get("state") == "failed":
+                            diagnostic_tail = _task_output_tail_fd(descriptor, 32)[0]
                     after = os.fstat(descriptor)
                     linked_after = os.stat(
                         path.name, dir_fd=directory_fd, follow_symlinks=False
@@ -6944,7 +7064,7 @@ def _read_local_task_output_files(
                     "task output directory changed identity during read"
                 )
             _revalidate_local_task_output_root(root, root_fd, opened_root)
-            return _task_output_public_result(
+            result = _task_output_public_result(
                 record,
                 max_lines=max_lines,
                 stdout=captured["stdout"][0],
@@ -6954,6 +7074,8 @@ def _read_local_task_output_files(
                 duration_seconds=time.monotonic() - started,
                 reader="local-descriptor-v1",
             )
+            result["worker"] = _task_diagnostic_context(record, sample, diagnostic_tail)
+            return result
         finally:
             os.close(directory_fd)
     finally:
@@ -10007,7 +10129,7 @@ def grabowski_task_start(
     chronik_component: str = "",
     chronik_bureau_task_id: str = "",
     chronik_pr_number: int | None = None,
-    runtime_python: bool = False,
+    runtime_python: bool | None = False,
     route_evidence: dict[str, Any] | None = None,
     operation_identity: dict[str, Any] | None = None,
     supersedes_task_id: str = "",
@@ -10104,7 +10226,8 @@ def grabowski_task_start(
         command,
         target=target,
         cwd=working_directory,
-        enabled=runtime_python,
+        enabled=(_native_test_runtime(command, working_directory, target, operation_identity)
+                 if runtime_python is None else runtime_python),
     )
     mutating_agent_workspace = _mutating_agent_workspace(
         host,
@@ -15457,7 +15580,7 @@ def _start_isolated_agent(
 
 
 def _start_input_digest(
-    argv: list[str], requested: list[str], runtime_python: bool,
+    argv: list[str], requested: list[str], runtime_python: bool | None,
     effective_argv_sha256: str, effective_keys: list[str],
 ) -> str:
     return _sha256_json({
@@ -15518,7 +15641,7 @@ def _completed_readback_pair(
 
 def _recover_task_start(
     host: str, argv: list[str], cwd: str | None, resource_keys: list[str] | None,
-    request: dict[str, Any], view: TaskConsumerView, runtime_python: bool,
+    request: dict[str, Any], view: TaskConsumerView, runtime_python: bool | None,
 ) -> dict[str, Any]:
     """Resolve one lost reply. No fall-through to admission, even on a miss."""
     if set(request) != {"readback"} or not isinstance(request["readback"], dict):
@@ -15566,9 +15689,12 @@ def _recover_task_start(
         return unresolved("stored_command_mismatch")
     launcher = json.loads(record["launcher_json"])
     if "start_input_sha256" in launcher:
-        if launcher["start_input_sha256"] != _start_input_digest(
-            argv, keys, runtime_python, record["argv_sha256"], effective,
-        ):
+        # Old clients omitted a boolean defaulting to False. Permit that legacy
+        # digest only for an unchanged command, never for a projected interpreter.
+        modes = (None, False) if runtime_python is None and stored == argv else (runtime_python,)
+        if not any(launcher["start_input_sha256"] == _start_input_digest(
+            argv, keys, mode, record["argv_sha256"], effective,
+        ) for mode in modes):
             return unresolved("request_or_attempt_mismatch")
     elif runtime_python or stored != argv or effective != keys:
         # Legacy receipts cannot prove transformations. Never infer them.
@@ -15611,7 +15737,7 @@ async def _grabowski_task_start_tool(
     chronik_component: str = "",
     chronik_bureau_task_id: str = "",
     chronik_pr_number: int | None = None,
-    runtime_python: bool = False,
+    runtime_python: bool | None = None,
     route_evidence: dict[str, Any] | None = None,
     operation_identity: dict[str, Any] | None = None,
     supersedes_task_id: str = "",
@@ -15622,6 +15748,10 @@ async def _grabowski_task_start_tool(
     isolated_work: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Start one persistent local or fleet task in its own systemd unit.
+
+    When runtime_python is omitted, only head-bound local Grabowski discovery
+    (python3 -B -m unittest discover -s tests -p test_NAME.py) selects the
+    serving Python automatically. Explicit false always preserves the command.
 
     For a transport-sensitive write supply a unique operation_identity before
     launch. After losing the reply, pass operation_identity={"readback": original}
@@ -15653,6 +15783,8 @@ async def _grabowski_task_start_tool(
     """
     _validate_task_consumer_view(view)
     operator._require_operator_capability("durable_job")
+    if runtime_python is None and not _native_test_request(argv):
+        runtime_python = False
     if isinstance(operation_identity, dict) and "readback" in operation_identity:
         if (isolated_work is not None or supersedes_task_id
                 or supersedes_receipt_sha256 or force_new_reason):
