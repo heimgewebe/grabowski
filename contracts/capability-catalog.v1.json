@@ -1986,7 +1986,7 @@
     },
     {
       "category": "bureau",
-      "description": "Find StateStore-effective Bureau tasks in one repository.\n\nThis is a bounded read-only projection, not an atomic claim or live PR/lease\nassessment. Use grabowski_bureau_pickup_execute for claim authority.",
+      "description": "Find StateStore-effective Bureau tasks in one repository.\n\nstate=\"verifying\" selects runs from the partial status capsule on either host.\nstate=\"verified\" selects tasks on the primary. A missing run proves no absence.\n\nThis is a bounded read-only projection, not an atomic claim or live PR/lease\nassessment. Use grabowski_bureau_pickup_execute for claim authority.",
       "effects": [],
       "id": "grabowski_bureau_task_find",
       "purpose": "Find StateStore-effective Bureau tasks by repository, task ID, title and state without acquiring claims or implying live PR/lease truth.",
