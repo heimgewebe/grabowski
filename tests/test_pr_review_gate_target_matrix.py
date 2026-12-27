@@ -206,7 +206,7 @@ class PrReviewGateTargetMatrixTests(unittest.TestCase):
 
     def test_familiengewebe_bootstrap_missing_or_non_green_check_blocks(self) -> None:
         names = pr_review_gate.BOOTSTRAP_EXPECTED_CHECK_NAMES_BY_REPO["heimgewebe/familiengewebe"]
-        self._assert_non_green_blocks(names)
+        self._assert_non_green_blocks("heimgewebe/familiengewebe", names)
 
     def test_dashboard_bootstrap_requires_node_test_until_base_catalog_exists(self) -> None:
         repo_name = "heimgewebe/heim-pc-dashboard-chatgpt-app"
@@ -224,11 +224,11 @@ class PrReviewGateTargetMatrixTests(unittest.TestCase):
                     ROOT, repo_name=repo_name, head_sha="a" * 40, base_sha="b" * 40,
                 )
                 self.assertEqual(names, expected)
-        self._assert_non_green_blocks(("test",))
+        self._assert_non_green_blocks(repo_name, ("test",))
 
-    def _assert_non_green_blocks(self, names: tuple[str, ...]) -> None:
+    def _assert_non_green_blocks(self, repo_name: str, names: tuple[str, ...]) -> None:
         state = {
-            "repoName": "heimgewebe/familiengewebe",
+            "repoName": repo_name,
             "pr_diff_bypass": True,
             "pr_diff_bypass_reason": "isolated required-check evaluator fixture",
             "pr": {
