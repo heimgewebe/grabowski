@@ -2900,6 +2900,41 @@ def _app_staged_release_supported(live: dict[str, str]) -> bool:
                  or re.search(rb"\bnative-testboot\b", outcome.stdout) is not None))
 
 
+def _app_next_boot_contract_conflict(live: dict[str, str], candidate: Path) -> bool:
+    """Skip a futile automatic start only for a known exact-contract mismatch.
+
+    Mirror the negative case of require_next_boot_compatibility. Missing or
+    unfamiliar evidence leaves the decision to the immutable root unit.
+    """
+    current = live["current"]
+    other = live["profile"] if live["profile"] != current else live["approved"]
+    if current == other:
+        return False
+    try:
+        generator = "etc/systemd/system-generators/grabowski-native-release"
+        paths = [(Path(system) / generator).resolve(strict=True) for system in (current, other)]
+        if paths[0] == paths[1] or not all(re.fullmatch(
+                r"/nix/store/[0-9a-z]{32}-grabowski-native-release-generator", str(p)) for p in paths):
+            return False
+        unit = (Path(other) / "etc/systemd/system/grabowski-operator.service").resolve(strict=True)
+        if not unit.is_relative_to("/nix/store"):
+            return False
+        starts = [line for line in _read(unit).decode().splitlines() if line.startswith("ExecStart=")]
+        if len(starts) != 1:
+            return False
+        match = re.fullmatch(r"ExecStart=(/nix/store/[0-9a-z]{32}-grabowski-operator-[0-9a-f]{8})"
+                             r"/bin/grabowski-operator", starts[0])
+        if not match:
+            return False
+        contract = "share/grabowski/config/runtime-entrypoint.json"
+        files = [base / contract for base in (candidate, Path(match[1]))]
+        if any(path.resolve(strict=True) != path for path in files):
+            return False
+        return _read(files[0]) != _read(files[1])
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def _automatic_retry_reason(now: datetime | None = None) -> str:
     """Hourly retry window for a failed phase in scheduled convergence.
 
@@ -3031,6 +3066,10 @@ def app_release(operator: Any, parameters: dict[str, str] | None,
                 or _live_boot_identity() != live or _APP_PROFILE.resolve(strict=True) != profile
                 or _app_rollback_hold() != hold or _app_release_manager(live, automatic=automatic) != manager):
             return result("release_target_changed")
+        if automatic and _app_next_boot_contract_conflict(live, package):
+            return result("staged_system_executor_required", effect_started=False,
+                          reason_code="next_boot_contract_mismatch",
+                          next_action="Reconcile boot and promotion before automatic release.")
         operator._require_operator_mutation("power_execute", host="heim-pc")
         unit = "grabowski-operator-release@update-auto.service" if automatic else "grabowski-operator-release@update.service"
         command = ["sudo", "-n", "/run/current-system/sw/bin/systemctl", "start", unit]

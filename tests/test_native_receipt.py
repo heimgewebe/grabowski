@@ -2613,6 +2613,50 @@ class NativeAppReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             native.app_release_plan({"revision": REV})
 
+    def test_next_boot_contract_conflict_requires_positive_evidence(self):
+        other = "/nix/store/" + "c" * 32 + "-nixos-system-heim-pc-26.11"
+        staged = dict(self.live, profile=other)
+        testboot = dict(self.live, approved=other)
+        gen = "etc/systemd/system-generators/grabowski-native-release"
+        first, second = [Path("/nix/store/" + c * 32 + "-grabowski-native-release-generator") for c in "ab"]
+        links = {Path(self.booted) / gen: first, Path(other) / gen: second}
+        unit = Path(other) / "etc/systemd/system/grabowski-operator.service"
+        start = f"ExecStart={self.profile}/bin/grabowski-operator\n".encode()
+        contract = "share/grabowski/config/runtime-entrypoint.json"
+        data = {unit: start, self.profile / contract: b"old", self.package / contract: b"new"}
+        conflict = native._app_next_boot_contract_conflict
+        with patch.object(Path, "resolve", lambda p, strict: links.get(p, p)), \
+                patch.object(native, "_read", side_effect=data.__getitem__):
+            self.assertTrue(conflict(staged, self.package))
+            self.assertTrue(conflict(testboot, self.package))
+            self.assertFalse(conflict(self.live, self.package))
+            self.assertFalse(conflict(staged, self.profile))
+            for invalid in (start + start, b"ExecStart=/tmp/operator"):
+                data[unit] = invalid
+                self.assertFalse(conflict(staged, self.package))
+            data[unit] = start
+            links[Path(other) / gen] = first
+            self.assertFalse(conflict(staged, self.package))
+        with patch.object(Path, "resolve", side_effect=FileNotFoundError):
+            self.assertFalse(conflict(staged, self.package))
+
+    def test_automatic_contract_deferral_is_reobserved_and_never_grants_activation(self):
+        staged = dict(self.live, profile="/nix/store/" + "c" * 32 + "-nixos-system-heim-pc-26.11")
+        options = dict(live=staged, package=self.package, staged_supported=True)
+        with patch.object(native, "_app_next_boot_contract_conflict", side_effect=[True, False]) as check:
+            result, _, task, _ = self.run_release(parameters={"automatic": "true"}, **options)
+            self.assertEqual("staged_system_executor_required", result["status"])
+            self.assertEqual("next_boot_contract_mismatch", result["reason_code"])
+            self.assertFalse(result["effect_started"])
+            self.assertFalse(result["success"])
+            task.assert_not_called()
+            check.assert_called_once_with(staged, self.package)
+            for params in ({"automatic": "true"}, None):
+                result, _, task, _ = self.run_release(parameters=params, **options)
+                self.assertEqual("release_pending", result["status"])
+                task.assert_called_once()
+            self.assertEqual(2, check.call_count)
+
     def test_native_app_release_distinguishes_staged_successor_from_testboot(self):
         staged = dict(self.live, profile="/nix/store/" + "c" * 32 + "-nixos-system-heim-pc-26.11")
         result, planner, task, _ = self.run_release(live=staged)
