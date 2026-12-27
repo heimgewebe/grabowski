@@ -1816,6 +1816,21 @@ def _runtime_status_probe() -> dict[str, Any]:
     kill_switch = status.get("kill_switch") if isinstance(status, dict) else {}
     if not isinstance(deployment, dict):
         deployment = {}
+    # Status v3 exposes a minimal runtime instead of a deployment document.
+    # Never fill a partial legacy observation from a different projection.
+    if (isinstance(status, dict) and "deployment" not in status
+            and status.get("schema_version") == 3 and status.get("view") == "minimal"
+            and isinstance(status.get("runtime"), dict)):
+        runtime = status["runtime"]
+        integrity = runtime.get("integrity")
+        deployment = {
+            "completion_status": runtime.get("completion_status"),
+            "repo_head": runtime.get("repo_head"),
+        }
+        if isinstance(integrity, dict):
+            for field in ("runtime_binding_valid", "environment_compatibility_valid", "provenance_valid"):
+                if isinstance(integrity.get(field), bool):
+                    deployment[field] = integrity[field]
     if not isinstance(tool_contract, dict):
         tool_contract = {}
     if not isinstance(kill_switch, dict):

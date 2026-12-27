@@ -2315,6 +2315,35 @@ class FrictionFailureRuntimeTests(unittest.TestCase):
         self.assertEqual(probe(w, d, w)["response_lifecycle"]["rejection_context_counts"],
                          {"unattributed": 2})
 
+    def test_transport_status_reuses_minimal_runtime_without_inventing_evidence(self) -> None:
+        module = self._load_module()
+        status = {
+            "schema_version": 3, "view": "minimal",
+            "runtime": {"repo_head": "a" * 40, "completion_status": "complete",
+                        "integrity": {"runtime_binding_valid": True, "provenance_valid": False,
+                                      "environment_compatibility_valid": "invalid",
+                                      "repo_head_valid": True, "unknown": "private-marker"}},
+        }
+        with patch.object(module.base, "grabowski_status", return_value=status) as fetch:
+            probe = module._runtime_status_probe()
+            fetch.assert_called_once_with()
+            current = probe["deployment"]
+            self.assertEqual(current["repo_head"], "a" * 40)
+            self.assertEqual(current["completion_status"], "complete")
+            self.assertIs(current["runtime_binding_valid"], True)
+            self.assertIs(current["provenance_valid"], False)
+            self.assertIsNone(current["environment_compatibility_valid"])
+            self.assertIsNone(current["source_identity_valid"])
+            self.assertIsNone(probe["kill_switch_engaged"])
+            self.assertNotIn("private-marker", json.dumps(probe))
+            status["deployment"] = {"repo_head": "b" * 40}
+            legacy = module._runtime_status_probe()["deployment"]
+            self.assertEqual(legacy["repo_head"], "b" * 40)
+            self.assertIsNone(legacy["runtime_binding_valid"])
+            del status["deployment"]
+            status["schema_version"] = 4
+            self.assertIsNone(module._runtime_status_probe()["deployment"]["repo_head"])
+
     def test_discovery_replies_and_poll_backoff_have_distinct_evidence(self) -> None:
         module = self._load_module()
 

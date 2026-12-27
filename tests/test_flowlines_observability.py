@@ -292,6 +292,80 @@ class FlowlinesObservabilityTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(nav["retry_unchanged"])
                 self.assertEqual(decorated.content[0], result.content[0])
 
+    def test_runtime_interpreter_context_is_bound_to_the_failed_request(self) -> None:
+        from mcp.types import CallToolResult, TextContent
+
+        tool = "grabowski_task_start"
+        project = ("runtime_python=True requires the operator home or a local Grabowski checkout; "
+                   "select the project interpreter explicitly")
+        remote = "runtime_python=True requires local transport; select a remote interpreter explicitly"
+        missing = "Grabowski runtime Python is unavailable"
+        for name, message, enabled, expected in (
+            (tool, f"Error executing tool {tool}: {project}", True, "runtime-python-project"),
+            (tool, remote, True, "runtime-python-remote"),
+            (tool, missing, True, "runtime-python-unavailable"),
+            (tool, project, False, "mcp-tool-error"),
+            (tool, project + " extra", True, "mcp-tool-error"),
+            ("other_tool", remote, True, "mcp-tool-error"),
+        ):
+            with self.subTest(message=message, name=name, enabled=enabled):
+                result = CallToolResult(isError=True, content=[TextContent(type="text", text=message)])
+                decorated = flowlines._with_failure_navigation(
+                    result, name, {"runtime_python": enabled, "operation_identity": {"purpose": "private-marker"}},
+                    classify=lambda event: event["kind"], manager=None,
+                )
+                nav = decorated.structuredContent["failure_navigation"]
+                self.assertEqual(nav["error_code"], expected)
+                if expected != "mcp-tool-error":
+                    self.assertEqual(nav["failure_class"], "execution_context")
+                    self.assertIn("unchanged inputs", nav["next_action"])
+                self.assertFalse(nav["retry_unchanged"])
+                self.assertFalse(nav["authority_changed"])
+                self.assertNotIn("private-marker", json.dumps(nav))
+                self.assertEqual(decorated.content[0], result.content[0])
+
+    def test_typed_range_redirect_requires_matching_request_and_authorized_reader(self) -> None:
+        from mcp.types import CallToolResult, TextContent
+        from grabowski_operator import _terminal_typed_read_redirect
+
+        tool = "grabowski_terminal_run"
+        path = "/tmp/private-marker"
+        args = {"argv": ["sed", "-n", "2,4p", path]}
+        route = _terminal_typed_read_redirect(tool, args)
+        message = "typed read route required before mutation transport: " + json.dumps(
+            route, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        )
+        for expr, allowed, readonly, reported, expected in (
+            ("2,4p", True, True, {}, "typed-read-route-required"),
+            ("2,4p", False, True, {}, "typed-read-route-required"),
+            ("2,4p", True, False, {}, "typed-read-route-required"),
+            ("2,5p", True, True, {}, "mcp-tool-error"),
+            ("2,4p", True, True, {"failure_class": "connector_transport"}, "connector-transport"),
+        ):
+            with self.subTest(expr=expr, allowed=allowed, readonly=readonly, reported=reported):
+                result = CallToolResult(isError=True, content=[TextContent(type="text", text=message)],
+                                        structuredContent=reported)
+                check = mock.Mock(return_value=allowed)
+                manager = mock.Mock()
+                manager.get_tool.return_value.annotations.readOnlyHint = readonly
+                decorated = flowlines._with_failure_navigation(
+                    result, tool, {"argv": ["sed", "-n", expr, path], "reason": "read"},
+                    classify=lambda event: event["kind"], manager=manager, alternative_allowed=check,
+                )
+                self.assertEqual(decorated.structuredContent, reported)
+                nav = decorated.meta["grabowski/failure_navigation"]
+                self.assertEqual(nav["error_code"], expected)
+                eligible = readonly and expected == "typed-read-route-required"
+                if eligible:
+                    check.assert_called_once_with("grabowski_read_text", {"path": path, "start_line": 2, "max_lines": 3})
+                else:
+                    check.assert_not_called()
+                self.assertEqual(nav["alternative_tool"], "grabowski_read_text" if eligible and allowed else None)
+                self.assertNotIn("private-marker", json.dumps(nav))
+                self.assertFalse(nav["retry_unchanged"])
+                self.assertFalse(nav["authority_changed"])
+                self.assertEqual(decorated.content[0], result.content[0])
+
     def test_failure_navigation_task_input_denial_is_exact_and_non_authorizing(self) -> None:
         from mcp.types import CallToolResult, TextContent
 
