@@ -512,6 +512,63 @@ class TransportIngressTests(unittest.TestCase):
             f"ingress_failure phase=selector status=503 ref={ref}"
         ])
 
+    def test_discovery_version_error_keeps_status_and_request_identity(self):
+        if importlib.util.find_spec("httpx") is None or importlib.util.find_spec("starlette") is None:
+            self.skipTest("runtime HTTP dependencies unavailable")
+        proxy = ingress.TransportIngress(token=SECRET, upstream=ingress.DEFAULT_UPSTREAM,
+                                         runtime_binding_sha256=_runtime_sha256())
+        version = "2026-07-28"
+        rpc = {"jsonrpc": "2.0", "method": "server/discover", "id": 0}
+        message = f"Bad Request: Unsupported protocol version: {version}. Supported versions: 2025-11-25"
+        error = {"jsonrpc": "2.0", "id": "server-error", "error": {"code": -32600, "message": message}}
+        raw = json.dumps(error).encode()
+        body = json.dumps(rpc).encode()
+
+        async def exchange(data=body, reply=raw, status=400, **extra):
+            request = self.FakeRequest([data])
+            request.method = "POST"
+            request.headers["mcp-protocol-version"] = version
+
+            async def chunks():
+                yield reply[:17]
+                yield reply[17:]
+
+            upstream = mock.Mock(status_code=status, headers={"content-type": "application/json", **extra})
+            upstream.aiter_raw.return_value = chunks()
+            upstream.aclose = mock.AsyncMock()
+            with mock.patch("httpx.AsyncClient") as factory:
+                client = factory.return_value
+                client.send = mock.AsyncMock(return_value=upstream)
+                client.aclose = mock.AsyncMock()
+                response = await proxy.proxy(request)
+                self.assertEqual(response.status_code, status)
+                result = b"".join([part async for part in response.body_iterator])
+                await response.background()
+                client.send.assert_awaited_once()
+                upstream.aclose.assert_awaited_once()
+                client.aclose.assert_awaited_once()
+                return result
+
+        ingress._note_discovery_mismatch.cache_clear()
+        self.addCleanup(ingress._note_discovery_mismatch.cache_clear)
+        with self.assertLogs(ingress.__name__, level="WARNING") as capture:
+            for rid in (0, "disc-v3"):
+                result = asyncio.run(exchange(json.dumps(dict(rpc, id=rid)).encode()))
+                self.assertEqual(json.loads(result), dict(error, id=rid))
+        self.assertEqual(len(capture.output), 1)
+        self.assertIn("version=2026-07-28", capture.output[0])
+        self.assertNotIn("disc-v3", capture.output[0])
+        for data in (_tool_body(), body.replace(b'"id": 0', b'"id": 1, "id": 0'),
+                     body.replace(b', "id": 0', b''), body + b' ' * 16384,
+                     json.dumps(dict(rpc, id=True)).encode()):
+            self.assertEqual(asyncio.run(exchange(data)), raw)
+        for reply in (raw.replace(b"server-error", b"other"), raw.replace(b"32600", b"32602"),
+                      raw.replace(b"2026", b"2027"), raw + b" " * 4096, b"not-json",
+                      raw.replace(b'"id":', b'"id": 1, "id":')):
+            self.assertEqual(asyncio.run(exchange(reply=reply)), reply)
+        self.assertEqual(asyncio.run(exchange(status=200)), raw)
+        self.assertEqual(asyncio.run(exchange(**{"content-encoding": "gzip"})), raw)
+
     def test_upstream_failure_reference_cannot_be_spoofed(self) -> None:
         if (importlib.util.find_spec("httpx") is None
                 or importlib.util.find_spec("starlette") is None):
