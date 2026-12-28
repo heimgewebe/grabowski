@@ -670,7 +670,7 @@ def _grok_subscription_auth_status(
             or not isinstance(now, int)
             or isinstance(expires_at, bool)
             or not isinstance(expires_at, int)
-            or expires_at <= now + 30
+            or expires_at <= now + router.GROK_AUTH_EXPIRY_MARGIN_SECONDS
             or isinstance(issued_at, bool)
             or not isinstance(issued_at, int)
             or issued_at > now + 300
@@ -700,6 +700,7 @@ def _grok_subscription_auth_status(
                 "entitlement_verified": tier_verified,
                 "status": "valid" if tier_verified else "tier-unverified",
                 "subscription_tier": contract["plan"] if tier_verified else None,
+                "entitlement_expires_at_unix": expires_at if tier_verified else None,
                 "account_binding_sha256": hashlib.sha256(
                     json.dumps(
                         binding,
@@ -1411,6 +1412,11 @@ def _probe(
         "account_binding_sha256": (
             after_binding if grok_entitlement_verified else None
         ),
+        "entitlement_expires_at_unix": (
+            grok_auth_after.get("entitlement_expires_at_unix")
+            if grok_entitlement_verified
+            else None
+        ),
         "auth_status": grok_auth_after.get("status"),
         "auth_file_identity_sha256": after_auth_identity,
         "models": grok_models,
@@ -1505,6 +1511,17 @@ def _load_mutable_state(
     if value.get("catalog_sha256") != catalog_sha256:
         reset = _default_state(catalog_sha256)
         reset["history"] = value["history"]
+        # A new catalog can invalidate quota measurements, but it does not
+        # lift a recorded Grok denial or release an active session.
+        grok = value["pools"].get("grok-com", {})
+        if not isinstance(grok, dict):
+            raise CodingAgentRouterCliError("Grok pool state must be an object")
+        fields = ("active_sessions", "blocked_reason")
+        if grok.get("status") in ("blocked", "exhausted", "cooldown"):
+            fields += ("status", "reset_at", "cooldown_until")
+        retained = {field: grok[field] for field in fields if field in grok}
+        if retained:
+            reset["pools"]["grok-com"] = retained
         for key in ("provider_auth_attention", "provider_paid_overage"):
             if key in value:
                 reset[key] = value[key]

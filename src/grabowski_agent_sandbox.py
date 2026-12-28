@@ -345,28 +345,42 @@ def _antigravity_command_for_headless_execution(command: list[str]) -> tuple[str
 
 def _canonical_grok_executable() -> Path:
     """Resolve only the owner-controlled versioned native Grok binary."""
-    bin_directory = Path.home() / ".grok" / "bin"
-    controlled_bin = _owner_controlled_directory(bin_directory, "Grok binary directory")
+    grok_root = _owner_controlled_directory(Path.home() / ".grok", "Grok install directory")
+    controlled_bin = _owner_controlled_directory(grok_root / "bin", "Grok binary directory")
     canonical = controlled_bin / "grok"
     try:
         linked = canonical.lstat()
+        if linked.st_uid != os.getuid() or not stat.S_ISLNK(linked.st_mode):
+            raise AgentSandboxError("Grok canonical executable must be an owner-controlled symlink")
+        target = canonical.readlink()
     except OSError as exc:
         raise AgentSandboxError("Grok canonical executable is unavailable") from exc
-    if linked.st_uid != os.getuid() or not stat.S_ISLNK(linked.st_mode):
-        raise AgentSandboxError("Grok canonical executable must be an owner-controlled symlink")
-    executable = _owner_controlled_executable(str(canonical), "Grok executable")
+
+    # Check the link's immediate destination before following any redirects.
+    downloads = grok_root / "downloads"
+    if target.parent in (Path("."), controlled_bin):
+        parent = controlled_bin
+    elif target.parent in (Path("../downloads"), downloads):
+        parent = _owner_controlled_directory(downloads, "Grok downloads directory")
+    else:
+        raise AgentSandboxError("Grok executable must stay inside the versioned native binary directory")
+
+    executable = parent / target.name
     suffix = executable.name.removeprefix("grok-")
     allowed = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
     if (
-        executable.parent != controlled_bin
-        or not executable.name.startswith("grok-")
+        not executable.name.startswith("grok-")
         or not suffix
-        or not suffix[0].isalnum()
+        or suffix[0] not in "0123456789"
         or len(executable.name) > 85
         or any(character not in allowed for character in suffix)
+        or executable.is_symlink()
     ):
         raise AgentSandboxError("Grok executable must stay inside the versioned native binary directory")
-    return executable
+    resolved = _owner_controlled_executable(str(canonical), "Grok executable")
+    if resolved != executable:
+        raise AgentSandboxError("Grok executable resolved outside its validated destination")
+    return resolved
 
 
 def _grok_command_for_headless_execution(command: list[str]) -> tuple[str, ...]:
