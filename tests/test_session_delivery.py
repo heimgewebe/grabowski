@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 import subprocess
@@ -22,6 +23,10 @@ OTHER = "session_" + "9" * 24
 CLOUD = "claude-code-cloud"
 BINDING = {"run_id": RUN, "worker_id": WORKER, "session_id": SESSION}
 SENT = json.dumps({"ok": True, "session_id": SESSION, "url": "https://claude.ai/code/x"})
+PROJECT_SESSION = "session_" + "a" * 24
+REVIEW_SESSION = "session_" + "b" * 24
+PROJECT = {"repo": "heimgewebe/manabrew", "role": "project-agent", "provider": CLOUD}
+VALID_UNTIL = "2026-12-29T00:00:00Z"
 
 
 class SessionDeliveryTests(unittest.TestCase):
@@ -29,6 +34,7 @@ class SessionDeliveryTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name) / "state" / "session-delivery"
+        self.now = "2026-12-28T13:00:00Z"
         self.run_state = {
             "run_id": RUN, "worker_id": WORKER, "state": "assigned", "task_id": "TASK-1",
         }
@@ -37,6 +43,7 @@ class SessionDeliveryTests(unittest.TestCase):
         self.cost = mock.Mock(return_value=None)
         for patcher in (
             mock.patch.object(delivery, "STATE_ROOT", self.root),
+            mock.patch.object(delivery, "_now", side_effect=lambda: self.now),
             mock.patch.object(delivery.subprocess, "run", self.cli),
             mock.patch.object(delivery.operator.base, "_append_audit", self.audit.append),
             mock.patch.object(delivery.operator, "_safe_environment", return_value={}),
@@ -63,6 +70,34 @@ class SessionDeliveryTests(unittest.TestCase):
 
     def confirmation(self) -> dict:
         return json.loads(self.sent_text().split("parameters=", 1)[1])
+
+    def bind_project(self, session_id: str = PROJECT_SESSION, **project_changes: str) -> dict:
+        return delivery.perform(
+            {
+                "action": "bind",
+                "session_id": session_id,
+                "authorization": "Owner instruction for ManaBrew FYI",
+                "project": {**PROJECT, "valid_until": VALID_UNTIL, **project_changes},
+            },
+            connector_id="primary",
+        )
+
+    def resolve(self, connector_id: str = "primary", **changes: str) -> dict:
+        return delivery.perform({"action": "resolve", **PROJECT, **changes}, connector_id=connector_id)
+
+    def project_fyi(self, resolved: dict, **changes: str) -> dict:
+        return {
+            "action": "send",
+            "session_id": resolved["session_id"],
+            "binding_sha256": resolved["binding_sha256"],
+            "delivery_id": "manabrew-fyi",
+            "message": "FYI zu ManaBrew #418.",
+            **changes,
+        }
+
+    def accept_cli_session(self, session_id: str) -> None:
+        answer = json.dumps({"ok": True, "session_id": session_id})
+        self.cli.return_value = subprocess.CompletedProcess([], 0, answer, "")
 
     def test_message_reaches_the_bound_session_once_and_is_confirmed(self) -> None:
         self.assertEqual("bound", self.bind()["state"])
@@ -284,6 +319,193 @@ class SessionDeliveryTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(delivery.SessionDeliveryError, "not bound"):
             delivery.perform({**send, "session_id": OTHER}, connector_id="primary")
+
+    def test_mcp_resolve_prefers_authorized_project_role_over_newer_review_pr_quote(self) -> None:
+        self.bind_project()
+        resolved = self.resolve()
+        self.accept_cli_session(PROJECT_SESSION)
+        first = self.project_fyi(resolved)
+        self.assertEqual("sent", delivery.perform(first, connector_id="primary")["state"])
+        delivery.perform({**self.confirmation(), "note": "ManaBrew FYI angekommen."}, connector_id=CLOUD)
+
+        self.now = "2026-12-28T14:00:00Z"
+        review = {"session_id": REVIEW_SESSION, "delivery_id": "review"}
+        delivery.perform(
+            {"action": "bind", "session_id": REVIEW_SESSION, "authorization": "Read-only PR review"},
+            connector_id="primary",
+        )
+        self.accept_cli_session(REVIEW_SESSION)
+        delivery.perform(
+            {"action": "send", **review, "message": "Review verweist auf ManaBrew #418."},
+            connector_id="primary",
+        )
+        delivery.perform({**self.confirmation(), "note": "Zitat aus #418."}, connector_id=CLOUD)
+        before = {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+        audit_count = len(self.audit)
+        with mock.patch.object(
+            grabowski_mcp, "_require_mutations_enabled", side_effect=AssertionError("mutation gate called")
+        ), mock.patch.object(
+            grabowski_mcp, "_transport_connector_identity", side_effect=["primary", CLOUD, "primary"]
+        ):
+            receipt = asyncio.run(grabowski_mcp._grip_run_mcp(
+                "agent-session-message", {"action": "resolve", **PROJECT}
+            ))
+            foreign = asyncio.run(grabowski_mcp._grip_run_mcp(
+                "agent-session-message", {"action": "resolve", **PROJECT}
+            ))
+            send_without_permission = asyncio.run(grabowski_mcp._grip_run_mcp(
+                "agent-session-message", first
+            ))
+        self.assertEqual("passed", receipt["status"], receipt["output"])
+        self.assertEqual(grips.READ_ONLY, receipt["receipt"]["grip"]["effect"])
+        self.assertEqual(resolved, receipt["output"])
+        self.assertEqual(PROJECT_SESSION, receipt["output"]["session_id"])
+        self.assertEqual("fyi", receipt["output"]["purpose"])
+        self.assertNotIn("authorization", receipt["output"])
+        self.assertEqual("blocked", foreign["status"])
+        self.assertEqual("blocked", send_without_permission["status"])
+        self.assertTrue(send_without_permission["output"]["requires_allow_mutation"])
+        self.assertEqual(
+            before, {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+        )
+        self.assertEqual(audit_count, len(self.audit))
+        replay = delivery.perform(first, connector_id="primary")
+        self.assertEqual(("confirmed", True), (replay["state"], replay["replayed"]))
+        self.assertEqual((2, 2), (self.cli.call_count, self.cost.call_count))
+
+    def test_project_resolve_refuses_unknown_selectors_and_pr_or_receipt_inputs(self) -> None:
+        with self.assertRaises(delivery.SessionDeliveryError):
+            self.resolve()
+        self.assertFalse(self.root.exists())
+        self.bind_project()
+        for change, error in (
+            ({"repo": "heimgewebe/another-project"}, "no current authorized project session"),
+            ({"role": "reviewer"}, "no current authorized project session"),
+            ({"provider": "foreign-provider"}, "provider must be"),
+            ({"pr": "heimgewebe/manabrew#415"}, "unknown"),
+            ({"pr_head": "0" * 40}, "unknown"),
+            ({"delivery_id": "manabrew-fyi"}, "unknown"),
+            ({"session_id": REVIEW_SESSION}, "unknown"),
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(delivery.SessionDeliveryError, error):
+                self.resolve(**change)
+        self.cli.assert_not_called()
+        self.cost.assert_not_called()
+
+    def test_project_resolve_refuses_expired_and_withdrawn_bindings(self) -> None:
+        self.bind_project()
+        request = self.project_fyi(self.resolve())
+        self.now = VALID_UNTIL
+        with self.assertRaisesRegex(delivery.SessionDeliveryError, "expired"):
+            self.resolve()
+        with self.assertRaisesRegex(delivery.SessionDeliveryError, "expired"):
+            delivery.perform(request, connector_id="primary")
+        delivery.perform({"action": "unbind", "session_id": PROJECT_SESSION}, connector_id="primary")
+        with self.assertRaisesRegex(delivery.SessionDeliveryError, "no current authorized project session"):
+            self.resolve()
+        self.cli.assert_not_called()
+        self.cost.assert_not_called()
+
+    def test_project_resolve_refuses_archived_session_using_its_existing_delivery_result(self) -> None:
+        self.bind_project()
+        request = self.project_fyi(self.resolve())
+        error = f"cloud session {PROJECT_SESSION} is archived and cannot accept new messages"
+        self.cli.return_value = subprocess.CompletedProcess([], 1, json.dumps({"ok": False, "error": error}), "")
+        self.assertEqual("not_sent", delivery.perform(request, connector_id="primary")["state"])
+        with self.assertRaisesRegex(delivery.SessionDeliveryError, "missing or archived"):
+            self.resolve()
+        with self.assertRaisesRegex(delivery.SessionDeliveryError, "missing or archived"):
+            delivery.perform({**request, "delivery_id": "fresh-fyi"}, connector_id="primary")
+        self.assertTrue(delivery.perform(request, connector_id="primary")["replayed"])
+        self.assertEqual((1, 1), (self.cli.call_count, self.cost.call_count))
+
+    def test_project_resolution_refuses_equal_authority_even_if_one_binding_is_newer(self) -> None:
+        self.bind_project()
+        request = self.project_fyi(self.resolve())
+        self.now = "2026-12-28T14:00:00Z"
+        self.bind_project(REVIEW_SESSION)
+        with self.assertRaisesRegex(delivery.SessionDeliveryError, "multiple current"):
+            self.resolve()
+        with self.assertRaisesRegex(delivery.SessionDeliveryError, "multiple current"):
+            delivery.perform(request, connector_id="primary")
+        self.cli.assert_not_called()
+        self.cost.assert_not_called()
+
+    def test_project_send_refuses_same_session_rebound_during_the_cost_check(self) -> None:
+        self.bind_project()
+        resolved = self.resolve()
+
+        def rebind(environment: dict) -> None:
+            delivery.perform({"action": "unbind", "session_id": PROJECT_SESSION}, connector_id="primary")
+            self.bind_project()
+
+        self.cost.side_effect = rebind
+        with self.assertRaisesRegex(delivery.SessionDeliveryError, "revision .* changed"):
+            delivery.perform(self.project_fyi(resolved), connector_id="primary")
+        self.assertNotEqual(resolved["binding_sha256"], self.resolve()["binding_sha256"])
+        self.assertFalse(list(self.root.rglob("*.intent.json")))
+        self.cli.assert_not_called()
+
+    def test_project_send_refuses_new_equal_binding_during_the_cost_check(self) -> None:
+        self.bind_project()
+        request = self.project_fyi(self.resolve())
+
+        def bind_another_session(environment: dict) -> None:
+            self.bind_project(REVIEW_SESSION)
+
+        self.cost.side_effect = bind_another_session
+        with self.assertRaisesRegex(delivery.SessionDeliveryError, "multiple current"):
+            delivery.perform(request, connector_id="primary")
+        self.assertFalse(list(self.root.rglob("*.intent.json")))
+        self.cli.assert_not_called()
+
+    def test_project_fyi_needs_its_revision_and_cannot_supply_a_work_binding(self) -> None:
+        self.bind_project()
+        resolved = self.resolve()
+        request = self.project_fyi(resolved)
+        with self.assertRaisesRegex(delivery.SessionDeliveryError, "revision"):
+            delivery.perform(
+                {key: value for key, value in request.items() if key != "binding_sha256"},
+                connector_id="primary",
+            )
+        with self.assertRaisesRegex(delivery.SessionDeliveryError, "revision"):
+            delivery.perform({**request, "binding_sha256": "0" * 64}, connector_id="primary")
+        with self.assertRaisesRegex(delivery.SessionDeliveryError, "without a Bureau run"):
+            self.bind(project={**PROJECT, "valid_until": VALID_UNTIL})
+        with self.assertRaisesRegex(delivery.SessionDeliveryError, "unknown"):
+            self.resolve(run_id=RUN, worker_id=WORKER)
+        self.bind()
+        with self.assertRaisesRegex(delivery.SessionDeliveryError, "requires a project FYI binding"):
+            delivery.perform({**request, **BINDING}, connector_id="primary")
+        self.cli.assert_not_called()
+        self.cost.assert_not_called()
+
+    def test_a_legacy_exact_binding_does_not_gain_project_authority_on_bind_replay(self) -> None:
+        delivery.perform(
+            {"action": "bind", "session_id": PROJECT_SESSION, "authorization": "Legacy exact session"},
+            connector_id="primary",
+        )
+        with self.assertRaisesRegex(delivery.SessionDeliveryError, "withdraw the existing binding"):
+            self.bind_project()
+        with self.assertRaisesRegex(delivery.SessionDeliveryError, "no current authorized project session"):
+            self.resolve()
+        self.cli.assert_not_called()
+
+    def test_project_fyi_preserves_cost_fence_and_does_not_resend_after_timeout(self) -> None:
+        self.bind_project()
+        request = self.project_fyi(self.resolve())
+        self.cost.return_value = "subscription usage credits not confirmed off"
+        with self.assertRaisesRegex(delivery.SessionDeliveryError, "could cost extra"):
+            delivery.perform(request, connector_id="primary")
+        self.cli.assert_not_called()
+        self.assertFalse(list(self.root.rglob("*.intent.json")))
+        self.cost.return_value = None
+        self.cli.side_effect = subprocess.TimeoutExpired("claude", 30)
+        first = delivery.perform(request, connector_id="primary")
+        replay = delivery.perform(request, connector_id="primary")
+        self.assertEqual(("outcome_unknown", False), (first["state"], first["replayed"]))
+        self.assertEqual(("outcome_unknown", True), (replay["state"], replay["replayed"]))
+        self.assertEqual((1, 2), (self.cli.call_count, self.cost.call_count))
 
     def test_foreign_worker_session_and_connector_are_refused(self) -> None:
         with self.assertRaisesRegex(delivery.SessionDeliveryError, "does not own"):
