@@ -557,13 +557,13 @@ class RepositoryContractTests(unittest.TestCase):
         self.assertIn("mcp==1.30.0", runtime_lines)
         pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8").lower()
         for requirement in (
-            "filelock==3.32.2",
+            "filelock==3.32.7",
             "jsonschema==4.26.0",
             "opentelemetry-api==1.45.0",
             "opentelemetry-sdk==1.45.0",
             "opentelemetry-exporter-otlp-proto-http==1.45.0",
             "posthog==7.62.0",
-            "pyyaml==6.0.3",
+            "pyyaml==6.0.5",
         ):
             self.assertIn(requirement, runtime_lines)
             self.assertIn(f'"{requirement}', pyproject)

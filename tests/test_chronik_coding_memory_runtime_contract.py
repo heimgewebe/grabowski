@@ -25,11 +25,11 @@ class ChronikCodingMemoryRuntimeContractTests(unittest.TestCase):
         self.assertEqual(
             result["compatible_runtime_lock"],
             {
-                "filelock": "3.32.2",
+                "filelock": "3.32.7",
                 "jsonschema": "4.26.0",
                 "pydantic": "2.13.4",
                 "pydantic-settings": "2.14.2",
-                "pyyaml": "6.0.3",
+                "pyyaml": "6.0.5",
             },
         )
 
@@ -56,12 +56,12 @@ class ChronikCodingMemoryRuntimeContractTests(unittest.TestCase):
             directory / "contracts" / "chronik-coding-memory-runtime.binding.v1.json",
         )
         pins = {
-            "filelock": "3.32.2",
+            "filelock": "3.32.7",
             "jsonschema": "4.26.0",
             "mcp": "1.27.2",
             "pydantic": "2.13.4",
             "pydantic-settings": "2.14.2",
-            "pyyaml": "6.0.3",
+            "pyyaml": "6.0.5",
         }
         (directory / "requirements" / "runtime.lock.txt").write_text(
             "\n".join(f"{name}=={version}" for name, version in pins.items()) + "\n",
