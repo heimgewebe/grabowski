@@ -9,14 +9,14 @@ description = "Local MCP operator for the Heim-PC"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-  "filelock==3.32.2",
+  "filelock==3.32.7",
   "jsonschema==4.26.0",
   "mcp==1.30.0",
   "posthog==7.62.0",
   "opentelemetry-api==1.45.0",
   "opentelemetry-sdk==1.45.0",
   "opentelemetry-exporter-otlp-proto-http==1.45.0",
-  "pyyaml==6.0.3",
+  "pyyaml==6.0.5",
 ]
 
 [tool.setuptools]
