@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from collections import Counter
 import ctypes
@@ -619,10 +619,10 @@ GRIP_SPECS: dict[str, GripSpec] = {
     ),
     "agent-session-message": GripSpec(
         name="agent-session-message",
-        version="1.0",
+        version="1.1",
         summary=(
-            "Name one existing Claude Code cloud session as an authorized target, deliver one message to "
-            "exactly that session without a local task or lease, and record the recipient's confirmation."
+            "Resolve an authorized project FYI session, or deliver one message to an exactly bound "
+            "Claude Code cloud session and record the recipient's confirmation."
         ),
         effect=MUTATING,
         required_parameters=("action", "session_id"),
@@ -1421,8 +1421,13 @@ GRIP_CONDITIONAL_PRECONDITIONS = {
         "blocked and delegated outcomes may not carry closure_classification",
     ),
     "agent-session-message": (
-        "action is bind, unbind, send, confirm or status; only primary or claude-code may bind and unbind, "
+        "action is bind, unbind, resolve, send, confirm or status; "
+        "only primary or claude-code may bind, unbind or resolve, "
         "bind needs authorization, a reference to the owner instruction that names this session",
+        "resolve is read-only and requires exact repo, role and provider; "
+        "it uses explicit FYI project bindings with valid_until on bind",
+        "for project FYI send, pass session_id and binding_sha256 from resolve; "
+        "send rechecks uniqueness and binding revision",
         "run_id and worker_id are optional together; when given, Bureau must name that worker for an open run "
         "and no other session, and the same pair is repeated in every later action",
         "send adds delivery_id and message, confirm adds delivery_id, the token from the message and an optional note, "
@@ -5005,6 +5010,9 @@ def _run_agent_session_message(
         _check(receipt, "target-bound", "fail", str(exc))
         raise GripPreflightError(str(exc)) from exc
     _check(receipt, "target-bound", "pass", str(output["session_id"]))
+    if output["action"] == "resolve":
+        _check(receipt, "binding-revision-bound", "pass", output["binding_sha256"])
+        return output
     undelivered = output["action"] == "send" and output["state"] not in {"sent", "confirmed"}
     _check(
         receipt, "delivery-outcome-explicit", "fail" if undelivered else "pass",
@@ -20327,6 +20335,18 @@ _RUNNERS = {
 }
 
 
+def _grip_spec_for_request(name: str, parameters: dict[str, Any]) -> GripSpec | None:
+    spec = GRIP_SPECS.get(name)
+    if spec is not None and name == "agent-session-message" and parameters.get("action") == "resolve":
+        return replace(
+            spec,
+            effect=READ_ONLY,
+            required_parameters=("action", "repo", "role", "provider"),
+            acceptance_ids=("server-principal-bound", "target-bound", "binding-revision-bound"),
+        )
+    return spec
+
+
 def run_grip(
     name: str,
     parameters: dict[str, Any] | None = None,
@@ -20339,7 +20359,7 @@ def run_grip(
     secret_pty_dispatcher: SecretPtyDispatcher | None = None,
 ) -> dict[str, Any]:
     parameters = dict(parameters or {})
-    spec = GRIP_SPECS.get(name)
+    spec = _grip_spec_for_request(name, parameters)
     if spec is None:
         fallback = GripSpec(
             name=name,
@@ -20611,7 +20631,7 @@ def grip_run(
         profile = _validate_surface_profile(profile)
     except GripPreflightError as exc:
         return _blocked_surface_receipt(name, parameters, str(exc))
-    spec = GRIP_SPECS.get(name)
+    spec = _grip_spec_for_request(name, parameters)
     if spec is None or name not in GRIP_SURFACE_ALLOWLIST:
         return _blocked_surface_receipt(name, parameters, f"grip is not exposed by surface allowlist: {name}")
     availability = _surface_availability(spec, profile)
