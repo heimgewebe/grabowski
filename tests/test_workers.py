@@ -8340,6 +8340,35 @@ globalThis.fetch = async url => ({
                             worker["worker_id"], "act", action_kind=action, observation_filter=invalid)
                     observe.assert_not_called()
 
+    def test_filtered_click_feedback_is_diagnostic_only(self):
+        worker = self._running_browser(port=9782)
+        selection = {"role": "button", "name_contains": "Target",
+                     "expected_origin": "http://device.home.arpa"}
+        before = self._semantic_state_payload()
+        before["state"]["observation_filter"] = selection
+        for roles in (["dialog", "status"], ["dialog", "private"], [{"secret": 1}], []):
+            failure = {"schema_version": 1, "ok": False, "result_code": "navigation-uncorrelated",
+                       "state": None, "new_ax_roles": roles}
+            with patch.object(workers.operator, "_require_operator_capability"), patch.object(
+                workers.operator, "_require_operator_mutation",
+            ), patch.object(workers, "_observe", return_value=self._running_observation()), patch.object(
+                workers, "_run_node_browser_semantic", side_effect=[before, before, failure],
+            ) as run, patch.object(workers.base, "_append_audit_with_digest",
+                                   return_value="b" * 64):
+                obs = workers.browser_semantic_observe(worker["worker_id"], observation_filter=selection)
+                result = workers.grabowski_browser_worker_semantic(
+                    worker["worker_id"], "act", action_kind="click_button",
+                    observation_filter=selection, snapshot_id=obs["snapshot_id"],
+                    element_id=obs["elements"][0]["element_id"])
+            self.assertEqual(run.call_count, 3)
+            self.assertFalse(result["ok"])
+            self.assertEqual(result["result_code"], "outcome_unknown")
+            self.assertIsNone(result["post_action_snapshot_id"])
+            self.assertFalse(result["retry_readback"]["retry_authorized"])
+            audit = workers._browser_semantic_audit_record(result, phase="outcome")
+            for receipt in (result, audit):
+                self.assertEqual(receipt.get("new_ax_roles"), roles if roles == ["dialog", "status"] else None)
+
     def test_browser_semantic_button_and_enter_require_right_role_and_readback(self) -> None:
         cases = (("click_button", "button"), ("press_enter", "textbox"))
         for index, (action, role) in enumerate(cases):
@@ -9437,6 +9466,10 @@ for (const name of ['focus','blur','input','change','select','keydown','keyup','
 """ if typed else ""
             (root / "index.html").write_text("""<!doctype html><meta charset=utf-8>
 <title>Native form fixture</title>""" + fields + """
+<div style="position:fixed;right:0;bottom:0" role="status">Existing feedback</div>
+<button style="position:fixed;right:0;bottom:24px" type=button onclick="this.dataset.hits=String(1+Number(this.dataset.hits||0));
+  const box=document.createElement('div');box.role=this.dataset.hits==='1'?'dialog':'alert';
+  box.style.position='fixed';box.textContent='private-feedback';document.body.append(box)">Feedback fixture</button>
 <button type=button style="position:fixed;left:120px;top:170px;z-index:30"
  onclick="document.getElementById('gesture-zone').hidden=false;document.getElementById('pad').hidden=false;this.remove()">Show gestures</button>
 <form id=gesture-zone hidden style="position:fixed;left:0;top:0;z-index:20">
@@ -9606,6 +9639,13 @@ document.querySelector('select').addEventListener('change',()=>{
                     self.assertEqual(len(state["elements"]), 1, state)
                     return call(op, role, name, expected_state=state,
                                 expected_element=state["elements"][0], **more)
+
+                if not typed:
+                    feedback = target("click_button", "button", "Feedback fixture", timeout_ms=1000)
+                    self.assertFalse(feedback["ok"], feedback)
+                    self.assertEqual(feedback["result_code"], "navigation-uncorrelated")
+                    self.assertEqual(feedback["new_ax_roles"], ["dialog"])
+                    self.assertNotIn("private-feedback", json.dumps(feedback))
 
                 if typed:
                     def fill(name, value, role="textbox"):
