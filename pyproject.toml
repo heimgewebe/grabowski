@@ -16,7 +16,7 @@ dependencies = [
   "opentelemetry-api==1.45.0",
   "opentelemetry-sdk==1.45.0",
   "opentelemetry-exporter-otlp-proto-http==1.45.0",
-  "pyyaml==6.0.3",
+  "pyyaml==6.0.5",
 ]
 
 [tool.setuptools]
