@@ -3648,6 +3648,11 @@ async function runSemantic(request, attached = null) {
 let attachedResult = null;
 let browser, page, session;
 let receiptEmitted = false;
+// Only fixed role names can leave this request. Keep feedback outside
+// sameState: a notification never proves a click or a publication succeeded.
+const feedbackRoles = new Set(['dialog', 'alertdialog', 'alert', 'status']);
+const newRoles = new Set();
+let baseline = null, sampled = null, dispatched = false;
 const EXIT_FLUSH_TIMEOUT_MS = 1000;
 const sameDocumentNavigations = [];
 let audioDownload = null;
@@ -3700,6 +3705,8 @@ const semanticRoles = new Set([
 function emit(payload, status = 0) {
   if (receiptEmitted) return;
   receiptEmitted = true;
+  if (newRoles.size && (payload.ok || payload.result_code === 'navigation-uncorrelated'))
+    payload.new_ax_roles = [...newRoles].sort();
   if (attached) { attachedResult = payload; return; }
   const line = JSON.stringify(payload) + '\n';
   process.exitCode = status;
@@ -5057,6 +5064,18 @@ function contextBindingFromSnapshot(snapshot, target, selection, identity) {
 async function readElements(identity) {
   const tree = await call('Accessibility.getFullAXTree');
   const selection = request.observation_filter || null;
+  sampled = null;
+  if (request.op === 'click_button' && selection?.role === 'button' &&
+      selection.name_contains && (attached || selection.expected_origin) &&
+      Array.isArray(tree.nodes) && tree.nodes.length <= 10000) {
+    const roles = new Map();
+    for (const n of tree.nodes) {
+      const role = n?.role?.value, id = n?.backendDOMNodeId;
+      if (feedbackRoles.has(role) && n.ignored === false && Number.isSafeInteger(id) && id > 0 &&
+          (!n.frameId || n.frameId === identity.main_frame_id)) roles.set(id, role);
+    }
+    sampled = roles;
+  }
   let inspected = 0;
   const elements = [];
   const seen = new Set();
@@ -5549,9 +5568,19 @@ async function readState(boundary=null) {
     : textOnly
     ? await readTextElements(identity, request.observation_filter)
     : {elements: await readElements(identity)};
-  if ((attached || visual || textOnly || (request.observation_filter && request.observation_filter.context_scope_role)) && JSON.stringify(identity) !== JSON.stringify(await readNavigationIdentity())) {
+  if ((attached || visual || textOnly || sampled || request.observation_filter?.context_scope_role) &&
+      JSON.stringify(identity) !== JSON.stringify(await readNavigationIdentity())) {
     throw new Error('protocol');
   }
+  if (sampled) {
+    const documentKey = JSON.stringify([state.origin, identity]);
+    if (!dispatched) {
+      baseline = {documentKey, roles: sampled};
+    } else if (baseline?.documentKey === documentKey) {
+      for (const [id, role] of sampled)
+        if (baseline.roles.get(id) !== role) newRoles.add(role);
+    }
+  } else if (!dispatched) baseline = null;
   return {
     origin: state.origin,
     ready_state: String(state.ready_state || ''),
@@ -6295,6 +6324,7 @@ try {
         if (effect.exceptionDetails) throw new Error('protocol');
         if (effect.result?.value !== true) throw new Error('element-contract');
 
+        dispatched = true;
         const deadline = Date.now() + Math.min(request.timeout_ms, 2000);
         let state = await readState();
         while (sameState(before,state) && Date.now() < deadline) {
@@ -6334,6 +6364,7 @@ try {
         if (effect.exceptionDetails || !effect.result || effect.result.value !== true) {
           throw new Error('protocol');
         }
+        dispatched = true;
       } else {
         await call('Input.dispatchKeyEvent', {type:'keyDown',key:'Enter',code:'Enter',
           windowsVirtualKeyCode:13,nativeVirtualKeyCode:13});
@@ -6658,9 +6689,10 @@ return attachedResult;
 
 
 class _BrowserSemanticError(RuntimeError):
-    def __init__(self, result_code: str) -> None:
+    def __init__(self, result_code: str, *, new_ax_roles: tuple[str, ...] = ()) -> None:
         super().__init__(f"browser semantic operation failed: {result_code}")
         self.result_code = result_code
+        self.new_ax_roles = new_ax_roles
 
 
 class _BrowserSemanticFreshWorkerRequired(RuntimeError):
@@ -7319,9 +7351,21 @@ class ChromeCDPAdapter(CDPAdapter):
                 ),
             }
         )
+        roles = payload.get("new_ax_roles")
+        feedback: tuple[str, ...] = ()
+        if (intent["action_kind"] == "click_button" and isinstance(roles, list)
+                and 0 < len(roles) <= 4 and all(isinstance(role, str) and role in
+                    ("dialog", "alertdialog", "alert", "status") for role in roles)
+                and roles == sorted(set(roles))):
+            feedback = tuple(roles)
         if payload["ok"] is not True or not isinstance(payload.get("state"), dict):
-            raise _BrowserSemanticError(payload.get("result_code") or "protocol")
+            code = payload.get("result_code") or "protocol"
+            raise _BrowserSemanticError(
+                code, new_ax_roles=feedback if code == "navigation-uncorrelated" else (),
+            )
         state = self._selected_state(payload["state"])
+        if feedback:
+            state["new_ax_roles"] = feedback
         if intent["action_kind"] == "fill_text" and payload.get("already_equal") is True:
             state["already_equal"] = True
         if intent["action_kind"] in BROWSER_DETAIL_READS:
@@ -7911,6 +7955,7 @@ def _browser_outcome(
     effect_state: str,
     pre_observation: dict[str, Any] | None,
     post_observation: dict[str, Any] | None,
+    new_ax_roles: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     if result_code not in BROWSER_SEMANTIC_OUTCOME_CODES:
         raise ValueError("unsupported browser outcome result code")
@@ -7921,6 +7966,7 @@ def _browser_outcome(
         "ok": ok,
         "result_code": result_code,
         "effect_state": effect_state,
+        **({"new_ax_roles": list(new_ax_roles)} if new_ax_roles else {}),
         "worker_id": action["worker_id"],
         "action_kind": action["action_kind"],
         "effect_class": action["effect_class"],
@@ -8298,6 +8344,7 @@ def browser_semantic_act(
         except _BrowserSemanticError as exc:
             return _browser_outcome(
                 action,
+                new_ax_roles=exc.new_ax_roles,
                 ok=False,
                 result_code=_browser_outcome_code_from_node(exc.result_code),
                 effect_state=(
@@ -8315,6 +8362,7 @@ def browser_semantic_act(
     outcome = _browser_outcome(
         action,
         ok=True,
+        new_ax_roles=post_state.get("new_ax_roles", ()) if action_kind == "click_button" else (),
         result_code="already_equal" if already_equal else "ok",
         effect_state="not_started" if already_equal else effect_state,
         pre_observation=pre_observation,
@@ -8528,6 +8576,7 @@ def _browser_semantic_audit_record(
         "ok": result["ok"],
         "result_code": result["result_code"],
         "effect_state": result["effect_state"],
+        **({"new_ax_roles": result["new_ax_roles"]} if "new_ax_roles" in result else {}),
         "requested_snapshot_id": result["requested_snapshot_id"],
         "requested_element_id": result["requested_element_id"],
         "target_hmac_sha256": result["target_hmac_sha256"],
@@ -8931,6 +8980,9 @@ def browser_semantic_gateway(
             observation=None if action_kind == "diagnose_fill" else outcome["observation"],
             target_hmac_sha256=outcome["target_hmac_sha256"],
         )
+        if "new_ax_roles" in outcome:
+            result["new_ax_roles"] = outcome["new_ax_roles"]
+            result["does_not_establish"].append("causal_link_between_click_and_new_ax_roles")
         if action_kind in BROWSER_DETAIL_READS and outcome["ok"] is True:
             result["target_detail"] = outcome["target_detail"]
         if action_kind == "download_audio" and outcome["ok"] is True:
