@@ -6,6 +6,7 @@ import argparse
 import asyncio
 from contextlib import contextmanager
 import fcntl
+from functools import cache
 import hashlib
 import hmac
 import json
@@ -641,6 +642,77 @@ def _rpc_request_id(payload: dict[str, Any]) -> str:
     return encoded
 
 
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("ambiguous JSON")
+    return obj
+
+
+@cache
+def _note_discovery_mismatch() -> None:
+    # One fixed diagnostic per process. Never log client IDs or arbitrary headers.
+    logging.getLogger(__name__).warning(
+        "ingress_discovery_version_rejected version=2026-07-28 status=400 rpc=-32600 id=correlated"
+    )
+
+
+async def _discovery_error(stream: Any, request_id: str | int, version: str):
+    # The legacy SDK rejects the version header before binding the request ID.
+    # Preserve the 400 and error for legacy negotiation. Never retry discovery.
+    buf = bytearray()
+    async for chunk in stream:
+        if len(buf) + len(chunk) > 4096:
+            yield bytes(buf)
+            yield chunk
+            async for rest in stream:
+                yield rest
+            return
+        buf.extend(chunk)
+    try:
+        rpc = json.loads(buf.decode(), object_pairs_hook=_unique_object)
+        if (isinstance(rpc, dict) and set(rpc) == {"jsonrpc", "id", "error"}
+                and rpc["jsonrpc"] == "2.0" and rpc["id"] == "server-error"):
+            error = rpc["error"]
+            prefix = f"Bad Request: Unsupported protocol version: {version}. Supported versions: "
+            if (isinstance(error, dict) and set(error) == {"code", "message"}
+                    and error["code"] == -32600 and isinstance(error["message"], str)
+                    and error["message"].startswith(prefix)):
+                rpc["id"] = request_id
+                if version == "2026-07-28":
+                    _note_discovery_mismatch()
+                yield json.dumps(rpc, separators=(",", ":")).encode()
+                return
+    except (ValueError, RecursionError):
+        pass
+    yield bytes(buf)
+
+
+def _error_stream(request: Any, body: bytes, upstream: Any):
+    stream = upstream.aiter_raw()
+    version = request.headers.get("mcp-protocol-version", "")
+    if (request.method != "POST" or len(body) > 16384
+            or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", version)
+            or request.headers.get("mcp-method", "server/discover") != "server/discover"
+            or upstream.headers.get("content-type", "").split(";")[0].strip() != "application/json"
+            or any(k in upstream.headers for k in (
+                "content-encoding", "etag", "digest", "content-digest", "content-md5",
+            ))):
+        return stream
+    try:
+        rpc = json.loads(body.decode(), object_pairs_hook=_unique_object)
+        if (isinstance(rpc, dict) and rpc.get("jsonrpc") == "2.0"
+                and rpc.get("method") == "server/discover"
+                and set(rpc) <= {"jsonrpc", "method", "id", "params"}
+                and isinstance(rpc.get("params", {}), dict)
+                and type(rpc.get("id")) in (str, int)):
+            _rpc_request_id(rpc)  # Apply the existing UTF-8 size limit.
+            return _discovery_error(stream, rpc["id"], version)
+    except (ValueError, RecursionError):
+        pass
+    return stream
+
+
 def signed_tool_headers(
     *,
     token: str,
@@ -941,7 +1013,7 @@ class TransportIngress:
         if upstream.status_code in (503, 504):
             response_headers.update(_failure_headers("upstream", upstream.status_code))
         return StreamingResponse(
-            upstream.aiter_raw(),
+            _error_stream(request, body, upstream) if upstream.status_code == 400 else upstream.aiter_raw(),
             status_code=upstream.status_code,
             headers=response_headers,
             background=BackgroundTask(close_upstream),
