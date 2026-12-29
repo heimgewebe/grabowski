@@ -236,6 +236,43 @@ class CodingAgentRouterTests(unittest.TestCase):
             json.dumps(self.state, sort_keys=True, indent=2) + "\n", encoding="utf-8"
         )
 
+    def test_codex_successors_are_pinned_to_inventory_and_existing_roles(self) -> None:
+        provider = self.state["catalog"]["providers"]["codex"]
+        versions = {"gpt-6.3-astra", "gpt-6.1-terra", "gpt-6-luna"}
+        routes = [r for r in self.catalog["routes"] if r["model"] in versions]
+        self.assertEqual(len(routes), 7)
+        inventory = {"status": "observed", "remote_usage_authenticated": True,
+                     "models": {name: ["low", "medium", "high", "xhigh"] for name in versions}}
+        for r in routes:
+            with self.subTest(route=r["id"]):
+                provider.pop("review_model_inventory", None)
+                self.assertFalse(router._route_available(r, self.catalog, self.state)[0])
+                provider["review_model_inventory"] = inventory
+                self.assertTrue(router._route_available(r, self.catalog, self.state)[0])
+                self.assertIn(r["model"], r["argv_prefix"])
+                self.assertTrue(r.get("contrast_only") or r.get("review_only"))
+                self.assertFalse(r.get("paid_only"))
+                with mock.patch.dict(inventory["models"], {r["model"]: []}):
+                    self.assertFalse(router._route_available(r, self.catalog, self.state)[0])
+                with mock.patch.dict(inventory, remote_usage_authenticated=False):
+                    self.assertFalse(router._route_available(r, self.catalog, self.state)[0])
+        provider["review_model_inventory"] = inventory
+        ranked, _ = router._rank_routes(
+            "critical-review", self.catalog, self.state, reviewer=True,
+            changed_files=4, duration_minutes=120, novelty="high", risk_flags=[],
+            previous_group=None, previous_provider="anthropic", latency_priority=False)
+        astra = [r["model"] for r in ranked if r["model"].endswith("-astra")]
+        self.assertEqual(astra, ["gpt-6.3-astra"])
+        inventory["models"]["gpt-6-astra"] = ["high"]
+        ranked, _ = router._rank_routes(
+            "critical-review", self.catalog, self.state, reviewer=True,
+            changed_files=4, duration_minutes=120, novelty="high", risk_flags=[],
+            previous_group=None, previous_provider="anthropic", latency_priority=False)
+        astra = [r["model"] for r in ranked if r["model"].endswith("-astra")]
+        self.assertEqual(astra, ["gpt-6.3-astra", "gpt-6-astra"])
+        self.assertGreater(router._model_revision({"model": "gpt-6.10-astra"}),
+                           router._model_revision({"model": "gpt-6.3-astra"}))
+
     def test_current_codex_sol_routes_require_exact_authenticated_inventory(self) -> None:
         routes = [r for r in self.catalog["routes"] if r["model"] == "gpt-6.2-sol"]
         self.assertEqual(len(routes), 4)
