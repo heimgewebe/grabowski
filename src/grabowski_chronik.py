@@ -919,6 +919,13 @@ def build_terminal_knowledge(record: dict[str, Any], state: str) -> dict[str, An
     # Only the task lifecycle's final states have stable capture identity/time.
     if state not in {"completed", "failed", "cancelled", "timed_out", "signalled"}:
         return None
+    if state == "completed" and record_enabled(record):
+        # agent.ledger already records agent.run.completed for every
+        # high-value operation, with the same task reference. A knowledge
+        # note would only repeat it (88 of 97 terminal notes, 22.-29.12.).
+        # Failures, cancellations and signals stay knowledge: they carry the
+        # causes later searches look for.
+        return None
     context = _context(record)
     operation = context.get("operation")
     if operation not in HIGH_VALUE_LIFECYCLE_OPERATIONS:
