@@ -123,6 +123,38 @@ class BureauExecutorTests(unittest.TestCase):
             self.assertEqual(self.live(), self.snap)
         self.assertEqual(len(r.release_resources(self.owner, self.keys)["released"]), 2)
 
+    def test_failed_executor_converges_after_parent_release(self):
+        import grabowski_tasks as t
+
+        r = self.resources
+        self.adopt()
+        projection = dict(task_id=self.tid, attempt=1, state="failed",
+                          launcher_json=json.dumps({"bureau_executor_run": self.rid}))
+        def retire(keys):
+            return r.begin_task_terminalization(self.tid, 1, "task:" + self.tid, "failed",
+                                                keys, task_projection=projection,
+                                                observation_sha256="b"*64)
+        with self.assertRaises(PermissionError):
+            retire(self.keys[:1])
+        transition = retire(self.keys)["transition_sha256"]
+        receipt = r.complete_task_terminalization(self.tid, transition, "c"*64)
+        self.assertEqual(receipt["revoked_resource_keys"], [])
+        self.assertEqual(receipt["missing_resource_keys"], [])
+        self.assertEqual(self.live(), self.snap)
+        r.release_resources(self.owner, self.keys)
+        record = dict(projection, lifecycle_receipt_sha256="c"*64, terminalization_sha256=transition,
+                      resource_keys_json=json.dumps(self.keys))
+        self.assertEqual(t._terminal_convergence_evidence_batch([record])[self.tid], (True, True))
+        self.assertEqual(retire(self.keys)["transition_sha256"], transition)
+        wrong = dict(receipt["prior_leases"][0], updated_at_unix=0)
+        for override in (dict(prior_leases=[]), dict(requested_resource_keys=self.keys[:1]),
+                         dict(prior_leases=[wrong, receipt["prior_leases"][1]]),
+                         dict(revoked_resource_keys=self.keys), dict(lease_owner_id=self.owner),
+                         dict(prior_leases_sha256="0"*64)):
+            with self.subTest(override=override):
+                self.assertEqual(t._terminal_convergence_evidence(
+                    record, terminalization={**receipt, **override}), (True, False))
+
     def test_concurrent_executors(self):
         from concurrent.futures import ThreadPoolExecutor
         from threading import Barrier

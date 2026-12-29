@@ -4701,6 +4701,7 @@ def begin_task_terminalization(
                 "SELECT * FROM task_authority_adoptions WHERE task_id=?",
                 (identifier,),
             ).fetchone()
+            retained = []
             if (adoption is not None and adoption["guard_owner_id"] == owner
                     and BUREAU_RUN_OWNER_RE.fullmatch(adoption["lease_owner_id"])):
                 launcher = json.loads(task_projection.get("launcher_json") or "{}")
@@ -4708,6 +4709,15 @@ def begin_task_terminalization(
                         or task_projection.get("state") != terminal_state
                         or launcher.get("bureau_executor_run") != adoption["lease_owner_id"][11:]):
                     raise PermissionError("Bureau executor terminal identity changed")
+                parent = adoption["lease_owner_id"]
+                snapshots = [_release_lease_snapshot(row) for row in connection.execute(
+                    "SELECT * FROM leases WHERE owner_id=? ORDER BY resource_key", (parent,)
+                )]
+                binding = _executor_binding(owner, parent, snapshots)
+                if (not snapshots or [s["resource_key"] for s in snapshots] != requested_keys
+                        or binding != adoption["binding_sha256"]):
+                    raise PermissionError("Bureau executor retirement scope changed")
+                retained = [dict(s, retired_executor_binding=binding) for s in snapshots]
                 # Terminalization retires only this executor's delegated use.
                 # The original Bureau owner and all of its leases stay intact.
                 connection.execute(
@@ -4745,7 +4755,9 @@ def begin_task_terminalization(
                 "SELECT * FROM leases WHERE owner_id=? ORDER BY resource_key",
                 (owner,),
             ).fetchall()
-            prior_leases: list[dict[str, Any]] = []
+            if retained and lease_rows:
+                raise PermissionError("Bureau executor unexpectedly owns leases")
+            prior_leases: list[dict[str, Any]] = retained
             revoked_keys: list[str] = []
             for row in lease_rows:
                 snapshot = _public(row)
@@ -4770,7 +4782,7 @@ def begin_task_terminalization(
                 )
                 revoked_keys.append(str(row["resource_key"]))
             revoked_keys = sorted(revoked_keys)
-            missing_keys = sorted(set(requested_keys) - set(revoked_keys))
+            missing_keys = [] if retained else sorted(set(requested_keys) - set(revoked_keys))
             prior_json = _canonical_json(prior_leases)
             prior_sha256 = hashlib.sha256(prior_json.encode("utf-8")).hexdigest()
             if revoked_keys:
@@ -5093,6 +5105,34 @@ def _protect_executor_leases(connection: sqlite3.Connection) -> None:
             raise RuntimeError("Bureau executor fence drift")
 
 
+def _executor_binding(guard: str, parent: str, snapshots: list[dict]) -> str:
+    return hashlib.sha256(_canonical_json([guard, parent, snapshots]).encode()).hexdigest()
+
+
+def verified_executor_retirement(receipt: dict, run_id: str, keys: list[str]) -> bool:
+    """Check the recorded delegation, independent of subsequent parent release."""
+    parent = "bureau-run:" + run_id
+    if not keys or not BUREAU_RUN_OWNER_RE.fullmatch(parent):
+        return False
+    try:
+        guard = "task:" + receipt["task_id"]
+        prior = receipt["prior_leases"]
+        snapshots = [_release_lease_snapshot(row) for row in prior]
+        binding = _executor_binding(guard, parent, snapshots)
+        return bool(
+            receipt["attempt"] == 1 and receipt["lease_owner_id"] == guard
+            and receipt["requested_resource_keys"] == keys
+            and receipt["missing_resource_keys"] == receipt["revoked_resource_keys"] == []
+            and [r["resource_key"] for r in snapshots] == keys
+            and all(r["owner_id"] == parent for r in snapshots)
+            and prior == [dict(s, retired_executor_binding=binding) for s in snapshots]
+            and hashlib.sha256(_canonical_json(prior).encode()).hexdigest()
+            == receipt["prior_leases_sha256"]
+        )
+    except (KeyError, ValueError, TypeError):
+        return False
+
+
 def adopt_bureau_execution(task_id: str, run_id: str, keys: list[str],
                            snapshots: list[dict], runtime: int) -> None:
     """Bind the existing task, without renewing or replacing any parent key."""
@@ -5118,7 +5158,7 @@ def adopt_bureau_execution(task_id: str, run_id: str, keys: list[str],
                 "SELECT 1 FROM task_terminalizations WHERE task_id=?", (task_id,)
         ).fetchone()):
             raise RuntimeError("insufficient Bureau executor authority or remaining time")
-        digest = hashlib.sha256(_canonical_json([guard, owner, snapshots]).encode()).hexdigest()
+        digest = _executor_binding(guard, owner, snapshots)
         db.execute(
             "INSERT INTO task_authority_adoptions "
             "(task_id,guard_owner_id,lease_owner_id,acquired_at_unix,expires_at_unix,binding_sha256) "

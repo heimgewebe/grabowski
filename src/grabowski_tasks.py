@@ -12879,6 +12879,19 @@ def _terminal_convergence_evidence(
         and projection.get("attempt") == record.get("attempt")
         and projection.get("state") == record.get("state")
     )
+    if terminal_valid:
+        launcher = json.loads(projection.get("launcher_json") or "{}")
+        run_id = launcher.get("bureau_executor_run")
+        if run_id is not None:
+            return True, bool(
+                isinstance(run_id, str)
+                and terminalization.get("task_id") == record["task_id"]
+                and terminalization.get("terminal_state") == record["state"]
+                and projection["launcher_json"] == record.get("launcher_json")
+                and resources.verified_executor_retirement(
+                    terminalization, run_id, _record_resource_keys(record)
+                )
+            )
     requested = terminalization.get("requested_resource_keys")
     revoked = terminalization.get("revoked_resource_keys")
     missing = terminalization.get("missing_resource_keys")
