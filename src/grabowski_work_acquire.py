@@ -4657,6 +4657,32 @@ def _same_checkout_predecessor_source(record: dict[str, Any]) -> dict[str, str] 
     return expected if record.get("lifecycle_source") == expected else None
 
 
+def _unique_open_pr(repo: Path, branch: str, head: str) -> tuple[str, int]:
+    origin = _git_runner(repo, ["config", "--get-all", "remote.origin.url"])
+    urls = str(origin.get("stdout") or "").splitlines()
+    slug = checkouts._github_repository_slug_from_remote_url(urls[0]) if len(urls) == 1 else None
+    if origin.get("returncode") != 0 or origin.get("timed_out") or origin.get("stdout_truncated") or not slug:
+        raise RuntimeError("exact PR lookup requires exact GitHub origin")
+    listed = operator._run(
+        ["gh", "pr", "list", "--repo", slug, "--state", "open",
+         "--head", branch, "--limit", "2", "--json", "number,headRefName,headRefOid,isCrossRepository,isDraft"],
+        cwd=repo, timeout_seconds=30, max_output_bytes=65536,
+    )
+    if listed.get("returncode") != 0 or listed.get("timed_out") or listed.get("stdout_truncated"):
+        raise RuntimeError("exact PR lookup could not discover publication")
+    rows = json.loads(str(listed.get("stdout") or ""))
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        raise RuntimeError("exact PR lookup requires a unique open PR")
+    row = rows[0]
+    if (row.get("headRefName") != branch or row.get("headRefOid") != head
+        or row.get("isCrossRepository") is not False or row.get("isDraft") is not False):
+        raise RuntimeError("exact PR lookup identity drifted")
+    number = row.get("number")
+    if type(number) is not int or number <= 0:
+        raise RuntimeError("open PR number is invalid")
+    return slug, number
+
+
 def _handoff_publication(
     prior: dict[str, Any], assessment: dict[str, Any], *, successor_head: str,
 ) -> dict[str, Any]:
@@ -4672,27 +4698,9 @@ def _handoff_publication(
         # Legacy native receipts bind the PR number in the observation digest.
         # Discover it from the exact live branch rather than asking a caller to
         # reconstruct a digest or accepting another PR with a matching head.
-        origin = _git_runner(repo, ["config", "--get-all", "remote.origin.url"])
-        urls = str(origin.get("stdout") or "").splitlines()
-        slug = checkouts._github_repository_slug_from_remote_url(urls[0]) if len(urls) == 1 else None
-        if origin.get("returncode") != 0 or origin.get("timed_out") or origin.get("stdout_truncated") or not slug:
-            raise RuntimeError("same-checkout handoff requires exact GitHub origin")
-        listed = operator._run(
-            ["gh", "pr", "list", "--repo", slug, "--state", "open",
-             "--head", branch, "--limit", "2", "--json", "number,headRefName,headRefOid,isCrossRepository,isDraft"],
-            cwd=repo, timeout_seconds=30, max_output_bytes=65536,
-        )
-        if listed.get("returncode") != 0 or listed.get("timed_out") or listed.get("stdout_truncated"):
-            raise RuntimeError("same-checkout handoff could not discover legacy publication")
-        rows = json.loads(str(listed.get("stdout") or ""))
-        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
-            raise RuntimeError("same-checkout handoff requires a unique open PR")
-        row = rows[0]
-        if (row.get("headRefName") != branch or row.get("headRefOid") != head
-            or row.get("isCrossRepository") is not False or row.get("isDraft") is not False):
-            raise RuntimeError("same-checkout handoff legacy PR identity drifted")
+        _, number = _unique_open_pr(repo, branch, head)
         publication = _published_pr_receipt_binding(
-            prior, assessment, pr_number=row.get("number"),
+            prior, assessment, pr_number=number,
             pr_origin="updated" if assessment["closeout_state"] == "pr_updated" else "opened",
         )
     ref = f"refs/heads/{branch}"
@@ -4999,6 +5007,7 @@ def _exact_import_shallow_snapshot(
 def _materialize_exact_remote_object(
     inputs: dict[str, Any], *, source_branch: str,
     before_fetch: Callable[[], None], reuse_present: bool = False,
+    fresh_pr: bool = False,
 ) -> None:
     """Shared, pinned, ref-isolated exact object transport; caller owns admission."""
     import grabowski_grips as grips
@@ -5009,10 +5018,10 @@ def _materialize_exact_remote_object(
     runner = grips._default_command_runner
     remote = grips._validate_remote_materialization_target(repo, "origin", receipt, runner)
     boundary_before = _exact_import_shallow_snapshot(repo, runner)
-    if boundary_before["state"] == "true" and source_branch != "main":
+    if boundary_before["state"] == "true" and source_branch != "main" and not fresh_pr:
         raise RuntimeError("exact object import requires a non-shallow repository")
 
-    # Fresh protected-main materialization needs object identity, not a
+    # Fresh main or PR materialization needs object identity, not a
     # full-ancestry assertion. Preserve the existing shallow boundary exactly;
     # successor handoff remains restricted to full repositories.
     def verify_shallow_boundary() -> None:
@@ -5065,12 +5074,20 @@ def _fresh_base_import_record(
     record: dict[str, Any] | None, inputs: dict[str, Any],
 ) -> dict[str, Any] | None:
     journal = (record or {}).get("object_import")
-    if not isinstance(journal, dict) or journal.get("kind") != "fresh_protected_base":
+    if not isinstance(journal, dict) or journal.get("kind") not in {"fresh_protected_base", "fresh_pr_head"}:
         return None
+    pr = journal["kind"] == "fresh_pr_head"
+    if pr and (
+        inputs["source"]["kind"] not in DIRECT_SOURCE_KINDS or inputs.get("scoped_writer") is not None
+        or inputs["branch"] in {"main", "master"}
+        or type(journal.get("pr_number")) is not int or journal["pr_number"] <= 0
+        or not isinstance(journal.get("pr_repo"), str) or not journal["pr_repo"]
+    ):
+        raise RuntimeError("fresh PR object import journal binding differs")
     if (
         journal.get("inputs_sha256") != _sha(inputs)
         or journal.get("target_head") != inputs["base_head"]
-        or journal.get("source_branch") != "main"
+        or journal.get("source_branch") != (inputs["branch"] if pr else "main")
         or journal.get("state") not in {"pending", "verified"}
         or not isinstance(journal.get("preimage"), dict)
         or type(journal.get("attempt_count")) is not int
@@ -5143,7 +5160,7 @@ def _materialize_fresh_base_object(
     inputs: dict[str, Any], acquired: dict[str, Any], lifecycle_source: dict[str, str],
     previous: dict[str, Any] | None, persist: Callable[[dict[str, Any]], None],
 ) -> dict[str, Any]:
-    """Import only the exact live origin/main base, before any checkout intent."""
+    """Import the exact protected base or a uniquely bound open PR before checkout."""
     ensure_inputs = worktree_ensure._normalize_inputs(_ensure_parameters(inputs, lifecycle_source))
     # Same existing lane/checkout/resource barriers as successor object import.
     # An inner receipt delegates recovery to the native existing-effect path;
@@ -5173,6 +5190,7 @@ def _materialize_fresh_base_object(
 
             def before_fetch() -> None:
                 nonlocal journal
+                _require_same_checkout_import_leases(resource_guard, inputs, acquired)
                 if journal.get("state") == "verified":
                     # A lost previously verified object is not permission to
                     # overwrite the original journal or silently fetch again.
@@ -5187,10 +5205,29 @@ def _materialize_fresh_base_object(
 
             repo = Path(inputs["repo"])
             head = inputs["base_head"]
-            # The journal binds the exact commit to the original authorized
-            # protected source. A local object-only readback needs no new
-            # remote authorization; actual fetches still use the pinned gate.
-            if previous is None or not _exact_import_object_present(repo, head):
+
+            # A PR tip is mutable. Re-check the publication even if a lost
+            # fetch response left a locally readable commit. Never switch
+            # sources on replay or infer a PR from a free-form source ID.
+            def import_pr() -> None:
+                branch = inputs["branch"]
+                slug, number = _unique_open_pr(repo, branch, head)
+                if previous is None:
+                    journal.update(
+                        kind="fresh_pr_head", source_branch=branch, pr_repo=slug, pr_number=number,
+                    )
+                elif (slug, number) != (journal["pr_repo"], journal["pr_number"]):
+                    raise RuntimeError("fresh PR import publication changed")
+                _materialize_exact_remote_object(
+                    inputs, source_branch=branch, before_fetch=before_fetch,
+                    reuse_present=True, fresh_pr=True,
+                )
+                if _unique_open_pr(repo, branch, head) != (slug, number):
+                    raise RuntimeError("fresh PR import publication changed after fetch")
+
+            if journal["kind"] == "fresh_pr_head":
+                import_pr()
+            elif previous is None or not _exact_import_object_present(repo, head):
                 try:
                     _materialize_exact_remote_object(
                         inputs, source_branch="main", before_fetch=before_fetch,
@@ -5198,25 +5235,29 @@ def _materialize_fresh_base_object(
                     )
                 except _ExactRemoteObjectDrift as exc:
                     if previous is None:
-                        raise
-                    _require_same_checkout_import_leases(resource_guard, inputs, acquired)
-                    observed_preimage = _fresh_base_import_preimage(inputs)
-                    if not _fresh_base_import_scope_matches(preimage, observed_preimage):
-                        raise RuntimeError("fresh base object import preimage changed") from exc
-                    if not _exact_import_object_present(repo, head):
-                        # No checkout/branch was created; other transferred
-                        # objects are not proven absent. Preserve the journal.
-                        raise _FreshBaseImportObsolete({
-                            "state": "obsolete",
-                            "journal_sha256": _sha(previous),
-                            "target_head": head,
-                            "observed_remote_head": exc.observed_head,
-                            "exact_object_present": False,
-                            "checkout_effect_observed": False,
-                            "other_object_effects": "not_established",
-                            "preimage": observed_preimage,
-                            "lease_receipt_sha256": _sha(acquired),
-                        }) from exc
+                        if (inputs["source"]["kind"] not in DIRECT_SOURCE_KINDS
+                                or inputs.get("scoped_writer") is not None):
+                            raise
+                        import_pr()
+                    else:
+                        _require_same_checkout_import_leases(resource_guard, inputs, acquired)
+                        observed_preimage = _fresh_base_import_preimage(inputs)
+                        if not _fresh_base_import_scope_matches(preimage, observed_preimage):
+                            raise RuntimeError("fresh base object import preimage changed") from exc
+                        if not _exact_import_object_present(repo, head):
+                            # No checkout/branch was created; other transferred
+                            # objects are not proven absent. Preserve the journal.
+                            raise _FreshBaseImportObsolete({
+                                "state": "obsolete",
+                                "journal_sha256": _sha(previous),
+                                "target_head": head,
+                                "observed_remote_head": exc.observed_head,
+                                "exact_object_present": False,
+                                "checkout_effect_observed": False,
+                                "other_object_effects": "not_established",
+                                "preimage": observed_preimage,
+                                "lease_receipt_sha256": _sha(acquired),
+                            }) from exc
             _require_same_checkout_import_leases(resource_guard, inputs, acquired)
             if not _fresh_base_import_scope_matches(
                 _fresh_base_import_preimage(inputs), preimage,
