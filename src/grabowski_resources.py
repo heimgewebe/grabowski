@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import ExitStack, closing, contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 import hashlib
 import json
@@ -1895,6 +1896,21 @@ def _bureau_worktree_admin_physical_pair(
     }
 
 
+_competition_pair: ContextVar[tuple[str, ...]] = ContextVar(
+    "competition_lease_pair", default=()
+)
+
+
+@contextmanager
+def competition_lease_pair(keys: list[str]) -> Iterator[None]:
+    """Bind the native candidate's frozen resource pair for this start only."""
+    token = _competition_pair.set(tuple(sorted(keys)))
+    try:
+        yield
+    finally:
+        _competition_pair.reset(token)
+
+
 def _check_repository_semantic_conflicts(
     connection: sqlite3.Connection,
     *,
@@ -1910,6 +1926,25 @@ def _check_repository_semantic_conflicts(
     # broad-repository rule here would reintroduce the deprecated global blocker.
     bureau_keys = bureau_leases.bureau_resource_keys(keys)
     if bureau_keys and len(bureau_keys) != len(keys):
+        # The task already passed the Bureau-specific checks in this same
+        # transaction. Run the ordinary path checks for the private output
+        # directory too. Keep every key in the single insert/rollback below.
+        if (
+            len(keys) == 2 and len(bureau_keys) == 1
+            and tuple(keys) == _competition_pair.get()
+            and re.fullmatch(r"task:[0-9a-f]{24}", owner)
+            and metadata.get("task_id") == owner[5:]
+            and purpose == f"persistent task {owner[5:]}"
+            and nonconflict_proof is None
+            and bureau_keys[0].startswith("repo:")
+            and ":operation:agent-competition:" in bureau_keys[0]
+            and keys[0].startswith("path:")
+        ):
+            return _check_repository_semantic_conflicts(
+                connection, keys=[keys[0]], owner=owner, purpose=purpose,
+                ttl_seconds=ttl_seconds, metadata=metadata,
+                nonconflict_proof=None, now=now,
+            )
         if not _bureau_worktree_admin_physical_pair(keys, bureau_keys, metadata):
             raise ValueError("Bureau and non-Bureau resources must be acquired separately")
     if bureau_keys:
