@@ -78,3 +78,27 @@ The pickup adapter preserves the Bureau envelope runtime identity for the claim-
 The stable Grip surface exposes the existing checkout terminal-reconciliation implementation without adding a generic execute path. `checkout-binding-terminal-preview` is read-only and accepts only `checkout_key`. It supports two bounded lifecycle outcomes: an already missing managed checkout may be prepared for `externally_terminal_missing`, while a still-present checkout may be prepared for `active -> completed_retained` through one of two explicitly bounded source modes. A terminal Work Lane still requires `lease_release_ready=true`, a clean coordination-free checkout, a remotely recoverable head and, for current-format receipts, an exact `terminal_head_sha`. A terminal `thread_focus` source must prove `completed_without_current_obligation`; its current checkout head must equal the already-retained head, and the only admitted local state is direct regular-file review evidence under `.review-audits/` that is hash-bound, size-bounded and revalidated. Tracked/staged changes, unrelated ignored or untracked content, submodules, hidden index flags, coordination, Git identity drift or unobservable state fail closed. When lifecycle head identity lags the already-retained current head, the preview exposes the explicit `thread_focus_retention_head_catchup` shape rather than treating the change as a generic head rebind. Checkout absence or retention age alone never makes the preview safe. Missing or inaccessible repository state is surfaced as a structured blocked preflight rather than escaping the Grip boundary.
 
 `checkout-binding-terminal-apply` is separately mutating and requires `allow_mutation=true` plus `checkout_key`, durable `owner_id`, the exact `expected_preview_sha256`, `preview_created_at_unix` and the existing exact terminal-reconciliation confirmation. The runner delegates to `grabowski_checkout_binding_terminal_apply`, which revalidates source evidence, live coordination, Git/review-evidence state, preview freshness and lifecycle CAS state under the applicable source/checkout fences and again at the database commit boundary. Missing mode changes only the lifecycle phase to `externally_terminal_missing`. Present Work Lane mode changes only `active -> completed_retained`. Present `thread_focus` mode likewise preserves the physical checkout and review evidence while releasing active creation capacity; if lifecycle head identity trails retention, it may update only the lifecycle head to the exact already-retained head and records `thread_focus_retention_head_catchup` as a dedicated bounded effect. It does not rewrite retention to a new head. A retained checkout that later disappears may run a new missing-mode reconciliation; its prior receipt is exposed and hash-bound as the predecessor so post-mutation readback can still recover the exact earlier apply result. No mode archives or removes a worktree, deletes a branch/ref, drops retention state, modifies/deletes review evidence, or infers terminality from a missing path. If the delegated apply raises after a mutation may already have committed, the Grip performs one exact preview readback and accepts either a matching `already_applied` receipt or the matching predecessor receipt from a missing-follow-up preview; otherwise it returns `outcome_unknown` with an explicit required readback and no retry authority.
+
+## Optional expectation for a new pickup
+
+Use an exact task_id with expected_claim containing expected_task_revision,
+expected_task_spec_sha256, expected_task_state (ready) and attempt. These
+are the four Bureau mutation-contract fields. The observation digest belongs
+to the planner. Omitting the field preserves the legacy request identity.
+
+The operator compares the returned mutation contract and commit handoff
+before acquiring a new lease. Bureau still performs the authoritative CAS.
+An issued intent may already be durable at rejection. A mismatch or existing
+run requires native readback of that run and the intent before replanning.
+Never retry by dropping the field. The pinned request cannot take over a
+journal successor, dispatch an agent, attest costs or close a task by itself.
+
+The idempotency key incorporates the task ID and those four expected fields.
+Planning changes and a different worker cannot create another key. Check
+claim-intent-readback first. A prior run or unknown response requires
+reconciliation. Only an authoritative expired, uncommitted issuance of
+the identical request permits advancing to the next key. The bounded
+lookup stops after eight keys. A lost issuance response is ambiguous.
+The exact readback key travels with the adapter failure. Journal inspection
+uses the stored identity before considering current admission. A historical
+assignment never grants a pinned pickup permission to resume it.
