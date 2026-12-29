@@ -150,7 +150,17 @@ class _RequiredBureauPickupRequest(TypedDict):
     capabilities: list[str]
 
 
+class ExpectedClaim(TypedDict):
+    __pydantic_config__ = {"extra": "forbid", "strict": True}
+
+    expected_task_revision: int
+    expected_task_spec_sha256: str
+    expected_task_state: Literal["ready"]
+    attempt: int
+
+
 class BureauPickupRequest(_RequiredBureauPickupRequest, total=False):
+    expected_claim: ExpectedClaim
     __pydantic_config__ = {"extra": "forbid", "strict": True}
 
     task_id: str | None
@@ -1357,6 +1367,50 @@ def _machine_completion_closeout_latch(
     return {**material, "latch_sha256": _sha256(material)}
 
 
+def _expected_claim(request: dict[str, Any], task_id: str | None) -> dict[str, Any]:
+    # Preserve pre-existing journal digests when the field is omitted.
+    if "expected_claim" not in request:
+        return {}
+    claim = request["expected_claim"]
+    if (
+        not task_id or TASK_ID_RE.fullmatch(task_id) is None
+        or not isinstance(claim, dict)
+        or set(claim) != set(ExpectedClaim.__annotations__)
+        or claim["expected_task_state"] != "ready"
+        or not isinstance(claim["expected_task_spec_sha256"], str)
+        or SHA256_RE.fullmatch(claim["expected_task_spec_sha256"]) is None
+        or any(type(claim[k]) is not int or not 1 <= claim[k] < 2**63
+               for k in ("attempt", "expected_task_revision"))
+    ):
+        raise ValueError("invalid expected_claim or missing exact task_id")
+    return {"expected_claim": dict(claim)}
+
+
+def _verify_expected_claim(
+    payload: dict[str, Any], intent: dict[str, Any], request: dict[str, Any]
+) -> None:
+    expected = request.get("expected_claim")
+    if expected is None:
+        return
+    details = {"run_id": intent["run_id"], "task_id": intent["task_id"]}
+    if payload.get("status") != "claim-intent":
+        raise BureauPickupError("expected-claim-readback-required", details=details)
+    contract = payload.get("mutation_contract")
+    handoff = payload.get("claim_commit_handoff")
+    if (
+        not isinstance(contract, dict)
+        or not isinstance(handoff, dict)
+        or _canonical_json({k: contract.get(k) for k in expected}) != _canonical_json(expected)
+        or _canonical_json(handoff.get("mutation_contract")) != _canonical_json(contract)
+        or handoff.get("commit_operation") != "claim-commit"
+        or handoff.get("claim_intent_sha256") != intent["intent_sha256"]
+        or any(handoff.get(k) != intent[k] for k in (
+            "run_id", "task_id", "lease_owner_id", "required_resource_keys"
+        ))
+    ):
+        raise BureauPickupError("expected-claim-mismatch", details=details)
+
+
 def _normalize_request(
     request: dict[str, Any], *, allow_internal_bindings: bool = False
 ) -> dict[str, Any]:
@@ -1364,6 +1418,7 @@ def _normalize_request(
         raise ValueError("request must be an object")
     allowed = {
         "worker_id",
+        "expected_claim",
         "capabilities",
         "task_id",
         "resource",
@@ -1423,6 +1478,7 @@ def _normalize_request(
     if not isinstance(create_workspace, bool):
         raise ValueError("create_workspace must be boolean")
     return {
+        **_expected_claim(request, task_id),
         "worker_id": worker_id,
         "capabilities": _capabilities(request.get("capabilities")),
         "task_id": task_id,
@@ -1688,6 +1744,7 @@ def _validate_intent_result(
         raise BureauPickupError("claim-intent-expiry-invalid")
     if not existing and expires_at <= int(time.time()):
         raise BureauPickupError("claim-intent-expired")
+    _verify_expected_claim(payload, intent, request)
     return intent, existing
 
 
@@ -6232,6 +6289,11 @@ def _recover_orphaned_journal_before_claim(
     candidate = _journaled_orphan_recovery_candidate(request, current_binding)
     if candidate is None:
         return None
+    if "expected_claim" in request:
+        raise BureauPickupError(
+            "expected-claim-readback-required",
+            details={"run_id": candidate["intent"]["run_id"], "task_id": request["task_id"]},
+        )
     with _own_pr_convergence_attempt_lock(
         candidate["run_dir"], operation="orphan-recovery"
     ):
@@ -9053,7 +9115,7 @@ def grabowski_bureau_pickup_execute(
     try:
         intent, existing = _validate_intent_result(intent_payload, normalized)
     except BureauPickupError as exc:
-        if not _claim_rejection_allows_journal_replay(exc, normalized):
+        if "expected_claim" in normalized or not _claim_rejection_allows_journal_replay(exc, normalized):
             raise
         replay = _journaled_existing_assignment_after_claim_rejection(
             normalized, registry_binding
