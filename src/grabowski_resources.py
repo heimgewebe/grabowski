@@ -4694,7 +4694,8 @@ def begin_task_terminalization(
         connection.execute("BEGIN IMMEDIATE")
         try:
             connection.execute(
-                "DELETE FROM task_authority_adoptions WHERE expires_at_unix<=?",
+                "DELETE FROM task_authority_adoptions WHERE expires_at_unix<=? "
+                "AND lease_owner_id NOT LIKE 'bureau-run:%'",
                 (now,),
             )
             adoption = connection.execute(
@@ -4713,6 +4714,10 @@ def begin_task_terminalization(
                 snapshots = [_release_lease_snapshot(row) for row in connection.execute(
                     "SELECT * FROM leases WHERE owner_id=? ORDER BY resource_key", (parent,)
                 )]
+                # Expiry ends authority, not the duty to account for it. The
+                # parent may already have released or replaced the generation.
+                if adoption["expires_at_unix"] <= now:
+                    snapshots = launcher.get("bureau_executor_snapshots", snapshots)
                 binding = _executor_binding(owner, parent, snapshots)
                 if (not snapshots or [s["resource_key"] for s in snapshots] != requested_keys
                         or binding != adoption["binding_sha256"]):
@@ -4755,6 +4760,11 @@ def begin_task_terminalization(
                 "SELECT * FROM leases WHERE owner_id=? ORDER BY resource_key",
                 (owner,),
             ).fetchall()
+            denied = False
+            if (not retained and not lease_rows and attempt == 1 and terminal_state == "failed"
+                    and "bureau_admission_denied" in (task_projection.get("launcher_json") or "")):
+                launcher = json.loads(task_projection["launcher_json"])
+                denied = _executor_denial(launcher, requested_keys)
             if retained and lease_rows:
                 raise PermissionError("Bureau executor unexpectedly owns leases")
             prior_leases: list[dict[str, Any]] = retained
@@ -4782,7 +4792,7 @@ def begin_task_terminalization(
                 )
                 revoked_keys.append(str(row["resource_key"]))
             revoked_keys = sorted(revoked_keys)
-            missing_keys = [] if retained else sorted(set(requested_keys) - set(revoked_keys))
+            missing_keys = [] if retained or denied else sorted(set(requested_keys) - set(revoked_keys))
             prior_json = _canonical_json(prior_leases)
             prior_sha256 = hashlib.sha256(prior_json.encode("utf-8")).hexdigest()
             if revoked_keys:
@@ -5109,6 +5119,20 @@ def _executor_binding(guard: str, parent: str, snapshots: list[dict]) -> str:
     return hashlib.sha256(_canonical_json([guard, parent, snapshots]).encode()).hexdigest()
 
 
+def _executor_denial(launcher: dict, keys: list[str]) -> bool:
+    snapshots = launcher.get("bureau_executor_snapshots")
+    parent = "bureau-run:" + str(launcher.get("bureau_executor_run"))
+    return bool(
+        keys and BUREAU_RUN_OWNER_RE.fullmatch(parent)
+        and launcher.get("bureau_admission_denied") is True
+        and launcher.get("launch_not_dispatched") is True
+        and launcher.get("pending") is False and launcher.get("returncode") == 1
+        and isinstance(snapshots, list)
+        and all(isinstance(s, dict) and s.get("owner_id") == parent for s in snapshots)
+        and [s.get("resource_key") for s in snapshots] == keys
+    )
+
+
 def verified_executor_retirement(receipt: dict, run_id: str, keys: list[str]) -> bool:
     """Check the recorded delegation, independent of subsequent parent release."""
     parent = "bureau-run:" + run_id
@@ -5117,17 +5141,24 @@ def verified_executor_retirement(receipt: dict, run_id: str, keys: list[str]) ->
     try:
         guard = "task:" + receipt["task_id"]
         prior = receipt["prior_leases"]
+        if (receipt["attempt"] != 1 or receipt["lease_owner_id"] != guard
+                or receipt["requested_resource_keys"] != keys
+                or receipt["missing_resource_keys"] != [] or receipt["revoked_resource_keys"] != []
+                or hashlib.sha256(_canonical_json(prior).encode()).hexdigest()
+                != receipt["prior_leases_sha256"]):
+            return False
+        projection = receipt["task_projection"]
+        if hashlib.sha256(_canonical_json(projection).encode()).hexdigest() != receipt["task_projection_sha256"]:
+            return False
+        launcher = json.loads(projection["launcher_json"])
+        if prior == []:
+            return receipt["terminal_state"] == "failed" and _executor_denial(launcher, keys)
         snapshots = [_release_lease_snapshot(row) for row in prior]
         binding = _executor_binding(guard, parent, snapshots)
         return bool(
-            receipt["attempt"] == 1 and receipt["lease_owner_id"] == guard
-            and receipt["requested_resource_keys"] == keys
-            and receipt["missing_resource_keys"] == receipt["revoked_resource_keys"] == []
-            and [r["resource_key"] for r in snapshots] == keys
+            [r["resource_key"] for r in snapshots] == keys
             and all(r["owner_id"] == parent for r in snapshots)
             and prior == [dict(s, retired_executor_binding=binding) for s in snapshots]
-            and hashlib.sha256(_canonical_json(prior).encode()).hexdigest()
-            == receipt["prior_leases_sha256"]
         )
     except (KeyError, ValueError, TypeError):
         return False
@@ -5738,7 +5769,8 @@ def acquire_merge_guard_resources(
         try:
             observed_at_unix_ns = time.time_ns()
             connection.execute(
-                "DELETE FROM task_authority_adoptions WHERE expires_at_unix<=?",
+                "DELETE FROM task_authority_adoptions WHERE expires_at_unix<=? "
+                "AND lease_owner_id NOT LIKE 'bureau-run:%'",
                 (now,),
             )
             if delegated_task_id is not None:

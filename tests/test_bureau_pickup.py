@@ -155,6 +155,31 @@ class BureauExecutorTests(unittest.TestCase):
                 self.assertEqual(t._terminal_convergence_evidence(
                     record, terminalization={**receipt, **override}), (True, False))
 
+    def test_late_retirement_after_generation_replacement(self):
+        r = self.resources
+        self.adopt()
+        projection = dict(task_id=self.tid, attempt=1, state="timed_out",
+                          launcher_json=json.dumps({"bureau_executor_run": self.rid,
+                                                    "bureau_executor_snapshots": self.snap}))
+        # Simulate both expiry clocks in the private SQLite fixture.
+        with sqlite3.connect(r.RESOURCE_DB) as db:
+            db.execute("UPDATE task_authority_adoptions SET expires_at_unix=1")
+            db.execute("DELETE FROM leases")
+        r.acquire_resources("task:" + "2"*24, self.keys, purpose="unrelated")
+        r.begin_task_terminalization("3"*24, 1, "task:" + "3"*24, "completed", [],
+                                    task_projection={}, observation_sha256="b"*64)
+        def retire(data):
+            return r.begin_task_terminalization(self.tid, 1, "task:" + self.tid, "timed_out",
+                                                self.keys, task_projection=data,
+                                                observation_sha256="a"*64)
+        changed = json.loads(projection["launcher_json"])
+        changed["bureau_executor_snapshots"][0]["updated_at_unix"] = 0
+        with self.assertRaises(PermissionError):
+            retire(dict(projection, launcher_json=json.dumps(changed)))
+        receipt = retire(projection)
+        self.assertTrue(r.verified_executor_retirement(receipt, self.rid, self.keys))
+        self.assertEqual(len(r.release_resources("task:" + "2"*24, self.keys)["released"]), 2)
+
     def test_concurrent_executors(self):
         from concurrent.futures import ThreadPoolExecutor
         from threading import Barrier
@@ -174,7 +199,7 @@ class BureauExecutorTests(unittest.TestCase):
             self.assertEqual(sum(pool.map(start, ("1"*24, "2"*24))), 1)
         self.assertEqual(self.live(), self.snap)
 
-    def test_task_dispatch_and_replay(self):
+    def isolated_dispatch(self):
         import grabowski_tasks as t
 
         for obj, key, path in [(t, "TASK_DB", "tasks.db"), (t.base, "AUDIT_LOG", "audit.jsonl"),
@@ -192,6 +217,32 @@ class BureauExecutorTests(unittest.TestCase):
                                              stdout="", stderr=""))
         self.replace(t, "_launch", launch)
         args = dict(**self.execution, operation_identity=self.identity)
+        return t, launch, args
+
+    def test_never_admitted_terminal_evidence(self):
+        t, launch, args = self.isolated_dispatch()
+        with mock.patch.object(self.resources, "adopt_bureau_execution", side_effect=RuntimeError("margin")):
+            with self.assertRaisesRegex(RuntimeError, "margin"):
+                t.grabowski_task_start(**args)
+        launch.assert_not_called()
+        tid = t.grabowski_task_find_by_request_id(self.run["dispatch_request_id"])["task_id"]
+        row = t._row(tid)
+        self.assertEqual(row["state"], "failed")
+        self.assertEqual(t._terminal_convergence_evidence(row), (True, True))
+        self.assertEqual(t._reconcile_candidate_rows(tid), [])
+        receipt = self.resources.task_terminalization_record(tid, include_projection=True)
+        self.assertEqual(receipt["prior_leases"], [])
+        self.assertEqual(receipt["revoked_resource_keys"], [])
+        self.assertEqual(self.live(), self.snap)
+        launcher = json.loads(row["launcher_json"])
+        del launcher["launch_not_dispatched"]
+        altered = dict(row, launcher_json=json.dumps(launcher))
+        self.assertEqual(t._terminal_convergence_evidence(altered), (True, False))
+        t.grabowski_task_start(**args)
+        launch.assert_not_called()
+
+    def test_task_dispatch_and_replay(self):
+        t, launch, args = self.isolated_dispatch()
         with self.assertRaises(pickup.BureauPickupError):
             t.grabowski_task_start(**{**args, "argv": ["/bin/false"]})
         launch.assert_not_called()

@@ -10866,6 +10866,7 @@ def grabowski_task_start(
         }
     if delegated_run:
         operation_binding["bureau_executor_run"] = delegated_run
+        operation_binding["bureau_executor_snapshots"] = snapshots
     if normalized_route_evidence is not None:
         # Keep the verified input in the launcher covered by terminal projection.
         # No retrospective attribution to earlier unrouted tasks.
@@ -11255,7 +11256,7 @@ def grabowski_task_start(
             _set_state(task_id, "failed", launcher={
                 **json.loads(record["launcher_json"]), "pending": False,
                 "launch_not_dispatched": True, "returncode": 1,
-                "stderr": "Bureau executor admission failed",
+                "bureau_admission_denied": True, "stderr": "Bureau executor admission failed",
             })
             raise
     launcher = {
