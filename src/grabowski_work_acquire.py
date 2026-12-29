@@ -646,13 +646,57 @@ def serialize_controller_branch_publication(
         return result
 
 
+def _scoped_pr_job(record: dict[str, Any]) -> dict[str, Any] | None:
+    """Bind the historical job without turning its writer into a controller."""
+    inputs = record.get("inputs") or {}
+    writer = inputs.get("scoped_writer")
+    command = inputs.get("scoped_writer_command")
+    job = record.get("writer_job")
+    source = {"kind": "work_lane", "id": record.get("lane_id")}
+    lifecycle = (record.get("worktree_receipt") or {}).get("lifecycle") or {}
+    if (
+        not isinstance(writer, dict) or writer.get("role") != "scoped_writer"
+        or (inputs.get("source") or {}).get("kind") not in DIRECT_SOURCE_KINDS
+        or record.get("lifecycle_source") != source or lifecycle.get("source") != source
+        or not isinstance(command, dict) or not isinstance(job, dict)
+        or job.get("cwd") != inputs["target_path"]
+        or job.get("argv_sha256") != command.get("argv_sha256")
+        or job.get("runtime_seconds") != command.get("runtime_seconds")
+        or job != _writer_job_receipt(job)
+        or record.get("writer_start") != {
+            "state": "started", "job_receipt_sha256": job["receipt_sha256"],
+        }
+    ):
+        return None
+    return job
+
+
+def _require_published_writer_quiescence(record: dict[str, Any]) -> None:
+    if (record["inputs"].get("scoped_writer") is None
+            and record.get("writer_job") is None and record.get("writer_start") is None):
+        return
+    job = _scoped_pr_job(record)
+    if job is None:
+        raise RuntimeError("published PR lacks a bound scoped writer job")
+    status = _read_scoped_writer_status(job["unit"])
+    metadata = status.get("metadata")
+    if not isinstance(metadata, dict) or any(
+        metadata.get(key) != job[key]
+        for key in ("unit", "job_id", "owner", "cwd", "argv_sha256", "runtime_seconds")
+    ):
+        raise RuntimeError("published PR scoped writer job identity drifted")
+    live = _scoped_writer_liveness(job, lambda _: status)
+    if not live["terminal"] or live["final_status"] != "succeeded":
+        raise RuntimeError("published PR scoped writer success is unproven")
+
+
 def _published_pr_closeout_controller(record: dict[str, Any]) -> bool:
     """A separate successor may close only its own newly managed checkout.
 
     This does not confer source publication or same-checkout handoff rights.
     The predecessor ID is provenance, never an owner or a lease grant.
     """
-    if _published_pr_controller_record(record):
+    if _published_pr_controller_record(record) or _scoped_pr_job(record) is not None:
         return True
     inputs = record.get("inputs") or {}
     source = inputs.get("source") or {}
@@ -694,7 +738,6 @@ def _published_pr_receipt_binding(
         or record.get("inputs_sha256") != _sha(inputs)
         or inputs.get("lane_id") != record.get("lane_id")
         or inputs.get("lease_owner_id") != f"lane:{record.get('lane_id')}"
-        or inputs.get("scoped_writer") is not None
         or not _published_pr_closeout_controller(record)
         or type(pr_number) is not int
         or pr_number <= 0
@@ -2254,7 +2297,7 @@ def _observe_published_pr_closeout(
 
     No caller-supplied observations or hashes enter this path. The current lane
     receipt, exact checkout, publication and liveness are the evidence sources.
-    Scoped writers retain their separate workspace completion contract.
+    Direct jobs require fresh, exact terminal success. Workspace roles stay separate.
     """
     if (
         type(pr_number) is not int
@@ -2269,7 +2312,6 @@ def _observe_published_pr_closeout(
         or inputs != expected_inputs
         or record.get("inputs_sha256") != _sha(inputs)
         or record.get("state") != "ready"
-        or inputs.get("scoped_writer") is not None
         or not _published_pr_closeout_controller(record)
     ):
         raise RuntimeError("published PR closeout requires the exact ready controller lane")
@@ -2285,6 +2327,7 @@ def _observe_published_pr_closeout(
         raise RuntimeError("published PR closeout requires physical checkout identity")
 
     def local_observation(expected_head: str | None = None) -> str:
+        _require_published_writer_quiescence(record)
         top, common, checkout = checkouts._worktree_for_path(repo, target)
         if checkout.get("checkout_key") != lifecycle["checkout_key"]:
             raise RuntimeError("published PR closeout checkout key drifted")
@@ -4585,6 +4628,21 @@ def _compensate_acquisitions(
 SAME_CHECKOUT_HANDOFF_REASON = "native terminal PR same-checkout handoff"
 
 
+def _expired_scoped_publication(prior: dict[str, Any], evidence: dict[str, Any]) -> bool:
+    # An expired deadline is never authority to move a ref. Route this one
+    # stale checkout through the full publication and generation CAS instead.
+    publication = (prior.get("terminal_closeout") or {}).get("published_pr") or {}
+    deadline = prior["inputs"].get("retention_until_unix")
+    return (
+        _scoped_pr_job(prior) is not None
+        and publication.get("published_head_sha") is not None
+        and evidence.get("archive") is None
+        and type(deadline) is int and deadline <= checkouts._now()
+        and (evidence.get("lifecycle") or {}).get("retention_until_unix") == deadline
+        and (evidence.get("retention") or {}).get("retention_until_unix") == deadline
+    )
+
+
 def _same_checkout_predecessor(inputs: dict[str, Any]) -> dict[str, Any] | None:
     source = inputs["source"]
     if source["kind"] != "work_lane" or not re.fullmatch(r"[0-9a-f]{32}", source["id"]):
@@ -4609,7 +4667,8 @@ def _same_checkout_predecessor(inputs: dict[str, Any]) -> dict[str, Any] | None:
     if connection is not None:
         with closing(connection):
             connection.execute("BEGIN")
-            if not _load_evidence(connection, key, checkouts._now())["protected"]:
+            evidence = _load_evidence(connection, key, checkouts._now())
+            if not evidence["protected"] and not _expired_scoped_publication(prior, evidence):
                 return None
     return prior
 
@@ -4639,7 +4698,10 @@ def _direct_controller_record(record: dict[str, Any]) -> bool:
 
 def _same_checkout_predecessor_source(record: dict[str, Any]) -> dict[str, str] | None:
     """Recover the original lifecycle source without relabeling historical lanes."""
-    if _direct_controller_record(record):
+    if _direct_controller_record(record) or (
+        _scoped_pr_job(record) is not None
+        and isinstance((record.get("terminal_closeout") or {}).get("published_pr"), dict)
+    ):
         expected = {"kind": "work_lane", "id": record.get("lane_id")}
     else:
         source = (record.get("inputs") or {}).get("source") or {}
@@ -4785,8 +4847,6 @@ def _same_checkout_local_preimage(
         or assessment.get("lease_release_ready") is not True
         or prior.get("state") != "ready"
         or predecessor_source is None
-        or prior.get("writer_job") is not None
-        or prior.get("writer_start") is not None
         or prior.get("inputs_sha256") != _sha(bound)
         or owner != f"lane:{prior.get('lane_id')}"
         or inputs["source"] != source
@@ -4796,6 +4856,7 @@ def _same_checkout_local_preimage(
         or bound.get("branch") != inputs["branch"]
     ):
         raise RuntimeError("same-checkout handoff requires exact terminal direct PR predecessor")
+    _require_published_writer_quiescence(prior)
     terminal_head = assessment["terminal_head_sha"]
     historical_head = assessment.get("published_head_sha", terminal_head)
     head = inputs["base_head"]
@@ -4831,7 +4892,7 @@ def _same_checkout_local_preimage(
     archived = archive is not None
     expected_retained_head = head if archived else terminal_head
     if (
-        not evidence.get("protected")
+        (not evidence.get("protected") and not _expired_scoped_publication(prior, evidence))
         or lifecycle.get("phase") != ("archived" if archived else "completed_retained")
         or not isinstance(generation, dict) or generation.get("state") != "active"
         or not isinstance(generation.get("generation_id"), str)

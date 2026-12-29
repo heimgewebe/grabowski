@@ -7441,7 +7441,7 @@ def _launch(record: dict[str, Any]) -> dict[str, Any]:
         _stage_task_output_capture_script(
             record["host"], transport=target["transport"], record=record
         )
-        return _dispatch(
+        result = _dispatch(
             record["host"],
             _launch_argv(
                 record,
@@ -7450,6 +7450,11 @@ def _launch(record: dict[str, Any]) -> dict[str, Any]:
             timeout_seconds=60,
             expected_target=expected_remote_target,
         )
+        # A timed-out systemd-run client cannot establish whether the unit
+        # was accepted. Preserve the request and its leases for native readback.
+        if target["transport"] == "local" and result.get("timed_out"):
+            return {**result, "outcome_unknown": True}
+        return result
     except (OSError, PermissionError, RuntimeError, ValueError) as exc:
         # The row is already committed as launching and its leases are held.
         # Raising here would strand it, so report the same undispatched shape
