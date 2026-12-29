@@ -755,6 +755,18 @@ def resolve_provider_executable(
             resolved_bin_directory = bin_directory.resolve(strict=True)
             canonical = bin_directory / "grok"
             canonical_metadata = canonical.lstat()
+            # Match the sandbox's two direct native layouts. Check the first
+            # hop too: resolving a chain back into downloads is insufficient.
+            target = canonical.readlink()
+            downloads = bin_directory.parent / "downloads"
+            if target.parent in (Path("."), bin_directory):
+                directory = bin_directory
+            elif target.parent in (Path("../downloads"), downloads):
+                directory = downloads
+            else:
+                raise PlainReviewError("Grok native binary identity is invalid")
+            root_metadata = bin_directory.parent.lstat()
+            directory_metadata = bin_metadata if directory == bin_directory else directory.lstat()
             native = canonical.resolve(strict=True)
         except OSError as exc:
             raise PlainReviewError(f"Grok native binary is unavailable: {exc}") from exc
@@ -766,9 +778,15 @@ def resolve_provider_executable(
             or resolved_bin_directory != bin_directory
             or canonical_metadata.st_uid != os.getuid()
             or not stat.S_ISLNK(canonical_metadata.st_mode)
-            or native.parent != resolved_bin_directory
+            or not stat.S_ISDIR(root_metadata.st_mode)
+            or root_metadata.st_uid != os.getuid()
+            or root_metadata.st_mode & 0o022
+            or not stat.S_ISDIR(directory_metadata.st_mode)
+            or directory_metadata.st_uid != os.getuid()
+            or directory_metadata.st_mode & 0o022
+            or native != directory / target.name
             or re.fullmatch(
-                r"grok-[A-Za-z0-9][A-Za-z0-9._-]{0,79}", native.name
+                r"grok-[0-9][A-Za-z0-9._-]{0,79}", native.name
             )
             is None
         ):

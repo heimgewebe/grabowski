@@ -377,6 +377,47 @@ class ExternalProgrammingCandidateTests(unittest.TestCase):
         self.assertEqual(cwd, prompt.parent)
         self.assertFalse(prompt_in_argv)
 
+    def test_grok_direct_download_install_and_redirects(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp).resolve()
+            binary = home / ".grok" / "bin"
+            downloads = binary.parent / "downloads"
+            binary.mkdir(parents=True, mode=0o700)
+            downloads.mkdir(mode=0o700)
+            native = downloads / "grok-1.0.106-linux-x86_64"
+            native.touch(mode=0o700)
+            link = binary / "grok"
+            env = {"HOME": str(home), "PATH": str(binary)}
+
+            def resolve() -> str:
+                return candidate_tool.resolve_provider_executable(
+                    ["grok"], packet={"schema_version": 3, "provider": "grok"}, environment=env,
+                )
+
+            for target in (native, Path("../downloads") / native.name):
+                link.symlink_to(target)
+                self.assertEqual(resolve(), str(native))
+                link.unlink()
+
+            alias = downloads / "grok-1"
+            alias.symlink_to(native.name)
+            redirect = binary.parent / "redirect"
+            redirect.symlink_to(downloads)
+            for target in (alias, redirect / native.name, Path("../bin/../downloads") / native.name):
+                link.symlink_to(target)
+                with self.assertRaises(candidate_tool.CandidateError):
+                    resolve()
+                link.unlink()
+
+            link.symlink_to(native)
+            downloads.chmod(0o777)
+            with self.assertRaises(candidate_tool.CandidateError):
+                resolve()
+            downloads.chmod(0o700)
+            native.chmod(0o775)
+            with self.assertRaises(candidate_tool.CandidateError):
+                resolve()
+
     def test_grok_executable_resolution_uses_private_native_binary(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             home = Path(temp)

@@ -52,8 +52,10 @@ This path is deliberately distinct from coding-agent review:
   is not group- or world-writable; every resolved ancestor must be owned by the
   current user or root and may be group- or world-writable only with sticky-bit
   replacement protection, and the resolved pathname must be valid Unicode;
-  Grok additionally requires the canonical native binary under the private
-  `~/.grok/bin` directory rather than an npm or Node trampoline. When
+  Grok requires the owner-controlled `~/.grok/bin/grok` link to point directly
+  to a versioned executable in `bin` or its sibling `downloads` directory.
+  Both directories used by the link must be owner-controlled and protected
+  against group and world writes. When
   `--executable` is omitted, the Grok CLI default binds that canonical path
   directly instead of resolving `grok` through `PATH`; an explicit executable
   must still resolve to the same native binary;
