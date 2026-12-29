@@ -23,6 +23,156 @@ REAL_CURRENT_REGISTRY_REVISION_PROOF = pickup._current_registry_revision_proof
 REAL_HEARTBEAT_LEASE_REPAIR = pickup._heartbeat_lease_repair
 
 
+class BureauExecutorTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.directory = tmp.name
+        self.resources = pickup.resources
+        self.replace(self.resources, "RESOURCE_DB", Path(tmp.name) / "resources.sqlite3")
+        self.rid = "BUR-RUN-20261229T000000Z-aaaaaaaaaa"
+        self.owner = "bureau-run:" + self.rid
+        self.keys = ["service:executor-one", "service:executor-two"]
+        self.tid = "1" * 24
+        self.resources.acquire_resources(self.owner, self.keys, purpose="fixture", ttl_seconds=900)
+        self.snap = self.live()
+        self.execution = dict(host="heim-pc", cwd=tmp.name, argv=["/bin/true"],
+                              runtime_seconds=60, resume_policy="never", resource_keys=self.keys,
+                              cpu_weight=100, io_weight=100, memory_max_bytes=None)
+        request = self.rid + ":dispatch-1"
+        source = dict(task_sha256="b" * 64, envelope_sha256="c" * 64, plan_sha256="d" * 64,
+                      origin_ref="bureau:" + self.rid)
+        self.identity = dict(purpose="bureau-dispatch:" + request, repository_head="a" * 40,
+                             source_fingerprint_sha256=pickup._sha256(source), scope_sha256="e" * 64)
+        self.handoff = dict(**source, **self.execution, run_id=self.rid, task_id="TEST",
+                            mode="grabowski-task", request_id=request, policy="autonomous",
+                            coordination_scope_sha256="e" * 64)
+        self.run = dict(**source, run_id=self.rid, task_id="TEST", worker_id="worker",
+                        heartbeat_at=datetime.now(timezone.utc).isoformat(), state="assigned",
+                        external_system="grabowski-task", external_state="dispatching",
+                        dispatch_request_id=request, external_id=None, reservations=[{"amount": 1}])
+        stored = dict(owner_id=self.owner, task_id="TEST", resource_keys=self.keys,
+                      lease_snapshots=self.snap)
+        self.status = dict(status="coordinated", blocking=False, run=self.run,
+                           stored_lease_binding=stored, lease=dict(status="active-bound", binding=stored))
+        self.root = dict(source="journal-bound", registry_root=tmp.name, coordination_root=tmp.name,
+                         registry_binding=dict(explicit=False, identity=dict(source_commit="a"*40)))
+        self.replace(pickup, "_root_binding_for_run", lambda rid: self.root)
+        self.replace(pickup, "_assert_registry_binding", lambda binding: None)
+        self.replace(pickup.bureau, "_invoke_bureau", lambda args: self.handoff)
+        self.replace(pickup, "_coordination_status_for_binding", lambda *args: (self.status, self.root))
+
+    def replace(self, module, key, value):
+        patch = mock.patch.object(module, key, value)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def live(self):
+        return self.resources.bureau_run_lease_delegation_evidence(self.owner)["lease_snapshots"]
+
+    def adopt(self, task=None, runtime=60):
+        self.resources.adopt_bureau_execution(task or self.tid, self.rid, self.keys, self.snap, runtime)
+
+    def test_prepared_only(self):
+        read = pickup.prepared_task_leases
+        self.assertEqual(read(self.rid, self.identity, self.execution), self.snap)
+        for key, value in (("external_id", "late"), ("external_state", "dispatch-uncertain"),
+                           ("dispatch_request_id", "different"), ("state", "verifying"),
+                           ("reservations", []), ("heartbeat_at", "2020-01-01T00:00:00Z")):
+            with self.subTest(key=key), mock.patch.dict(self.run, {key: value}):
+                with self.assertRaises(pickup.BureauPickupError):
+                    read(self.rid, self.identity, self.execution)
+        for key in self.identity:
+            with self.subTest(key=key), self.assertRaises(pickup.BureauPickupError):
+                read(self.rid, {**self.identity, key: "foreign"}, self.execution)
+        for key in self.execution:
+            with self.subTest(key=key), self.assertRaises(pickup.BureauPickupError):
+                read(self.rid, self.identity, {**self.execution, key: "foreign"})
+
+    def test_exact_generation(self):
+        with self.assertRaises(RuntimeError):
+            self.adopt(runtime=890)
+        self.snap[0] = dict(self.snap[0], acquired_at_unix=0)
+        with self.assertRaises(RuntimeError):
+            self.adopt()
+        self.snap = self.live()
+        self.resources.acquire_resources(self.owner, ["service:added"], purpose="scope drift")
+        with self.assertRaises(RuntimeError):
+            self.adopt()
+
+    def test_retire_only_executor(self):
+        r = self.resources
+        self.adopt()
+        with self.assertRaises(RuntimeError):
+            self.adopt(task="2"*24)
+        with self.assertRaises(PermissionError):
+            r.release_task_authority_adoption("task:" + self.tid, self.tid)
+        with self.assertRaises(sqlite3.IntegrityError):
+            r.release_resources(self.owner, self.keys)
+        with self.assertRaises(sqlite3.IntegrityError):
+            r.renew_resources(self.owner, self.keys, ttl_seconds=600)
+        self.assertEqual(self.live(), self.snap)
+        with self.assertRaises(PermissionError):
+            r.begin_task_terminalization(self.tid, 1, "task:" + self.tid, "completed",
+                                         self.keys, task_projection={}, observation_sha256="b"*64)
+        projection = dict(task_id=self.tid, state="completed",
+                          launcher_json=json.dumps({"bureau_executor_run": self.rid}))
+        for _ in range(2):
+            r.begin_task_terminalization(self.tid, 1, "task:" + self.tid, "completed",
+                                         self.keys, task_projection=projection, observation_sha256="a"*64)
+            self.assertEqual(self.live(), self.snap)
+        self.assertEqual(len(r.release_resources(self.owner, self.keys)["released"]), 2)
+
+    def test_concurrent_executors(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+
+        barrier = Barrier(2)
+
+        def start(identifier):
+            barrier.wait(timeout=10)
+            try:
+                self.adopt(task=identifier)
+            except RuntimeError as exc:
+                self.assertIn("already delegated", str(exc))
+                return False
+            return True
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sum(pool.map(start, ("1"*24, "2"*24))), 1)
+        self.assertEqual(self.live(), self.snap)
+
+    def test_task_dispatch_and_replay(self):
+        import grabowski_tasks as t
+
+        for obj, key, path in [(t, "TASK_DB", "tasks.db"), (t.base, "AUDIT_LOG", "audit.jsonl"),
+                               (t, "TASK_OUTPUT_ROOT", "output"),
+                               (t, "TASK_OUTPUT_CAPTURE_SCRIPT_ROOT", "scripts")]:
+            self.replace(obj, key, Path(self.directory) / path)
+        self.replace(t.fleet, "fleet_host", lambda host: dict(
+            transport="local", target="local", enabled=True, roles=["test"],
+            command_allowlist=["*"], connect_timeout_seconds=10,
+        ))
+        self.replace(t, "TASK_OUTCOMES_DIR", Path(self.directory) / "outcomes")
+        self.replace(pickup, "_journal_available", lambda rid: True)
+        self.replace(t, "_require_recovery_gate", lambda *a, **kw: {"checked_at_unix": 131})
+        launch = mock.Mock(return_value=dict(returncode=-15, timed_out=True, outcome_unknown=True,
+                                             stdout="", stderr=""))
+        self.replace(t, "_launch", launch)
+        args = dict(**self.execution, operation_identity=self.identity)
+        with self.assertRaises(pickup.BureauPickupError):
+            t.grabowski_task_start(**{**args, "argv": ["/bin/false"]})
+        launch.assert_not_called()
+        first = t.grabowski_task_start(**args)["task"]
+        self.assertEqual(first["state"], "outcome_unknown")
+        prior = t.grabowski_task_start(**args)["task"]
+        self.assertEqual(prior["task_id"], first["task_id"])
+        self.assertEqual(launch.call_count, 1)
+        self.assertEqual(self.live(), self.snap)
+        self.assertEqual(t.grabowski_task_find_by_request_id(self.run["dispatch_request_id"]),
+                         {"task_id": first["task_id"]})
+
+
 class BureauPickupTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
