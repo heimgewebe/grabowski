@@ -6231,6 +6231,9 @@ def _maintain_record_resources(
     keys = _record_resource_keys(record)
     if not keys:
         return None
+    if json.loads(record.get("launcher_json") or "{}").get("bureau_executor_run"):
+        # Never renew, reacquire or release a parent's keys as a task owner.
+        return {"maintained": False, "mode": "bureau_run_owned"}
     owner = record.get("lease_owner_id") or _lease_owner(record["task_id"])
     ttl = _task_lease_ttl(record, state)
     try:
@@ -10800,9 +10803,25 @@ def grabowski_task_start(
         if repository_resource is not None
         else None
     )
+    delegated_run = None
+    if normalized_operation_identity and normalized_operation_identity["purpose"].startswith("bureau-dispatch:"):
+        import grabowski_bureau_pickup as pickup
+
+        run_id = normalized_operation_identity["purpose"].split(":", 1)[1].removesuffix(":dispatch-1")
+        if pickup.RUN_ID_RE.fullmatch(run_id) and pickup._journal_available(run_id):
+            if (not task_resources or host != "heim-pc" or target["transport"] != "local"
+                    or execution_backend != "systemd-user" or policy != "never"
+                    or attempt != 1 or runtime_python or command != argv
+                    or requested_resources != task_resources or linked_scope is not None):
+                raise PermissionError("unsupported coordinated task execution")
+            delegated_run = run_id
+            execution = dict(host=host, cwd=working_directory, argv=command, runtime_seconds=runtime,
+                             cpu_weight=cpu, io_weight=io, memory_max_bytes=memory,
+                             resume_policy=policy, resource_keys=task_resources)
+            snapshots = pickup.prepared_task_leases(run_id, normalized_operation_identity, execution)
     lease_result = None
     lease_metadata = None
-    if task_resources:
+    if task_resources and not delegated_run:
         lease_metadata = _task_lease_metadata(
             task_id=task_id,
             host=host,
@@ -10845,6 +10864,9 @@ def grabowski_task_start(
                 argv, requested_resources, runtime_python, argv_sha256, task_resources,
             ),
         }
+    if delegated_run:
+        operation_binding["bureau_executor_run"] = delegated_run
+        operation_binding["bureau_executor_snapshots"] = snapshots
     if normalized_route_evidence is not None:
         # Keep the verified input in the launcher covered by terminal projection.
         # No retrospective attribution to earlier unrouted tasks.
@@ -11223,6 +11245,20 @@ def grabowski_task_start(
             # has removed the acquisition journal, if one was created.
             return _runtime_refresh_prelaunch_denial(executor_request, executor_intent, exc)
         raise
+    if delegated_run:
+        # The deduplication record is durable before adoption. A lost
+        # response can only recover this task. No worker has started yet.
+        try:
+            if pickup.prepared_task_leases(delegated_run, normalized_operation_identity, execution) != snapshots:
+                raise PermissionError("prepared Bureau dispatch changed")
+            resources.adopt_bureau_execution(task_id, delegated_run, task_resources, snapshots, runtime)
+        except Exception:
+            _set_state(task_id, "failed", launcher={
+                **json.loads(record["launcher_json"]), "pending": False,
+                "launch_not_dispatched": True, "returncode": 1,
+                "bureau_admission_denied": True, "stderr": "Bureau executor admission failed",
+            })
+            raise
     launcher = {
         **_launch(record),
         command_identity.TASK_TERMINAL_JOURNAL_BINDING: True,
@@ -12844,6 +12880,19 @@ def _terminal_convergence_evidence(
         and projection.get("attempt") == record.get("attempt")
         and projection.get("state") == record.get("state")
     )
+    if terminal_valid:
+        launcher = json.loads(projection.get("launcher_json") or "{}")
+        run_id = launcher.get("bureau_executor_run")
+        if run_id is not None:
+            return True, bool(
+                isinstance(run_id, str)
+                and terminalization.get("task_id") == record["task_id"]
+                and terminalization.get("terminal_state") == record["state"]
+                and projection["launcher_json"] == record.get("launcher_json")
+                and resources.verified_executor_retirement(
+                    terminalization, run_id, _record_resource_keys(record)
+                )
+            )
     requested = terminalization.get("requested_resource_keys")
     revoked = terminalization.get("revoked_resource_keys")
     missing = terminalization.get("missing_resource_keys")

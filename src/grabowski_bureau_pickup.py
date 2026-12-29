@@ -9814,6 +9814,57 @@ def grabowski_bureau_pickup_status(run_id: str) -> dict[str, Any]:
     }
 
 
+def prepared_task_leases(run_id: str, identity: dict, execution: dict) -> list[dict]:
+    """Resolve the one prepared, still unacknowledged dispatch from native sources."""
+    root = _root_binding_for_run(run_id)
+    registry = root["registry_binding"]
+    if (root["source"] != "journal-bound" or registry["explicit"]
+            or registry["identity"].get("source_commit") != identity["repository_head"]):
+        raise BureauPickupError("executor-registry-drift")
+    handoff = _bound_bureau_call(registry, lambda: bureau._invoke_bureau([
+        *_bureau_arguments("handoff", registry_root=root["registry_root"],
+                           coordination_root=root["coordination_root"]), run_id,
+    ]))
+    status, _ = _coordination_status_for_binding(run_id, root)
+    run = status["run"]
+    request_id = run_id + ":dispatch-1"
+    if (status.get("status") != "coordinated" or status.get("blocking") is not False
+            or run["run_id"] != run_id or run["state"] not in {"assigned", "running"}
+            or run["external_system"] != "grabowski-task"
+            or run["external_state"] != "dispatching" or run["external_id"] is not None
+            or run["dispatch_request_id"] != request_id or not run["reservations"]
+            or run.get("error") is not None or identity["purpose"] != "bureau-dispatch:" + request_id):
+        raise BureauPickupError("executor-dispatch-not-prepared")
+    # At first send only the external ID is necessarily absent. Check all
+    # non-external requirements independently, including worker and heartbeat.
+    local = {k: v for k, v in run.items() if k not in EXTERNAL_BINDING_FIELDS}
+    if not _classify_execution_binding(local)["actively_bound"]:
+        raise BureauPickupError("executor-inactive-run")
+    source = {k: run[k] for k in ("task_sha256", "plan_sha256", "envelope_sha256")}
+    source["origin_ref"] = "bureau:" + run_id
+    expected = {**source, **execution, "task_id": run["task_id"], "run_id": run_id,
+                "mode": "grabowski-task", "request_id": request_id, "policy": "autonomous"}
+    scope = handoff.get("coordination_scope_sha256")
+    if scope is None:
+        # Match Bureau's native identity for a task with no explicit scope.
+        scope = hashlib.sha256(json.dumps(
+            {k: execution[k] for k in ("cwd", "resource_keys")},
+            sort_keys=True, separators=(",", ":"),
+        ).encode()).hexdigest()
+    if (any(handoff[k] != v for k, v in expected.items())
+            or identity["source_fingerprint_sha256"] != _sha256(source)
+            or identity["scope_sha256"] != scope):
+        raise BureauPickupError("executor-handoff-drift")
+    lease = status["lease"]
+    stored = status["stored_lease_binding"]
+    if (lease["status"] != "active-bound" or stored["owner_id"] != "bureau-run:" + run_id
+            or stored["task_id"] != run["task_id"]
+            or stored["resource_keys"] != execution["resource_keys"]
+            or stored["lease_snapshots"] != lease["binding"]["lease_snapshots"]):
+        raise BureauPickupError("executor-lease-drift")
+    return stored["lease_snapshots"]
+
+
 def server_bureau_run_lease_delegation_evidence(run_id: str) -> dict[str, Any]:
     """Return exact live lease evidence for one actively bound Bureau run."""
     status = grabowski_bureau_pickup_status(run_id)
