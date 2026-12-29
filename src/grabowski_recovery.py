@@ -2565,8 +2565,17 @@ def _local_backup_freshness(
         "path": server_source.get("path"), "exists": server_source.get("exists") is True,
         "valid": identity_bound, "timestamp_unix": snapshot_time,
         "age_seconds": snapshot_age, "source": "verified-nixos-native-restic",
-        "backup_invocation_id": completed.get("backup_invocation_id"),
+        # An older verified restore can remain valid during the next cycle.
+        # Its snapshot must never inherit the newer backup's invocation.
+        "backup_invocation_id": (
+            completed.get("backup_invocation_id") if identity_bound and same_snapshot else None
+        ),
         "snapshot_id": source_id,
+        "latest_completed_backup": {
+            "backup_invocation_id": completed.get("backup_invocation_id"),
+            "snapshot_id": journal_id,
+            "service_exit_unix": end,
+        } if completed.get("valid") is True else None,
         "error": None if identity_bound else "NixOS recovery snapshot lacks matching completed backup invocation",
     }
 

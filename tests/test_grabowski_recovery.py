@@ -1619,8 +1619,15 @@ class NativeNixOSResticProofTests(unittest.TestCase):
             self.assertEqual(status["valid"], allowed, label)
             if allowed:
                 self.assertEqual(status["snapshot_id"], prior)
-                self.assertEqual(status["backup_invocation_id"], "b" * 32)
+                self.assertIsNone(status["backup_invocation_id"])
+                self.assertEqual(status["latest_completed_backup"], {
+                    "snapshot_id": "deadbeef",
+                    "backup_invocation_id": "b" * 32,
+                    "service_exit_unix": self.now - 30,
+                })
                 canonical_read.assert_called_once()
+            if current_backup.get("valid") is not True:
+                self.assertIsNone(status.get("latest_completed_backup"))
 
 
     def test_nixos_inflight_helper_requires_exact_running_systemd_identity(self) -> None:
