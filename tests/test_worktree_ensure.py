@@ -2170,7 +2170,7 @@ class WorktreeEnsureTests(unittest.TestCase):
     @contextmanager
     def native_same_checkout_fixture(
         self, *, advance=False, archived=False, variant="", source_kind="direct",
-        remote_only=False, descendant_at_closeout=False,
+        remote_only=False, descendant_at_closeout=False, writer_status=None,
     ):
         import grabowski_work_acquire as acquire
 
@@ -2228,7 +2228,23 @@ class WorktreeEnsureTests(unittest.TestCase):
                     parameters, ensure_worktree_fn=ensure_fn,
                     runner=original_runner,
                 )
-            first = invoke(params)
+            if writer_status is None:
+                first = invoke(params)
+            else:
+                def start(argv, *, cwd, runtime_seconds):
+                    job = {
+                        "unit": "grabowski-job-123456abcdef", "job_id": "123456abcdef",
+                        "owner": "uid:1000", "cwd": cwd, "runtime_seconds": runtime_seconds,
+                        "argv_sha256": acquire._sha(argv), "metadata_path": str(self.root / "job"),
+                    }
+                    writer_status["metadata"] = job
+                    writer_status["unit"] = job["unit"]
+                    return job
+
+                first = acquire.acquire_work(
+                    {**params, "scoped_writer_actor": "test:writer", "scoped_writer_argv": ["true"]},
+                    ensure_worktree_fn=ensure, runner=original_runner, start_writer_fn=start,
+                )
             self.assertEqual("ready", first["state"], first)
             target = Path(params["target_path"])
             self.assertEqual("configured", first["worktree_receipt"]["adler_sidecar"]["state"])
@@ -2384,6 +2400,58 @@ class WorktreeEnsureTests(unittest.TestCase):
             self.assertEqual(f"lane:{result['lane_id']}", result["worktree_receipt"]["lifecycle"]["owner_id"])
             self.assertFalse(acquire._terminal_lane_resource_observation(prior)[2])
             self.assertEqual("ready", invoke(successor)["state"])
+
+    def test_scoped_job_published_handoff(self) -> None:
+        import grabowski_work_acquire as acquire
+
+        status = {
+            "systemd_visible": False, "final_status": "succeeded",
+            "terminalization_evidence": {
+                "source": "persisted-runner-receipt", "query_valid": True, "receipt_valid": True,
+                "receipt_sha256": "a" * 64, "payload_sha256": "b" * 64,
+                "systemd_visible": False, "final_status": "succeeded",
+            },
+            "finalization_receipt": {
+                "valid": True, "final_status": "succeeded",
+                "receipt_sha256": "a" * 64, "payload_sha256": "b" * 64,
+            },
+        }
+        with patch.object(acquire, "_read_scoped_writer_status", return_value=status), self.native_same_checkout_fixture(
+            source_kind="direct-user", descendant_at_closeout=True, writer_status=status,
+        ) as (_, params, prior, successor, invoke, ensure, publication):
+            target = Path(params["target_path"])
+            self.assertFalse(acquire._direct_controller_record(prior))
+            before = (acquire._state_root() / f"{prior['lane_id']}.json").read_bytes()
+            terminal = prior["terminal_closeout"]["published_pr"]["head_sha"]
+            now = self.retention_until + 60
+            successor["retention_until_unix"] = now + 86400
+            with patch.object(time, "time", return_value=now):
+                with patch.dict(status["metadata"], job_id="abcdef123456"):
+                    denied = invoke(successor)
+                    self.assertNotEqual("ready", denied["state"])
+                    self.assertEqual(terminal, self._git(target, "rev-parse", "HEAD").stdout.strip())
+                result = invoke(successor)
+                self.assertEqual("ready", result["state"], result.get("error"))
+                self.assertEqual(terminal, result["checkout_handoff"]["advance_from_head"])
+                self.assertEqual(successor["base_head"], self._git(target, "rev-parse", "HEAD").stdout.strip())
+                self.assertEqual("ready", invoke(successor)["state"])
+                self.assertEqual(before, (acquire._state_root() / f"{prior['lane_id']}.json").read_bytes())
+
+    def test_scoped_job_closeout_requires_fresh_success(self) -> None:
+        import grabowski_work_acquire as acquire
+
+        for state, visible in (("running", True), ("failed", True), ("succeeded", False)):
+            status = {
+                "systemd_visible": visible, "final_status": state,
+                "terminalization_evidence": {"systemd_visible": visible, "final_status": state},
+            }
+            with self.subTest(state=state), patch.object(
+                acquire, "_read_scoped_writer_status", return_value=status,
+            ), self.assertRaisesRegex(RuntimeError, "scoped writer success is unproven"):
+                with self.native_same_checkout_fixture(
+                    variant=state, source_kind="direct-user", writer_status=status,
+                ):
+                    self.fail("unproven job closed")
 
     def test_native_handoff_advances_native_descendant_closeout(self) -> None:
         for further in (False, True):

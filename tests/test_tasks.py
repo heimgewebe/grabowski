@@ -5995,6 +5995,28 @@ class TaskTests(unittest.TestCase):
         self.assertEqual(status["state"], "completed")
         self.assertIsNone(tasks.resources.inspect_resource("port:9222"))
 
+    def test_local_launch_timeout_preserves_uncertain_attempt_and_lease(self) -> None:
+        for index, rc in enumerate((-15, 0)):
+            resource = f"service:uncertain-{index}.service"
+            reply = {**_launcher(returncode=rc), "timed_out": True}
+            with self.subTest(returncode=rc), patch.object(
+                tasks.fleet, "fleet_host", return_value=LOCAL_HOST
+            ), patch.object(
+                tasks, "_dispatch", return_value=reply
+            ) as send, patch.object(tasks.base, "_append_audit"), patch.object(
+                tasks, "_require_recovery_gate", return_value={"checked_at_unix": 131}
+            ):
+                result = tasks.grabowski_task_start(
+                    "local", ["/bin/true"], cwd=str(self.root),
+                    runtime_seconds=60, resource_keys=[resource],
+                )
+                send.assert_called_once()
+                task = result["task"]
+                self.assertEqual(task["state"], "outcome_unknown")
+                self.assertTrue(task["launcher"]["outcome_unknown"])
+                self.assertTrue(task["launcher"]["timed_out"])
+                self.assertIsNotNone(tasks.resources.inspect_resource(resource))
+
     def test_launch_failure_releases_task_resource_lease(self) -> None:
         with patch.object(tasks.fleet, "fleet_host", return_value=LOCAL_HOST), patch.object(
             tasks, "_dispatch", return_value=_launcher(returncode=1)

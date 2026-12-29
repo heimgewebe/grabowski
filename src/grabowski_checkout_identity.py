@@ -642,7 +642,7 @@ def _reconcile_protected_evidence_generation(
     )
     retained = bool(
         current.get("state") == "active"
-        and evidence.get("protected") is True
+        and (evidence.get("protected") is True or verified_handoff)
         and isinstance(lifecycle, dict)
         and lifecycle.get("phase") == "completed_retained"
         and isinstance(retention, dict)
@@ -1015,6 +1015,9 @@ def prepare(inputs: dict[str, Any]) -> dict[str, Any]:
                     verified_handoff = True
                 except (RuntimeError, ValueError, OSError, sqlite3.Error) as exc:
                     raise CheckoutIdentityHandoffDenied(str(exc)) from exc
+        # A verified native handoff still needs the entire supersession
+        # protocol when its original retention expired. Never treat it as new.
+        require_supersession = evidence["protected"] or verified_handoff
         supersession_binding_generation = current
         if current is not None and current["state"] in {"reserved", "blocking"}:
             raise CheckoutIdentityConflict(
@@ -1022,7 +1025,7 @@ def prepare(inputs: dict[str, Any]) -> dict[str, Any]:
             )
         if current is not None:
             current_identity = json.loads(current["identity_json"])
-            if evidence["protected"] and current_identity != evidence["prior_identity"]:
+            if require_supersession and current_identity != evidence["prior_identity"]:
                 current = _reconcile_protected_evidence_generation(
                     connection,
                     inputs=prepared_inputs,
@@ -1047,7 +1050,7 @@ def prepare(inputs: dict[str, Any]) -> dict[str, Any]:
                 + ", ".join(evidence["protected_reasons"])
                 + "; explicit owner-bound supersession is required"
             )
-        if supersession is not None and not evidence["protected"]:
+        if supersession is not None and not require_supersession:
             raise CheckoutIdentityConflict("supersession is stale because the prior identity is no longer protected")
 
         if evidence["protected"] and exact_replay and not needs_reactivation:
@@ -1070,7 +1073,7 @@ def prepare(inputs: dict[str, Any]) -> dict[str, Any]:
             connection.commit()
             return _reservation_public(row)
 
-        if evidence["protected"]:
+        if require_supersession:
             prior_generation = current or _insert_baseline_generation(
                 connection, inputs=prepared_inputs, evidence=evidence, now=now
             )
