@@ -49,6 +49,14 @@ ARCHIVE_INDEX_SCHEMA = "chronik-grabowski-outbox-archive-index.v1"
 BUNDLE_MANIFEST_SCHEMA = "chronik-grabowski-outbox-bundle-manifest.v1"
 BUNDLE_SOURCE_SCHEMA = "chronik-grabowski-outbox-bundle-source.v1"
 WRITER_COMPACTION_LOCK_FILENAME = ".writer-compaction.lock"
+# Failures of the task-state writer used to be caught and discarded by every
+# caller. They are now recorded once per occurrence (journal + private JSONL)
+# and alerted at most once per stage/error/day through the ntfy outbox.
+WRITE_FAILURE_LOG_FILENAME = "chronik-write-failures.v1.jsonl"
+WRITE_FAILURE_LOG_PREFIX = "grabowski-chronik-write-failure "
+WRITE_FAILURE_ALERT_PRODUCER = "grabowski-chronik"
+MAX_WRITE_FAILURE_LOG_BYTES = 1024 * 1024
+MAX_WRITE_FAILURE_MESSAGE_CHARS = 240
 WRITER_COMPACTION_LOCK_TIMEOUT_SECONDS = 5.0
 WRITER_COMPACTION_LOCK_POLL_SECONDS = 0.01
 MAX_ARCHIVE_INDEX_BYTES = 16 * 1024 * 1024
@@ -805,12 +813,38 @@ def outbox_path(event: dict[str, Any], root: Path | None = None) -> Path:
 
 
 def append_unique(path: Path, event: dict[str, Any]) -> bool:
+    return _append_unique(path, event)[0]
+
+
+def _append_unique(
+    path: Path, event: dict[str, Any]
+) -> tuple[bool, dict[str, Any] | None]:
+    """Append ``event`` once; return (written, archive_check_failure).
+
+    The archive index is a derived, reconstructible deduplication aid. When it
+    cannot be verified (interrupted compaction, damaged manifest/bundle, index
+    drift) the event is still appended to its loose source instead of being
+    dropped: Chronik's importer deduplicates by event_id and the compactor
+    skips byte-identical archived generations, so a repeat costs at most one
+    redundant line, while a drop loses history. The archive failure is
+    returned for reporting; integrity checks themselves are unchanged.
+    Event identity, lock and source-file safety still fail closed.
+    """
     if event.get("event_id") != event_id(event):
         raise ValueError("event_id does not match payload")
+    archive_failure: dict[str, Any] | None = None
     with _writer_compaction_lock(path.parent):
-        archived_event_ids = _archived_event_ids(path)
+        try:
+            archived_event_ids = _archived_event_ids(path)
+        except (OSError, ValueError) as exc:
+            archived_event_ids = None
+            archive_failure = {
+                "status": "unverified",
+                "error_class": type(exc).__name__,
+                "error": _bounded_error_text(exc),
+            }
         if archived_event_ids is not None and event["event_id"] in archived_event_ids:
-            return False
+            return False, None
         if path.exists():
             loaded = _read_regular_file(
                 path, maximum=MAX_BUNDLE_BYTES, label="Chronik outbox source"
@@ -830,9 +864,9 @@ def append_unique(path: Path, event: dict[str, Any]) -> bool:
                     raise ValueError(
                         "event_id already exists with different payload"
                     )
-                return False
+                return False, archive_failure
         _append_event(path, event)
-        return True
+        return True, archive_failure
 
 
 def _event_should_be_recorded(event: dict[str, Any]) -> bool:
@@ -859,7 +893,11 @@ def record_task_state(record: dict[str, Any], state: str) -> dict[str, Any]:
     if event is None or not _event_should_be_recorded(event):
         return {"enabled": True, "written": False}
     path = outbox_path(event, state_root(record))
-    return {"enabled": True, "written": append_unique(path, event), "path": str(path), "kind": event["kind"]}
+    written, archive_failure = _append_unique(path, event)
+    result = {"enabled": True, "written": written, "path": str(path), "kind": event["kind"]}
+    if archive_failure is not None:
+        result["archive_check"] = archive_failure
+    return result
 
 
 _KNOWLEDGE_REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9:/._@#-]{0,199}\Z")
@@ -1126,12 +1164,141 @@ def capture_convergence_knowledge(
     return _capture_knowledge_event(outbox_root, event)
 
 
+def _bounded_error_text(exc: BaseException) -> str:
+    text = " ".join(str(exc).split())
+    if len(text) > MAX_WRITE_FAILURE_MESSAGE_CHARS:
+        text = text[: MAX_WRITE_FAILURE_MESSAGE_CHARS - 3] + "..."
+    return text
+
+
+def _write_failure_log_path(record: dict[str, Any]) -> Path:
+    try:
+        root = state_root(record)
+    except Exception:
+        root = state_root(None)
+    return root / "grabowski" / WRITE_FAILURE_LOG_FILENAME
+
+
+def _append_write_failure_line(path: Path, line: bytes) -> bool:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    descriptor = os.open(path, flags, 0o600)
+    try:
+        file_stat = os.fstat(descriptor)
+        if (not stat.S_ISREG(file_stat.st_mode)
+                or file_stat.st_uid != os.geteuid()):
+            return False
+        if file_stat.st_size + len(line) > MAX_WRITE_FAILURE_LOG_BYTES:
+            return False
+        os.fchmod(descriptor, 0o600)
+        os.write(descriptor, line)
+        return True
+    finally:
+        os.close(descriptor)
+
+
+def _alert_write_failure(entry: dict[str, Any]) -> bool:
+    import grabowski_alert_outbox as alert_outbox
+    day = entry["ts"][:10]
+    fields = {
+        "stage": entry["stage"],
+        "error": (
+            entry["error_class"]
+            if re.fullmatch(r"[A-Za-z][A-Za-z0-9.]{0,63}", entry["error_class"])
+            else "unclassified"
+        ),
+        "written": "yes" if entry["written"] else "no",
+    }
+    task_id = entry.get("task_id")
+    if isinstance(task_id, str) and re.fullmatch(r"[0-9a-f]{24}", task_id):
+        fields["task"] = task_id
+    alert_outbox.enqueue_and_schedule(
+        event_class="service_failure",
+        producer=WRITE_FAILURE_ALERT_PRODUCER,
+        correlation_key="chronik-write:" + entry["stage"],
+        deduplication_key=":".join((entry["fingerprint"], day)),
+        subject="chronik-write",
+        fields=fields,
+    )
+    return True
+
+
+def report_write_failure(
+    record: dict[str, Any],
+    state: str,
+    *,
+    stage: str,
+    error_class: str,
+    error: str,
+    written: bool,
+) -> dict[str, Any]:
+    """Make one write-path failure visible. Never raises."""
+    try:
+        task_id = record.get("task_id") if isinstance(record, dict) else None
+        attempt = record.get("attempt") if isinstance(record, dict) else None
+        fingerprint = _sha256_bytes(
+            _canonical_bytes([stage, error_class, error])
+        )[:16]
+        entry = {
+            "schema_version": "grabowski-chronik-write-failure.v1",
+            "ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "stage": stage,
+            "state": state if isinstance(state, str) else None,
+            "task_id": task_id if isinstance(task_id, str) else None,
+            "attempt": attempt if type(attempt) is int else None,
+            "error_class": error_class,
+            "error": error,
+            "written": bool(written),
+            "fingerprint": fingerprint,
+        }
+        line = canonical_json(entry)
+    except Exception:
+        return {"reported": False}
+    outcome: dict[str, Any] = {"reported": True, "fingerprint": fingerprint}
+    try:
+        print(WRITE_FAILURE_LOG_PREFIX + line, file=sys.stderr, flush=True)
+    except Exception:
+        outcome["journal"] = False
+    try:
+        outcome["logged"] = _append_write_failure_line(
+            _write_failure_log_path(record), (line + "\n").encode("utf-8")
+        )
+    except Exception:
+        outcome["logged"] = False
+    try:
+        outcome["alert_queued"] = _alert_write_failure(entry)
+    except Exception:
+        # Alerting must never change the task transition.
+        outcome["alert_queued"] = False
+    return outcome
+
+
 def record_task_state_safely(record: dict[str, Any], state: str) -> dict[str, Any]:
+    """Single write boundary for task-state history.
+
+    Callers deliberately ignore the result; every failure is reported here.
+    """
     try:
         result = record_task_state(record, state)
     except Exception as exc:
         result = {"enabled": _record_enabled_for_state(record, state),
                   "written": False, "error": str(exc)}
+        result["failure_report"] = report_write_failure(
+            record, state, stage="agent-event",
+            error_class=type(exc).__name__, error=_bounded_error_text(exc),
+            written=False,
+        )
+    else:
+        archive = result.get("archive_check")
+        if isinstance(archive, dict):
+            result["failure_report"] = report_write_failure(
+                record, state, stage="archive-check",
+                error_class=str(archive.get("error_class")),
+                error=str(archive.get("error")),
+                written=bool(result.get("written")),
+            )
     try:
         knowledge = capture_terminal_knowledge(record, state)
         if knowledge["classification"] != "not_required":
@@ -1140,6 +1307,11 @@ def record_task_state_safely(record: dict[str, Any], state: str) -> dict[str, An
         result["knowledge_capture"] = {
             "classification": "capture_missing_or_invalid",
             "error_class": type(exc).__name__, "ledger_verified": False,
+            "failure_report": report_write_failure(
+                record, state, stage="knowledge",
+                error_class=type(exc).__name__,
+                error=_bounded_error_text(exc), written=False,
+            ),
         }
     return result
 

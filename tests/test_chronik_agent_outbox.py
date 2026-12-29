@@ -1,5 +1,6 @@
-import json
 import hashlib
+import io
+import json
 import os
 import stat
 import sys
@@ -7,8 +8,9 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from contextlib import redirect_stderr
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -121,6 +123,16 @@ class ChronikAgentOutboxTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.old_enabled = os.environ.get(chronik.ENABLED_ENV)
         self.old_root = os.environ.get(chronik.STATE_ROOT_ENV)
+        self.alert_root = self.root / "alert-outbox"
+        alert_env = patch.dict(
+            os.environ, {"GRABOWSKI_ALERT_OUTBOX_ROOT": str(self.alert_root)}
+        )
+        alert_env.start()
+        self.addCleanup(alert_env.stop)
+        import grabowski_alert_outbox as alert_outbox
+        dispatch = patch.object(alert_outbox, "schedule_dispatch", return_value=False)
+        dispatch.start()
+        self.addCleanup(dispatch.stop)
 
     def tearDown(self):
         if self.old_enabled is None:
@@ -639,7 +651,19 @@ class ChronikAgentOutboxTests(unittest.TestCase):
             chronik.append_unique(fixture["source_path"], forged)
         self.assertFalse(fixture["source_path"].exists())
 
-    def test_missing_archive_index_with_manifests_fails_closed(self):
+    def assert_preserved_with_archive_failure(self, fixture, event, message):
+        written, failure = chronik._append_unique(fixture["source_path"], event)
+        self.assertTrue(written)
+        self.assertIsNotNone(failure)
+        self.assertEqual(failure["status"], "unverified")
+        self.assertRegex(failure["error"], message)
+        self.assertEqual(
+            [json.loads(line) for line in fixture["source_path"].read_text().splitlines()],
+            [event],
+        )
+        return failure
+
+    def test_missing_archive_index_with_manifests_preserves_event(self):
         self.enable()
         event = chronik.build_event(record(), "completed")
         fixture = write_archive_fixture(
@@ -647,9 +671,7 @@ class ChronikAgentOutboxTests(unittest.TestCase):
         )
         fixture["index_path"].unlink()
 
-        with self.assertRaisesRegex(ValueError, "index is missing"):
-            chronik.append_unique(fixture["source_path"], event)
-        self.assertFalse(fixture["source_path"].exists())
+        self.assert_preserved_with_archive_failure(fixture, event, "index is missing")
 
     def test_archive_index_must_cover_every_manifest(self):
         self.enable()
@@ -660,11 +682,11 @@ class ChronikAgentOutboxTests(unittest.TestCase):
         extra = fixture["manifest_path"].with_name("extra.manifest.json")
         extra.write_bytes(fixture["manifest_path"].read_bytes())
 
-        with self.assertRaisesRegex(ValueError, "cover all bundle manifests"):
-            chronik.append_unique(fixture["source_path"], event)
-        self.assertFalse(fixture["source_path"].exists())
+        self.assert_preserved_with_archive_failure(
+            fixture, event, "cover all bundle manifests"
+        )
 
-    def test_corrupt_archive_index_fails_closed(self):
+    def test_corrupt_archive_index_preserves_event(self):
         self.enable()
         event = chronik.build_event(record(), "completed")
         fixture = write_archive_fixture(
@@ -672,11 +694,9 @@ class ChronikAgentOutboxTests(unittest.TestCase):
         )
         fixture["index_path"].write_text("{broken\n", encoding="utf-8")
 
-        with self.assertRaisesRegex(ValueError, "invalid JSON"):
-            chronik.append_unique(fixture["source_path"], event)
-        self.assertFalse(fixture["source_path"].exists())
+        self.assert_preserved_with_archive_failure(fixture, event, "invalid JSON")
 
-    def test_manifest_or_bundle_mismatch_fails_closed(self):
+    def test_manifest_or_bundle_mismatch_preserves_event(self):
         self.enable()
         event = chronik.build_event(record(), "completed")
         fixture = write_archive_fixture(
@@ -684,9 +704,66 @@ class ChronikAgentOutboxTests(unittest.TestCase):
         )
         fixture["bundle_path"].write_bytes(b"changed\n")
 
-        with self.assertRaisesRegex(ValueError, "bundle content mismatch"):
+        self.assert_preserved_with_archive_failure(
+            fixture, event, "bundle content mismatch"
+        )
+
+    def test_damaged_manifest_preserves_event(self):
+        self.enable()
+        event = chronik.build_event(record(), "completed")
+        fixture = write_archive_fixture(
+            self.root, "grabowski_task-archived-a1.jsonl", [event]
+        )
+        fixture["manifest_path"].write_text("{\n", encoding="utf-8")
+
+        self.assert_preserved_with_archive_failure(fixture, event, ".+")
+
+    def test_unverified_archive_append_is_repeatable_without_duplicates(self):
+        self.enable()
+        event = chronik.build_event(record(), "completed")
+        fixture = write_archive_fixture(
+            self.root, "grabowski_task-archived-a1.jsonl", [event]
+        )
+        fixture["index_path"].unlink()
+
+        self.assertTrue(chronik.append_unique(fixture["source_path"], event))
+        written, failure = chronik._append_unique(fixture["source_path"], event)
+        self.assertFalse(written)
+        self.assertIsNotNone(failure)
+        self.assertEqual(len(fixture["source_path"].read_text().splitlines()), 1)
+
+    def test_unverified_archive_still_rejects_conflicting_loose_payload(self):
+        self.enable()
+        event = chronik.build_event(record(), "completed")
+        fixture = write_archive_fixture(
+            self.root, "grabowski_task-archived-a1.jsonl", [event]
+        )
+        fixture["index_path"].unlink()
+        changed = json.loads(json.dumps(event))
+        changed["data"]["operation"] = "recovery"
+        fixture["source_path"].write_text(
+            chronik.canonical_json(changed) + "\n", encoding="utf-8"
+        )
+
+        with self.assertRaisesRegex(ValueError, "different payload"):
             chronik.append_unique(fixture["source_path"], event)
-        self.assertFalse(fixture["source_path"].exists())
+
+    def test_unverified_archive_keeps_disjoint_events_and_interrupted_compaction(self):
+        # A compaction interrupted after publishing a bundle but before the
+        # index refresh leaves an uncovered manifest. New events must survive.
+        self.enable()
+        archived = chronik.build_event(record(), "completed")
+        fixture = write_archive_fixture(
+            self.root, "grabowski_task-archived-a1.jsonl", [archived]
+        )
+        orphan = fixture["manifest_path"].with_name("grabowski-" + "e" * 64 + ".manifest.json")
+        orphan.write_bytes(fixture["manifest_path"].read_bytes())
+        successor = chronik.build_event(
+            record(terminalized_at_unix=1_700_000_400), "completed"
+        )
+        written, failure = chronik._append_unique(fixture["source_path"], successor)
+        self.assertTrue(written)
+        self.assertRegex(failure["error"], "cover all bundle manifests")
 
     def test_manifest_cache_invalidates_after_bundle_change(self):
         self.enable()
@@ -697,9 +774,9 @@ class ChronikAgentOutboxTests(unittest.TestCase):
         self.assertFalse(chronik.append_unique(fixture["source_path"], event))
         fixture["bundle_path"].write_bytes(b"changed after cache\n")
 
-        with self.assertRaisesRegex(ValueError, "bundle content mismatch"):
-            chronik.append_unique(fixture["source_path"], event)
-        self.assertFalse(fixture["source_path"].exists())
+        self.assert_preserved_with_archive_failure(
+            fixture, event, "bundle content mismatch"
+        )
 
     def test_cache_invalidates_on_ctime_when_size_and_mtime_are_restored(self):
         self.enable()
@@ -719,9 +796,7 @@ class ChronikAgentOutboxTests(unittest.TestCase):
             ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns),
         )
 
-        with self.assertRaises(ValueError):
-            chronik.append_unique(fixture["source_path"], event)
-        self.assertFalse(fixture["source_path"].exists())
+        self.assert_preserved_with_archive_failure(fixture, event, ".+")
 
     def test_unchanged_archive_cache_avoids_reloading_large_files(self):
         self.enable()
@@ -752,9 +827,7 @@ class ChronikAgentOutboxTests(unittest.TestCase):
         replacement.write_text("{broken\n", encoding="utf-8")
         os.replace(replacement, fixture["index_path"])
 
-        with self.assertRaisesRegex(ValueError, "invalid JSON"):
-            chronik.append_unique(fixture["source_path"], event)
-        self.assertFalse(fixture["source_path"].exists())
+        self.assert_preserved_with_archive_failure(fixture, event, "invalid JSON")
 
     def test_non_archived_source_still_writes_normally(self):
         self.enable()
@@ -873,6 +946,137 @@ class ChronikAgentOutboxTests(unittest.TestCase):
         )
         self.assertFalse(result["written"])
         self.assertIn("error", result)
+
+
+class ChronikWriteFailureReportingTests(unittest.TestCase):
+    """Write-path failures must be visible, counted and deduplicated."""
+
+    setUp = ChronikAgentOutboxTests.setUp
+    tearDown = ChronikAgentOutboxTests.tearDown
+    enable = ChronikAgentOutboxTests.enable
+
+    def failure_log(self):
+        path = self.root / "grabowski" / chronik.WRITE_FAILURE_LOG_FILENAME
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+    def alerts(self):
+        if not self.alert_root.exists():
+            return []
+        return sorted(self.alert_root.glob("*.json"))
+
+    def broken_index_fixture(self, value, state):
+        event = chronik.build_event(value, state)
+        path = chronik.outbox_path(event, self.root)
+        other = chronik.build_event(
+            record(task_id="f" * 24, unit="grabowski-task-" + "f" * 24 + "-a1.service"),
+            state,
+        )
+        fixture = write_archive_fixture(self.root, path.name, [other])
+        fixture["index_path"].unlink()
+        return event, path
+
+    def test_archive_failure_preserves_event_and_is_reported(self):
+        self.enable()
+        value = record()
+        event, path = self.broken_index_fixture(value, "failed")
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            result = chronik.record_task_state_safely(value, "failed")
+
+        self.assertTrue(result["written"])
+        self.assertEqual(result["archive_check"]["status"], "unverified")
+        report = result["failure_report"]
+        self.assertTrue(report["reported"])
+        self.assertTrue(report["logged"])
+        self.assertTrue(report["alert_queued"])
+        self.assertIn(event["event_id"], path.read_text())
+        journal = [
+            line for line in stderr.getvalue().splitlines()
+            if line.startswith(chronik.WRITE_FAILURE_LOG_PREFIX)
+        ]
+        self.assertEqual(len(journal), 1)
+        entry = json.loads(journal[0][len(chronik.WRITE_FAILURE_LOG_PREFIX):])
+        self.assertEqual(entry["stage"], "archive-check")
+        self.assertTrue(entry["written"])
+        self.assertEqual(entry["task_id"], "a" * 24)
+        self.assertEqual(self.failure_log(), [entry])
+        self.assertEqual(len(self.alerts()), 1)
+        self.assertEqual(
+            (self.root / "grabowski" / chronik.WRITE_FAILURE_LOG_FILENAME).stat().st_mode & 0o777,
+            0o600,
+        )
+
+    def test_repeated_failure_is_counted_but_alerted_once_per_day(self):
+        self.enable()
+        value = record()
+        self.broken_index_fixture(value, "failed")
+        with redirect_stderr(io.StringIO()):
+            first = chronik.record_task_state_safely(value, "failed")
+            second = chronik.record_task_state_safely(value, "failed")
+
+        self.assertTrue(first["written"])
+        self.assertFalse(second["written"])
+        self.assertEqual(
+            first["failure_report"]["fingerprint"],
+            second["failure_report"]["fingerprint"],
+        )
+        self.assertEqual(len(self.failure_log()), 2)
+        self.assertEqual(len(self.alerts()), 1)
+
+    def test_writer_exception_is_reported_with_stage(self):
+        self.enable()
+        value = record()
+        path = chronik.outbox_path(chronik.build_event(value, "failed"), self.root)
+        with patch.object(chronik, "WRITER_COMPACTION_LOCK_TIMEOUT_SECONDS", 0.05), \
+                chronik._writer_compaction_lock(path.parent), \
+                redirect_stderr(io.StringIO()):
+            result = chronik.record_task_state_safely(value, "failed")
+
+        self.assertFalse(result["written"])
+        self.assertTrue(result["failure_report"]["reported"])
+        [entry] = self.failure_log()
+        self.assertEqual(entry["stage"], "agent-event")
+        self.assertEqual(entry["error_class"], "TimeoutError")
+        self.assertFalse(entry["written"])
+
+    def test_knowledge_capture_failure_is_reported(self):
+        self.enable()
+        with patch.object(
+            chronik, "capture_terminal_knowledge", side_effect=ValueError("boom")
+        ), redirect_stderr(io.StringIO()):
+            result = chronik.record_task_state_safely(record(), "failed")
+
+        capture = result["knowledge_capture"]
+        self.assertEqual(capture["classification"], "capture_missing_or_invalid")
+        self.assertTrue(capture["failure_report"]["reported"])
+        self.assertEqual(self.failure_log()[-1]["stage"], "knowledge")
+
+    def test_reporting_never_raises_when_alerting_or_logging_fails(self):
+        self.enable()
+        with patch.object(
+            chronik, "_alert_write_failure", side_effect=RuntimeError("down")
+        ), patch.object(chronik, "MAX_WRITE_FAILURE_LOG_BYTES", 10), \
+                redirect_stderr(io.StringIO()):
+            report = chronik.report_write_failure(
+                record(), "failed", stage="agent-event",
+                error_class="OSError", error="x", written=False,
+            )
+        self.assertTrue(report["reported"])
+        self.assertFalse(report["logged"])
+        self.assertFalse(report["alert_queued"])
+
+    def test_successful_write_reports_nothing(self):
+        self.enable()
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            result = chronik.record_task_state_safely(record(), "failed")
+        self.assertTrue(result["written"])
+        self.assertNotIn("failure_report", result)
+        self.assertNotIn(chronik.WRITE_FAILURE_LOG_PREFIX, stderr.getvalue())
+        self.assertEqual(self.failure_log(), [])
+        self.assertEqual(self.alerts(), [])
 
 
 class PlexerFlushTests(unittest.TestCase):
