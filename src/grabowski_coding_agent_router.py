@@ -2368,6 +2368,13 @@ def _automatic_scoped_writer_exclusion_reason(candidate: dict[str, Any]) -> str 
     return None
 
 
+def _model_revision(item: dict[str, Any]) -> tuple[int, ...]:
+    """Break equal suitability scores by pinned version, never by inventing a model."""
+    name = item["model"]
+    match = re.fullmatch(r"gpt-(\d+(?:\.\d+)*)(?:-[a-z]+)?", name)
+    return tuple(map(int, match[1].split("."))) if match else ()
+
+
 def _rank_routes(
     task_class: str,
     catalog: dict[str, Any],
@@ -2427,6 +2434,8 @@ def _rank_routes(
             if item["adaptive_reorder_eligible"]
             else item["quality_score"],
             item["quality_score"],
+            re.sub(r"-v[0-9]+-", "-", item["route"]),
+            _model_revision(item),
             item["route"],
         ),
         reverse=True,
@@ -2616,6 +2625,8 @@ def select_contrast_routes(
         key=lambda item: (
             item["score"],
             item["quality_score"],
+            re.sub(r"-v[0-9]+-", "-", item["route"]),
+            _model_revision(item),
             item["route"],
         ),
         reverse=True,

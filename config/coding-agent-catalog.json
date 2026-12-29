@@ -779,6 +779,66 @@
       },
       "quality_prior_class": "A",
       "resolved_model": "claude-opus-5-6"
+    },
+    "gpt-6.3-astra": {
+      "availability": "authenticated-inventory-required",
+      "base_quality_rank": 100,
+      "evidence": "2026-12-29 authenticated Codex inventory, effort required at admission. Quality prior inherited from gpt-6-astra. No inference attested.",
+      "family": "openai-gpt-6.3",
+      "identity_kind": "model",
+      "name": "GPT-6.3 Astra",
+      "provider_family": "openai",
+      "quality": {
+        "architecture": 10,
+        "autonomy": 9,
+        "coding": 10,
+        "context": 10,
+        "debugging": 10,
+        "reliability": 10,
+        "review": 10,
+        "speed": 5
+      },
+      "quality_prior_class": "S"
+    },
+    "gpt-6.1-terra": {
+      "availability": "authenticated-inventory-required",
+      "base_quality_rank": 86,
+      "evidence": "2026-12-29 authenticated Codex inventory, effort required at admission. Quality prior inherited from gpt-5.6-terra. No inference attested.",
+      "family": "openai-gpt-6.1",
+      "identity_kind": "model",
+      "name": "GPT-6.1 Terra",
+      "provider_family": "openai",
+      "quality": {
+        "architecture": 8,
+        "autonomy": 8,
+        "coding": 9,
+        "context": 8,
+        "debugging": 8,
+        "reliability": 8,
+        "review": 8,
+        "speed": 8
+      },
+      "quality_prior_class": "A"
+    },
+    "gpt-6-luna": {
+      "availability": "authenticated-inventory-required",
+      "base_quality_rank": 75,
+      "evidence": "2026-12-29 authenticated Codex inventory, effort required at admission. Quality prior inherited from gpt-5.6-luna. No inference attested.",
+      "family": "openai-gpt-6",
+      "identity_kind": "model",
+      "name": "GPT-6 Luna",
+      "provider_family": "openai",
+      "quality": {
+        "architecture": 5,
+        "autonomy": 7,
+        "coding": 7,
+        "context": 7,
+        "debugging": 6,
+        "reliability": 8,
+        "review": 6,
+        "speed": 10
+      },
+      "quality_prior_class": "B"
     }
   },
   "nonclaims": [
@@ -935,14 +995,16 @@
           "claude-sonnet-5",
           "claude-sonnet-5.5",
           "grok-4.6",
-          "grok-4.7"
+          "grok-4.7",
+          "gpt-6.1-terra"
         ]
       },
       "B": {
         "description": "strong throughput and specialist profiles",
         "models": [
           "gpt-5.6-luna",
-          "gemini-3.1-pro"
+          "gemini-3.1-pro",
+          "gpt-6-luna"
         ]
       },
       "C": {
@@ -961,7 +1023,8 @@
           "gpt-5.6-sol",
           "gpt-6-astra",
           "claude-fable-5",
-          "gpt-6.2-sol"
+          "gpt-6.2-sol",
+          "gpt-6.3-astra"
         ]
       }
     },
@@ -3577,6 +3640,321 @@
         "long-agent"
       ],
       "tier": "critical"
+    },
+    {
+      "argv_prefix": [
+        "codex",
+        "--model",
+        "gpt-6.3-astra",
+        "-c",
+        "model_reasoning_effort=\"high\""
+      ],
+      "base_quality_rank": 100,
+      "burn_weight": 2.5,
+      "delegation_overhead_minutes": 6,
+      "effort": "high",
+      "enabled": true,
+      "harness": "codex",
+      "harness_quality": 10,
+      "id": "codex-astra-v63-high",
+      "independence_group": "openai-gpt-6.3",
+      "min_duration_minutes": 20,
+      "model": "gpt-6.3-astra",
+      "priority": 107,
+      "quality_class": "S",
+      "quota_pools": [
+        "openai-agentic"
+      ],
+      "risk_affinity": {
+        "security-sensitive": 6,
+        "terminal-heavy": 8,
+        "tool-heavy": 8
+      },
+      "task_affinity": {
+        "architecture": 16,
+        "complex-patch": 18,
+        "deep-debug": 18,
+        "long-agent": 18,
+        "migration": 22,
+        "refactor": 8
+      },
+      "task_classes": [
+        "refactor",
+        "complex-patch",
+        "deep-debug",
+        "architecture",
+        "long-agent",
+        "migration"
+      ],
+      "tier": "critical",
+      "contrast_only": true,
+      "requires_live_model_inventory": true
+    },
+    {
+      "argv_prefix": [
+        "codex",
+        "--model",
+        "gpt-6.3-astra",
+        "-c",
+        "model_reasoning_effort=\"high\"",
+        "--sandbox",
+        "read-only",
+        "--ask-for-approval",
+        "never"
+      ],
+      "base_quality_rank": 100,
+      "burn_weight": 2.5,
+      "delegation_overhead_minutes": 6,
+      "effort": "high",
+      "enabled": true,
+      "harness": "codex",
+      "harness_quality": 10,
+      "id": "codex-astra-v63-review-high",
+      "independence_group": "openai-gpt-6.3",
+      "min_duration_minutes": 20,
+      "model": "gpt-6.3-astra",
+      "priority": 111,
+      "quality_class": "S",
+      "quota_pools": [
+        "openai-agentic"
+      ],
+      "risk_affinity": {
+        "judgment-critical": 14,
+        "root-cause": 10,
+        "security-sensitive": 14,
+        "uncertainty-heavy": 12
+      },
+      "task_affinity": {
+        "critical-review": 28,
+        "independent-review": 24,
+        "security-review": 26
+      },
+      "task_classes": [
+        "independent-review",
+        "critical-review",
+        "security-review"
+      ],
+      "tier": "critical",
+      "contrast_only": false,
+      "review_only": true,
+      "critical_eligible": true,
+      "requires_live_model_inventory": true
+    },
+    {
+      "argv_prefix": [
+        "codex",
+        "--model",
+        "gpt-6.3-astra",
+        "-c",
+        "model_reasoning_effort=\"xhigh\""
+      ],
+      "base_quality_rank": 100,
+      "burn_weight": 4.0,
+      "delegation_overhead_minutes": 8,
+      "effort": "xhigh",
+      "enabled": true,
+      "escalation_only": true,
+      "harness": "codex",
+      "harness_quality": 10,
+      "id": "codex-astra-v63-xhigh",
+      "independence_group": "openai-gpt-6.3",
+      "min_duration_minutes": 30,
+      "model": "gpt-6.3-astra",
+      "priority": 107,
+      "quality_class": "S",
+      "quota_pools": [
+        "openai-agentic"
+      ],
+      "risk_affinity": {
+        "high-risk": 10,
+        "prior-attempt-failed": 12,
+        "security-sensitive": 14
+      },
+      "task_affinity": {
+        "architecture": 16,
+        "deep-debug": 20
+      },
+      "task_classes": [
+        "architecture",
+        "deep-debug"
+      ],
+      "tier": "critical",
+      "contrast_only": true,
+      "requires_live_model_inventory": true
+    },
+    {
+      "argv_prefix": [
+        "codex",
+        "--model",
+        "gpt-6.1-terra",
+        "-c",
+        "model_reasoning_effort=\"medium\""
+      ],
+      "base_quality_rank": 76,
+      "burn_weight": 1.0,
+      "delegation_overhead_minutes": 4,
+      "effort": "medium",
+      "enabled": true,
+      "harness": "codex",
+      "harness_quality": 9,
+      "id": "codex-terra-v61-medium",
+      "independence_group": "openai-gpt-6.1",
+      "min_duration_minutes": 8,
+      "model": "gpt-6.1-terra",
+      "priority": 106,
+      "quality_class": "B",
+      "quota_pools": [
+        "openai-agentic"
+      ],
+      "risk_affinity": {
+        "bounded-scope": 8
+      },
+      "task_affinity": {
+        "bounded-patch": 16,
+        "complex-patch": 2,
+        "docs": 5,
+        "frontend": 14,
+        "refactor": 8,
+        "tests": 14
+      },
+      "task_classes": [
+        "docs",
+        "tests",
+        "bounded-patch",
+        "frontend",
+        "refactor",
+        "complex-patch",
+        "long-agent"
+      ],
+      "tier": "balanced",
+      "contrast_only": true,
+      "requires_live_model_inventory": true
+    },
+    {
+      "argv_prefix": [
+        "codex",
+        "--model",
+        "gpt-6.1-terra",
+        "-c",
+        "model_reasoning_effort=\"high\""
+      ],
+      "base_quality_rank": 86,
+      "burn_weight": 1.4,
+      "delegation_overhead_minutes": 4,
+      "effort": "high",
+      "enabled": true,
+      "harness": "codex",
+      "harness_quality": 9,
+      "id": "codex-terra-v61-high",
+      "independence_group": "openai-gpt-6.1",
+      "min_duration_minutes": 12,
+      "model": "gpt-6.1-terra",
+      "priority": 104,
+      "quality_class": "A",
+      "quota_pools": [
+        "openai-agentic"
+      ],
+      "risk_affinity": {
+        "bounded-scope": 8
+      },
+      "task_affinity": {
+        "bounded-patch": 18,
+        "complex-patch": 8,
+        "frontend": 16,
+        "migration": 8,
+        "refactor": 10,
+        "tests": 16
+      },
+      "task_classes": [
+        "bounded-patch",
+        "complex-patch",
+        "tests",
+        "frontend",
+        "refactor",
+        "migration"
+      ],
+      "tier": "deep",
+      "contrast_only": true,
+      "requires_live_model_inventory": true
+    },
+    {
+      "argv_prefix": [
+        "codex",
+        "--model",
+        "gpt-6-luna",
+        "-c",
+        "model_reasoning_effort=\"low\""
+      ],
+      "base_quality_rank": 62,
+      "burn_weight": 0.4,
+      "contrast_only": true,
+      "delegation_overhead_minutes": 2,
+      "effort": "low",
+      "enabled": true,
+      "harness": "codex",
+      "harness_quality": 9,
+      "id": "codex-luna-v6-low",
+      "independence_group": "openai-gpt-6",
+      "min_duration_minutes": 3,
+      "model": "gpt-6-luna",
+      "priority": 108,
+      "quality_class": "C",
+      "quota_pools": [
+        "openai-agentic"
+      ],
+      "task_classes": [
+        "mechanical",
+        "triage",
+        "docs",
+        "tests"
+      ],
+      "tier": "fast",
+      "requires_live_model_inventory": true
+    },
+    {
+      "argv_prefix": [
+        "codex",
+        "--model",
+        "gpt-6-luna",
+        "-c",
+        "model_reasoning_effort=\"high\""
+      ],
+      "base_quality_rank": 75,
+      "burn_weight": 0.8,
+      "contrast_only": true,
+      "delegation_overhead_minutes": 2,
+      "effort": "high",
+      "enabled": true,
+      "harness": "codex",
+      "harness_quality": 9,
+      "id": "codex-luna-v6-high",
+      "independence_group": "openai-gpt-6",
+      "min_duration_minutes": 4,
+      "model": "gpt-6-luna",
+      "priority": 100,
+      "quality_class": "B",
+      "quota_pools": [
+        "openai-agentic"
+      ],
+      "risk_affinity": {
+        "latency-sensitive": 8
+      },
+      "task_affinity": {
+        "bounded-patch": 8,
+        "docs": 10,
+        "mechanical": 15,
+        "tests": 12,
+        "triage": 14
+      },
+      "task_classes": [
+        "mechanical",
+        "triage",
+        "docs",
+        "tests",
+        "bounded-patch"
+      ],
+      "tier": "balanced",
+      "requires_live_model_inventory": true
     }
   ],
   "schema_version": 2,
