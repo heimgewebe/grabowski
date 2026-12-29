@@ -2664,6 +2664,108 @@ class WorktreeEnsureTests(unittest.TestCase):
                     self.assertEqual(head, self._git(target, "rev-parse", "HEAD").stdout.strip())
                     self.assertEqual("new protected base normal\n", (target / "README.md").read_text())
 
+    def test_direct_pr_import_binds_open_origin_branch_on_shallow_replay(self) -> None:
+        import grabowski_work_acquire as acquire
+
+        # A missing PR tip is not the advertised main object. Use real Git,
+        # including a lost fetch reply and a changed PR identity on recovery.
+        provider = self.repo
+        repo = self.root / "pr-clone"
+        branch = "claude/pr-update"
+        self._git(provider, "commit", "--allow-empty", "-m", "seed")
+        self._git(provider, "clone", "--depth=1", provider.as_uri(), str(repo))
+        self._git(provider, "checkout", "-b", branch)
+        self._git(provider, "commit", "--allow-empty", "-m", "pull request")
+        head = self._git(provider, "rev-parse", "HEAD").stdout.strip()
+        target = self.worktree_root / "pr-import"
+        params = {
+            "source_kind": "direct-user", "source_id": "fix-existing-pr",
+            "controller_actor": "test:controller", "repo": str(repo),
+            "base_head": head, "branch": branch, "target_path": str(target),
+            "purpose": "correct an existing pull request",
+            "retention_until_unix": self.retention_until,
+            "idempotency_key": "fresh-pr-import-767", "ttl_seconds": 3600,
+        }
+        original = grips._default_command_runner
+        actual_run = acquire.operator._run
+        row = dict(number=767, headRefName=branch, headRefOid=head,
+                   isDraft=False, isCrossRepository=False, baseRefName="main")
+        rows = [row]
+        fetches = []
+        self._git(repo, "remote", "set-url", "origin", "https://github.com/test/repo.git")
+        before = (repo / ".git/shallow").read_bytes()
+        fetch_head = repo / ".git/FETCH_HEAD"
+        initial = fetch_head.read_bytes() if fetch_head.exists() else None
+
+        def observe(command, **kwargs):
+            if command[:3] == ["gh", "pr", "list"]:
+                self.assertEqual("test/repo", command[command.index("--repo") + 1])
+                self.assertEqual(branch, command[command.index("--head") + 1])
+                self.assertEqual("open", command[command.index("--state") + 1])
+                return {"returncode": 0, "stdout": json.dumps(rows)}
+            return actual_run(command, **kwargs)
+
+        def transport(path, argv, **kwargs):
+            result = subprocess.run(["git", "-C", str(path), *argv], capture_output=True, text=True)
+            if "fetch" in argv:
+                self.assertEqual(0, result.returncode, result.stderr)
+                fetches.append(argv[-1])
+                return {"returncode": 1, "timed_out": True, "stdout": "", "stderr": ""}
+            return {"returncode": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
+
+        def ensure(parameters, runner, inspect_resource, **kwargs):
+            return worktree_ensure.ensure_worktree(
+                parameters, runner, inspect_resource,
+                assess_admission=lambda **kw: {
+                    "decision": "execute",
+                    "system_convergence_plan": worktree_ensure.work_admission.plan_system_convergence(
+                        parameters["system_convergence"]
+                    ),
+                },
+                record_friction=self._record_friction, resolve_friction=self._resolve_friction, **kwargs,
+            )
+
+        with patch.dict(os.environ, {
+            "GRABOWSKI_WORK_LANE_ROOT": str(self.root / "lanes"),
+            "GRABOWSKI_WORKTREE_ENSURE_RECEIPT_ROOT": str(self.receipt_root),
+            "GROSSER_ADLER_STATE_ROOT": str(self.root / "adler-native"),
+        }), patch.object(grips, "_validate_remote_materialization_target", return_value=str(provider)), \
+                patch.object(grips, "_default_command_runner", side_effect=transport), \
+                patch.object(acquire.operator, "_run", side_effect=observe):
+            def invoke():
+                return acquire.acquire_work(params, ensure_worktree_fn=ensure, runner=original)
+
+            self.assertFalse(acquire._exact_import_object_present(repo, head))
+            rows = [dict(row, isCrossRepository=True)]
+            denied = acquire.acquire_work(
+                {**params, "idempotency_key": "deny-pr-fork"},
+                ensure_worktree_fn=ensure, runner=original,
+            )
+            self.assertEqual("blocked", denied["state"], denied.get("error"))
+            self.assertIn("identity drifted", denied["error"])
+            self.assertFalse(fetches)
+            self.assertFalse(target.exists())
+            rows = [row]
+            first = invoke()
+            self.assertEqual("outcome_unknown", first["state"], first.get("error"))
+            self.assertEqual(767, first["object_import"]["pr_number"])
+            self.assertEqual(branch, first["object_import"]["source_branch"])
+            self.assertFalse(target.exists())
+            self.assertEqual([head], fetches)
+            for invalid in ([], [row, row], [dict(row, isDraft=True)], [dict(row, number=768)],
+                            [dict(row, headRefName="other")], [dict(row, headRefOid=self.head)],
+                            [dict(row, isCrossRepository=True)]):
+                rows = invalid
+                self.assertEqual("outcome_unknown", invoke()["state"])
+                self.assertFalse(target.exists())
+            rows = [row]
+            restored = invoke()
+            self.assertEqual("ready", restored["state"], restored.get("error"))
+            self.assertEqual(head, self._git(target, "rev-parse", "HEAD").stdout.strip())
+            self.assertEqual([head], fetches)
+            self.assertEqual(before, (repo / ".git/shallow").read_bytes())
+            self.assertEqual(initial, fetch_head.read_bytes() if fetch_head.exists() else None)
+
     def test_native_shallow_pending_replay_requires_original_boundary(self) -> None:
         import grabowski_work_acquire as acquire
 
