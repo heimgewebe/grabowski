@@ -4769,7 +4769,8 @@ def _completed_orphan_reconciliation(
 def _journaled_orphan_recovery_candidate(
     request: dict[str, Any], current_binding: RegistryBinding
 ) -> dict[str, Any] | None:
-    if current_binding["explicit"]:
+    pinned = "expected_claim" in request
+    if current_binding["explicit"] and not pinned:
         return None
     candidates: list[dict[str, Any]] = []
     requested_identity = _request_without_registry_root(request)
@@ -4795,14 +4796,19 @@ def _journaled_orphan_recovery_candidate(
             )
         except ValueError:
             continue
-        previous = _request_without_registry_root(stored_request)
-        if "expected_claim" in request:
-            # Preserve discovery of older attempts, including pre-upgrade journals.
-            previous.pop("expected_claim", None)
-            requested_identity.pop("expected_claim", None)
-        if previous != requested_identity:
+        if pinned:
+            # Discovery is by task and StateStore. This grants no right to
+            # resume another worker's assignment.
+            if (stored_request["coordination_root"] != request["coordination_root"]
+                    or stored_request["task_id"] not in (None, request["task_id"])):
+                continue
+        elif _request_without_registry_root(stored_request) != requested_identity:
             continue
         intent = _scope_document(run_dir, "intent")
+        if pinned and intent.get("task_id") != request["task_id"]:
+            if stored_request["task_id"] is None:
+                continue
+            raise BureauPickupError("orphan-recovery-journal-run-mismatch")
         synthetic = {
             "status": "existing-assignment",
             "run": {"run_id": run_id, "state": "orphaned"},
@@ -4815,16 +4821,18 @@ def _journaled_orphan_recovery_candidate(
             acquisition = _scope_document(run_dir, "acquisition")
             journal_identity = _journal_run_identity(run_dir, validated_intent)
         except BureauPickupError as exc:
-            if exc.code in {
-                "acquisition-missing",
-                "commit-result-missing",
-            }:
+            if exc.code == "acquisition-missing":
                 continue
-            if exc.code == "orphan-recovery-journal-commit-invalid" and _compensated_unapplied_journal(
+            if exc.code == "commit-result-missing":
+                if not pinned:
+                    continue
+                journal_identity = None
+            elif exc.code == "orphan-recovery-journal-commit-invalid" and _compensated_unapplied_journal(
                 run_dir, validated_intent, acquisition, request, current_binding
             ):
                 continue
-            raise
+            else:
+                raise
         _validate_acquisition(acquisition)
         coordination = _bound_bureau_call(
             current_binding,
@@ -4836,6 +4844,17 @@ def _journaled_orphan_recovery_candidate(
         )
         run = coordination.get("run") if isinstance(coordination, dict) else None
         state = run.get("state") if isinstance(run, dict) else None
+        if pinned:
+            # In particular, a missing commit reply is not proof of failure.
+            if (journal_identity is None or not isinstance(run, dict)
+                    or coordination.get("status") != "coordinated"
+                    or run.get("run_id") != run_id or run.get("task_id") != request["task_id"]
+                    or coordination.get("claim_intent_sha256") != intent["intent_sha256"]
+                    or not isinstance(state, str) or state not in TERMINAL_EXECUTION_STATES
+                    or run.get("external_state") not in (None, "succeeded", "failed", "cancelled")):
+                raise BureauPickupError(
+                    "expected-claim-readback-required", details={"run_id": run_id, "state": state}
+                )
         already_resumed = state in ACTIVE_EXECUTION_STATES
         if not already_resumed and state != "orphaned":
             continue
@@ -4854,6 +4873,10 @@ def _journaled_orphan_recovery_candidate(
             journal_identity, stored_binding,
         ):
             continue
+        if pinned:
+            raise BureauPickupError(
+                "expected-claim-readback-required", details={"run_id": run_id, "state": state}
+            )
         if already_resumed and coordination.get("claim_intent_sha256") != intent["intent_sha256"]:
             _confirmed_scope(run_dir, intent, journal_identity, coordination)
         elif already_resumed:

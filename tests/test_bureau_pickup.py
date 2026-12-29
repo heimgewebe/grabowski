@@ -6074,6 +6074,28 @@ class BureauPickupTests(unittest.TestCase):
             with self.assertRaisesRegex(pickup.BureauPickupError, "expected-claim-readback-required"):
                 pickup._recover_orphaned_journal_before_claim(current, f["current_binding"], "a" * 64)
 
+    def test_pinned_takeover_checks_queue_journal_even_after_worker_change(self):
+        _, req = self._pinned_intent()
+        f = self.orphan_recovery_fixture(request_task_id=None)
+        successor = {**f["current_request"], "task_id": f["intent"]["task_id"],
+                     "expected_claim": {**req["expected_claim"], "attempt": 2},
+                     "worker_id": "replacement", "lease_ttl_seconds": 720}
+        for result in (f["orphaned"], f["resumed"], {}, {"run": {"state": "failed"}}):
+            with mock.patch.object(pickup, "_coordination_status", return_value=result) as read:
+                with self.assertRaisesRegex(pickup.BureauPickupError, "expected-claim-readback-required"):
+                    pickup._recover_orphaned_journal_before_claim(successor, f["current_binding"], "b" * 64)
+                read.assert_called_once()
+
+    def test_pinned_lost_commit_reads_status_before_any_new_pickup(self):
+        _, req = self._pinned_intent()
+        f = self.orphan_recovery_fixture()
+        (f["run_dir"] / "commit-result.json").unlink()
+        successor = {**f["current_request"], "expected_claim": req["expected_claim"], "worker_id": "api"}
+        with mock.patch.object(pickup, "_coordination_status", return_value=f["resumed"]) as read:
+            with self.assertRaisesRegex(pickup.BureauPickupError, "expected-claim-readback-required"):
+                pickup._recover_orphaned_journal_before_claim(successor, f["current_binding"], "b" * 64)
+            read.assert_called_once()
+
     def test_pinned_reissue_only_with_exact_native_expiry(self):
         payload, req = self._pinned_intent()
         req = pickup._normalize_request(req)
