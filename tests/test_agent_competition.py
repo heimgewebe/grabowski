@@ -1316,6 +1316,63 @@ class AgentCompetitionTests(unittest.TestCase):
                 )
         start.assert_not_called()
 
+    def test_only_exact_initial_reservation_can_report_prelaunch_refusal(self):
+        tasks = competition.tasks
+        resources = tasks.resources
+        task = "Read the sample"
+        digest = competition._sha256_bytes(task.encode())
+        refused = "task_start_reservation_refused"
+
+        for case in ("exact", "mismatch", "late", "unavailable", "conflict"):
+            with self.subTest(case=case):
+                request_id = "refusal-" + case
+                identifier = competition._competition_id("claude", "competitor", digest, request_id)
+                kwargs = dict(
+                    request_id=request_id, provider="claude", mode="competitor",
+                    repository=str(self.repo), expected_head=self.head, task=task,
+                    allowed_paths=["src"], context_paths=["src/sample.py"], timeout_seconds=120,
+                )
+                error = (resources.ResourceConflict("busy", "rival", 1) if case == "conflict"
+                         else ValueError("reservation refused"))
+
+                def start(**params):
+                    keys = params["resource_keys"]
+                    if case == "late":
+                        raise error  # Same exception outside the reservation boundary.
+                    if case == "mismatch":
+                        keys = [keys[0] + "-other", keys[1]]
+                    with mock.patch.object(resources, "acquire_resources", side_effect=error):
+                        tasks._reserve_initial_task_resources("a" * 24, keys, 300, {})
+
+                missing = {"state": "no_match", "matches": [], "task": None}
+                with (
+                    mock.patch.object(tasks, "grabowski_task_start", side_effect=start) as launch,
+                    mock.patch.object(competition, "_start_reconciliation", return_value={
+                        **missing, "state": "unavailable" if case == "unavailable" else "no_match",
+                    }) as reconcile,
+                ):
+                    with self.assertRaises(type(error)):
+                        self._authorized_start(**kwargs)
+                    status = competition.grabowski_agent_competition_status(identifier)
+                    expected = refused if case in {"exact", "conflict"} else "task_start_outcome_unknown"
+                    self.assertEqual(status["lifecycle_state"], expected)
+                    self.assertTrue(status["retry_blocked"])
+                    self.assertIsNone(status["task"])
+                    self.assertEqual(status["cancel_state"], "not_attempted")
+                    with self.assertRaises(competition.AgentCompetitionError):
+                        self._authorized_start(**kwargs)
+                    launch.assert_called_once()
+                    if expected == refused:
+                        reconcile.return_value = {**missing, "state": "ambiguous_matches"}
+                        later = competition.grabowski_agent_competition_status(identifier)
+                        self.assertEqual(later["lifecycle_state"], "task_start_outcome_unknown")
+                        self.assertTrue(later["retry_blocked"])
+                        with self.assertRaises(competition.AgentCompetitionError):
+                            competition._write_start_outcome(
+                                identifier, competition._validated_start_intent(identifier),
+                                state=refused, cancel_state="confirmed",
+                            )
+
     def test_task_start_exception_is_projected_as_unknown_not_failed(self) -> None:
         request_id = "unknown-start-request"
         task = "Improve sample"

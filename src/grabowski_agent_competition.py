@@ -916,6 +916,10 @@ def _validated_start_intent(identifier: str) -> dict[str, Any]:
     return intent
 
 
+_RESERVATION_REFUSED = "task_start_reservation_refused"
+_NO_TASK_OUTCOMES = {"task_start_outcome_unknown", _RESERVATION_REFUSED}
+
+
 def _write_start_outcome(
     identifier: str,
     intent: dict[str, Any],
@@ -925,13 +929,15 @@ def _write_start_outcome(
     task_unit: str | None = None,
     cancel_state: str = "not_attempted",
 ) -> dict[str, Any]:
-    if state not in {"task_start_outcome_unknown", "manifest_publish_failed"}:
+    if state not in {*_NO_TASK_OUTCOMES, "manifest_publish_failed"}:
         raise AgentCompetitionError("competition start outcome state is invalid")
     if cancel_state not in {"not_attempted", "confirmed", "unconfirmed"}:
         raise AgentCompetitionError("competition start outcome cancel_state is invalid")
     if state == "manifest_publish_failed" and (not isinstance(task_id, str) or not task_id):
         raise AgentCompetitionError("manifest publish failure requires a task_id")
-    if state == "task_start_outcome_unknown" and (task_id is not None or task_unit is not None):
+    if state in _NO_TASK_OUTCOMES and (
+        task_id is not None or task_unit is not None or cancel_state != "not_attempted"
+    ):
         raise AgentCompetitionError("unknown task start outcome may not claim task identity")
     outcome = {
         "schema_version": 1,
@@ -977,13 +983,13 @@ def _validated_start_outcome(identifier: str, intent: dict[str, Any]) -> dict[st
         or outcome["request_fingerprint"] != intent["request_fingerprint"]
         or outcome["packet_sha256"] != intent["packet_sha256"]
         or outcome["start_intent_sha256"] != intent["start_intent_sha256"]
-        or outcome["state"] not in {"task_start_outcome_unknown", "manifest_publish_failed"}
+        or outcome["state"] not in {*_NO_TASK_OUTCOMES, "manifest_publish_failed"}
         or outcome["cancel_state"] not in {"not_attempted", "confirmed", "unconfirmed"}
         or not isinstance(outcome["recorded_at"], str)
         or not outcome["recorded_at"].strip()
     ):
         raise AgentCompetitionError("competition start outcome contract is invalid")
-    if outcome["state"] == "task_start_outcome_unknown":
+    if outcome["state"] in _NO_TASK_OUTCOMES:
         if outcome["task_id"] is not None or outcome["task_unit"] is not None or outcome["cancel_state"] != "not_attempted":
             raise AgentCompetitionError("unknown task start outcome overclaims task identity")
     elif not isinstance(outcome["task_id"], str) or not outcome["task_id"]:
@@ -2631,10 +2637,11 @@ def grabowski_agent_competition_start(
         _atomic_json(directory / "start-intent.json", start_intent)
         task_record: dict[str, Any] | None = None
         start_reconciled = False
+        reservation = None
         try:
             # Only this synchronous, freshly prepared start binds the two
             # resources. Status, reconciliation and retries never enter here.
-            with tasks.resources.competition_lease_pair(task_resource_keys):
+            with tasks.resources.competition_lease_pair(task_resource_keys) as reservation:
                 task_start = tasks.grabowski_task_start(
                     host="heim-pc",
                     argv=command,
@@ -2646,7 +2653,7 @@ def grabowski_agent_competition_start(
                     memory_max_bytes=2 * 1024 * 1024 * 1024,
                     resource_keys=task_resource_keys,
                 )
-        except Exception:
+        except Exception as error:
             reconciliation = _start_reconciliation(identifier, start_intent)
             candidate = reconciliation.get("task")
             if isinstance(candidate, dict):
@@ -2656,7 +2663,12 @@ def grabowski_agent_competition_start(
                 _write_start_outcome(
                     identifier,
                     start_intent,
-                    state="task_start_outcome_unknown",
+                    state=(
+                        _RESERVATION_REFUSED
+                        if reservation is not None and reservation.refusal is error
+                        and reconciliation["state"] == "no_match"
+                        else "task_start_outcome_unknown"
+                    ),
                 )
                 raise
         else:
@@ -2772,7 +2784,11 @@ def grabowski_agent_competition_status(competition_id: str) -> dict[str, Any]:
             }
         if outcome is not None:
             lifecycle_state = outcome["state"]
+            # Contradictory or incomplete readback must never report a safe non-start.
+            if lifecycle_state == _RESERVATION_REFUSED and reconciliation["state"] != "no_match":
+                lifecycle_state = "task_start_outcome_unknown"
             next_action = {
+                _RESERVATION_REFUSED: "initial reservation refused before launch; inspect the conflict, do not replay",
                 "task_start_outcome_unknown": "retry the same request only after one exact task reconciliation match exists",
                 "manifest_publish_failed": "verify the recorded task cancellation or terminal state",
             }[lifecycle_state]
@@ -2803,7 +2819,8 @@ def grabowski_agent_competition_status(competition_id: str) -> dict[str, Any]:
             "authority": "advisory_only",
             "automatic_apply": False,
             "does_not_establish": [
-                "task_not_started", "task_terminal", "correctness", "test_pass", "review_pass", "preferred_candidate",
+                *([] if lifecycle_state == _RESERVATION_REFUSED else ["task_not_started"]),
+                "task_terminal", "correctness", "test_pass", "review_pass", "preferred_candidate",
             ],
         }
     manifest = _validated_manifest(competition_id)
