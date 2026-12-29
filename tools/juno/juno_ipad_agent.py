@@ -1231,7 +1231,7 @@ def main(argv: list[str] | None = None) -> int:
             "Hinweis: frühere Standardpfade waren nicht beschreibbar; "
             "ein zulässiger Ersatzpfad wurde automatisch gewählt."
         )
-    print("Schlüsselquelle: konfiguriert")
+    print("Schlüsselquelle: nicht ausgegeben")
     if secret is None:
         print(f"Kopplung: wartet einmalig auf {pairing_peer}")
         print(

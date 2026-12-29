@@ -543,6 +543,11 @@ class PairingIntegrationTests(unittest.TestCase):
                 server.server_close()
                 state.stop()
                 thread.join(timeout=3)
+                # stop() only queues the sentinel. Let pending job writes and
+                # their audit finish before TemporaryDirectory removes state.
+                self.assertIsNotNone(state._worker)
+                state._worker.join(timeout=10)
+                self.assertFalse(state._worker.is_alive())
 
 
 class HTTPIntegrationTests(unittest.TestCase):
@@ -594,6 +599,11 @@ class HTTPIntegrationTests(unittest.TestCase):
                 server.server_close()
                 state.stop()
                 thread.join(timeout=3)
+                # stop() only queues the sentinel. Let pending job writes and
+                # their audit finish before TemporaryDirectory removes state.
+                self.assertIsNotNone(state._worker)
+                state._worker.join(timeout=10)
+                self.assertFalse(state._worker.is_alive())
 
 
 if __name__ == "__main__":
