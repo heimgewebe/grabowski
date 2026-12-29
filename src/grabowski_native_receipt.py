@@ -2976,6 +2976,38 @@ def _app_staged_release_supported(live: dict[str, str]) -> bool:
                  or re.search(rb"\bnative-testboot\b", outcome.stdout) is not None))
 
 
+def _app_system_package(system: str) -> Path | None:
+    """Identify the immutable system default, never a generated override."""
+    unit = (Path(system) / "etc/systemd/system/grabowski-operator.service").resolve(strict=True)
+    if not unit.is_relative_to("/nix/store"):
+        return None
+    starts = [line for line in _read(unit).decode().splitlines() if line.startswith("ExecStart=")]
+    if len(starts) != 1:
+        return None
+    match = re.fullmatch(r"ExecStart=(/nix/store/[0-9a-z]{32}-grabowski-operator-[0-9a-f]{8})"
+                         r"/bin/grabowski-operator", starts[0])
+    return Path(match[1]) if match else None
+
+
+def _app_abi_fallback(live: dict[str, str], serving: Path | None,
+                      previous: dict[str, Any]) -> dict[str, Any] | None:
+    # After an ABI change the generator can legitimately ignore an incompatible
+    # profile. Only the root release unit may seed it from the serving default.
+    if (serving is None or live["booted"] == live["recovery"]
+            or not live["current"] == live["booted"] == live["approved"] == live["profile"]):
+        return None
+    try:
+        if serving != _app_system_package(live["booted"]):
+            return None
+        release = _app_package_release(serving)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    locks = [item.get("runtime_lock_sha256") for item in (previous, release)]
+    if not all(isinstance(lock, str) and _SHA.fullmatch(lock) for lock in locks) or locks[0] == locks[1]:
+        return None
+    return release
+
+
 def _app_next_boot_contract_conflict(live: dict[str, str], candidate: Path) -> bool:
     """Skip a futile automatic start only for a known exact-contract mismatch.
 
@@ -2992,18 +3024,11 @@ def _app_next_boot_contract_conflict(live: dict[str, str], candidate: Path) -> b
         if paths[0] == paths[1] or not all(re.fullmatch(
                 r"/nix/store/[0-9a-z]{32}-grabowski-native-release-generator", str(p)) for p in paths):
             return False
-        unit = (Path(other) / "etc/systemd/system/grabowski-operator.service").resolve(strict=True)
-        if not unit.is_relative_to("/nix/store"):
-            return False
-        starts = [line for line in _read(unit).decode().splitlines() if line.startswith("ExecStart=")]
-        if len(starts) != 1:
-            return False
-        match = re.fullmatch(r"ExecStart=(/nix/store/[0-9a-z]{32}-grabowski-operator-[0-9a-f]{8})"
-                             r"/bin/grabowski-operator", starts[0])
-        if not match:
+        default = _app_system_package(other)
+        if default is None:
             return False
         contract = "share/grabowski/config/runtime-entrypoint.json"
-        files = [base / contract for base in (candidate, Path(match[1]))]
+        files = [base / contract for base in (candidate, default)]
         if any(path.resolve(strict=True) != path for path in files):
             return False
         return _read(files[0]) != _read(files[1])
@@ -3060,9 +3085,14 @@ def app_release(operator: Any, parameters: dict[str, str] | None,
         return result("rollback_held", effect_started=False)
     release = _app_package_release(profile)
     acceptance = _functional_promotion_acceptance(live)
+    serving = _app_serving_package()
+    if serving != profile:
+        fallback = _app_abi_fallback(live, serving, release) if automatic and hold is None else None
+        if fallback is None:
+            return result("native_profile_runtime_mismatch")
+        release = fallback
     if (acceptance["repo_head"] != release["source_revision"]
-            or acceptance["release_id"] != release["release_id"]
-            or _app_serving_package() != profile):
+            or acceptance["release_id"] != release["release_id"]):
         return result("native_profile_runtime_mismatch")
     try:
         observation = _app_desired_package(live, target)
@@ -3073,6 +3103,10 @@ def app_release(operator: Any, parameters: dict[str, str] | None,
         return result("staged_system_executor_required", effect_started=False,
                       reason_code="native_package_observer_required")
     desired, deriver = observation
+    if serving != profile and desired in (profile, serving):
+        # The unit short-circuits on a serving candidate, leaving the stale
+        # selection untouched. Neither path proves a converged profile.
+        return result("native_profile_runtime_mismatch")
     if desired == profile:
         if release["source_revision"] != target:
             return result("native_profile_runtime_mismatch")
@@ -3148,6 +3182,9 @@ def app_release(operator: Any, parameters: dict[str, str] | None,
         if package != desired:
             return result("build_reconciliation_required", effect_started=False,
                           reason_code="desired_package_realization_unverified")
+        if (serving != profile
+                and _app_package_release(package).get("runtime_lock_sha256") != release["runtime_lock_sha256"]):
+            return result("native_profile_runtime_mismatch")
         if os.path.lexists(fence):
             return result("build_reconciliation_required")
         # Exact upstream target and observed boot state must still match. The

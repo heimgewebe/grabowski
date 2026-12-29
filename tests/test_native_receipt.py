@@ -2344,7 +2344,8 @@ class NativeAppReleaseTests(unittest.TestCase):
     def run_release(self, *, target=OTHER, live=None, manager=None, package=None, task_state="running",
                     drift=False, checkout=True, sync_conflict=False, staged_supported=False, boot_drift=False,
                     parameters=None, hold=None, hold_drift=False, desired=None,
-                    observer_available=True, serving=None, realized=None, observation_error=False):
+                    observer_available=True, serving=None, realized=None, observation_error=False,
+                    releases=None):
         desired = desired or (self.profile if target == REV else self.package)
         profile = Mock()
         profile.resolve.return_value = self.profile
@@ -2361,7 +2362,8 @@ class NativeAppReleaseTests(unittest.TestCase):
             hold_observer = stack.enter_context(patch.object(native, "_app_rollback_hold", return_value=hold))
             if hold_drift:
                 hold_observer.side_effect = [None, {"selected": 2, "forward": [3]}]
-            stack.enter_context(patch.object(native, "_app_package_release", return_value=self.release))
+            stack.enter_context(patch.object(native, "_app_package_release", return_value=self.release,
+                                             side_effect=releases.__getitem__ if releases else None))
             stack.enter_context(patch.object(native, "_functional_promotion_acceptance", return_value=self.acceptance))
             stack.enter_context(patch.object(native, "_app_serving_package", return_value=serving or self.profile))
             stack.enter_context(patch.object(native, "_app_desired_package",
@@ -2482,6 +2484,52 @@ class NativeAppReleaseTests(unittest.TestCase):
             planner.assert_not_called()
             task.assert_not_called()
             sync.assert_not_called()
+
+    def test_verified_abi_fallback_uses_normal_automatic_release_only(self):
+        serving = Path("/nix/store/" + "c" * 32 + "-grabowski-operator-" + REV[:8])
+        old = dict(self.release, runtime_lock_sha256="a" * 64, release_id="stale")
+        active = dict(self.release, runtime_lock_sha256="b" * 64)
+        candidate = dict(active, source_revision=OTHER, release_id="target")
+        releases = {self.profile: old, serving: active, self.package: candidate}
+        automatic = {"automatic": "true"}
+
+        def run(*, default=serving, parameters=automatic, **kwargs):
+            with patch.object(native, "_app_system_package", return_value=default):
+                return self.run_release(serving=serving, releases=releases, parameters=parameters,
+                                        realized=self.package, **kwargs)
+
+        result, planner, task, _ = run()
+        self.assertEqual("release_pending", result["status"])
+        planner.assert_not_called()
+        task.assert_called_once()
+        self.assertEqual("grabowski-operator-release@update-auto.service", task.call_args.kwargs["argv"][-1])
+        self.assertFalse(result["system_activation_requested"])
+        self.assertFalse(result["reboot_requested"])
+
+        for options in ({"default": None}, {"default": self.package}, {"parameters": None},
+                        {"live": dict(self.live, profile="pending")},
+                        {"live": dict(self.live, recovery=self.booted)},
+                        {"desired": self.profile}, {"desired": serving}):
+            with self.subTest(options=options):
+                result, planner, task, _ = run(**options)
+                self.assertEqual("native_profile_runtime_mismatch", result["status"])
+                task.assert_not_called()
+                planner.assert_not_called()
+        for item, field, value in ((old, "runtime_lock_sha256", None),
+                                   (old, "runtime_lock_sha256", "malformed"),
+                                   (old, "runtime_lock_sha256", "b" * 64),
+                                   (active, "release_id", "unaccepted"),
+                                   (candidate, "runtime_lock_sha256", "d" * 64)):
+            with self.subTest(field=field, value=value), patch.dict(item, {field: value}):
+                result, _, task, _ = run()
+                self.assertEqual("native_profile_runtime_mismatch", result["status"])
+                task.assert_not_called()
+        for options, status in (({"hold": {"selected": 2}}, "rollback_held"),
+                                ({"hold_drift": True}, "release_target_changed"),
+                                ({"drift": True}, "release_target_changed")):
+            result, _, task, _ = run(**options)
+            self.assertEqual(status, result["status"])
+            task.assert_not_called()
 
     def test_native_app_release_noop_requires_live_profile_and_completed_manager(self):
         result, planner, task, _ = self.run_release(target=REV)
