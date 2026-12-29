@@ -1896,19 +1896,32 @@ def _bureau_worktree_admin_physical_pair(
     }
 
 
-_competition_pair: ContextVar[tuple[str, ...]] = ContextVar(
-    "competition_lease_pair", default=()
+class CompetitionReservation:
+    """Ephemeral evidence for one synchronous call. Never shared with a retry."""
+
+    refusal: Exception | None = None
+
+
+_competition_pair: ContextVar[tuple[tuple[str, ...], CompetitionReservation | None]] = ContextVar(
+    "competition_lease_pair", default=((), None)
 )
 
 
 @contextmanager
-def competition_lease_pair(keys: list[str]) -> Iterator[None]:
+def competition_lease_pair(keys: list[str]) -> Iterator[CompetitionReservation]:
     """Bind the native candidate's frozen resource pair for this start only."""
-    token = _competition_pair.set(tuple(sorted(keys)))
+    attempt = CompetitionReservation()
+    token = _competition_pair.set((tuple(sorted(keys)), attempt))
     try:
-        yield
+        yield attempt
     finally:
         _competition_pair.reset(token)
+
+
+def note_competition_refusal(keys: list[str], error: Exception) -> None:
+    expected, attempt = _competition_pair.get()
+    if attempt is not None and len(expected) == 2 and tuple(sorted(keys)) == expected:
+        attempt.refusal = error
 
 
 def _check_repository_semantic_conflicts(
@@ -1931,7 +1944,7 @@ def _check_repository_semantic_conflicts(
         # directory too. Keep every key in the single insert/rollback below.
         if (
             len(keys) == 2 and len(bureau_keys) == 1
-            and tuple(keys) == _competition_pair.get()
+            and tuple(keys) == _competition_pair.get()[0]
             and re.fullmatch(r"task:[0-9a-f]{24}", owner)
             and metadata.get("task_id") == owner[5:]
             and purpose == f"persistent task {owner[5:]}"

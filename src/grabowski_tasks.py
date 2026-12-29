@@ -10120,6 +10120,27 @@ def server_task_lease_delegation_evidence(lease_owner_id: str) -> dict[str, Any]
     }
 
 
+def _reserve_initial_task_resources(
+    task_id: str, task_resources: list[str], runtime: int, lease_metadata: dict[str, Any],
+) -> dict[str, Any]:
+    # Only this call precedes registration and launch. Preserve the original
+    # exception, including its type, for every caller.
+    try:
+        return resources.acquire_resources(
+            _lease_owner(task_id),
+            task_resources,
+            purpose=f"persistent task {task_id}",
+            ttl_seconds=min(
+                resources.MAX_TTL_SECONDS,
+                max(resources.MIN_TTL_SECONDS, runtime + 300),
+            ),
+            metadata=lease_metadata,
+        )
+    except (resources.ResourceConflict, ValueError) as error:
+        resources.note_competition_refusal(task_resources, error)
+        raise
+
+
 @_serialize_task_mutation
 def grabowski_task_start(
     host: str,
@@ -10830,16 +10851,7 @@ def grabowski_task_start(
             implicit_workspace_resource=implicit_workspace_resource,
             repository_scope_manifest=repository_scope_manifest,
         )
-        lease_result = resources.acquire_resources(
-            lease_owner,
-            task_resources,
-            purpose=f"persistent task {task_id}",
-            ttl_seconds=min(
-                resources.MAX_TTL_SECONDS,
-                max(resources.MIN_TTL_SECONDS, runtime + 300),
-            ),
-            metadata=lease_metadata,
-        )
+        lease_result = _reserve_initial_task_resources(task_id, task_resources, runtime, lease_metadata)
     task_output_remote_home = (
         target.get("task_home")
         if target["transport"] == "ssh" and execution_backend == "systemd-user"
