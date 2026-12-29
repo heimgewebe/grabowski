@@ -20459,10 +20459,19 @@ def _surface_availability(spec: GripSpec, profile: str) -> dict[str, Any]:
             "requires_allow_mutation": False,
         }
     if spec.name in GRIP_SURFACE_CAPTAIN_ONLY and profile != "captain":
+        # The surface profile is a caller-selected parameter (default
+        # "operator"), not an identity or permission. Name the remedy so a
+        # client does not mistake this for missing authority; session policy
+        # and every Captain gate still apply unchanged with profile="captain".
         return {
             "available": False,
-            "reason": f"profile {profile} cannot run captain-only grips",
+            "reason": (
+                f"profile {profile} cannot run captain-only grips; "
+                'call again with profile="captain" (session policy and '
+                "Captain gates still apply)"
+            ),
             "requires_allow_mutation": False,
+            "required_profile": "captain",
         }
     if spec.effect == MUTATING and profile not in GRIP_SURFACE_MUTATING_PROFILES:
         return {
