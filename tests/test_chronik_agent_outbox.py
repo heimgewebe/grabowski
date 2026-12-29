@@ -1067,6 +1067,20 @@ class ChronikWriteFailureReportingTests(unittest.TestCase):
         self.assertFalse(report["logged"])
         self.assertFalse(report["alert_queued"])
 
+    def test_fifo_at_failure_log_path_does_not_block_reporting(self):
+        self.enable()
+        log_path = chronik._write_failure_log_path(record())
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(log_path, 0o600)
+        with redirect_stderr(io.StringIO()):
+            report = chronik.report_write_failure(
+                record(), "failed", stage="agent-event",
+                error_class="OSError", error="x", written=False,
+            )
+        self.assertTrue(report["reported"])
+        self.assertFalse(report["logged"])
+        self.assertTrue(report["alert_queued"])
+
     def test_successful_write_reports_nothing(self):
         self.enable()
         stderr = io.StringIO()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import fcntl
 import hashlib
 import json
@@ -678,10 +679,19 @@ def _writer_compaction_lock(source_dir: Path):
 
 def _append_event(path: Path, event: dict[str, Any]) -> None:
     payload = _canonical_bytes(event) + b"\n"
-    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC
+    # O_NONBLOCK keeps a FIFO planted at the log path from blocking the open;
+    # the descriptor-based type check below then rejects it. Regular files
+    # ignore the flag.
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC | os.O_NONBLOCK
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
-    descriptor = os.open(path, flags, 0o600)
+    try:
+        descriptor = os.open(path, flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ENXIO:
+            # A FIFO without a reader refuses a nonblocking write open.
+            return False
+        raise
     try:
         file_stat = os.fstat(descriptor)
         if not stat.S_ISREG(file_stat.st_mode):
@@ -1181,10 +1191,19 @@ def _write_failure_log_path(record: dict[str, Any]) -> Path:
 
 def _append_write_failure_line(path: Path, line: bytes) -> bool:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC
+    # O_NONBLOCK keeps a FIFO planted at the log path from blocking the open;
+    # the descriptor-based type check below then rejects it. Regular files
+    # ignore the flag.
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_CLOEXEC | os.O_NONBLOCK
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
-    descriptor = os.open(path, flags, 0o600)
+    try:
+        descriptor = os.open(path, flags, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ENXIO:
+            # A FIFO without a reader refuses a nonblocking write open.
+            return False
+        raise
     try:
         file_stat = os.fstat(descriptor)
         if (not stat.S_ISREG(file_stat.st_mode)
