@@ -2686,7 +2686,7 @@ class BureauPickupTests(unittest.TestCase):
             "blocking": False,
         }
 
-    def orphan_recovery_fixture(self, *, keys=None, request_task_id="TEST-T001", file_scope=False):
+    def orphan_recovery_fixture(self, *, keys=None, request_task_id="TEST-T001", file_scope=False, pin=None):
         keys = keys or []
         repository = (
             keys[0].removeprefix("repo:")
@@ -2752,6 +2752,7 @@ class BureauPickupTests(unittest.TestCase):
         stored_request = pickup._normalize_request(
             {
                 **self.request(task_id=request_task_id),
+                **({"expected_claim": pin} if pin else {}),
                 "registry_root": str(old_root),
             },
             allow_internal_bindings=True,
@@ -6035,12 +6036,78 @@ class BureauPickupTests(unittest.TestCase):
             "expected_task_revision": 1, "attempt": 1,
             "expected_task_spec_sha256": "a" * 64, "expected_task_state": "ready",
         }
-        payload["mutation_contract"].update(expected)
+        request = self.request(expected_claim=expected)
+        normalized = pickup._normalize_request(request)
+        key = pickup._claim_key(request)
+        payload["mutation_contract"].update(
+            expected, idempotency_key=key,
+            request_sha256=pickup._bureau_request_digest(normalized),
+        )
         handoff = payload["claim_commit_handoff"]
-        handoff.update(commit_operation="claim-commit", task_id=intent["task_id"],
-                       lease_owner_id=intent["lease_owner_id"],
-                       required_resource_keys=intent["required_resource_keys"])
-        return payload, self.request(expected_claim=expected)
+        keys = intent["required_resource_keys"]
+        handoff.update(schema_version=1, commit_operation="claim-commit", task_id=intent["task_id"],
+                       lease_owner_id=intent["lease_owner_id"], required_resource_keys=keys,
+                       lease_binding_required=bool(keys),
+                       required_lease_metadata={"task_id": intent["task_id"], "run_id": intent["run_id"],
+                           "claim_intent_sha256": intent["intent_sha256"]} if keys else None,
+                       claim_intent_readback={"operation": "claim-intent-readback", "idempotency_key": key},
+                       mutation_contract=dict(payload["mutation_contract"]))
+        return payload, request
+
+    def _not_issued(self, request, renewal=0):
+        return {"schema_version": 1, "idempotency_key": pickup._claim_key(request, renewal),
+                "status": "not-issued", "safe_to_retry_same_key": True}
+
+    def test_pinned_orphan_discovery_reads_incomplete_journal_before_replay(self):
+        _, request = self._pinned_intent()
+        f = self.orphan_recovery_fixture(pin=request["expected_claim"])
+        (f["run_dir"] / "acquisition.json").unlink()
+        for attempt in (1, 2):
+            current = {**f["current_request"], "expected_claim": {**request["expected_claim"], "attempt": attempt}}
+            self.assertIsNone(pickup._journaled_orphan_recovery_candidate(current, f["current_binding"]))
+
+    def test_pinned_predecessor_requires_readback_across_attempts(self):
+        _, request = self._pinned_intent()
+        f = self.orphan_recovery_fixture()
+        current = {**f["current_request"], "expected_claim": {**request["expected_claim"], "attempt": 2}}
+        with mock.patch.object(pickup, "_coordination_status", return_value=f["orphaned"]):
+            with self.assertRaisesRegex(pickup.BureauPickupError, "expected-claim-readback-required"):
+                pickup._recover_orphaned_journal_before_claim(current, f["current_binding"], "a" * 64)
+
+    def test_pinned_reissue_only_with_exact_native_expiry(self):
+        payload, req = self._pinned_intent()
+        req = pickup._normalize_request(req)
+        old = pickup._claim_key(req)
+        self.assertNotEqual(old, pickup._claim_key({**req, "expected_claim": {**req["expected_claim"], "attempt": 2}}))
+        self.assertEqual(old, pickup._claim_key({**req, "worker_id": "other"}))
+        expired = {**payload, **self._not_issued(req), "status": "issued-uncommitted",
+                   "expired": True, "next_action": "issue-new-intent-with-new-explicit-idempotency-key"}
+        with mock.patch.object(pickup.bureau, "_invoke_bureau", side_effect=[
+            expired, self._not_issued(req, 1), {"status": "unknown"},
+        ]) as invoke:
+            pickup._claim_intent(req)
+            new = pickup._claim_key(req, 1)
+            self.assertEqual(["--idempotency-key", new], invoke.call_args.args[0][-2:])
+            self.assertTrue(invoke.call_args.kwargs["mutation"])
+            self.assertEqual([f"claim-intent-readback:{new}"], invoke.call_args.kwargs["required_readback"])
+        for bad in ({}, {"status": "run-observed"}, {"idempotency_key": "wrong"}, {"next_action": "wait"}):
+            result = {**expired, **bad} if bad else {}
+            with mock.patch.object(pickup.bureau, "_invoke_bureau", return_value=result) as invoke:
+                with self.assertRaises(pickup.BureauPickupError):
+                    pickup._claim_intent(req)
+                invoke.assert_called_once()
+
+    def test_pinned_contract_requires_both_copies_and_native_lease_handoff(self):
+        for field in ("claim_intent_readback", "lease_binding_required", "required_lease_metadata",
+                      "mutation_contract", "schema_version", "request_sha256", "idempotency_key"):
+            payload, request = self._pinned_intent()
+            if field in ("request_sha256", "idempotency_key"):
+                for parent in (payload, payload["claim_commit_handoff"]):
+                    parent["mutation_contract"][field] = "d" * 64
+            else:
+                payload["claim_commit_handoff"][field] = "wrong"
+            with self.subTest(field=field), self.assertRaisesRegex(pickup.BureauPickupError, "expected-claim-mismatch"):
+                pickup._validate_intent_result(payload, pickup._normalize_request(request))
 
     def test_expected_claim_strict_shape_and_no_legacy_digest_change(self):
         _, request = self._pinned_intent()
@@ -6075,7 +6142,8 @@ class BureauPickupTests(unittest.TestCase):
             payload["mutation_contract"][field] = drift
             with (
                 self.subTest(field=field, drift=drift),
-                mock.patch.object(pickup.bureau, "_invoke_bureau", return_value=payload) as invoke,
+                mock.patch.object(pickup.bureau, "_invoke_bureau",
+                                  side_effect=[self._not_issued(request), payload]) as invoke,
                 mock.patch.object(pickup, "_acquire_groups") as acquire,
                 mock.patch.object(pickup, "_journaled_existing_assignment_after_claim_rejection") as replay,
             ):
@@ -6083,7 +6151,7 @@ class BureauPickupTests(unittest.TestCase):
                     pickup.grabowski_bureau_pickup_execute(request)
                 acquire.assert_not_called()
                 replay.assert_not_called()
-                invoke.assert_called_once()
+                self.assertEqual(2, invoke.call_count)
 
     def test_expected_claim_does_not_resume_other_runs(self):
         payload, request = self._pinned_intent()

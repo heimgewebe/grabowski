@@ -92,3 +92,13 @@ An issued intent may already be durable at rejection. A mismatch or existing
 run requires native readback of that run and the intent before replanning.
 Never retry by dropping the field. The pinned request cannot take over a
 journal successor, dispatch an agent, attest costs or close a task by itself.
+
+The idempotency key incorporates the task ID and those four expected fields.
+Planning changes and a different worker cannot create another key. Check
+claim-intent-readback first. A prior run or unknown response requires
+reconciliation. Only an authoritative expired, uncommitted issuance of
+the identical request permits advancing to the next key. The bounded
+lookup stops after eight keys. A lost issuance response is ambiguous.
+The exact readback key travels with the adapter failure. Journal inspection
+uses the stored identity before considering current admission. A historical
+assignment never grants a pinned pickup permission to resume it.
