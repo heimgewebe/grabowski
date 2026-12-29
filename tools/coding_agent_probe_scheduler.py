@@ -74,23 +74,17 @@ SENSITIVE_PROBE_FIELD_TOKENS = (
     "apikey",
 )
 ALLOWED_SENSITIVE_METADATA_FIELDS = frozenset({"api_key_environment_scrubbed"})
-FORBIDDEN_API_KEY_ENV = (
-    "OPENAI_API_KEY",
-    "ANTHROPIC_API_KEY",
-    "XAI_API_KEY",
-    "GEMINI_API_KEY",
-    "GOOGLE_API_KEY",
-    "OPENROUTER_API_KEY",
-    "AZURE_OPENAI_API_KEY",
-)
 EXPECTED_ROUTER_SCRUBBED_API_KEY_ENV = (
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
     "XAI_API_KEY",
-    "GOOGLE_API_KEY",
+    "GROK_API_KEY",
+    "XAI_API_TOKEN",
     "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
     "OPENROUTER_API_KEY",
 )
+FORBIDDEN_API_KEY_ENV = (*EXPECTED_ROUTER_SCRUBBED_API_KEY_ENV, "AZURE_OPENAI_API_KEY")
 DEFAULT_CODEX_SESSIONS_ROOT = Path.home() / ".codex" / "sessions"
 CODEX_QUOTA_POOL = "openai-agentic"
 CODEX_QUOTA_SOURCE = "codex-rollout-rate-limits-v1"
@@ -1481,11 +1475,18 @@ def _expected_probe_pools(
     *,
     catalog_changed: bool,
 ) -> dict[str, Any]:
-    pools = {} if catalog_changed else json.loads(
-        json.dumps(before.get("pools", {}), sort_keys=True)
-    )
+    pools = json.loads(json.dumps(before.get("pools", {}), sort_keys=True))
     if not isinstance(pools, dict):
         raise ProbeSchedulerError("router pool state before probe is invalid")
+    if catalog_changed:
+        grok = pools.get("grok-com", {})
+        if not isinstance(grok, dict):
+            raise ProbeSchedulerError("Grok pool state before probe is invalid")
+        fields = ("active_sessions", "blocked_reason")
+        if grok.get("status") in ("blocked", "exhausted", "cooldown"):
+            fields += ("status", "reset_at", "cooldown_until")
+        retained = {field: grok[field] for field in fields if field in grok}
+        pools = {"grok-com": retained} if retained else {}
     verified_pools = set(probe.get("verified_quota_pools", []))
     for pool_id in PROBE_VERIFIABLE_QUOTA_POOLS:
         existing = pools.get(pool_id)
@@ -1543,7 +1544,7 @@ def validate_state_after_probe(
     )
     if _without_event_pools(after.get("pools", {})) != _without_event_pools(expected_pools):
         reason = (
-            "probe did not reset pool state after catalog change"
+            "probe did not rebind pool state after catalog change"
             if catalog_changed
             else "probe changed pool state beyond verified timestamps"
         )

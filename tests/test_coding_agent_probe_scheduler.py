@@ -1194,44 +1194,60 @@ for line in sys.stdin:
         probe["catalog_probe_sha256"] = SCHEDULER.probe_digest(probe)
         SCHEDULER.validate_probe(probe)
 
-    def test_state_validation_requires_exact_reset_after_catalog_change(self) -> None:
+    def test_state_validation_requires_exact_rebind_after_catalog_change(self) -> None:
         probe = {
             "schema_version": 2,
             "observed_at": "2026-07-20T11:00:00Z",
             "harnesses": {},
             "providers": {},
-            "verified_quota_pools": ["jules-account"],
+            "verified_quota_pools": ["jules-account", "grok-com"],
             "api_key_environment_scrubbed": list(TEST_SCRUBBED_ENV),
             "model_invocations": 0,
             "paid_api_requests_authorized": 0,
         }
         probe["catalog_probe_sha256"] = SCHEDULER.probe_digest(probe)
+        grok_denial = {
+            "status": "cooldown", "cooldown_until": "2026-07-20T12:00:00Z",
+            "blocked_reason": "Recorded provider refusal", "active_sessions": 1,
+        }
+        before = {
+            **self.initial,
+            "pools": {
+                **self.initial["pools"],
+                "grok-com": {**grok_denial, "remaining_ratio": 0.1},
+            },
+        }
         after = {
             "schema_version": 2,
             "updated_at": probe["observed_at"],
             "catalog_sha256": "new-catalog",
             "catalog": probe,
             "pools": {
-                "jules-account": {"verified_at": probe["observed_at"]}
+                "jules-account": {"verified_at": probe["observed_at"]},
+                "grok-com": {**grok_denial, "verified_at": probe["observed_at"]},
             },
             "routes": {},
             "history": self.initial["history"],
         }
-        SCHEDULER.validate_state_after_probe(self.initial, after, probe)
+        SCHEDULER.validate_state_after_probe(before, after, probe)
 
         stale_routes = json.loads(json.dumps(after))
         stale_routes["routes"] = self.initial["routes"]
         with self.assertRaisesRegex(
             SCHEDULER.ProbeSchedulerError, "reset route history"
         ):
-            SCHEDULER.validate_state_after_probe(self.initial, stale_routes, probe)
+            SCHEDULER.validate_state_after_probe(before, stale_routes, probe)
 
         stale_pools = json.loads(json.dumps(after))
         stale_pools["pools"]["pool"] = self.initial["pools"]["pool"]
         with self.assertRaisesRegex(
-            SCHEDULER.ProbeSchedulerError, "reset pool state"
+            SCHEDULER.ProbeSchedulerError, "rebind pool state"
         ):
-            SCHEDULER.validate_state_after_probe(self.initial, stale_pools, probe)
+            SCHEDULER.validate_state_after_probe(before, stale_pools, probe)
+
+        after["pools"]["grok-com"] = {"verified_at": probe["observed_at"]}
+        with self.assertRaisesRegex(SCHEDULER.ProbeSchedulerError, "rebind pool state"):
+            SCHEDULER.validate_state_after_probe(before, after, probe)
 
     def test_history_mutation_fails_closed_and_records_bounded_failure(self) -> None:
         self.write_router(mutate_history=True)

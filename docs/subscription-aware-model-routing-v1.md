@@ -1,13 +1,18 @@
 # Subscription-aware model routing v1
 
-## Subscription correction (2026-11-11)
+## Grok subscription admission
 
-The owner no longer has a Grok/SuperGrok subscription. New Grok launches are blocked, and `grok-com` is owner-disabled in the canonical catalog.
-Historical Grok route definitions remain for validating older signed review receipts.
-Older authenticated Grok model listings and receipts are historical evidence,
-not present entitlement. Automatic review and hard-case advisory selection
-must not use Grok or the xAI API. Claude Pro remains the only automatic
-external subscription-review provider.
+The owner's confirmation on 2026-12-28 superseded the subscription status
+reported on 2026-11-11. The router uses the recurring probe to determine
+whether the current `grok.com` login can use an exact SuperGrok model route.
+An explicit `owner_enabled: false` still disables the pool. A fresh probe and
+a catalog revision preserve recorded blocks, cooldowns and provider refusals
+until they are cleared or their recorded expiry passes.
+
+A route with current SuperGrok evidence and an unknown remaining quota can
+make a regular subscription attempt. Cost gates continue to exclude the xAI
+API, purchased usage, overage and paid fallback. The provider can reject an
+attempt when its quota is exhausted.
 
 An unknown remaining Claude Pro quota does not block a regular local
 attempt, for reviewers or exact-model writers. Cost safety does: writers need a
@@ -45,7 +50,7 @@ Subscription baseline observations date from 2026-07-29; xAI model discovery was
 | OpenAI | ChatGPT Pro | owner assertion; `codex login status` reports ChatGPT login; `gpt-5.6-sol` xhigh smoke passed | Codex CLI review and contrast | OpenAI API, purchased Codex credits |
 | Anthropic | Claude Pro | `claude auth status` reports `subscriptionType: pro`; Sonnet 5 and Opus 5 smokes passed; recorded Opus 5.5 exact-model and alias evidence refreshed on 2026-09-29 | Claude Code review and contrast | Anthropic API, usage credits |
 | Google | Google AI subscription | owner assertion; historical 2026-07-29 `gemini-3.1-pro-high` smoke, no longer current model support evidence | Antigravity only for separately verified available model routes; Jules baseline | Vertex AI API, Google AI Studio API, purchased AI credits |
-| xAI | SuperGrok | Grok authentication reports `subscription_tier: SuperGrok`; authenticated `grok models` readback exposes `grok-4.6` | Grok Build review and contrast | xAI API, extra usage credits, pay-as-you-go overage |
+| xAI | SuperGrok | Current account-bound OIDC tier and authenticated `grok models` readback for the exact routed model | Grok Build review and contrast | xAI API, extra usage credits, pay-as-you-go overage |
 
 The exact Google AI tier is not exposed by the local harness. The catalog records the subscription family and dated earlier Antigravity evidence without inventing a narrower tier. On 2026-10-21, the installed Antigravity CLI 1.4.4 `agy models` inventory did not list either `gemini-3.1-pro-low` or `gemini-3.1-pro-high`; the read-only probe also reported no active Antigravity login. These observations do not prove current authenticated entitlement or an executable Gemini Pro route. The old Pro model identities remain in the catalog for history, but all three matching Pro routes (the low/high routes and the dedicated high-critical reviewer) are disabled until exact model capability and authentication are reverified. No automatic substitution to Gemini Flash or a different provider is permitted.
 
@@ -60,7 +65,7 @@ The live harness probes supersede stale catalog generations:
 - Fable 5 returns `usage-credits-required`; it is not part of the Claude Pro baseline.
 - Historical Antigravity observations reported Gemini 3.1 Pro and Gemini 3.6 Flash. The 2026-10-21 installed CLI 1.4.4 lists Gemini 3.8 Flash low/medium/high instead; exact Gemini 3.1 Pro low/high and Gemini 3.6 Flash low/medium/high model identifiers are absent. All corresponding routes are therefore disabled, with their original identities retained. This unauthenticated local inventory does not establish available remote inference, quota or model-quality equivalence; no automatic rebind to Gemini 3.8 Flash or another provider is authorized.
 - Codex resolves its current high-end subscription route to GPT-5.6 Sol.
-- The authenticated Grok CLI model listing exposes `grok-4.6` for the SuperGrok account.
+- Grok review routes for `grok-4.6` and `grok-4.7` require the exact model in the current subscription probe.
 
 Old model identifiers may remain as disabled compatibility records. They are not preferred routes.
 
@@ -102,10 +107,14 @@ The recurring metadata probe does not spend Grok model quota. It marks `grok-com
 1. the catalog requires the exact `SuperGrok` OIDC entitlement contract;
 2. the owner-private `~/.grok/auth.json` record is opened descriptor-bound without following symlinks;
 3. its JWT claim is unexpired and its issuer, principal, team, account and numeric tier match the private record and catalog contract;
-4. a server-side `grok models` readback accepts the same account and exposes `grok-4.6`;
+4. a `grok models` readback with `XAI_API_KEY`, `GROK_API_KEY` and `XAI_API_TOKEN` removed accepts the same account and exposes a configured Grok model;
 5. the account-binding hash is unchanged before and after that server readback.
 
-The probe publishes only the canonical plan label, verification state and a non-secret binding hash. Tokens, email addresses and raw account identifiers are never copied into router state. Generic Grok login is insufficient to enable the SuperGrok pool.
+The probe publishes the canonical plan label, verification state, expiry time
+and non-secret binding metadata. Router admission checks the expiry and the
+current auth-file identity each time. Tokens, email addresses and raw account
+identifiers stay in the private login store. A tierless login or a rejected
+model readback leaves the route unavailable.
 
 Review-only and contrast-only routes use separate capability gates but the same hash-bound advisory runner contract. The strict contrast API continues to reject review-only routes; the competition runner uses the broader advisory contract so selected review routes are executable without gaining writer authority.
 

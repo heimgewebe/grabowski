@@ -341,11 +341,13 @@ class CodingAgentRouterTests(unittest.TestCase):
         allowed, reasons, _penalty, execution_eligible = router._pool_gate(
             "grok-com", self.catalog, self._fresh_state(), critical=False
         )
-        self.assertFalse(allowed)
-        self.assertFalse(execution_eligible)
-        self.assertTrue(any("No active Grok/SuperGrok subscription" in reason for reason in reasons))
+        self.assertTrue(allowed)
+        self.assertTrue(execution_eligible)
+        self.assertIn("quota is opaque", reasons)
 
         unsafe_cases = {
+            "owner_enabled": False,
+            "cost_mode": "local-compute",
             "payg_fallback_allowed": True,
             "automatic_overage": True,
             "credits_allowed": True,
@@ -373,12 +375,13 @@ class CodingAgentRouterTests(unittest.TestCase):
             "runs": 1,
             "last_reported_cost_usd": 0.01338648,
         }
+        state["provider_paid_overage"] = {"grok-com": {"status": "possible"}}
         allowed, reasons, _penalty, execution_eligible = router._pool_gate(
             "grok-com", self.catalog, state, critical=False
         )
         self.assertFalse(allowed)
         self.assertFalse(execution_eligible)
-        self.assertTrue(any("No active Grok/SuperGrok subscription" in reason for reason in reasons))
+        self.assertIn("provider did not exclude paid overage", reasons)
         self.assertFalse(
             self.catalog["quota_pools"]["grok-com"]["payg_fallback_allowed"]
         )
@@ -1280,9 +1283,10 @@ class CodingAgentRouterTests(unittest.TestCase):
             router.advisory_route_execution_contract,
         ):
             with self.assertRaisesRegex(
-                router.CodingAgentRouterError, "quota gate failed"
+                router.CodingAgentRouterError, "Grok SuperGrok entitlement is unverified"
             ):
                 adapter("grok-4.6-review-high")
+
     def test_review_execution_contract_accepts_review_only_codex_route(self) -> None:
         with self.assertRaisesRegex(
             router.CodingAgentRouterError, "enabled contrast route"
@@ -2346,8 +2350,8 @@ class CodingAgentRouterTests(unittest.TestCase):
         self.assertEqual(self.catalog["models"]["grok-4.7"]["quality_prior_class"], "A")
         self.assertIn("grok-4.7", policy["quality_classes"]["A"]["models"])
         self.assertIn("grok-4.6", policy["quality_classes"]["A"]["models"])
-        self.assertNotIn("grok-4.7-review-high", policy["frontier_model_policy"]["upper_review_or_contrast_routes"])
-        self.assertNotIn("grok-4.6-review-high", policy["frontier_model_policy"]["upper_review_or_contrast_routes"])
+        self.assertIn("grok-4.7-review-high", policy["frontier_model_policy"]["upper_review_or_contrast_routes"])
+        self.assertIn("grok-4.6-review-high", policy["frontier_model_policy"]["upper_review_or_contrast_routes"])
 
     def test_jules_is_a_managed_harness_not_a_ranked_model_claim(self) -> None:
         model = self.catalog["models"]["jules-managed-latest"]

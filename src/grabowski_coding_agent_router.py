@@ -28,6 +28,7 @@ CLAUDE_CREDENTIAL_MAX_BYTES = 64 * 1024
 MAX_CATALOG_BYTES = 512 * 1024
 MAX_STATE_BYTES = 16 * 1024 * 1024
 CATALOG_FRESHNESS_SECONDS = 3600
+GROK_AUTH_EXPIRY_MARGIN_SECONDS = 30
 QUALITY_DIMENSIONS = (
     "coding",
     "debugging",
@@ -1697,6 +1698,8 @@ def _pool_gate(
     mode = pool.get("cost_mode")
     if mode not in ("subscription_included", "temporary-free-account", "local-compute"):
         return False, ["no verified zero-cost billing mode"], 0.0, False
+    if pool_id == "grok-com" and mode != "subscription_included":
+        return False, ["Grok requires subscription-included billing"], 0.0, False
     if mode != "subscription_included" and (
         pool.get("automatic_overage", False) is not False
         or pool.get("credits_allowed", False) is not False
@@ -1874,9 +1877,25 @@ def _route_available(
             return False, "OpenHands always-approve contract is unavailable"
     if harness == "grok":
         grok = providers.get("grok", {})
-        if grok.get("logged_in") is not True:
+        if not isinstance(grok, dict) or grok.get("logged_in") is not True:
             return False, "Grok authentication is unavailable"
-        if model_arg not in grok.get("models", []):
+        binding = grok.get("account_binding_sha256")
+        if (
+            grok.get("entitlement_verified") is not True
+            or grok.get("subscription_tier") != "SuperGrok"
+            or grok.get("auth_status") != "valid"
+            or not isinstance(binding, str)
+            or re.fullmatch(r"[0-9a-f]{64}", binding) is None
+        ):
+            return False, "Grok SuperGrok entitlement is unverified"
+        expires_at = grok.get("entitlement_expires_at_unix")
+        if (
+            type(expires_at) is not int
+            or expires_at <= _utc_now().timestamp() + GROK_AUTH_EXPIRY_MARGIN_SECONDS
+        ):
+            return False, "Grok entitlement expiry is missing or no longer current"
+        models = grok.get("models")
+        if model_arg != model_id or not isinstance(models, list) or model_arg not in models:
             return False, "Grok model is absent"
     if (
         harness == "jules"
@@ -3285,7 +3304,7 @@ def _paid_overage_possible(pool_id: str, state: dict[str, Any]) -> bool:
     """
     overage = state.get("provider_paid_overage")
     if not isinstance(overage, dict):
-        return overage is not None and pool_id in CLAUDE_EVENT_POOLS
+        return overage is not None and (pool_id in CLAUDE_EVENT_POOLS or pool_id == "grok-com")
     record = overage.get(pool_id)
     return record is not None and not (
         isinstance(record, dict) and record.get("status") == "excluded"

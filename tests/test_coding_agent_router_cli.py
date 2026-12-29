@@ -56,6 +56,7 @@ class CodingAgentRouterCliTests(unittest.TestCase):
         explicit_null_tier: bool = False,
         issued_at: int = 1_000,
         expires_at: int = 2_000,
+        principal_id: str = "user-123",
         file_mode: int = 0o600,
         extra_account: bool = False,
     ) -> Path:
@@ -65,7 +66,6 @@ class CodingAgentRouterCliTests(unittest.TestCase):
         grok.mkdir(mode=0o755)
         issuer = "https://auth.x.ai"
         client_id = "client-123"
-        principal_id = "user-123"
         team_id = "team-123"
         header = base64.urlsafe_b64encode(b'{"alg":"RS256"}').decode().rstrip("=")
         claims = {
@@ -677,7 +677,10 @@ class CodingAgentRouterCliTests(unittest.TestCase):
         route46 = next(
             r for r in catalog["routes"] if r["id"] == "grok-4.6-review-high"
         )
-        self.assertTrue(router._route_available(route47, catalog, {"catalog": probe})[0])
+        self.assertEqual(
+            router._route_available(route47, catalog, {"catalog": probe}),
+            (False, "Grok SuperGrok entitlement is unverified"),
+        )
         self.assertFalse(router._route_available(route46, catalog, {"catalog": probe})[0])
 
         # An explicitly null tier is not the same as an absent tier claim.
@@ -1082,6 +1085,94 @@ class CodingAgentRouterCliTests(unittest.TestCase):
             ),
             [],
         )
+
+    def test_fresh_metadata_readmits_grok_with_unknown_quota(self) -> None:
+        catalog, _ = router._load_catalog()
+        now = datetime.now(timezone.utc)
+        expires_at = int(now.timestamp()) + 600
+        home = self._grok_auth_home(
+            issued_at=int(now.timestamp()) - 60, expires_at=expires_at,
+        )
+        stale = cli._default_state("0" * 64)
+        stale["catalog"] = {
+            "observed_at": (now - timedelta(days=1)).isoformat(),
+            "providers": {"grok": {"logged_in": False, "entitlement_verified": False}},
+        }
+        cli._atomic_write_private_json(self.state, stale)
+        command = ["grok", "--model", "grok-4.7", "-p", "Fixture review"]
+        self.assertFalse(router.coding_agent_pre_dispatch_admission(command)["admitted"])
+
+        with (
+            mock.patch.object(Path, "home", return_value=home),
+            mock.patch.object(cli, "_binary_versions", return_value={
+                "grok": {"available": True, "binary": "/fixture/grok"},
+            }),
+            mock.patch.object(cli, "_resolve_executable", return_value=None),
+            mock.patch.object(cli, "_enqueue_provider_auth_attention", return_value=False),
+            mock.patch.object(cli, "_run_metadata", return_value={
+                "ok": True,
+                "stdout": "You are logged in with grok.com.\n"
+                "Available models: grok-4.7, grok-4.7-build-fast, grok-4.6, grok-4.5\n",
+            }) as metadata,
+        ):
+            status, probe = self._main(["probe"])
+            self.assertEqual(status, 0, probe)
+            metadata.assert_called_once_with(["/fixture/grok", "models"], catalog)
+            self.assertEqual(probe["model_invocations"], 0)
+            self.assertEqual(probe["paid_api_requests_authorized"], 0)
+            self.assertIn("grok-com", probe["verified_quota_pools"])
+            self.assertEqual(probe["providers"]["grok"]["entitlement_expires_at_unix"], expires_at)
+            self.assertIsNone(router._load_state()["pools"]["grok-com"].get("remaining_ratio"))
+            admission = router.coding_agent_pre_dispatch_admission(command)
+            self.assertTrue(admission["admitted"], admission["quota_pools"])
+            contract = router.review_route_execution_contract("grok-4.7-review-high")
+            self.assertFalse(contract["paid_only"])
+            status, plan = self._main(["recommend", "--task-class", "independent-review"])
+            self.assertEqual(status, 0, plan)
+            self.assertEqual(plan["review_capacity"]["selected_pools"], ["grok-com"])
+            self.assertEqual(plan["reviewers"][0]["route"], "grok-4.7-review-high")
+            self.assertTrue(plan["reviewers"][0]["execution_eligible_if_separately_authorized"])
+
+            with mock.patch.object(router, "_utc_now", return_value=now + timedelta(minutes=10)):
+                expired = router.coding_agent_pre_dispatch_admission(command)
+            self.assertEqual(expired["reason_code"], "route_unavailable")
+            self.assertIn("expiry", expired["route_unavailability"][0]["reason"])
+
+            rotated = self._grok_auth_home(
+                issued_at=int(now.timestamp()) - 60, expires_at=expires_at, principal_id="user-456",
+            )
+            (rotated / ".grok/auth.json").replace(home / ".grok/auth.json")
+            stale_account = router.coding_agent_pre_dispatch_admission(command)
+            self.assertEqual(stale_account["reason_code"], "router_state_not_current")
+
+            metadata.return_value = {"ok": False, "returncode": 1}
+            status, denied = self._main(["probe"])
+            self.assertEqual(status, 0, denied)
+            self.assertNotIn("grok-com", denied["verified_quota_pools"])
+            self.assertEqual(router.coding_agent_pre_dispatch_admission(command)["reason_code"], "route_unavailable")
+
+    def test_grok_cost_environment_excludes_all_paid_credentials(self) -> None:
+        catalog, _ = router._load_catalog()
+        variables = {"XAI_API_KEY", "GROK_API_KEY", "XAI_API_TOKEN"}
+        with mock.patch.dict(os.environ, dict.fromkeys(variables, "fixture")):
+            self.assertTrue(variables.isdisjoint(cli._clean_environment(catalog)))
+
+    def test_catalog_rebind_retains_grok_provider_denial(self) -> None:
+        _, validation = router._load_catalog()
+        old = cli._default_state("0" * 64)
+        reset_at = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
+        old["pools"]["grok-com"] = {
+            "status": "exhausted", "reset_at": reset_at, "active_sessions": 1,
+            "remaining_ratio": 0.0, "blocked_reason": "Recorded provider refusal",
+        }
+        cli._atomic_write_private_json(self.state, old)
+        observed_at = cli._iso_now()
+        cli._write_probe({"observed_at": observed_at, "verified_quota_pools": ["grok-com"]}, validation)
+        state = router._load_state()
+        self.assertEqual(state["pools"]["grok-com"], {
+            "status": "exhausted", "reset_at": reset_at, "active_sessions": 1,
+            "blocked_reason": "Recorded provider refusal", "verified_at": observed_at,
+        })
 
     def test_probe_verifies_grok_pool_only_with_stable_supergrok_binding(self) -> None:
         catalog, _ = router._load_catalog()
