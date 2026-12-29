@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 import subprocess
 import tempfile
@@ -1173,6 +1175,80 @@ class AgentCompetitionTests(unittest.TestCase):
         self.assertTrue(lock_path.is_file())
         self.assertEqual(lock_path.stat().st_mode & 0o777, 0o600)
 
+
+    def test_bureau_candidate_reserves_both_or_neither_only_during_fresh_start(self):
+        resources = competition.tasks.resources
+        task_id = "7" * 24
+        owner = "task:" + task_id
+        purpose = "persistent task " + task_id
+        metadata = {"task_id": task_id, "host": "heim-pc", "attempt": 1}
+
+        def acquire(keys):
+            return resources.acquire_resources(
+                owner, keys, purpose=purpose, metadata=metadata, ttl_seconds=300,
+            )
+
+        observed = []
+
+        def start(**kwargs):
+            keys = kwargs["resource_keys"]
+            observed.extend(keys)
+            self.assertEqual(len(keys), 2)
+            path, repository = keys
+            self.assertEqual(resources.bureau_leases.bureau_resource_keys(keys), [repository])
+            with self.assertRaisesRegex(ValueError, "acquired separately"):
+                acquire([path + "-substitute", repository])
+            for blocked, free in ((path, repository), (repository, path)):
+                rival = resources.acquire_resources(
+                    "rival", [blocked], purpose="hold one resource", ttl_seconds=300,
+                )
+                with self.assertRaises(resources.ResourceConflict):
+                    acquire(keys)
+                self.assertIsNone(resources.inspect_resource(free, read_only=True))
+                resources.release_resources("rival", [blocked], expected_leases=rival["leases"])
+            # Both semantic checks must still reject conflicts before any INSERT.
+            for guard in ("_check_bureau_semantic_conflicts", "_blocking_repository_rows"):
+                with mock.patch.object(resources, guard, side_effect=ValueError("blocked")):
+                    with self.assertRaisesRegex(ValueError, "blocked"):
+                        acquire(keys)
+                for key in keys:
+                    self.assertIsNone(resources.inspect_resource(key, read_only=True))
+            # Crash during the second INSERT must roll back even the first one.
+            with closing(sqlite3.connect(resources.RESOURCE_DB)) as db:
+                db.execute("""
+                    CREATE TRIGGER reject_second BEFORE INSERT ON leases
+                    WHEN NEW.resource_key LIKE 'repo:%' AND EXISTS (
+                        SELECT 1 FROM leases WHERE owner_id = NEW.owner_id
+                    ) BEGIN SELECT RAISE(ABORT, 'second insert'); END
+                """)
+                with self.assertRaisesRegex(sqlite3.IntegrityError, "second insert"):
+                    acquire(keys)
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM leases").fetchone()[0], 0)
+                db.execute("DROP TRIGGER reject_second")
+            result = acquire(keys)
+            self.assertEqual(sorted(row["resource_key"] for row in result["leases"]), keys)
+            resources.release_resources(owner, keys, expected_leases=result["leases"])
+            return self._task_start(task_id)
+
+        with (
+            mock.patch.object(resources, "RESOURCE_DB", self.root / "leases.sqlite3"),
+            mock.patch.object(resources.bureau_leases, "BUREAU_WORKTREE_ROOT", self.repo.parent / "worktrees"),
+            mock.patch.object(resources.bureau_leases, "enforce_bureau_lease_contract",
+                              return_value={"phase": "work"}),
+            mock.patch.object(competition.tasks, "grabowski_task_start", side_effect=start),
+        ):
+            target = self.root / "worktrees" / "example"
+            target.parent.mkdir()
+            self.repo.rename(target)
+            self.repo = target
+            self._authorized_start(
+                request_id="bureau-candidate", provider="claude", mode="competitor",
+                repository=str(self.repo), expected_head=self.head, task="Read the sample",
+                allowed_paths=["src"], context_paths=["src/sample.py"], timeout_seconds=120,
+            )
+            # Neither a public metadata claim nor replay of the exact keys confers admission.
+            with self.assertRaisesRegex(ValueError, "acquired separately"):
+                acquire(observed)
 
     def test_unresolved_start_intent_blocks_duplicate_start(self) -> None:
         request_id = "unresolved-request"

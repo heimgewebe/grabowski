@@ -2632,17 +2632,20 @@ def grabowski_agent_competition_start(
         task_record: dict[str, Any] | None = None
         start_reconciled = False
         try:
-            task_start = tasks.grabowski_task_start(
-                host="heim-pc",
-                argv=command,
-                cwd=str(directory),
-                runtime_seconds=timeout_seconds + 180,
-                resume_policy="never",
-                cpu_weight=80,
-                io_weight=80,
-                memory_max_bytes=2 * 1024 * 1024 * 1024,
-                resource_keys=task_resource_keys,
-            )
+            # Only this synchronous, freshly prepared start binds the two
+            # resources. Status, reconciliation and retries never enter here.
+            with tasks.resources.competition_lease_pair(task_resource_keys):
+                task_start = tasks.grabowski_task_start(
+                    host="heim-pc",
+                    argv=command,
+                    cwd=str(directory),
+                    runtime_seconds=timeout_seconds + 180,
+                    resume_policy="never",
+                    cpu_weight=80,
+                    io_weight=80,
+                    memory_max_bytes=2 * 1024 * 1024 * 1024,
+                    resource_keys=task_resource_keys,
+                )
         except Exception:
             reconciliation = _start_reconciliation(identifier, start_intent)
             candidate = reconciliation.get("task")
