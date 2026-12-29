@@ -6226,6 +6226,17 @@ class GripFoundationTests(unittest.TestCase):
 
         self.assertEqual("blocked", result["receipt"]["status"])
         self.assertIn("captain-only", result["output"]["error"])
+        self.assertIn('profile="captain"', result["output"]["error"])
+
+    def test_captain_surface_names_required_profile_without_granting_it(self) -> None:
+        for name in sorted(grips.GRIP_SURFACE_CAPTAIN_ONLY):
+            operator = grips._surface_availability(grips.GRIP_SPECS[name], "operator")
+            self.assertFalse(operator["available"])
+            self.assertEqual("captain", operator["required_profile"])
+            self.assertIn('profile="captain"', operator["reason"])
+            captain = grips._surface_availability(grips.GRIP_SPECS[name], "captain")
+            self.assertTrue(captain["available"])
+            self.assertNotIn("required_profile", captain)
 
     def test_mechanic_loop_rejects_captain_only_child_grip(self) -> None:
         result = grips.run_grip(
