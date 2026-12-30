@@ -1626,12 +1626,27 @@ class PrivilegedBrokerTests(unittest.TestCase):
             (["/bin/bash", "-c", f"touch {canonical}"], "/"),
             (["/usr/bin/touch", canonical.name], str(canonical.parent)),
             (["/usr/bin/python3", "-c", f"open({str(legacy)!r}, 'w').close()"], "/"),
+            (["/bin/rm", "-rf", str(canonical.parent)], "/"),
+            (["/bin/mv", str(legacy.parent), "/tmp/moved-marker-dir"], "/"),
+            (["/bin/bash", "-c", f"rm -rf {canonical.parent}"], "/"),
+            (["/bin/bash", "-c", "touch operator-kill-switch;"], str(canonical.parent)),
+            (["/bin/bash", "-c", ": >operator-kill-switch"], str(canonical.parent)),
+            (["/bin/bash", "-c", "a&&touch operator-kill-switch"], str(canonical.parent)),
+            (["/usr/bin/stat", str(canonical)], "/"),
         ):
             with self.assertRaisesRegex(PermissionError, "typed blockade lifecycle"):
                 resolve(argv, cwd)
+        with self.assertRaisesRegex(PermissionError, "grabowski_operator_blockade_status") as caught:
+            resolve(["/usr/bin/cat", str(canonical)])
+        self.assertIn("typed blockade lifecycle", str(caught.exception))
+        ancestor = resolve(["/bin/rm", "-rf", str(canonical.parent.parent)])
+        self.assertEqual(ancestor["argv"][0], "/bin/rm")
+        globbed = resolve(["/bin/bash", "-c", "rm -f *"], str(canonical.parent))
+        self.assertEqual(globbed["argv"][0], "/bin/bash")
         split = (
-            f'd="{canonical.parent}"; name="{canonical.name}"; '
-            'touch "$d/$name"'
+            f'base="{canonical.parent.parent}"; leaf="{canonical.parent.name}"; '
+            f'head="{canonical.name[:8]}"; tail="{canonical.name[8:]}"; '
+            'touch "$base/$leaf/$head$tail"'
         )
         indirect = resolve(["/bin/bash", "-c", split])
         self.assertEqual(indirect["argv"][0], "/bin/bash")

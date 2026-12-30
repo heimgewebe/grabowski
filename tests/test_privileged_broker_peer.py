@@ -778,6 +778,9 @@ class PrivilegedBrokerPeerTests(unittest.TestCase):
                 (["/usr/bin/touch", str(canonical)], "/"),
                 (["/usr/bin/rm", str(legacy)], "/"),
                 (["/usr/bin/touch", canonical.name], str(canonical.parent)),
+                (["/bin/rm", "-rf", str(canonical.parent)], "/"),
+                (["/bin/bash", "-c", "touch operator-kill-switch;"], str(canonical.parent)),
+                (["/bin/bash", "-c", ": >operator-kill-switch"], str(canonical.parent)),
             ):
                 with self.assertRaisesRegex(PermissionError, "typed blockade lifecycle"):
                     privileged_client._normalize_power_argv(argv, cwd=cwd)
