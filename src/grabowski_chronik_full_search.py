@@ -286,11 +286,122 @@ def record_usage(result: Any, *, ledger: str, caller: str, selectors: dict[str, 
             "related_hints": len(related.get("hints") or []),
             "stale": (data.get("snapshot_freshness") or {}).get("stale"),
         }
+        fallback = data.get("cross_ledger_fallback")
+        if isinstance(fallback, dict):
+            line["fallback"] = {
+                "ledger": fallback.get("ledger"),
+                "available": fallback.get("available"),
+                "failure_code": fallback.get("failure_code"),
+                "matching_count": fallback.get("matching_count"),
+                "returned": fallback.get("returned"),
+                "elapsed_ms": fallback.get("elapsed_ms"),
+                "context_bytes": fallback.get("context_bytes"),
+            }
         out = sys.stderr if stream is None else stream
         out.write(USAGE_LINE_PREFIX + json.dumps(line, sort_keys=True) + "\n")
         out.flush()
     except Exception:  # noqa: BLE001 - telemetry must never break a read
         return
+
+
+# Cross-ledger fallback: a complete, error-free zero result in one ledger is
+# checked once in the other ledger, but only when every bound selector has an
+# exact counterpart there. Filters are never dropped to make a query fit.
+CROSS_LEDGER_LIMIT = 5
+AGENT_TO_KNOWLEDGE = {
+    "event_id": "event_id", "repo": "repo", "host": "host",
+    "subject_component": "component", "pr_number": "pr_number",
+    "task_id": "task_id", "since": "since", "until": "until", "keyword": "keyword",
+}
+KNOWLEDGE_TO_AGENT = {
+    "event_id": "event_id", "repo": "repo", "host": "host",
+    "component": "subject_component", "pr_number": "pr_number",
+    "task_id": "task_id", "since": "since", "until": "until", "keyword": "keyword",
+}
+
+
+def cross_ledger_selectors(source_ledger: str, selectors: dict[str, Any]) -> dict[str, Any] | None:
+    """Map bound selectors to the other ledger, or None if any would be lost."""
+    if source_ledger == "agent.ledger":
+        mapping = AGENT_TO_KNOWLEDGE
+    elif source_ledger == "knowledge.ledger":
+        mapping = KNOWLEDGE_TO_AGENT
+    else:
+        return None
+    bound = {k: v for k, v in selectors.items() if v not in (None, "", False)}
+    if not bound or bound.get("cursor") or not set(bound) <= set(mapping):
+        return None
+    mapped = {mapping[k]: v for k, v in bound.items()}
+    if "pr_number" in mapped and not mapped.get("repo"):
+        return None
+    if "event_id" in mapped and len(mapped) != 1:
+        # The knowledge reader resolves an ID only on its own; keep both
+        # directions symmetric so a fallback never widens or narrows a lookup.
+        return None
+    if not mapped.keys() - {"since", "until"}:
+        return None
+    return mapped
+
+
+def cross_ledger_eligible(result: Any, *, caller: str, cursor: Any) -> bool:
+    """Only a complete, available zero result from an explicit tool call qualifies."""
+    return (
+        caller != "agent_bootstrap" and not cursor
+        and isinstance(result, dict) and result.get("available") is True
+        and result.get("matching_count") == 0 and result.get("returned") == 0
+        and not result.get("events")
+    )
+
+
+def attach_cross_ledger_fallback(
+    result: dict[str, Any], *, source_ledger: str, selectors: dict[str, Any],
+    caller: str, cursor: Any, run_other: Callable[[dict[str, Any], int], dict[str, Any]],
+    clock: Callable[[], float] = time.monotonic,
+) -> dict[str, Any]:
+    """Return result plus a separate block with the other ledger's answer.
+
+    The primary result keeps its fields, counts and hash. The fallback carries
+    its own origin, query and hash so an agent never mistakes where a hit came
+    from. Any fallback error stays inside the block.
+    """
+    if not cross_ledger_eligible(result, caller=caller, cursor=cursor):
+        return result
+    mapped = cross_ledger_selectors(source_ledger, selectors)
+    if mapped is None:
+        return result
+    other = "knowledge.ledger" if source_ledger == "agent.ledger" else "agent.ledger"
+    started = clock()
+    try:
+        found = run_other(mapped, CROSS_LEDGER_LIMIT)
+    except Exception as exc:  # noqa: BLE001 - a fallback can never break the primary answer
+        found = {"available": False, "failure_code": "cross_ledger_" + type(exc).__name__}
+    elapsed_ms = round((clock() - started) * 1000)
+    found = found if isinstance(found, dict) else {"available": False,
+                                                   "failure_code": "cross_ledger_invalid"}
+    block: dict[str, Any] = {
+        "ledger": other, "trigger": "primary_complete_zero_match",
+        "primary_ledger": source_ledger, "query": mapped,
+        "available": found.get("available") is True,
+        "failure_code": found.get("failure_code"),
+        "matching_count": found.get("matching_count"),
+        "returned": found.get("returned"),
+        "has_more": found.get("has_more"),
+        "events": found.get("events") or [],
+        "result_sha256": found.get("result_sha256"),
+        "elapsed_ms": elapsed_ms,
+        "does_not_establish": [
+            "a match in the requested ledger", "current runtime state",
+            "successful deployment",
+        ],
+    }
+    if block["available"] and block["matching_count"]:
+        block["next_action"] = (
+            f"These records come from {other}, not {source_ledger}. "
+            f"Repeat the search with ledger={other} to page or refine."
+        )
+    block["context_bytes"] = len(json.dumps(block, ensure_ascii=False,
+                                            separators=(",", ":")).encode("utf-8"))
+    return {**result, "cross_ledger_fallback": block}
 
 
 def snapshot_freshness(snapshot: dict[str, Any], *, now: float | None = None) -> dict[str, Any] | None:
