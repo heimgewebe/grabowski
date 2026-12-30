@@ -768,6 +768,100 @@ class CodingAgentRouterCliTests(unittest.TestCase):
                 with self.assertRaises((ValueError, TypeError)):
                     cli._claude_picker_projection(raw, catalog)
 
+    def test_reuse_requires_the_same_client_and_picker_version(self):
+        record = {"available": True, "binary": "/opt/claude", "version_ok": True,
+                  "version": ["2.1.358 (Claude Code)"]}
+        inventory = {"cli_version": "2.1.358"}
+        before = {"harnesses": {"claude": record},
+                  "providers": {"claude": {"review_model_inventory": inventory}}}
+        def cached(**change):
+            return cli._same_probe_client(before, {"claude": dict(record, **change)}, "claude")
+        self.assertIs(cached(), inventory)
+        self.assertIsNone(cached(binary="/opt/new-client"))
+        self.assertIsNone(cached(version=["2.1.359 (Claude Code)"]))
+        self.assertIsNone(cached(version_ok=False))
+        inventory["cli_version"] = "2.1.337"
+        self.assertIsNone(cached())
+
+    def test_public_model_hints_do_not_grant_execution_or_reset_gap_age(self):
+        catalog, _ = router._load_catalog()
+        now = datetime.now(timezone.utc)
+        local = {"aliases": {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5"}}
+        line = "| Claude API ID | `claude-opus-5-10` | `claude-sonnet-5-5` |"
+        previous = {}
+        def observe(hours):
+            result = cli._claude_freshness(catalog, previous, local, now + timedelta(hours=hours))
+            previous["providers"] = {"claude": {"model_freshness": result}}
+            return result
+        with mock.patch.object(cli, "_resolve_executable", return_value="/usr/bin/curl"), \
+                mock.patch.object(cli, "_run_metadata", return_value={"ok": True, "stdout": line}) as get:
+            first = observe(0)
+            self.assertEqual(first["gaps"]["opus"]["reason"], "check_client_or_entitlement")
+            self.assertFalse(first["execution_authorized"])
+            self.assertEqual(first, observe(23))
+            get.assert_called_once()
+            local["aliases"]["opus"] = "claude-opus-5-10"
+            local["qualification_required"] = ["claude-opus-5-10"]
+            pending = observe(24)
+            self.assertEqual(get.call_count, 2)
+            self.assertEqual(pending["gaps"]["opus"]["reason"], "qualification_required")
+            self.assertFalse(pending["gaps"]["opus"]["overdue"])
+            self.assertTrue(observe(48)["gaps"]["opus"]["overdue"])
+            self.assertEqual(get.call_count, 3)
+            state = {}
+            with mock.patch("grabowski_alert_outbox.enqueue_and_schedule",
+                            return_value={"dispatch_scheduled": True}) as notify:
+                self.assertTrue(cli._notify_model_delays(state, previous))
+                self.assertFalse(cli._notify_model_delays(state, previous))
+                notify.assert_called_once()
+            local["qualification_required"] = []
+            self.assertEqual(observe(49)["gaps"], {})
+            self.assertTrue(cli._notify_model_delays(state, previous))
+            self.assertEqual(state["model_delay_notices"], {})
+            get.return_value = {"ok": True, "stdout": line + "\n" + line}
+            self.assertEqual(observe(74)["published"]["status"], "unavailable")
+
+    def test_local_review_candidates_require_live_picker_and_real_qualification(self):
+        catalog, _ = router._load_catalog()
+        for family in ("opus", "sonnet"):
+            arg = f"claude-{family}-5-6"
+            route = next(r for r in catalog["routes"] if r["model"] == f"claude-{family}-5.6"
+                         and r["harness"] == "claude")
+            self.assertTrue(router._claude_read_only_review_route(route))
+            self.assertTrue(router._unqualified_claude_review(route, catalog))
+            self.assertEqual(route["quota_pools"], ["claude-pro"])
+            inv = {"status": "observed", "models": {arg: ["high"]}}
+            state = {"catalog": {"harnesses": {"claude": {"available": True}},
+                                  "providers": {"claude": {"auth": {"logged_in": True,
+                                      "auth_method": "claude.ai", "subscription_type": "pro"},
+                                      "review_model_inventory": inv}}}}
+            self.assertTrue(router._route_available(route, catalog, state)[0])
+            projection = cli._claude_inventory_for_catalog(catalog, inv["models"])
+            self.assertIn(arg, projection["qualification_required"])
+            self.assertNotIn(arg, projection["unconfigured_models"])
+            score = router._score_route(route, "independent-review", catalog, state, changed_files=1,
+                                        duration_minutes=25, novelty="low", risk_flags=[], latency_priority=False,
+                                        reviewer=True, previous_group=None, previous_provider=None)
+            self.assertIsNone(score[0])
+            inv["models"][arg] = ["low"]
+            self.assertFalse(router._route_available(route, catalog, state)[0])
+            inv["models"] = None
+            self.assertFalse(router._route_available(route, catalog, state)[0])
+        self.assertEqual(router._route_family("claude-opus-5.10-high"),
+                         router._route_family("claude-opus-5.6-high"))
+        self.assertGreater(router._model_revision({"model": "claude-opus-5.10"}),
+                           router._model_revision({"model": "claude-opus-5.6"}))
+
+    def test_catalog_refresh_preserves_claude_denial_and_active_sessions(self):
+        for status in ("exhausted", "blocked", "cooldown"):
+            pool = {"status": status, "active_sessions": 1, "blocked_reason": "limit",
+                    "cooldown_until": "2027-01-01T00:00:00Z"}
+            old = {"schema_version": 2, "pools": {"claude-pro": pool},
+                   "provider_paid_overage": {"claude-pro": {"status": "blocked"}}}
+            state = cli._load_mutable_state("a" * 64, value=old)
+            self.assertEqual(state["pools"]["claude-pro"], pool)
+            self.assertEqual(state["provider_paid_overage"], old["provider_paid_overage"])
+
     def test_routine_claude_inventory_reuses_only_current_bound_auth_profile(self) -> None:
         from datetime import datetime, timedelta, timezone
 

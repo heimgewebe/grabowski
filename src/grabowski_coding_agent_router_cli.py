@@ -1069,6 +1069,7 @@ def _claude_inventory_for_catalog(
     catalog: dict[str, Any], models: dict[str, list[str]],
 ) -> dict[str, Any]:
     configured: dict[str, set[str]] = {}
+    qualified: set[str] = set()
     for route in catalog["routes"]:
         if (
             route.get("harness") == "claude"
@@ -1079,11 +1080,13 @@ def _claude_inventory_for_catalog(
             model_arg = router._configured_model_arg(route)
             if isinstance(model_arg, str):
                 configured.setdefault(model_arg, set()).add(route["effort"])
+                if route["effort"] == "high" and not router._unqualified_claude_review(route, catalog):
+                    qualified.add(model_arg)
     return {
         "unconfigured_models": sorted(set(models) - set(configured)),
         "qualification_required": sorted(
             model for model, efforts in models.items()
-            if "high" not in configured.get(model, set()) or "high" not in efforts
+            if model not in qualified or "high" not in efforts
         ),
     }
 
@@ -1282,6 +1285,96 @@ def _previous_review_inventory(
     return inventory if isinstance(inventory, dict) else None
 
 
+def _same_probe_client(previous: dict[str, Any] | None, harnesses: dict[str, Any],
+                       provider: str) -> dict[str, Any] | None:
+    """A fresh account binding alone cannot detect an upgraded CLI."""
+    old = previous.get("harnesses") if isinstance(previous, dict) else None
+    current = harnesses.get(provider)
+    if (not isinstance(current, dict) or not isinstance(old, dict)
+            or old.get(provider) != current or current.get("available") is not True
+            or current.get("version_ok") is not True or not current.get("binary")
+            or not current.get("version")):
+        return None
+    inventory = _previous_review_inventory(previous, provider)
+    if provider == "claude" and inventory:
+        version = current["version"]
+        if (not isinstance(version, list) or not isinstance(version[0], str)
+                or version[0].split()[:1] != [inventory.get("cli_version")]):
+            return None
+    return inventory
+
+
+_CLAUDE_PUBLIC_OVERVIEW = "https://platform.claude.com/docs/en/models/overview.md"
+
+
+def _published_claude(catalog: dict[str, Any], previous: dict[str, Any], now: datetime) -> dict[str, Any]:
+    """Daily public hint only. Never supply provider text to a route or command."""
+    last = previous.get("checked_at")
+    at = router._parse_time(last)
+    models = previous.get("models")
+    if (at is not None and timedelta(0) <= now - at < timedelta(days=1)
+            and previous.get("status") == "observed" and isinstance(models, dict)
+            and set(models) == set(_CLAUDE_PICKER_FAMILIES)
+            and all(isinstance(v, str) and re.fullmatch(
+                "claude-" + k + r"-[0-9]{1,3}(?:-[0-9]{1,3}){0,2}", v) for k, v in models.items())):
+        return {"checked_at": last, "status": "observed", "models": models}
+    if (at is not None and timedelta(0) <= now - at < timedelta(hours=2)
+            and previous.get("status") == "unavailable"):
+        return {"checked_at": last, "status": "unavailable", "models": {}}
+    out: dict[str, Any] = {"checked_at": now.isoformat(), "status": "unavailable", "models": {}}
+    binary = _resolve_executable("curl")
+    if not binary:
+        return out
+    result = _run_metadata([binary, "-q", "--fail", "--silent", "--max-filesize", "262144",
+                            "--max-time", "6", "--proto", "=https", _CLAUDE_PUBLIC_OVERVIEW],
+                           catalog, timeout=8)
+    if result.get("ok") is not True:
+        return out
+    rows = [line for line in result["stdout"].splitlines() if line.startswith("| Claude API ID |")]
+    if len(rows) != 1:
+        return out
+    models = {}
+    for family in _CLAUDE_PICKER_FAMILIES:
+        candidates = re.findall(r"`(claude-" + family + r"-[0-9]{1,3}(?:-[0-9]{1,3}){0,2})`", rows[0])
+        if len(candidates) != 1:
+            return out
+        models[family] = candidates[0]
+    return {**out, "status": "observed", "models": models}
+
+
+def _claude_freshness(catalog: dict[str, Any], previous: dict[str, Any],
+                      local: dict[str, Any], now: datetime) -> dict[str, Any]:
+    providers = previous.get("providers")
+    provider = providers.get("claude") if isinstance(providers, dict) else None
+    prior = provider.get("model_freshness") if isinstance(provider, dict) else None
+    before = prior if isinstance(prior, dict) else {}
+    public = before.get("published")
+    published = _published_claude(catalog, public if isinstance(public, dict) else {}, now)
+    gaps = {}
+    for family in _CLAUDE_PICKER_FAMILIES:
+        remote = published["models"].get(family)
+        picker = local.get("aliases", {}).get(family)
+        if remote and not picker:
+            reason, target = "inventory_unavailable", remote
+        elif remote and router._model_revision({"model": remote}) > router._model_revision({"model": picker}):
+            reason, target = "check_client_or_entitlement", remote
+        elif picker and picker in local.get("qualification_required", []):
+            reason, target = "qualification_required", picker
+        elif not remote:
+            reason, target = "publication_unavailable", None
+        else:
+            continue
+        prior_gaps = before.get("gaps")
+        old = prior_gaps.get(family) if isinstance(prior_gaps, dict) else None
+        start = (router._parse_time(old.get("since"))
+                 if isinstance(old, dict) and old.get("model") == target else None)
+        if start is None or start > now:
+            start = now
+        gaps[family] = {"model": target, "reason": reason, "since": start.isoformat(),
+                        "overdue": now - start >= timedelta(hours=48)}
+    return {"published": published, "gaps": gaps, "execution_authorized": False}
+
+
 def _probe(
     catalog: dict[str, Any], *, previous_probe: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -1298,7 +1391,7 @@ def _probe(
         "models_source": "configured-only",
         "review_model_inventory": _codex_review_inventory(
             catalog, available=codex_available,
-            cached_inventory=_previous_review_inventory(previous_probe, "codex"),
+            cached_inventory=_same_probe_client(previous_probe, harnesses, "codex"),
         ),
     }
 
@@ -1326,9 +1419,15 @@ def _probe(
             executable=claude_executable,
             routine=routine,
             account_binding=claude_binding,
-            cached_inventory=_previous_review_inventory(previous_probe, "claude"),
+            cached_inventory=_same_probe_client(previous_probe, harnesses, "claude"),
         ),
     }
+
+    if isinstance(previous_probe, dict):
+        providers["claude"]["model_freshness"] = _claude_freshness(
+            catalog, previous_probe, providers["claude"]["review_model_inventory"],
+            datetime.now(timezone.utc),
+        )
 
     antigravity = _run_harness_metadata(
         harnesses, "antigravity", ["models"], catalog
@@ -1511,18 +1610,18 @@ def _load_mutable_state(
     if value.get("catalog_sha256") != catalog_sha256:
         reset = _default_state(catalog_sha256)
         reset["history"] = value["history"]
-        # A new catalog can invalidate quota measurements, but it does not
-        # lift a recorded Grok denial or release an active session.
-        grok = value["pools"].get("grok-com", {})
-        if not isinstance(grok, dict):
-            raise CodingAgentRouterCliError("Grok pool state must be an object")
-        fields = ("active_sessions", "blocked_reason")
-        if grok.get("status") in ("blocked", "exhausted", "cooldown"):
-            fields += ("status", "reset_at", "cooldown_until")
-        retained = {field: grok[field] for field in fields if field in grok}
-        if retained:
-            reset["pools"]["grok-com"] = retained
-        for key in ("provider_auth_attention", "provider_paid_overage"):
+        # A catalog update cannot release a session or lift an existing block.
+        for pool_id in ("grok-com", "claude-pro"):
+            pool = value["pools"].get(pool_id, {})
+            if not isinstance(pool, dict):
+                raise CodingAgentRouterCliError(f"{pool_id} pool state must be an object")
+            fields = ("active_sessions", "blocked_reason")
+            if pool.get("status") in ("blocked", "exhausted", "cooldown"):
+                fields += ("status", "reset_at", "cooldown_until")
+            retained = {field: pool[field] for field in fields if field in pool}
+            if retained:
+                reset["pools"][pool_id] = retained
+        for key in ("provider_auth_attention", "provider_paid_overage", "model_delay_notices"):
             if key in value:
                 reset[key] = value[key]
         return reset
@@ -1742,6 +1841,36 @@ def _enqueue_provider_auth_attention(attention: dict[str, Any]) -> bool:
     return changed
 
 
+def _notify_model_delays(state: dict[str, Any], probe: dict[str, Any]) -> bool:
+    # A model gap survives a client update until the exact local reviewer
+    # qualifies. A repeated probe reuses the same native outbox identity.
+    current = probe.get("providers", {}).get("claude", {}).get("model_freshness", {})
+    previous = state.get("model_delay_notices", {})
+    notices = {}
+    for family, gap in current.get("gaps", {}).items():
+        if family not in _CLAUDE_PICKER_FAMILIES or not gap.get("overdue"):
+            continue
+        key = f"{family}:{gap['model']}:{gap['since']}"
+        if previous.get(family) != key:
+            try:
+                from grabowski_alert_outbox import enqueue_and_schedule
+                result = enqueue_and_schedule(
+                    event_class="blocked_operation", producer="coding-agent-probe",
+                    subject=f"claude-{family}", correlation_key=f"model-freshness-{family}",
+                    deduplication_key=key,
+                    fields={"state": gap["reason"], "operation": "model-qualification"},
+                )
+                if result.get("dispatch_scheduled") is not True:
+                    continue
+            except Exception:
+                continue
+        notices[family] = key
+    if notices == previous:
+        return False
+    state["model_delay_notices"] = notices
+    return True
+
+
 def _write_probe_locked(probe: dict[str, Any], validation: dict[str, Any]) -> bool:
     observed_at = probe.get("observed_at")
     observed_time = router._parse_time(observed_at)
@@ -1778,7 +1907,8 @@ def _write_probe_locked(probe: dict[str, Any], validation: dict[str, Any]) -> bo
     if attention or "provider_auth_attention" in state:
         state["provider_auth_attention"] = attention
     _atomic_write_private_json(router._state_path(), state)
-    if _enqueue_provider_auth_attention(attention):
+    notified = _notify_model_delays(state, probe)
+    if _enqueue_provider_auth_attention(attention) or notified:
         _atomic_write_private_json(router._state_path(), state)
     return True
 

@@ -1792,6 +1792,13 @@ def _review_inventory(provider: Any) -> dict[str, Any]:
     return inventory
 
 
+def _unqualified_claude_review(route: dict[str, Any], catalog: dict[str, Any]) -> bool:
+    verified = catalog.get("quota_pools", {}).get("claude-pro", {}).get("included_models_live_verified", [])
+    return (route.get("harness") == "claude" and route.get("review_only") is True
+            and route.get("paid_only") is not True and route.get("quota_pools") == ["claude-pro"]
+            and (not isinstance(verified, list) or route.get("model") not in verified))
+
+
 def _route_available(
     route: dict[str, Any],
     catalog: dict[str, Any],
@@ -1927,6 +1934,14 @@ def _route_available(
     if harness == "claude":
         if route.get("review_only") is True and route.get("paid_only") is not True:
             inventory = _review_inventory(providers.get("claude"))
+            if _unqualified_claude_review(route, catalog):
+                models = inventory.get("models")
+                efforts = models.get(model_arg) if isinstance(models, dict) else None
+                if (inventory.get("status") != "observed" or not isinstance(efforts, list)
+                        or not isinstance(model_arg, str) or model_arg != model_id.replace(".", "-")
+                        or route.get("effort") not in efforts or not _route_uses_plan_mode(route)):
+                    return False, "qualification requires an exact local reviewer and effort"
+                return True, "explicit review qualification only"
             if isinstance(inventory, dict) and inventory.get("status") == "observed":
                 aliases = inventory.get("aliases", {})
                 pending = inventory.get("qualification_required", [])
@@ -2105,6 +2120,8 @@ def _score_route(
         capabilities = _route_capabilities(route, catalog)
     if route.get("enabled") is not True or route.get("controller") is True:
         return None, 0.0, 0.0, reasons, ["disabled or controller route"], False
+    if _unqualified_claude_review(route, catalog):
+        return None, 0.0, 0.0, reasons, ["explicit review qualification only"], False
     if route.get("session_bound") is True:
         return None, 0.0, 0.0, reasons, ["session-bound route is executed by its own cloud session and never dispatched"], False
     if route.get("paid_only") is True and not allow_paid:
@@ -2368,9 +2385,17 @@ def _automatic_scoped_writer_exclusion_reason(candidate: dict[str, Any]) -> str 
     return None
 
 
+def _route_family(route: str) -> str:
+    family = re.sub(r"^(claude-(?:opus|sonnet)-)[0-9]+(?:\.[0-9]+)*(?=-)", r"\1", route)
+    return re.sub(r"-v[0-9]+-", "-", family)
+
+
 def _model_revision(item: dict[str, Any]) -> tuple[int, ...]:
     """Break equal suitability scores by pinned version, never by inventing a model."""
     name = item["model"]
+    claude = re.fullmatch(r"claude-(?:sonnet|opus)-([0-9]+(?:[.-][0-9]+)*)", name)
+    if claude:
+        return tuple(map(int, re.split(r"[.-]", claude[1])))
     match = re.fullmatch(r"gpt-(\d+(?:\.\d+)*)(?:-[a-z]+)?", name)
     return tuple(map(int, match[1].split("."))) if match else ()
 
@@ -2434,7 +2459,7 @@ def _rank_routes(
             if item["adaptive_reorder_eligible"]
             else item["quality_score"],
             item["quality_score"],
-            re.sub(r"-v[0-9]+-", "-", item["route"]),
+            _route_family(item["route"]),
             _model_revision(item),
             item["route"],
         ),
@@ -2625,7 +2650,7 @@ def select_contrast_routes(
         key=lambda item: (
             item["score"],
             item["quality_score"],
-            re.sub(r"-v[0-9]+-", "-", item["route"]),
+            _route_family(item["route"]),
             _model_revision(item),
             item["route"],
         ),
@@ -3595,6 +3620,10 @@ def grabowski_coding_agent_catalog(include_disabled: bool = False) -> dict[str, 
         } if _state_catalog_fresh(state) else {
             provider: {"status": "stale"} for provider in ("codex", "claude")
         },
+        "claude_model_freshness": (
+            state.get("catalog", {}).get("providers", {}).get("claude", {}).get("model_freshness")
+            if _state_catalog_fresh(state) else None
+        ),
         "frontier_model_policy": catalog["policy"].get("frontier_model_policy"),
         "provider_peer_balance": catalog["policy"].get("provider_peer_balance"),
         "quality_classes": catalog["policy"].get("quality_classes"),
