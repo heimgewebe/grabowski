@@ -8970,21 +8970,31 @@ def grabowski_job_start(
         opaque_command=True,
     )
     first_review_only = False
-    if isinstance(decision_review_binding, dict) and "first_attempt_only" in decision_review_binding:
-        decision_review_binding = dict(decision_review_binding)
-        if decision_review_binding.pop("first_attempt_only") is not True:
-            raise ValueError("first_attempt_only must be true when supplied")
-        role_options = decision_reviews._review_role_options(argv)
-        if role_options is None or "--refutes-job" in role_options:
-            raise ValueError("first_attempt_only requires a canonical initial review")
-        first_review_only = True
     expected_lease = None
-    if isinstance(decision_review_binding, dict) and "expected_bureau_lease" in decision_review_binding:
-        if not first_review_only:
-            raise ValueError("expected Bureau lease requires first_attempt_only")
-        expected_lease = decision_review_binding.pop("expected_bureau_lease")
-        if not isinstance(expected_lease, dict) or not expected_lease:
-            raise ValueError("expected Bureau lease must be a snapshot")
+    if isinstance(decision_review_binding, dict):
+        # Admission flags are not part of the durable role binding. Preserve
+        # the caller's request even on rejection, including its lease snapshot.
+        supplied = dict(decision_review_binding)
+        if "first_attempt_only" in supplied:
+            if supplied["first_attempt_only"] is not True:
+                raise ValueError("first_attempt_only must be true when supplied")
+            role_options = decision_reviews._review_role_options(argv)
+            if role_options is None or "--refutes-job" in role_options:
+                raise ValueError("first_attempt_only requires a canonical initial review")
+            first_review_only = True
+        if "expected_bureau_lease" in supplied:
+            if not first_review_only:
+                raise ValueError("expected Bureau lease requires first_attempt_only")
+            snapshot = supplied["expected_bureau_lease"]
+            if not isinstance(snapshot, dict) or not snapshot:
+                raise ValueError("expected Bureau lease must be a snapshot")
+            # Lease fields are scalar. Pin them before resolving Git provenance
+            # or waiting on the review lock, even for an in-process caller.
+            expected_lease = dict(snapshot)
+        decision_review_binding = {
+            key: value for key, value in supplied.items()
+            if key not in {"first_attempt_only", "expected_bureau_lease"}
+        }
     registration_evidence: dict[str, str] = {}
     normalized_binding = (
         decision_reviews.resolve_registration_binding(

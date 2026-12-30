@@ -106,6 +106,19 @@ class RegistrationBindingTests(unittest.TestCase):
             self.assertEqual(start.call_args.kwargs["decision_review_binding"], self.binding)
             self.assertIs(request["first_attempt_only"], True)
             guarded = dict(request, expected_bureau_lease={"owner_id": "expected"})
+            import grabowski_resources as resources
+
+            before = dict(request, expected_bureau_lease={"owner_id": "expected"})
+            start.side_effect = resources.BureauLeaseChanged("renewed before publication")
+            for _ in range(2):
+                with self.assertRaises(resources.BureauLeaseChanged):
+                    operator.grabowski_job_start(self.launcher, decision_review_binding=guarded)
+                self.assertEqual(guarded, before)
+                self.assertTrue(start.call_args.kwargs["first_review_only"])
+                observed = start.call_args.kwargs["expected_bureau_lease"]
+                self.assertEqual(observed, before["expected_bureau_lease"])
+                self.assertIsNot(observed, guarded["expected_bureau_lease"])
+            start.side_effect = None
             operator.grabowski_job_start(self.launcher, decision_review_binding=guarded)
             self.assertEqual(start.call_args.kwargs["expected_bureau_lease"], guarded["expected_bureau_lease"])
             self.assertEqual(start.call_args.kwargs["decision_review_binding"], self.binding)
@@ -131,7 +144,7 @@ class RegistrationBindingTests(unittest.TestCase):
             for argv in (["true"], refutation):
                 with self.assertRaisesRegex(ValueError, "canonical initial review"):
                     operator.grabowski_job_start(argv, decision_review_binding=request)
-            self.assertEqual(start.call_count, 3)  # initial, lease-bound, deliberate follow-up
+            self.assertEqual(start.call_count, 5)  # includes two pre-publication refusals
             # Reviewer prompt text after the separator is not role grammar.
             operator.grabowski_job_start(
                 [*self.launcher[:-1], "Check --refutes-job handling"],
