@@ -894,6 +894,44 @@ class CodingAgentRouterCliTests(unittest.TestCase):
             local["aliases"]["opus"] = "claude-opus-5-6"
             self.assertEqual(observe(52, down), {})
 
+    def test_pending_qualification_survives_simultaneous_metadata_failure(self):
+        catalog, _ = router._load_catalog()
+        now = datetime.now(timezone.utc)
+        model = "claude-opus-5-6"
+        local = {"aliases": {"opus": model}, "qualification_required": [model]}
+        good = {"status": "observed", "models": dict(local["aliases"])}
+        down = {"status": "unavailable", "models": {}}
+        failed = {"status": "unavailable", "reason": "initialize_failed"}
+        signed_out = dict(failed, reason="subscription_auth_unavailable")
+        provider = {}
+        probe = {"providers": {"claude": provider}}
+        state = {}
+        def observe(hours, page, inventory):
+            with mock.patch.object(cli, "_published_claude", return_value=page):
+                fresh = cli._claude_freshness(catalog, probe, inventory, now + timedelta(hours=hours))
+            provider["model_freshness"] = fresh
+            return fresh["gaps"]
+        with mock.patch("grabowski_alert_outbox.enqueue_and_schedule",
+                        return_value={"dispatch_scheduled": True}) as notify:
+            self.assertEqual(observe(-1, down, failed), {})
+            initial = observe(0, good, local)["opus"]
+            for hours, page, inventory in [(24, down, failed), (25, down, failed),
+                                            (26, good, local), (47, good, signed_out),
+                                            (48, down, failed)]:
+                gap = observe(hours, page, inventory)["opus"]
+                self.assertEqual(gap["since"], initial["since"])
+                self.assertEqual(gap["model"], model)
+                self.assertFalse(cli._notify_model_delays(state, probe))
+            notify.assert_not_called()
+            self.assertTrue(observe(49, good, local)["opus"]["overdue"])
+            self.assertTrue(cli._notify_model_delays(state, probe))
+            observe(50, down, failed)
+            self.assertFalse(cli._notify_model_delays(state, probe))
+            observe(51, good, local)
+            self.assertFalse(cli._notify_model_delays(state, probe))
+            notify.assert_called_once()
+            self.assertEqual(observe(52, down, dict(local, qualification_required=[])), {})
+
     def test_outbox_conflict_is_visible_and_retry_keeps_identity(self):
         from grabowski_alert_outbox import AlertOutboxConflictError
         gap = {"model": "claude-sonnet-5-6", "initial_reason": "qualification_required",

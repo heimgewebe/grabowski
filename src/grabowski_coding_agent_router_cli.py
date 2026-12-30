@@ -1371,19 +1371,25 @@ def _claude_freshness(catalog: dict[str, Any], previous: dict[str, Any],
     # A missing login belongs to provider_auth_attention. A docs outage is
     # diagnostic metadata alone, never evidence of a newer available model.
     gaps = {}
-    if local.get("reason") == "subscription_auth_unavailable":
-        return {"published": published, "gaps": gaps, "execution_authorized": False}
+    missing_login = local.get("reason") == "subscription_auth_unavailable"
+    prior_gaps = before.get("gaps")
     for family in _CLAUDE_PICKER_FAMILIES:
-        prior_gaps = before.get("gaps")
         old = prior_gaps.get(family) if isinstance(prior_gaps, dict) else None
         remote = published["models"].get(family)
+        picker = local.get("aliases", {}).get(family)
+        # Missing observations cannot resolve a known gap. Preserve its exact
+        # identity without emitting an alert until a source recovers.
+        if missing_login or (not remote and not picker):
+            if (isinstance(old, dict) and old.get("model")
+                    and old.get("reason") != "publication_unavailable"):
+                gaps[family] = {**old, "awaiting_observation": True}
+            continue
         # Keep the age of an observed lead until the picker catches up or
         # a fresh publication supersedes it. Never create one from an outage.
         if (not remote and isinstance(old, dict)
                 and old.get("reason") in ("inventory_unavailable", "check_client_or_entitlement")
                 and isinstance(old.get("model"), str)):
             remote = old["model"]
-        picker = local.get("aliases", {}).get(family)
         if remote and not picker:
             reason, target = "inventory_unavailable", remote
         elif remote and router._model_revision({"model": remote}) > router._model_revision({"model": picker}):
@@ -1890,7 +1896,8 @@ def _notify_model_delays(state: dict[str, Any], probe: dict[str, Any]) -> bool:
             continue
         key = f"{family}:{gap['model']}:{gap['since']}"
         if previous.get(family) != key:
-            if (current.get("published", {}).get("status") == "unavailable"
+            if gap.get("awaiting_observation") or (
+                    current.get("published", {}).get("status") == "unavailable"
                     and gap.get("reason") != "qualification_required"):
                 continue
             try:
