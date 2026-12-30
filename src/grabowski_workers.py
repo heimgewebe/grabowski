@@ -9235,22 +9235,24 @@ def _managed_browser_ensure(
             if current["state"] not in WORKER_HISTORY_STATES:
                 raise RuntimeError("active managed browser worker lacks a live profile lease")
 
-    # Ask the OS for a loopback port candidate. Native worker admission still
-    # acquires the exclusive profile/port leases; a concurrent launch must
-    # fail closed rather than silently take over the profile.
-    for _ in range(8):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as candidate:
-            candidate.bind(("127.0.0.1", 0))
-            port = candidate.getsockname()[1]
-            if resources.inspect_resource(f"port:{port}", read_only=True) is None:
-                break
-    else:
-        raise RuntimeError("no unleased loopback port candidate available")
+    port = _browser_loopback_port_candidate()
     result = _browser_start_cdp_worker(
         binary=binary, adapter=adapter, port=port, extra=extra,
         persistent_profile=str(profile), managed_operator_profile=True, runtime=runtime,
     )
     return {**result, "reused": False, "remaining_seconds": runtime}
+
+
+def _browser_loopback_port_candidate(*, read_only: bool = True) -> int:
+    # Native worker admission still acquires the exclusive port/profile leases.
+    # A concurrent launch must fail closed rather than take over a port.
+    for _ in range(8):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as candidate:
+            candidate.bind(("127.0.0.1", 0))
+            port = candidate.getsockname()[1]
+            if resources.inspect_resource(f"port:{port}", read_only=read_only) is None:
+                return port
+    raise RuntimeError("no unleased loopback port candidate available")
 
 
 def browser_start(
@@ -9279,9 +9281,16 @@ def browser_start(
             "use an ephemeral primary and standby"
         )
     managed_operator_profile = operator_profile is not None
-    on_demand = executable is None and port is None and managed_operator_profile
+    on_demand = executable is None and port is None and (
+        managed_operator_profile or (
+            persistent_profile is None and chromedriver_executable is None
+        )
+    )
     if not on_demand and (executable is None or port is None):
-        raise ValueError("executable and port are required unless ensuring a named operator profile")
+        raise ValueError(
+            "provide both executable and port, or omit both for a canonical "
+            "temporary browser or named operator profile"
+        )
     if operator_profile is not None:
         persistent_profile = str(_operator_browser_profile_path(operator_profile))
     if runtime_seconds is None:
@@ -9295,19 +9304,33 @@ def browser_start(
         binary = _configured_canonical_chrome()
         if binary is None:
             raise PermissionError("no unique explicitly configured canonical Chrome executable")
-        assert persistent_profile is not None
-        return _managed_browser_ensure(
-            binary=binary,
-            adapter=_browser_adapter_policy(binary),
-            extra=_validate_args(args),
-            persistent_profile=persistent_profile,
-            runtime=runtime,
+        adapter = _browser_adapter_policy(binary)
+        extra = _validate_args(args)
+        if managed_operator_profile:
+            assert persistent_profile is not None
+            return _managed_browser_ensure(
+                binary=binary, adapter=adapter, extra=extra,
+                persistent_profile=persistent_profile, runtime=runtime,
+            )
+        # No persistent profile or personal attachment is inferred.
+        _browser_adapter_launch_preflight(adapter, port=1024, args=extra)
+        return _browser_start_cdp_worker(
+            binary=binary, adapter=adapter,
+            port=_browser_loopback_port_candidate(read_only=False), extra=extra,
+            persistent_profile=None, runtime=runtime,
         )
-    binary = _executable(
-        executable,
-        environment_name="GRABOWSKI_BROWSER_EXECUTABLES",
-        defaults=DEFAULT_BROWSER_EXECUTABLES,
-    )
+    try:
+        binary = _executable(
+            executable,
+            environment_name="GRABOWSKI_BROWSER_EXECUTABLES",
+            defaults=DEFAULT_BROWSER_EXECUTABLES,
+        )
+    except (PermissionError, FileNotFoundError) as exc:
+        raise PermissionError(
+            "explicit browser executable is missing or not allowlisted; "
+            "use the canonical temporary or named profile start by omitting "
+            "both executable and port"
+        ) from exc
     adapter = _browser_adapter_policy(binary)
     extra = _validate_args(args)
     _browser_adapter_launch_preflight(adapter, port=port, args=extra)
@@ -9979,7 +10002,12 @@ def grabowski_browser_worker_start(
     a bounded six-hour default runtime when runtime_seconds is omitted. Omit both
     executable and port to ensure a named operator profile on demand: resolve the
     unique declared stable Chrome, reuse an exact healthy leased worker or start
-    with a loopback port candidate. Explicit executable/port calls remain starts.
+    with a loopback port candidate. With no profile, omitting both executable and
+    port starts a fresh isolated temporary profile with an automatically selected
+    loopback port using the same canonical Chrome and lease checks. It is not a
+    personal attachment and never reuses a prior temporary profile. Raw persistent
+    profiles and explicit BiDi fallback require both executable and port.
+    Explicit executable/port calls remain starts.
 
     Supplying ``chromedriver_executable`` does not select BiDi directly. Grabowski first
     starts the canonical Chrome/CDP worker and returns it when the CDP endpoint becomes

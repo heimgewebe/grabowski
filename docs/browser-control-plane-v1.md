@@ -44,6 +44,24 @@ Fokusverlust während der Eingabe oder unklarem Ergebnis keine Wiederholung.
 Neu beobachten und die Zeile fachlich zuordnen. Ein Feld-Readback beweist
 weder eine spätere Servervalidierung noch Persistenz nach dem Wiederöffnen.
 
+## Isolierten Chrome starten
+
+Für einen frischen, temporären Browser `grabowski_browser_worker_start`
+ohne `executable`, `port` und Profilargumente aufrufen (zum Beispiel mit
+`args=["--headless=new"]` und einer begrenzten Laufzeit). Grabowski
+verwendet ausschließlich den eindeutig konfigurierten kanonischen Chrome
+und wählt einen Loopback-Port mit der bestehenden Lease-Prüfung. Das
+temporäre Profil wird nicht mit einer persönlichen Sitzung geteilt und
+nicht wiederverwendet. `grabowski_browser_worker_stop` beendet den Worker
+und bereinigt sein temporäres Profil.
+
+Mit `operator_profile` bleibt der vorhandene benannte Profilbetrieb
+unverändert. Explizite Programmpfade und Ports sind nur gemeinsam
+zulässig; ein unbekannter oder nicht zugelassener Launcher wird weiterhin
+abgewiesen. Rohe persistente Profile und die explizite BiDi-Option
+benötigen weiterhin beide Angaben. Persönliche Anbindungen verwenden
+unverändert den gesonderten, vom Eigentümer freigegebenen Pfad.
+
 ## Playwright im verwalteten Chrome
 
 Der semantische Worker verwendet Playwright Core 1.64.1 für den Transport,

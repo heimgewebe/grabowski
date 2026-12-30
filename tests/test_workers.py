@@ -1481,6 +1481,58 @@ globalThis.fetch = async url => ({
             f"worker:{second['worker_id']}",
         )
 
+    def test_canonical_ephemeral_start_uses_distinct_leased_profiles_and_ports(self) -> None:
+        with patch.dict(
+            os.environ, {"GRABOWSKI_BROWSER_EXECUTABLES": str(self.binary)}
+        ), patch.object(
+            workers.operator, "_run", return_value=result()
+        ), patch.object(workers.resources.operator, "_require_operator_mutation"):
+            first = workers.browser_start(args=["--headless=new"], runtime_seconds=60)["worker"]
+            second = workers.browser_start(args=["--headless=new"], runtime_seconds=60)["worker"]
+            for worker in (first, second):
+                self.assertEqual(Path(worker["executable"]), self.binary.resolve())
+                self.assertEqual(worker["control_plane"]["profile"]["mode"], "ephemeral")
+                self.assertEqual(worker["control_plane"]["profile"]["scope_kind"], "worker-ephemeral")
+                self.assertTrue(worker["control_plane"]["endpoint"]["loopback_only"])
+                self.assertEqual(
+                    workers.resources.inspect_resource(f"port:{worker['port']}")["owner_id"],
+                    f"worker:{worker['worker_id']}",
+                )
+            self.assertNotEqual(first["port"], second["port"])
+            self.assertNotEqual(first["profile_path"], second["profile_path"])
+
+    def test_canonical_ephemeral_start_requires_unique_chrome_and_safe_arguments(self) -> None:
+        for declaration in ("", os.pathsep.join([str(self.binary), str(self.binary)])):
+            with self.subTest(declaration=declaration), patch.dict(
+                os.environ, {"GRABOWSKI_BROWSER_EXECUTABLES": declaration}
+            ), patch.object(workers, "_browser_start_cdp_worker") as start:
+                with self.assertRaisesRegex(PermissionError, "unique explicitly configured"):
+                    workers.browser_start()
+                start.assert_not_called()
+        with patch.dict(
+            os.environ, {"GRABOWSKI_BROWSER_EXECUTABLES": str(self.binary)}
+        ), patch.object(workers, "_browser_start_cdp_worker") as start:
+            with self.assertRaisesRegex(ValueError, "override profile or CDP binding"):
+                workers.browser_start(args=["--remote-debugging-address=0.0.0.0"])
+            for arguments in (
+                {"executable": str(self.binary)},
+                {"port": 9243},
+                {"persistent_profile": str(self.root / "other")},
+                {"chromedriver_executable": str(self.binary)},
+            ):
+                with self.subTest(arguments=arguments):
+                    with self.assertRaisesRegex(ValueError, "provide both executable and port"):
+                        workers.browser_start(**arguments)
+            start.assert_not_called()
+
+    def test_explicit_browser_start_rejects_unallowlisted_executable_with_guidance(self) -> None:
+        with patch.object(
+            workers, "_executable", side_effect=PermissionError("not allowlisted")
+        ), patch.object(workers, "_browser_start_cdp_worker") as start:
+            with self.assertRaisesRegex(PermissionError, "omit.*both executable and port"):
+                workers.browser_start(str(self.binary), port=9243)
+            start.assert_not_called()
+
     def test_browser_start_routes_launch_through_adapter_contract(self) -> None:
         with patch.object(
             workers,
