@@ -1344,6 +1344,22 @@ def _published_claude(catalog: dict[str, Any], previous: dict[str, Any], now: da
     return {**out, "status": "observed", "models": models}
 
 
+def _apply_review_qualifications(catalog: dict[str, Any], provider: dict[str, Any],
+                                 state: dict[str, Any]) -> None:
+    inventory = provider.get("review_model_inventory")
+    if not isinstance(inventory, dict) or not inventory.get("qualification_required"):
+        return
+    if state.get("catalog_sha256") != router._canonical_sha256(catalog):
+        return
+    current = {"catalog": {"providers": {"claude": provider}}, "routes": state.get("routes", {})}
+    qualified = {router._configured_model_arg(route) for route in catalog["routes"]
+                 if route.get("enabled") is True and route.get("effort") == "high"
+                 and router._bound_claude_qualification(route, current)}
+    inventory["qualification_required"] = [
+        model for model in inventory["qualification_required"] if model not in qualified
+    ]
+
+
 def _claude_freshness(catalog: dict[str, Any], previous: dict[str, Any],
                       local: dict[str, Any], now: datetime) -> dict[str, Any]:
     providers = previous.get("providers")
@@ -1352,9 +1368,21 @@ def _claude_freshness(catalog: dict[str, Any], previous: dict[str, Any],
     before = prior if isinstance(prior, dict) else {}
     public = before.get("published")
     published = _published_claude(catalog, public if isinstance(public, dict) else {}, now)
+    # A missing login belongs to provider_auth_attention. A docs outage is
+    # diagnostic metadata alone, never evidence of a newer available model.
     gaps = {}
+    if local.get("reason") == "subscription_auth_unavailable":
+        return {"published": published, "gaps": gaps, "execution_authorized": False}
     for family in _CLAUDE_PICKER_FAMILIES:
+        prior_gaps = before.get("gaps")
+        old = prior_gaps.get(family) if isinstance(prior_gaps, dict) else None
         remote = published["models"].get(family)
+        # Keep the age of an observed lead until the picker catches up or
+        # a fresh publication supersedes it. Never create one from an outage.
+        if (not remote and isinstance(old, dict)
+                and old.get("reason") in ("inventory_unavailable", "check_client_or_entitlement")
+                and isinstance(old.get("model"), str)):
+            remote = old["model"]
         picker = local.get("aliases", {}).get(family)
         if remote and not picker:
             reason, target = "inventory_unavailable", remote
@@ -1362,12 +1390,8 @@ def _claude_freshness(catalog: dict[str, Any], previous: dict[str, Any],
             reason, target = "check_client_or_entitlement", remote
         elif picker and picker in local.get("qualification_required", []):
             reason, target = "qualification_required", picker
-        elif not remote:
-            reason, target = "publication_unavailable", None
         else:
             continue
-        prior_gaps = before.get("gaps")
-        old = prior_gaps.get(family) if isinstance(prior_gaps, dict) else None
         start = (router._parse_time(old.get("since"))
                  if isinstance(old, dict) and old.get("model") == target else None)
         if start is None or start > now:
@@ -1430,6 +1454,7 @@ def _probe(
     }
 
     if isinstance(previous_probe, dict):
+        _apply_review_qualifications(catalog, providers["claude"], router._load_state())
         providers["claude"]["model_freshness"] = _claude_freshness(
             catalog, previous_probe, providers["claude"]["review_model_inventory"],
             datetime.now(timezone.utc),
@@ -1854,10 +1879,14 @@ def _notify_model_delays(state: dict[str, Any], probe: dict[str, Any]) -> bool:
     previous = state.get("model_delay_notices", {})
     notices = {}
     for family, gap in current.get("gaps", {}).items():
-        if family not in _CLAUDE_PICKER_FAMILIES or not gap.get("overdue"):
+        if (family not in _CLAUDE_PICKER_FAMILIES or not gap.get("overdue")
+                or gap.get("reason") == "publication_unavailable" or not gap.get("model")):
             continue
         key = f"{family}:{gap['model']}:{gap['since']}"
         if previous.get(family) != key:
+            if (current.get("published", {}).get("status") == "unavailable"
+                    and gap.get("reason") != "qualification_required"):
+                continue
             try:
                 from grabowski_alert_outbox import enqueue_and_schedule
                 result = enqueue_and_schedule(
@@ -1865,11 +1894,13 @@ def _notify_model_delays(state: dict[str, Any], probe: dict[str, Any]) -> bool:
                     subject=f"claude-{family}", correlation_key=f"model-freshness-{family}",
                     deduplication_key=key,
                     fields={"state": "overdue", "operation": "model-qualification",
-                            "initial_reason": gap["initial_reason"], "model": gap["model"] or "unknown"},
+                            "initial_reason": gap["initial_reason"], "model": gap["model"]},
                 )
                 if result.get("dispatch_scheduled") is not True:
                     continue
-            except Exception:
+            except (OSError, ImportError, RuntimeError, ValueError) as exc:
+                # Do not log outbox content or change identity on a retry.
+                print(f"model delay {family} not scheduled: {type(exc).__name__}", file=sys.stderr)
                 continue
         notices[family] = key
     if notices == previous:
@@ -2203,6 +2234,33 @@ def claude_account_binding() -> str | None:
     ))
 
 
+def _qualify_bound_review(catalog: dict[str, Any], state: dict[str, Any],
+                          event: dict[str, Any], receipt: str | None) -> None:
+    # Called inside the existing quota lock, only for the latest local event.
+    if (not isinstance(receipt, str) or not re.fullmatch(r"[a-f0-9]{64}", receipt)
+            or event.get("surface") != "claude-code" or event.get("execution_verified") is not True
+            or not event.get("session_id_sha256") or event.get("paid_overage") != "excluded"
+            or event.get("status") == "exhausted" or router._claude_account_cost_defect(state)
+            or not router._state_catalog_fresh(state, require_grok_auth_identity=False)):
+        return
+    matches = [
+        route for route in catalog["routes"]
+        if route.get("enabled") is True and route.get("effort") == "high"
+        and router._unqualified_claude_review(route, catalog)
+        and router._configured_model_arg(route) == event["model"]
+    ]
+    if len(matches) != 1 or not router._route_available(matches[0], catalog, state)[0]:
+        return
+    route = matches[0]
+    record = state["routes"].setdefault(route["id"], {})
+    if isinstance(record, dict):
+        record["review_qualification"] = {
+            "receipt_sha256": receipt, "route_sha256": router._canonical_sha256(route),
+            "model": event["model"], "account_binding_sha256": event["account_binding_sha256"],
+            "observed_at": event["observed_at"],
+        }
+
+
 def record_claude_provider_event(
     info: Any,
     *,
@@ -2213,6 +2271,7 @@ def record_claude_provider_event(
     execution_verified: bool,
     account_binding_sha256: str | None = None,
     wait_seconds: float | None = None,
+    review_receipt_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Store one provider event for its own surface pool; newest evidence wins.
 
@@ -2238,7 +2297,7 @@ def record_claude_provider_event(
     if not router._state_path().exists():
         # Without a probe there is no login to bind to and nothing to clear.
         return {"recorded": False, "reason": "no_router_state", "observation": observation}
-    _, validation = router._load_catalog()
+    catalog, validation = router._load_catalog()
     with _exclusive_state_write_lock(router._state_path(), wait_seconds=wait_seconds):
         state = _load_mutable_state(str(validation["catalog_sha256"]))
         paid_overage = observation["paid_overage"]
@@ -2314,6 +2373,8 @@ def record_claude_provider_event(
         pool["verified_at"] = observation["observed_at"]
         pool["updated_at"] = _iso_now()
         observations[pool_id] = observation
+        if review_receipt_sha256 is not None:
+            _qualify_bound_review(catalog, state, observation, review_receipt_sha256)
         state["updated_at"] = _iso_now()
         _atomic_write_private_json(router._state_path(), state)
     return {"recorded": True, "reason": observation["reason"], "observation": observation}

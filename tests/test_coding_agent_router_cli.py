@@ -821,6 +821,95 @@ class CodingAgentRouterCliTests(unittest.TestCase):
             get.return_value = {"ok": True, "stdout": line + "\n" + line}
             self.assertEqual(observe(74)["published"]["status"], "unavailable")
 
+    def test_publication_outage_alone_never_creates_a_delay_notice(self):
+        catalog, _ = router._load_catalog()
+        now = datetime.now(timezone.utc)
+        local = {"aliases": {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5"}}
+        provider = {}
+        probe = {"providers": {"claude": provider}}
+        with mock.patch.object(cli, "_resolve_executable", return_value="/usr/bin/curl"), \
+                mock.patch.object(cli, "_run_metadata", return_value={"ok": False}), \
+                mock.patch("grabowski_alert_outbox.enqueue_and_schedule") as notify:
+            for hours in (0, 48, 72):
+                freshness = cli._claude_freshness(catalog, probe, local, now + timedelta(hours=hours))
+                provider["model_freshness"] = freshness
+                self.assertEqual(freshness["published"]["status"], "unavailable")
+                cli._notify_model_delays({}, probe)
+            notify.assert_not_called()
+            self.assertEqual(freshness["gaps"], {})
+            local["qualification_required"] = ["claude-opus-5-5"]
+            gap = cli._claude_freshness(catalog, probe, local, now + timedelta(hours=73))["gaps"]
+            self.assertEqual(gap["opus"]["reason"], "qualification_required")
+            self.assertFalse(gap["opus"]["overdue"])
+
+    def test_outage_and_missing_login_do_not_duplicate_attention(self):
+        catalog, _ = router._load_catalog()
+        now = datetime.now(timezone.utc)
+        legacy = {"reason": "publication_unavailable", "model": None, "overdue": True,
+                  "initial_reason": "publication_unavailable", "since": now.isoformat()}
+        provider = {"signin_lifetime": {"status": "sign_in_required"},
+                    "model_freshness": {"gaps": {"opus": legacy}}}
+        probe = {"providers": {"claude": provider}}
+        local = cli._claude_review_inventory(catalog, available=True, auth={})
+        self.assertEqual(cli._provider_auth_attention(probe)["claude"], "sign_in_required")
+        publication = {"models": {"opus": "claude-opus-5-6", "sonnet": "claude-sonnet-5-6"}}
+        with mock.patch.object(cli, "_published_claude", return_value=publication), \
+                mock.patch("grabowski_alert_outbox.enqueue_and_schedule") as notify:
+            self.assertFalse(cli._notify_model_delays({}, probe))
+            for hours in (0, 49):
+                result = cli._claude_freshness(catalog, probe, local, now + timedelta(hours=hours))
+                self.assertEqual(result["gaps"], {})
+                provider["model_freshness"] = result
+                self.assertFalse(cli._notify_model_delays({}, probe))
+            notify.assert_not_called()
+
+    def test_outage_retains_known_gap_age_without_paging_on_stale_publication(self):
+        catalog, _ = router._load_catalog()
+        now = datetime.now(timezone.utc)
+        local = {"aliases": {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5"}}
+        good = {"status": "observed", "models": dict(local["aliases"], opus="claude-opus-5-6")}
+        down = {"status": "unavailable", "models": {}}
+        provider = {}
+        probe = {"providers": {"claude": provider}}
+        state = {}
+        def observe(hours, publication):
+            with mock.patch.object(cli, "_published_claude", return_value=publication):
+                fresh = cli._claude_freshness(catalog, probe, local, now + timedelta(hours=hours))
+            provider["model_freshness"] = fresh
+            return fresh["gaps"]
+        with mock.patch("grabowski_alert_outbox.enqueue_and_schedule",
+                        return_value={"dispatch_scheduled": True}) as notify:
+            start = observe(0, good)["opus"]["since"]
+            for hours, page in [(24, down), (26, good), (48, down)]:
+                self.assertEqual(observe(hours, page)["opus"]["since"], start)
+                self.assertFalse(cli._notify_model_delays(state, probe))
+            notify.assert_not_called()
+            self.assertTrue(observe(49, good)["opus"]["overdue"])
+            self.assertTrue(cli._notify_model_delays(state, probe))
+            observe(50, down)
+            self.assertFalse(cli._notify_model_delays(state, probe))
+            observe(51, good)
+            self.assertFalse(cli._notify_model_delays(state, probe))
+            notify.assert_called_once()
+            local["aliases"]["opus"] = "claude-opus-5-6"
+            self.assertEqual(observe(52, down), {})
+
+    def test_outbox_conflict_is_visible_and_retry_keeps_identity(self):
+        from grabowski_alert_outbox import AlertOutboxConflictError
+        gap = {"model": "claude-sonnet-5-6", "initial_reason": "qualification_required",
+               "reason": "qualification_required", "overdue": True, "since": "2026-12-25T00:00:00Z"}
+        provider = {"model_freshness": {"gaps": {"sonnet": gap}}}
+        probe = {"providers": {"claude": provider}}
+        state = {}
+        errors = io.StringIO()
+        with redirect_stderr(errors), mock.patch("grabowski_alert_outbox.enqueue_and_schedule",
+                side_effect=[AlertOutboxConflictError("private material"), {"dispatch_scheduled": True}]) as send:
+            self.assertFalse(cli._notify_model_delays(state, probe))
+            self.assertIn("AlertOutboxConflictError", errors.getvalue())
+            self.assertNotIn("private material", errors.getvalue())
+            self.assertTrue(cli._notify_model_delays(state, probe))
+            self.assertEqual(send.call_args_list[0], send.call_args_list[1])
+
     def test_overdue_notice_survives_reason_change_after_enqueue(self):
         catalog, _ = router._load_catalog()
         now = datetime.now(timezone.utc)
@@ -850,6 +939,81 @@ class CodingAgentRouterCliTests(unittest.TestCase):
             self.assertEqual(schedule.call_args_list[0], schedule.call_args_list[1])
             self.assertEqual(len(list(outbox.glob("*.json"))), 1)
 
+    def test_only_successful_native_claude_review_supplies_role_evidence(self):
+        import grabowski_agent_role as role
+        model = "claude-opus-5-6"
+        payload = dict(role="review", returncode=0, verdict="NEEDS_CHANGE",
+                       review_provider_contract=role.CLAUDE_REVIEW_JSON_CONTRACT,
+                       review_document_contract=role.REVIEW_DOCUMENT_CONTRACT,
+                       review_actual_model=model, review_requested_model=model,
+                       expected_dirty=False, worktree_dirty_after=False,
+                       expected_head="a"*40, head_before="a"*40, head_after="a"*40,
+                       expected_diff_sha256="b"*64, diff_after="b"*64,
+                       review_attempt_unit="grabowski-job-123456abcdef",
+                       review_attempt_origin_sha256="c"*64)
+        self.assertTrue(role._successful_claude_review(payload))
+        for key, value in (("role", "writer"), ("returncode", 125), ("verdict", "INVALID"),
+                           ("review_actual_model", "claude-opus-5-5"), ("head_after", "f"*40),
+                           ("worktree_dirty_after", True), ("review_attempt_unit", None),
+                           ("review_refutation_error", "invalid")):
+            with self.subTest(key=key):
+                self.assertFalse(role._successful_claude_review({**payload, key: value}))
+
+    def test_bound_receipt_clears_only_matching_alarm_without_granting_routing(self):
+        catalog, validation = router._load_catalog()
+        arg = "claude-opus-5-6"
+        other = "claude-sonnet-5-6"
+        route = next(r for r in catalog["routes"] if r["id"] == "claude-opus-5.6-high")
+        binding = "a"*64
+        now = datetime.now(timezone.utc) - timedelta(seconds=30)
+        auth = {"logged_in": True, "subscription_type": "pro", "auth_method": "claude.ai",
+                "usage_credits_off_confirmed": True}
+        inv = {"status": "observed", "models": {arg: ["high"], other: ["high"]},
+               "aliases": {"opus": arg, "sonnet": other}, "qualification_required": [arg, other],
+               "inventory_observed_at": now.isoformat(), "inventory_reused": False,
+               "account_binding_sha256": binding}
+        provider = {"auth": auth, "review_model_inventory": inv}
+        state = cli._default_state(validation["catalog_sha256"])
+        state["catalog"] = {"observed_at": now.isoformat(), "harnesses": {"claude": {"available": True}},
+                            "providers": {"claude": provider}}
+        cli._atomic_write_private_json(self.state, state)
+        event = dict(info={"isUsingOverage": False, "overageStatus": "rejected"},
+                     surface="claude-code", model=arg, execution_verified=True,
+                     account_binding_sha256=binding, session_id="test-session",
+                     review_receipt_sha256="e"*64)
+        for i, patch in enumerate(({"review_receipt_sha256": None}, {"execution_verified": False},
+                                   {"account_binding_sha256": "b"*64}, {"info": {}},
+                                   {"session_id": None}, {"model": "opus"})):
+            with self.subTest(i=i):
+                cli.record_claude_provider_event(**{**event, **patch},
+                    observed_at=(now + timedelta(seconds=i)).isoformat())
+                self.assertFalse(router._bound_claude_qualification(route, router._load_state()))
+        cli.record_claude_provider_event(**event, observed_at=(now + timedelta(seconds=10)).isoformat())
+        current = router._load_state()
+        self.assertTrue(router._bound_claude_qualification(route, current))
+        score = router._score_route(route, "independent-review", catalog, current, changed_files=1,
+                                    duration_minutes=25, novelty="low", risk_flags=[], latency_priority=False,
+                                    reviewer=True, previous_group=None, previous_provider=None)
+        self.assertIsNone(score[0])
+        with self.assertRaisesRegex(router.CodingAgentRouterError, "bound native review"):
+            router.review_route_execution_contract(route["id"])
+        health = router._catalog_route_health(route, catalog, current, current=True, grok_current=False)
+        self.assertEqual(health["status"], "degraded")
+        self.assertIn("automatic routing not enabled", health["reason"])
+        self.assertFalse(router._bound_claude_qualification(dict(route, effort="low"), current))
+        cli._apply_review_qualifications(catalog, provider, current)
+        self.assertEqual(inv["qualification_required"], [other])
+        with mock.patch.object(cli, "_published_claude", return_value={"models": inv["aliases"]}):
+            gaps = cli._claude_freshness(catalog, {}, inv, now)["gaps"]
+            self.assertEqual(list(gaps), ["sonnet"])
+        current_inv = current["catalog"]["providers"]["claude"]["review_model_inventory"]
+        current_inv["account_binding_sha256"] = "b"*64
+        self.assertFalse(router._bound_claude_qualification(route, current))
+        current_inv["account_binding_sha256"] = binding
+        current_inv["models"][arg] = []
+        self.assertFalse(router._bound_claude_qualification(route, current))
+        self.assertNotIn(route["model"], catalog["quota_pools"]["claude-pro"]["included_models_live_verified"])
+
     def test_local_review_candidates_require_live_picker_and_real_qualification(self):
         catalog, _ = router._load_catalog()
         for family in ("opus", "sonnet"):
@@ -876,6 +1040,7 @@ class CodingAgentRouterCliTests(unittest.TestCase):
             self.assertFalse(router._route_available(route, catalog, state)[0])
             inv["models"] = None
             self.assertFalse(router._route_available(route, catalog, state)[0])
+        self.assertEqual(router._route_family("claude-opus-5.10-high"), "claude-opus-high")
         self.assertEqual(router._route_family("claude-opus-5.10-high"),
                          router._route_family("claude-opus-5.6-high"))
         self.assertGreater(router._model_revision({"model": "claude-opus-5.10"}),

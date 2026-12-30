@@ -1816,6 +1816,26 @@ def _unqualified_claude_review(route: dict[str, Any], catalog: dict[str, Any]) -
             and (not isinstance(verified, list) or route.get("model") not in verified))
 
 
+def _bound_claude_qualification(route: dict[str, Any], state: dict[str, Any]) -> bool:
+    """Role evidence never replaces live picker, cost, pool or execution checks."""
+    record = state.get("routes", {}).get(route.get("id"))
+    proof = record.get("review_qualification") if isinstance(record, dict) else None
+    if not isinstance(proof, dict) or not _claude_read_only_review_route(route):
+        return False
+    inventory = _review_inventory(state.get("catalog", {}).get("providers", {}).get("claude"))
+    binding = inventory.get("account_binding_sha256")
+    model = _configured_model_arg(route)
+    models = inventory.get("models")
+    efforts = models.get(model) if isinstance(models, dict) else None
+    receipt = proof.get("receipt_sha256")
+    return (inventory.get("status") == "observed" and isinstance(binding, str)
+            and proof.get("account_binding_sha256") == binding
+            and proof.get("route_sha256") == _canonical_sha256(route)
+            and proof.get("model") == model and isinstance(efforts, list)
+            and route.get("effort") in efforts and isinstance(receipt, str)
+            and re.fullmatch(r"[a-f0-9]{64}", receipt) is not None)
+
+
 def _route_available(
     route: dict[str, Any],
     catalog: dict[str, Any],
@@ -1958,6 +1978,8 @@ def _route_available(
                         or not isinstance(model_arg, str) or model_arg != model_id.replace(".", "-")
                         or route.get("effort") not in efforts or not _route_uses_plan_mode(route)):
                     return False, "qualification requires an exact local reviewer and effort"
+                if _bound_claude_qualification(route, state):
+                    return True, "exact reviewer qualified on this subscription"
                 return True, "explicit review qualification only"
             if isinstance(inventory, dict) and inventory.get("status") == "observed":
                 aliases = inventory.get("aliases", {})
@@ -2403,7 +2425,7 @@ def _automatic_scoped_writer_exclusion_reason(candidate: dict[str, Any]) -> str 
 
 
 def _route_family(route: str) -> str:
-    family = re.sub(r"^(claude-(?:opus|sonnet)-)[0-9]+(?:\.[0-9]+)*(?=-)", r"\1", route)
+    family = re.sub(r"^(claude-(?:opus|sonnet)-)[0-9]+(?:\.[0-9]+)*-", r"\1", route)
     return re.sub(r"-v[0-9]+-", "-", family)
 
 
@@ -3426,7 +3448,8 @@ def _catalog_route_health(
             if defect is not None:
                 pending.append(defect)
             elif _unqualified_claude_review(route, catalog):
-                pending.append("bound review required")
+                pending.append("automatic routing not enabled" if _bound_claude_qualification(route, state)
+                               else "bound review required")
             elif _effective_pool("claude-pro", catalog, state).get("remaining_ratio") is None:
                 reason = "regular subscription attempt permitted; model access and quota unverified"
         if route["harness"] == "codex" and route.get("review_only") is True:
