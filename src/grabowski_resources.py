@@ -1235,6 +1235,52 @@ def _connect_existing_resource_database() -> sqlite3.Connection:
     return connection
 
 
+def _bureau_assignment_snapshot(
+    expected: dict[str, Any], *, repo: str, workspace: Path, runtime_seconds: int,
+) -> dict[str, Any]:
+    owner = expected.get("owner_id")
+    match = BUREAU_RUN_OWNER_RE.fullmatch(owner) if isinstance(owner, str) else None
+    root = Path.home() / "repos"
+    if (not match or workspace != root / ".bureau-worktrees" / match[1]
+            or workspace.resolve(strict=True) != workspace
+            or not re.fullmatch(r"heimgewebe/[A-Za-z0-9][A-Za-z0-9_.-]*", repo)
+            or type(runtime_seconds) is not int or runtime_seconds <= 0):
+        raise ValueError("invalid Bureau review assignment")
+    key = "repo:" + str(root / repo.split("/")[1])
+    snapshot, = _normalize_mutation_lease_snapshots(
+        [expected], expected_owner_id=owner, resource_keys=[key],
+    )
+    return snapshot
+
+
+def _check_bureau_generation(
+    connection: sqlite3.Connection, snapshot: dict[str, Any], runtime_seconds: int,
+) -> None:
+    row = connection.execute(
+        "SELECT * FROM leases WHERE resource_key=?", (snapshot["resource_key"],),
+    ).fetchone()
+    if (row is None or _release_lease_snapshot(row) != snapshot
+            or snapshot["expires_at_unix"] <= _now() + runtime_seconds):
+        raise PermissionError("Bureau assignment lease changed or too short")
+
+
+@contextmanager
+def hold_bureau_review_lease(
+    expected: dict[str, Any], *, repo: str, workspace: Path, runtime_seconds: int,
+) -> Iterator[None]:
+    """Serialize only first-order publication against native lease mutations."""
+    snapshot = _bureau_assignment_snapshot(
+        expected, repo=repo, workspace=workspace, runtime_seconds=runtime_seconds,
+    )
+    with closing(_open_current_resource_database()) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            _check_bureau_generation(connection, snapshot, runtime_seconds)
+            yield
+        finally:
+            connection.rollback()
+
+
 def _open_current_resource_database() -> sqlite3.Connection:
     connection = _connect_existing_resource_database()
     connection.row_factory = sqlite3.Row
@@ -1900,6 +1946,7 @@ class CompetitionReservation:
     """Ephemeral evidence for one synchronous call. Never shared with a retry."""
 
     refusal: Exception | None = None
+    assignment: tuple[tuple[str, ...], dict[str, Any], int] | None = None
 
 
 _competition_pair: ContextVar[tuple[tuple[str, ...], CompetitionReservation | None]] = ContextVar(
@@ -1908,9 +1955,36 @@ _competition_pair: ContextVar[tuple[tuple[str, ...], CompetitionReservation | No
 
 
 @contextmanager
+def require_bureau_competition_lease(
+    expected: dict[str, Any], *, repo: str, workspace: Path, runtime_seconds: int, keys: list[str],
+) -> Iterator[None]:
+    """Carry a start condition into the existing synchronous task reservation."""
+    if (_competition_pair.get()[1] is not None or len(keys) != 2
+            or not any(k.startswith(f"repo:{workspace}:operation:agent-competition:") for k in keys)
+            or not any(k.startswith("path:") for k in keys)):
+        raise ValueError("invalid conditional competition scope")
+    snapshot = _bureau_assignment_snapshot(
+        expected, repo=repo, workspace=workspace, runtime_seconds=runtime_seconds,
+    )
+    attempt = CompetitionReservation()
+    attempt.assignment = (tuple(sorted(keys)), snapshot, runtime_seconds)
+    # No mixed-resource admission until the native start binds its actual pair.
+    token = _competition_pair.set(((), attempt))
+    try:
+        yield
+    finally:
+        _competition_pair.reset(token)
+
+
+@contextmanager
 def competition_lease_pair(keys: list[str]) -> Iterator[CompetitionReservation]:
     """Bind the native candidate's frozen resource pair for this start only."""
+    parent = _competition_pair.get()[1]
     attempt = CompetitionReservation()
+    if parent is not None and parent.assignment is not None:
+        if parent.assignment[0] != tuple(sorted(keys)):
+            raise PermissionError("competition reservation changed")
+        attempt.assignment = parent.assignment
     token = _competition_pair.set((tuple(sorted(keys)), attempt))
     try:
         yield attempt
@@ -7212,6 +7286,12 @@ def acquire_resources(
                 persisted_metadata,
                 preserve_task_attempt=_preserve_live_same_owner,
             )
+            pair, attempt = _competition_pair.get()
+            if attempt is not None and attempt.assignment is not None:
+                required_keys, snapshot, seconds = attempt.assignment
+                if tuple(keys) != required_keys or pair != required_keys:
+                    raise PermissionError("conditional competition reservation changed")
+                _check_bureau_generation(connection, snapshot, seconds)
             if _commit_precondition is not None:
                 _commit_precondition()
             if _active_scope_parent is not None:

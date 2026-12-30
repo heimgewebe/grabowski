@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from datetime import datetime, timezone
 
 import errno
@@ -572,8 +572,11 @@ def _allocate_decision_review_order(
     order_root: Path | None = None,
     jobs_root: Path | None = None,
     first_review_only: bool = False,
+    registration: AbstractContextManager[None] | None = None,
 ) -> int:
     observed_ns = _validate_decision_review_order_point(scope, created_at_unix)
+    if registration is not None and first_review_only is not True:
+        raise ValueError("conditional registration requires a first review")
     if not isinstance(first_review_only, bool):
         raise ValueError("first_review_only must be boolean")
     if observed_ns is None:
@@ -582,6 +585,8 @@ def _allocate_decision_review_order(
         return created_at_unix
     key_sha256 = _decision_review_order_key(scope)
     if key_sha256 is None:
+        if registration is not None:
+            raise ValueError("missing conditional review identity")
         return created_at_unix
     with _decision_review_order_locked(key_sha256, order_root=order_root) as path:
         last_logical_ns = _decision_review_order_frontier(
@@ -597,11 +602,14 @@ def _allocate_decision_review_order(
         logical_ns = max(observed_ns, last_logical_ns + 1)
         if logical_ns > DECISION_REVIEW_ORDER_MAX_NS:
             raise OverflowError("decision review logical clock is exhausted")
-        _write_decision_review_order_state(
-            path,
-            key_sha256=key_sha256,
-            last_logical_ns=logical_ns,
-        )
+        # Keep the existing registration order. Never hold the resource
+        # transaction while waiting for the order lock or scanning jobs.
+        with registration if registration is not None else nullcontext():
+            _write_decision_review_order_state(
+                path,
+                key_sha256=key_sha256,
+                last_logical_ns=logical_ns,
+            )
         scope["started_at_unix_ns"] = logical_ns
         return logical_ns // 1_000_000_000
 
@@ -617,6 +625,7 @@ def _build_origin(
     started_at: str,
     invoker_tool: str,
     allocate_decision_review_order: bool,
+    registration: AbstractContextManager[None] | None = None,
     order_root: Path | None = None,
     jobs_root: Path | None = None,
     first_review_only: bool = False,
@@ -656,6 +665,7 @@ def _build_origin(
             order_root=order_root,
             jobs_root=jobs_root,
             first_review_only=first_review_only,
+            registration=registration,
         )
         if created_at_unix != original_created_at_unix:
             started_at = datetime.fromtimestamp(
@@ -692,6 +702,7 @@ def build_origin(
     order_root: Path | None = None,
     jobs_root: Path | None = None,
     first_review_only: bool = False,
+    registration: AbstractContextManager[None] | None = None,
 ) -> tuple[dict[str, Any], str]:
     return _build_origin(
         unit=unit,
@@ -704,6 +715,7 @@ def build_origin(
         invoker_tool=invoker_tool,
         allocate_decision_review_order=True,
         first_review_only=first_review_only,
+        registration=registration,
         order_root=order_root,
         jobs_root=jobs_root,
     )

@@ -8410,6 +8410,7 @@ def _start_job(
     decision_review_binding: dict[str, Any] | None = None,
     registration_input_sha256: str | None = None,
     first_review_only: bool = False,
+    expected_bureau_lease: dict[str, Any] | None = None,
     finalization_expected_head: str | None = None,
     reserved_unit: str | None = None,
     allow_reserved_runtime_deploy: bool = False,
@@ -8566,6 +8567,16 @@ def _start_job(
         )
     elif invoker_tool not in JOB_INVOKER_TOOLS:
         raise PermissionError(f"unknown job invoker tool: {invoker_tool}")
+    registration = None
+    if expected_bureau_lease is not None:
+        from grabowski_resources import hold_bureau_review_lease
+
+        if not first_review_only or decision_review_binding is None:
+            raise ValueError("expected Bureau lease requires a first review")
+        registration = hold_bureau_review_lease(
+            expected_bureau_lease, repo=normalized_review_binding["repo"],
+            workspace=working_directory, runtime_seconds=runtime,
+        )
     origin, origin_sha256 = job_origin.build_origin(
         unit=unit,
         owner=identity["owner"],
@@ -8579,6 +8590,7 @@ def _start_job(
         jobs_root=JOBS_DIR,
         # Ordinary jobs keep the previous calling convention across a refresh.
         **({"first_review_only": True} if first_review_only else {}),
+        **({"registration": registration} if registration is not None else {}),
     )
     if deployment_observer_request is not None:
         if not allow_reserved_runtime_deploy or finalization_expected_head is None:
@@ -8962,6 +8974,13 @@ def grabowski_job_start(
         if role_options is None or "--refutes-job" in role_options:
             raise ValueError("first_attempt_only requires a canonical initial review")
         first_review_only = True
+    expected_lease = None
+    if isinstance(decision_review_binding, dict) and "expected_bureau_lease" in decision_review_binding:
+        if not first_review_only:
+            raise ValueError("expected Bureau lease requires first_attempt_only")
+        expected_lease = decision_review_binding.pop("expected_bureau_lease")
+        if not isinstance(expected_lease, dict) or not expected_lease:
+            raise ValueError("expected Bureau lease must be a snapshot")
     registration_evidence: dict[str, str] = {}
     normalized_binding = (
         decision_reviews.resolve_registration_binding(
@@ -8987,6 +9006,7 @@ def grabowski_job_start(
             decision_review_binding=normalized_binding,
             registration_input_sha256=registration_evidence.get("raw_sha256"),
             first_review_only=first_review_only,
+            **({"expected_bureau_lease": expected_lease} if expected_lease is not None else {}),
         )
     result["decision_review_contract"] = decision_reviews.result_contract(
         normalized_binding
