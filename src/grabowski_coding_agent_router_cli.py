@@ -1661,9 +1661,28 @@ def _load_mutable_state(
             fields = ("active_sessions", "blocked_reason")
             if pool.get("status") in ("blocked", "exhausted", "cooldown"):
                 fields += ("status", "reset_at", "cooldown_until")
+                if pool_id == "claude-pro":
+                    fields += ("verified_at",)
             retained = {field: pool[field] for field in fields if field in pool}
             if retained:
                 reset["pools"][pool_id] = retained
+        # A late event must not reopen an exhausted pool after the next
+        # probe. Keep only the ordering watermark, never old admission.
+        observations = value.get("provider_quota_observations")
+        last = observations.get("claude-pro") if isinstance(observations, dict) else None
+        if isinstance(last, dict) and router._parse_time(last.get("observed_at")) is not None:
+            reset["provider_quota_observations"] = {
+                "claude-pro": {"observed_at": last["observed_at"]}
+            }
+        # A quota writer may persist the reset before the first new probe.
+        # Keep the notification clock without reusing login or picker state.
+        providers = value["catalog"].get("providers")
+        claude = providers.get("claude") if isinstance(providers, dict) else None
+        freshness = claude.get("model_freshness") if isinstance(claude, dict) else None
+        if isinstance(freshness, dict) and isinstance(freshness.get("gaps"), dict):
+            reset["catalog"]["providers"] = {
+                "claude": {"model_freshness": {"gaps": freshness["gaps"]}}
+            }
         for key in ("provider_auth_attention", "provider_paid_overage", "model_delay_notices"):
             if key in value:
                 reset[key] = value[key]
@@ -2265,9 +2284,14 @@ def _qualify_bound_review(catalog: dict[str, Any], state: dict[str, Any],
     if len(matches) != 1 or not router._route_available(matches[0], catalog, state)[0]:
         return
     route = matches[0]
+    inventory = router._review_inventory(state["catalog"]["providers"]["claude"])
+    version = inventory.get("cli_version")
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        return
     record = state["routes"].setdefault(route["id"], {})
     if isinstance(record, dict):
         record["review_qualification"] = {
+            "cli_version": version,
             "receipt_sha256": receipt, "route_sha256": router._canonical_sha256(route),
             "model": event["model"], "account_binding_sha256": event["account_binding_sha256"],
             "observed_at": event["observed_at"],

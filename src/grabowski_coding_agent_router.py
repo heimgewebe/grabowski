@@ -1829,6 +1829,9 @@ def _bound_claude_qualification(route: dict[str, Any], state: dict[str, Any]) ->
     efforts = models.get(model) if isinstance(models, dict) else None
     receipt = proof.get("receipt_sha256")
     return (inventory.get("status") == "observed" and isinstance(binding, str)
+            and isinstance(inventory.get("cli_version"), str)
+            and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", inventory["cli_version"]) is not None
+            and proof.get("cli_version") == inventory["cli_version"]
             and proof.get("account_binding_sha256") == binding
             and proof.get("route_sha256") == _canonical_sha256(route)
             and proof.get("model") == model and isinstance(efforts, list)

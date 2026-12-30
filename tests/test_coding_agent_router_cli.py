@@ -990,6 +990,14 @@ class CodingAgentRouterCliTests(unittest.TestCase):
                        review_attempt_unit="grabowski-job-123456abcdef",
                        review_attempt_origin_sha256="c"*64)
         self.assertTrue(role._successful_claude_review(payload))
+        for keys in (("expected_head", "head_before", "head_after"),
+                     ("expected_diff_sha256", "diff_after")):
+            for value in (None, "", "invalid", 1):
+                with self.subTest(keys=keys, value=value):
+                    broken = {k: v for k, v in payload.items() if k not in keys}
+                    if value is not None:
+                        broken.update(dict.fromkeys(keys, value))
+                    self.assertFalse(role._successful_claude_review(broken))
         for key, value in (("role", "writer"), ("returncode", 125), ("verdict", "INVALID"),
                            ("review_actual_model", "claude-opus-5-5"), ("head_after", "f"*40),
                            ("worktree_dirty_after", True), ("review_attempt_unit", None),
@@ -1006,7 +1014,7 @@ class CodingAgentRouterCliTests(unittest.TestCase):
         now = datetime.now(timezone.utc) - timedelta(seconds=30)
         auth = {"logged_in": True, "subscription_type": "pro", "auth_method": "claude.ai",
                 "usage_credits_off_confirmed": True}
-        inv = {"status": "observed", "models": {arg: ["high"], other: ["high"]},
+        inv = {"status": "observed", "cli_version": "2.1.358", "models": {arg: ["high"], other: ["high"]},
                "aliases": {"opus": arg, "sonnet": other}, "qualification_required": [arg, other],
                "inventory_observed_at": now.isoformat(), "inventory_reused": False,
                "account_binding_sha256": binding}
@@ -1058,7 +1066,7 @@ class CodingAgentRouterCliTests(unittest.TestCase):
         model = "claude-opus-5-6"
         binding = "a"*64
         proof = {"receipt_sha256": "b"*64, "route_sha256": router._canonical_sha256(route),
-                 "account_binding_sha256": binding, "model": model}
+                 "account_binding_sha256": binding, "model": model, "cli_version": "2.1.358"}
         state = cli._default_state(validation["catalog_sha256"])
         state["routes"][route["id"]] = {"review_qualification": proof, "last_outcome": "failure"}
         state["routes"]["other"] = {"last_outcome": "success"}
@@ -1069,9 +1077,10 @@ class CodingAgentRouterCliTests(unittest.TestCase):
         self.assertEqual(reset["routes"], {route["id"]: {"review_qualification": proof}})
         self.assertEqual(reset["catalog"], {})
 
-        def pending(snapshot, candidate, account=binding):
+        def pending(snapshot, candidate, account=binding, version="2.1.358"):
             inv = {"status": "observed", "models": {model: ["high"]},
                    "qualification_required": [model], "account_binding_sha256": account,
+                   "cli_version": version,
                    "inventory_observed_at": datetime.now(timezone.utc).isoformat(),
                    "inventory_reused": False}
             cli._apply_review_qualifications(candidate, {"review_model_inventory": inv}, snapshot)
@@ -1080,6 +1089,8 @@ class CodingAgentRouterCliTests(unittest.TestCase):
         for snapshot in (state, reset):
             self.assertEqual(pending(snapshot, updated), [])
             self.assertEqual(pending(snapshot, updated, "d"*64), [model])
+            for version in (None, "2.1.359"):
+                self.assertEqual(pending(snapshot, updated, version=version), [model])
             for patch in ({"effort": "low"}, {"model": "claude-opus-5.7"},
                           {"enabled": False}, {"argv_prefix": [*route["argv_prefix"], "--other"]}):
                 changed = dict(updated, routes=[dict(route, **patch)])
@@ -2606,6 +2617,34 @@ class ClaudeProviderEventRecordTests(unittest.TestCase):
 
     def _pool(self, name: str = "claude-pro") -> dict | None:
         return json.loads(self.state.read_text(encoding="utf-8"))["pools"].get(name)
+
+    def test_catalog_reset_rejects_late_available_after_reprobe(self):
+        self._seed()
+        now = datetime.now(timezone.utc)
+        self._record({**self._info(), "status": "rejected"}, observed_at=now.isoformat())
+        state = router._load_state()
+        self.assertEqual(state["pools"]["claude-pro"]["status"], "exhausted")
+        reset = cli._load_mutable_state("f"*64, value=state)
+        # Simulate the first fresh picker for the same login, then a late event.
+        reset["catalog"] = state["catalog"]
+        reset["catalog_sha256"] = state["catalog_sha256"]
+        cli._atomic_write_private_json(self.state, reset)
+        result = self._record(observed_at=(now - timedelta(seconds=5)).isoformat())
+        self.assertEqual(result["reason"], "not_newer")
+        self.assertEqual(self._pool()["status"], "exhausted")
+        self.assertEqual(self._pool()["verified_at"], now.isoformat())
+
+    def test_intermediate_writer_keeps_gap_without_carrying_picker_or_login(self):
+        self._seed()
+        old = router._load_state()
+        old["catalog_sha256"] = "0"*64
+        gap = {"model": "claude-opus-5-6", "since": "2026-12-25T00:00:00Z",
+               "reason": "qualification_required", "initial_reason": "qualification_required"}
+        old["catalog"]["providers"]["claude"]["model_freshness"] = {"gaps": {"opus": gap}}
+        cli._atomic_write_private_json(self.state, old)
+        self._record()
+        current = router._load_state()["catalog"]
+        self.assertEqual(current, {"providers": {"claude": {"model_freshness": {"gaps": {"opus": gap}}}}})
 
     def test_bound_event_is_stored_and_replaced_by_newer_evidence(self) -> None:
         self._seed()
