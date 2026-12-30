@@ -42,7 +42,8 @@ class InteractiveOwner(unittest.TestCase):
                                   envelope_sha256="b"*64)
         self.status = dict(coordination_sha256="d"*64, journal_available=True,
                            root_binding_source="journal-bound", registry_binding_sha256="e"*64,
-                           coordination_root=str(home), execution_binding=dict(
+                           registry_root=str(home / "registry"), coordination_root=str(home),
+                           execution_binding=dict(
                                actively_bound=True, external_binding={"present":False}),
                            coordination=dict(run=run, status="coordinated", blocking=False,
                                claim_intent_sha256="c"*64, lease=dict(status="active-bound",
@@ -61,6 +62,49 @@ class InteractiveOwner(unittest.TestCase):
         status = patch.object(p,"grabowski_bureau_pickup_status",return_value=self.status)
         status.start()
         self.addCleanup(status.stop)
+
+    def test_broad_key_does_not_expand_a_restricted_manifest(self):
+        key = f"repo:{self.repo}"
+        self.run_row.update(task_id="A-1", workspace_branch="review")
+        intent = self.native.v2._claim_bound_envelope.return_value["claim_intent"]
+        intent.update(task_id="A-1", required_resource_keys=[key])
+        intent["workspace"].update(source_head_at_intent="f"*40,
+                                   workspace_branch="review", workspace_path=str(self.path))
+        scope = p._intent_repository_scope_manifest(intent, key)
+
+        def apply(**overrides):
+            meta, digest = rs._metadata(dict(scope_manifest_complete=True,
+                                            scope_manifest={**scope, **overrides}))
+            with rs._database() as db:
+                db.execute("UPDATE leases SET resource_key=?, metadata_json=?, metadata_sha256=?",
+                           (key, meta, digest))
+                snap = rs._release_lease_snapshot(db.execute("SELECT * FROM leases").fetchone())
+            self.status["coordination"]["lease"]["binding"]["lease_snapshots"] = [snap]
+            self.kw["expected_leases"] = [snap]
+            p.apply_interactive_assignment(self.native, changes=[self.change], **self.kw)
+
+        with patch.object(editor, "_leased_replace_text", return_value={"id": "bounded"}) as edit:
+            for override in (dict(paths=[str(self.repo / "one")]), dict(effects=["read"]),
+                             dict(task_id="A-2"), dict(branch="foreign"),
+                             dict(worktree=str(self.repo))):
+                with self.subTest(override=override), self.assertRaisesRegex(ValueError, "write scope"):
+                    apply(**override)
+            edit.assert_not_called()
+            apply(paths=[str(self.repo / "one.py")])
+            edit.assert_called_once()
+
+    def test_cancellation_requires_authority_before_any_change(self):
+        for blocked in ("registry_root", "coordination_root"):
+            def deny(action, *, path=None):
+                if action == "bureau_mutation" and path == self.status[blocked]:
+                    raise PermissionError("Bureau denied")
+
+            with patch.object(p.operator, "_require_operator_mutation", side_effect=deny), patch.object(
+                p, "grabowski_bureau_pickup_release",
+            ) as release, self.assertRaisesRegex(PermissionError, "Bureau denied"):
+                p.apply_interactive_assignment(self.native, return_without_effects=True, **self.kw)
+            self.native.v2.fail_run.assert_not_called()
+            release.assert_not_called()
 
     def test_exact_owner_no_reacquisition(self):
         with patch.object(editor,"_leased_replace_text",return_value={"id":"original"}) as replace, \

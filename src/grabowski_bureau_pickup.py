@@ -9869,6 +9869,7 @@ def prepared_task_leases(run_id: str, identity: dict, execution: dict) -> list[d
 @contextmanager
 def _interactive_owner_window(
     run_id: str, snapshots: list[dict[str, Any]], targets: list[str],
+    *, repository: Path, run: dict[str, Any], edits: list,
 ):
     """Reuse the existing Bureau owner. Never acquire a second file lease."""
     from contextlib import closing
@@ -9900,6 +9901,25 @@ def _interactive_owner_window(
         if (not rows or min(row["expires_at_unix"] for row in rows) <= now + 60
                 or [resources._release_lease_snapshot(row) for row in rows] != expected):
             raise ValueError("interactive lease generation changed")
+        # _acquisition_groups always attaches a complete manifest to
+        # broad repository keys. Validate the actual locked row, not a
+        # second connection or the key name alone. Explicit path leases
+        # still require the exact canonical file in _interactive_file_targets.
+        for row in rows:
+            if not edits or row["resource_key"] != f"repo:{repository}":
+                continue
+            metadata = resources._row_metadata(row)
+            if resources._metadata(metadata)[1] != row["metadata_sha256"]:
+                raise ValueError("interactive scope metadata changed")
+            scope = resources._scope_manifest_from_metadata(metadata, required=True)
+            if (scope["repository"] != str(repository)
+                    or scope["worktree"] != str(work)
+                    or scope["task_id"] != run["task_id"]
+                    or scope["branch"] != run["workspace_branch"]
+                    or "write" not in scope["effects"]
+                    or any(not any(path.is_relative_to(base) for base in scope["paths"])
+                           for path, *_ in edits)):
+                raise ValueError("outside interactive repository write scope")
         resources._check_work_lane_path_scope_conflicts(
             db, keys=targets, owner=owner, metadata={}, now=now,
         )
@@ -9999,8 +10019,10 @@ def apply_interactive_assignment(
     edits = [] if return_without_effects else _interactive_file_targets(checkout, root, keys, changes)
     targets = ["path:" + str(path) for item in edits for path in item[:2]]
     if return_without_effects:
-        operator._require_operator_mutation("resource_lease")
-    with _interactive_owner_window(run_id, expected_leases, targets):
+        _require_terminal_release_authority(status)
+    with _interactive_owner_window(
+        run_id, expected_leases, targets, repository=root, run=run, edits=edits,
+    ):
         native.workspace(run)
         if return_without_effects:
             native.v2.fail_run(
