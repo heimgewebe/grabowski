@@ -16654,11 +16654,14 @@ def grabowski_chronik_full_search(
     Require at least one selector. limit accepts 1..20 (default 10).
     since/until require timezone-aware ISO 8601 timestamps
     (for example 2026-11-05T00:00:00+01:00); date-only values are invalid.
+    A complete zero result with selectors valid in both ledgers adds
+    cross_ledger_fallback: up to 5 matches from the other ledger, never merged.
     Historical evidence is never a present-state or successful-deployment claim.
     """
     if ledger == "knowledge.ledger":
         # Reuse the already deployed, read-only semantic provider. No second
-        # MCP tool, authority boundary, or implicit fallback to run events.
+        # MCP tool or authority boundary. A complete zero result is checked
+        # once in agent.ledger, reported separately (cross_ledger_fallback).
         if (
             component or kind or operation or task_class or outcome
             or bureau_task_id or run_id
@@ -16666,14 +16669,24 @@ def grabowski_chronik_full_search(
             raise ValueError("knowledge.ledger does not support agent-event filters")
         if pr_number is not None and not repo:
             raise ValueError("knowledge pr_number requires repo")
-        return chronik_knowledge_search(
-            repo=repo, host=host, keyword=keyword,
-            knowledge_type=knowledge_type, component=subject_component,
-            event_id=event_id, since=since, until=until,
-            epistemic_status=epistemic_status, current_only=current_only,
-            pr_number=pr_number, task_id=task_id, service=service, cursor=cursor,
-            limit=limit, _caller="mcp_tool",
+        knowledge_selectors = {
+            "repo": repo, "host": host, "keyword": keyword,
+            "knowledge_type": knowledge_type, "component": subject_component,
+            "event_id": event_id, "since": since, "until": until,
+            "pr_number": pr_number, "task_id": task_id, "service": service,
+            "cursor": cursor, "epistemic_status": epistemic_status,
+            "current_only": current_only,
+        }
+        result = _knowledge_search_result(knowledge_selectors, limit)
+        result = full_search.attach_cross_ledger_fallback(
+            result, source_ledger="knowledge.ledger", selectors=knowledge_selectors,
+            caller="mcp_tool", cursor=cursor,
+            run_other=lambda mapped, n: _agent_search_result(
+                {name: mapped.get(name) for name in full_search.FILTER_NAMES}, n, ""),
         )
+        full_search.record_usage(result, ledger="knowledge.ledger", caller="mcp_tool",
+                                 selectors=knowledge_selectors)
+        return result
     if ledger != "agent.ledger":
         raise ValueError("ledger must be agent.ledger or knowledge.ledger")
     if epistemic_status or current_only or service:
@@ -16690,6 +16703,20 @@ def grabowski_chronik_full_search(
         "since": since, "until": until, "keyword": keyword,
     }
     selectors = {name: None if value == "" else value for name, value in selectors.items()}
+    caller = full_search.USAGE_CALLER.get()
+    result = _agent_search_result(selectors, limit, cursor)
+    result = full_search.attach_cross_ledger_fallback(
+        result, source_ledger="agent.ledger", selectors=selectors,
+        caller=caller, cursor=cursor,
+        run_other=lambda mapped, n: _knowledge_search_result(mapped, n),
+    )
+    full_search.record_usage(result, ledger="agent.ledger", caller=caller,
+                             selectors={**selectors, "cursor": cursor})
+    return result
+
+
+def _agent_search_result(selectors: dict[str, Any], limit: int, cursor: str) -> dict[str, Any]:
+    """Complete agent.ledger search through the read-only sandbox, without usage line."""
     configuration = chronik.coding_memory_configuration()
 
     def read_only_executor(argv: list[str], cwd: Path) -> dict[str, Any]:
@@ -16713,8 +16740,6 @@ def grabowski_chronik_full_search(
         configuration=configuration,
         executor=read_only_executor,
     )
-    full_search.record_usage(result, ledger="agent.ledger", caller=full_search.USAGE_CALLER.get(),
-                             selectors={**selectors, "cursor": cursor})
     return result
 
 
@@ -16751,11 +16776,6 @@ def chronik_knowledge_search(
     semantic Chronik knowledge (causes, repairs, decisions, refutations)
     through the same read-only sandbox as grabowski_chronik_full_search.
     """
-    operator._require_operator_capability("durable_job")
-    configuration = (
-        {"snapshot_only": True} if operator._maulwurf_runtime_active()
-        else chronik.coding_memory_configuration()
-    )
     selectors = {
         "repo": repo, "host": host, "keyword": keyword,
         "knowledge_type": knowledge_type, "component": component,
@@ -16763,15 +16783,25 @@ def chronik_knowledge_search(
         "pr_number": pr_number, "task_id": task_id, "service": service, "cursor": cursor,
         "epistemic_status": epistemic_status, "current_only": current_only,
     }
-    result = full_search.knowledge_query(
+    result = _knowledge_search_result(selectors, limit)
+    full_search.record_usage(result, ledger="knowledge.ledger", caller=_caller,
+                             selectors=selectors)
+    return result
+
+
+def _knowledge_search_result(selectors: dict[str, Any], limit: int) -> dict[str, Any]:
+    """knowledge.ledger search through the read-only sandbox, without usage line."""
+    operator._require_operator_capability("durable_job")
+    configuration = (
+        {"snapshot_only": True} if operator._maulwurf_runtime_active()
+        else chronik.coding_memory_configuration()
+    )
+    return full_search.knowledge_query(
         selectors=selectors,
         limit=limit,
         configuration=configuration,
         executor=_chronik_read_only_executor(configuration),
     )
-    full_search.record_usage(result, ledger="knowledge.ledger", caller=_caller,
-                             selectors=selectors)
-    return result
 
 
 @mcp.tool(name="grabowski_chronik_history", annotations=READ_ONLY)
