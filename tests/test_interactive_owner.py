@@ -87,6 +87,19 @@ class InteractiveOwner(unittest.TestCase):
                 p.apply_interactive_assignment(self.native,changes=[self.change],**self.kw)
             replace.assert_not_called()
 
+    def test_competition_that_won_the_race_prevents_return(self):
+        key = f"repo:{self.path}:operation:agent-competition:active"
+        with rs._database() as db:
+            db.execute("INSERT INTO leases (resource_key,owner_id,purpose,acquired_at_unix,"
+                       "updated_at_unix,expires_at_unix,metadata_sha256,metadata_json) "
+                       "SELECT ?, 'task:active', purpose, acquired_at_unix, updated_at_unix, "
+                       "expires_at_unix, metadata_sha256, metadata_json FROM leases", (key,))
+        with patch.object(p, "grabowski_bureau_pickup_release"), self.assertRaisesRegex(
+            ValueError, "competition still active",
+        ):
+            p.apply_interactive_assignment(self.native, return_without_effects=True, **self.kw)
+        self.native.v2.fail_run.assert_not_called()
+
     def test_return_only_follows_voluntary_cas(self):
         n = self.native
         with patch.object(p,"grabowski_bureau_pickup_release",return_value={"status":"released"}) as release:

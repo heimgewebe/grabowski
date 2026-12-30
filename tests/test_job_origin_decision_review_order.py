@@ -195,6 +195,17 @@ class DecisionReviewLogicalClockTests(unittest.TestCase):
                         jobs_root=root / "jobs", order_root=root / "order",
                     )
 
+                bureau = root / ".local/state/bureau/bureau.sqlite3"
+                bureau.parent.mkdir(parents=True)
+                with closing(sqlite3.connect(bureau)) as state, state:
+                    state.execute("PRAGMA journal_mode=WAL")
+                    state.execute("CREATE TABLE runs(run_id, workspace_path, state, error, "
+                                  "external_system, external_id, external_state)")
+                    state.execute("CREATE TABLE reservations(run_id)")
+                    state.execute("INSERT INTO runs VALUES (?,?,'assigned',NULL,NULL,NULL,NULL)",
+                                  (run, str(work)))
+                    state.execute("INSERT INTO reservations VALUES (?)", (run,))
+
                 with self.assertRaises(PermissionError):
                     allocate(snapshot, 1800)
                 with self.assertRaises(ValueError):
@@ -222,6 +233,24 @@ class DecisionReviewLogicalClockTests(unittest.TestCase):
                         acquire()
                 self.assertIs(attempt.refusal, raised.exception)
                 self.assertFalse(attempt.generation_checked)
+                # Simulate the durable gap after a terminal CAS and before
+                # lease cleanup, including a process exit in that interval.
+                with closing(sqlite3.connect(bureau)) as state, state:
+                    state.execute("UPDATE runs SET state='cancelled'")
+                    state.execute("DELETE FROM reservations")
+                with self.assertRaises(resources.BureauLeaseChanged):
+                    allocate(current)
+                with self.assertRaises(resources.BureauLeaseChanged) as cancelled:
+                    with reserve(current), resources.competition_lease_pair(keys) as attempt:
+                        acquire()
+                self.assertIs(attempt.refusal, cancelled.exception)
+                self.assertFalse(attempt.generation_checked)
+                with closing(sqlite3.connect(bureau)) as state, state:
+                    state.execute("UPDATE runs SET state='assigned'")
+                with self.assertRaises(resources.BureauLeaseChanged):
+                    allocate(current)
+                with closing(sqlite3.connect(bureau)) as state, state:
+                    state.execute("INSERT INTO reservations VALUES (?)", (run,))
                 with self.assertRaises(PermissionError) as fault:
                     with reserve(current), resources.competition_lease_pair(keys) as attempt:
                         with mock.patch.object(resources, "_check_bureau_generation",

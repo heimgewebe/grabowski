@@ -9880,6 +9880,15 @@ def _interactive_owner_window(
         db.execute("BEGIN IMMEDIATE")
         now = resources._now()
         resources._require_unretired_bureau_owner(db, owner)
+        resources._require_no_bureau_executor(db, owner)
+        work = Path.home() / "repos" / ".bureau-worktrees" / run_id
+        prefix = f"repo:{work}:operation:agent-competition:"
+        if db.execute(
+            "SELECT 1 FROM leases WHERE substr(resource_key,1,?)=? AND expires_at_unix>?",
+            (len(prefix), prefix, now),
+        ).fetchone():
+            raise ValueError("interactive competition still active")
+
         rows = db.execute(
             "SELECT * FROM leases WHERE owner_id=? AND expires_at_unix>? ORDER BY resource_key",
             (owner, now),

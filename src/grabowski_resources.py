@@ -1266,6 +1266,29 @@ def _check_bureau_generation(
     if (row is None or _release_lease_snapshot(row) != snapshot
             or snapshot["expires_at_unix"] <= _now() + runtime_seconds):
         raise BureauLeaseChanged("Bureau assignment lease changed or too short")
+    owner = snapshot["owner_id"]
+    _require_unretired_bureau_owner(connection, owner)
+    _require_no_bureau_executor(connection, owner)
+    # A clean return commits Bureau cancellation while holding this same
+    # resource writer. Its terminal release can be interrupted. A surviving
+    # resource row must never authorize publication on its own. Only read
+    # the canonical WAL here, without invoking an adapter or another writer.
+    rid = owner.removeprefix("bureau-run:")
+    home = Path.home()
+    path = home / ".local/state/bureau/bureau.sqlite3"
+    if not path.is_file() or path.resolve(strict=True) != path:
+        raise PermissionError("Bureau assignment store unavailable")
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0)) as state:
+        assigned = state.execute(
+            "SELECT 1 FROM runs WHERE run_id=? AND workspace_path=? AND state='assigned' "
+            "AND error IS NULL AND external_system IS NULL AND external_id IS NULL "
+            "AND external_state IS NULL AND EXISTS "
+            "(SELECT 1 FROM reservations WHERE run_id=runs.run_id)",
+            (rid, str(home / "repos" / ".bureau-worktrees" / rid)),
+        ).fetchone()
+    if assigned is None:
+        raise BureauLeaseChanged("Bureau assignment is not active")
+
 
 
 @contextmanager
