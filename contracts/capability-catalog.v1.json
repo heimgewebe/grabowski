@@ -731,7 +731,7 @@
     },
     {
       "category": "command",
-      "description": "Start a durable background command as a transient user systemd unit.\n\n``decision_review_binding`` is optional.  When present it is normalized,\norigin-hash-bound before launch, and registered under the same per-PR/head\nlock used by Captain merge dispatch.  Captain then discovers every such job\nitself; callers cannot make a started decision-bound reviewer disappear by\nomitting it from later merge evidence.",
+      "description": "Start a durable background command as a transient user systemd unit.\n\n``decision_review_binding`` is optional.  When present it is normalized,\norigin-hash-bound before launch, and registered under the same per-PR/head\nlock used by Captain merge dispatch.  Captain then discovers every such job\nitself; callers cannot make a started decision-bound reviewer disappear by\nomitting it from later merge evidence.\n\nAutomatic first submissions include ``first_attempt_only: true`` in\nthe binding. This is a launch precondition, not part of review identity.\nAny prior allocation on that PR head requires reconciliation. An empty\nlookup after a lost reply never authorizes a retry or a change of slot.",
       "effects": [
         "process-start",
         "state-create",
