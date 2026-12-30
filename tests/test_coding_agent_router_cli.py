@@ -821,6 +821,35 @@ class CodingAgentRouterCliTests(unittest.TestCase):
             get.return_value = {"ok": True, "stdout": line + "\n" + line}
             self.assertEqual(observe(74)["published"]["status"], "unavailable")
 
+    def test_overdue_notice_survives_reason_change_after_enqueue(self):
+        catalog, _ = router._load_catalog()
+        now = datetime.now(timezone.utc)
+        local = {"aliases": {"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5"}}
+        published = {"status": "observed", "models": dict(local["aliases"], opus="claude-opus-5-6")}
+        provider = {}
+        probe = {"providers": {"claude": provider}}
+        state = {}
+        outbox = self.root / "private-alerts"
+        def observe(hours):
+            provider["model_freshness"] = cli._claude_freshness(
+                catalog, probe, local, now + timedelta(hours=hours))
+        with mock.patch.object(cli, "_published_claude", return_value=published), \
+                mock.patch.dict(os.environ, {"GRABOWSKI_ALERT_OUTBOX_ROOT": str(outbox)}), \
+                mock.patch("grabowski_alert_outbox.schedule_dispatch", side_effect=[False, True]) as schedule:
+            observe(0)
+            observe(48)
+            self.assertFalse(cli._notify_model_delays(state, probe))
+            self.assertEqual(len(list(outbox.glob("*.json"))), 1)
+            local["aliases"]["opus"] = "claude-opus-5-6"
+            local["qualification_required"] = ["claude-opus-5-6"]
+            observe(49)
+            self.assertEqual(provider["model_freshness"]["gaps"]["opus"]["reason"], "qualification_required")
+            self.assertTrue(cli._notify_model_delays(state, probe))
+            self.assertFalse(cli._notify_model_delays(state, probe))
+            self.assertEqual(schedule.call_count, 2)
+            self.assertEqual(schedule.call_args_list[0], schedule.call_args_list[1])
+            self.assertEqual(len(list(outbox.glob("*.json"))), 1)
+
     def test_local_review_candidates_require_live_picker_and_real_qualification(self):
         catalog, _ = router._load_catalog()
         for family in ("opus", "sonnet"):
@@ -851,6 +880,47 @@ class CodingAgentRouterCliTests(unittest.TestCase):
                          router._route_family("claude-opus-5.6-high"))
         self.assertGreater(router._model_revision({"model": "claude-opus-5.10"}),
                            router._model_revision({"model": "claude-opus-5.6"}))
+
+    def test_candidate_requires_fresh_bound_native_review_and_pool_admission(self):
+        catalog, validation = router._load_catalog()
+        route = next(r for r in catalog["routes"] if r["id"] == "claude-opus-5.6-high")
+        argv = [*route["argv_prefix"], "Review"]
+        auth = {"logged_in": True, "subscription_type": "pro", "auth_method": "claude.ai",
+                "usage_credits_off_confirmed": True}
+        inv = {"status": "observed", "models": {"claude-opus-5-6": ["high"]}}
+        state = {"catalog": {"harnesses": {"claude": {"available": True}},
+                             "providers": {"claude": {"auth": auth, "review_model_inventory": inv}}},
+                 "pools": {"claude-pro": {}}, "catalog_sha256": validation["catalog_sha256"]}
+        for capability in ("any", "review"):
+            with self.assertRaisesRegex(router.CodingAgentRouterError, "bound native review"):
+                router._advisory_route_execution_contract(
+                    route["id"], capability=capability, paid_execution_authorized=False)
+        def defect():
+            return router.claude_review_cost_defect(argv, str(self.root))
+        with mock.patch.object(router, "_load_optional_advisory_state", return_value=(state, None)), \
+                mock.patch.object(router, "_state_catalog_fresh", return_value=True) as fresh, \
+                mock.patch.object(router, "_claude_config_cost_defect", return_value=None), \
+                mock.patch.object(router, "_claude_login_cost_defect", return_value=None) as login:
+            self.assertIsNone(defect())
+            login.assert_called_once()
+            self.assertEqual(router._catalog_route_health(
+                route, catalog, state, current=True, grok_current=False)["status"], "degraded")
+            for pool in ({"status": "blocked"}, {"status": "exhausted"}, {"active_sessions": 1}):
+                state["pools"]["claude-pro"] = pool
+                self.assertIsNotNone(defect())
+            state["pools"]["claude-pro"] = {}
+            auth["usage_credits_off_confirmed"] = False
+            self.assertIsNotNone(defect())
+            auth["usage_credits_off_confirmed"] = True
+            inv["models"] = {}
+            self.assertIsNotNone(defect())
+            inv["models"] = {"claude-opus-5-6": ["high"]}
+            fresh.return_value = False
+            self.assertIsNotNone(defect())
+            fresh.return_value = True
+            state["catalog_sha256"] = "0" * 64
+            self.assertIsNotNone(defect())
+            login.assert_called_once()
 
     def test_catalog_refresh_preserves_claude_denial_and_active_sessions(self):
         for status in ("exhausted", "blocked", "cooldown"):
@@ -2088,6 +2158,7 @@ class CodingAgentRouterCliTests(unittest.TestCase):
             return "/opt/tools/codex" if binary == "codex" else None
 
         with (
+            mock.patch.dict(os.environ, {"GRABOWSKI_CODEX_BIN": ""}),
             mock.patch.object(cli, "_resolve_executable", side_effect=resolve),
             mock.patch.object(
                 cli,
@@ -2098,6 +2169,15 @@ class CodingAgentRouterCliTests(unittest.TestCase):
             versions = cli._binary_versions(catalog)
         self.assertTrue(versions["codex"]["version_ok"])
         run.assert_called_once_with(["/opt/tools/codex", "--version"], catalog)
+        override = "/opt/pinned/reviewer"
+        with (
+            mock.patch.dict(os.environ, {"GRABOWSKI_CODEX_BIN": override}),
+            mock.patch.object(cli, "_resolve_executable", side_effect=lambda b: b if b == override else None),
+            mock.patch.object(cli, "_run_metadata", return_value={"ok": True, "stdout": "codex 2"}) as run,
+        ):
+            versions = cli._binary_versions(catalog)
+        run.assert_called_once_with([override, "--version"], catalog)
+        self.assertEqual(versions["codex"]["binary"], override)
 
     def test_probe_digest_binds_scrub_claim(self) -> None:
         probe = {

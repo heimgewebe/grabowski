@@ -275,6 +275,8 @@ def _binary_versions(catalog: dict[str, Any]) -> dict[str, Any]:
         binary = specification.get("binary")
         if harness == "claude":
             binary = os.environ.get("GRABOWSKI_CLAUDE_BIN") or binary
+        elif harness == "codex":
+            binary = os.environ.get("GRABOWSKI_CODEX_BIN") or binary
         path = _resolve_executable(binary)
         record: dict[str, Any] = {
             "binary": path,
@@ -1370,7 +1372,11 @@ def _claude_freshness(catalog: dict[str, Any], previous: dict[str, Any],
                  if isinstance(old, dict) and old.get("model") == target else None)
         if start is None or start > now:
             start = now
+            initial = reason
+        else:
+            initial = old.get("initial_reason", old.get("reason", reason))
         gaps[family] = {"model": target, "reason": reason, "since": start.isoformat(),
+                        "initial_reason": initial,
                         "overdue": now - start >= timedelta(hours=48)}
     return {"published": published, "gaps": gaps, "execution_authorized": False}
 
@@ -1858,7 +1864,8 @@ def _notify_model_delays(state: dict[str, Any], probe: dict[str, Any]) -> bool:
                     event_class="blocked_operation", producer="coding-agent-probe",
                     subject=f"claude-{family}", correlation_key=f"model-freshness-{family}",
                     deduplication_key=key,
-                    fields={"state": gap["reason"], "operation": "model-qualification"},
+                    fields={"state": "overdue", "operation": "model-qualification",
+                            "initial_reason": gap["initial_reason"], "model": gap["model"] or "unknown"},
                 )
                 if result.get("dispatch_scheduled") is not True:
                     continue

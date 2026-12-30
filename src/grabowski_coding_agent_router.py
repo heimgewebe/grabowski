@@ -1603,8 +1603,8 @@ def _claude_login_cost_defect(
 
 
 def claude_review_cost_defect(command: list[str], cwd: str) -> str | None:
-    """Say why a bound review could cost extra right before its sandbox starts."""
-    catalog, _ = _load_catalog()
+    """Recheck the bound login, costs and candidate admission just before launch."""
+    catalog, validation = _load_catalog()
     routes = [
         route for route in catalog["routes"]
         if route.get("harness") == "claude" and route.get("enabled") is True
@@ -1612,7 +1612,24 @@ def claude_review_cost_defect(command: list[str], cwd: str) -> str | None:
     ]
     if not routes:
         return "no enabled catalog route matches this review"
-    state = _load_state()
+    if any(_unqualified_claude_review(route, catalog) for route in routes):
+        if len(routes) != 1:
+            return "ambiguous qualification route"
+        state, status, _ = _current_contrast_state(catalog, validation, require_grok_auth_identity=False)
+        if state is None:
+            return f"qualification requires a current catalog: {status}"
+        route = routes[0]
+        available, reason = _route_available(route, catalog, state)
+        if not available:
+            return reason
+        if defect := _claude_cost_defect(route, state):
+            return defect
+        for pool_id in _route_quota_pools(route, catalog):
+            allowed, _, _, execution = _pool_gate(pool_id, catalog, state, critical=False)
+            if not (allowed and execution):
+                return "qualification pool admission denied"
+    else:
+        state = _load_state()
     if any(
         _paid_overage_possible(pool_id, state)
         for route in routes for pool_id in _route_quota_pools(route, catalog)
@@ -2912,6 +2929,8 @@ def _advisory_route_execution_contract(
         raise CodingAgentRouterError(
             f"route_id is not an enabled {label} route"
         )
+    if _unqualified_claude_review(route, catalog):
+        raise CodingAgentRouterError("qualification requires a bound native review role")
     paid_only = route.get("paid_only") is True
     if paid_only and route_id not in set(
         catalog["policy"].get("explicit_paid_route_exceptions", [])
@@ -3406,6 +3425,8 @@ def _catalog_route_health(
             defect = _claude_cost_defect(route, state)
             if defect is not None:
                 pending.append(defect)
+            elif _unqualified_claude_review(route, catalog):
+                pending.append("bound review required")
             elif _effective_pool("claude-pro", catalog, state).get("remaining_ratio") is None:
                 reason = "regular subscription attempt permitted; model access and quota unverified"
         if route["harness"] == "codex" and route.get("review_only") is True:
@@ -3622,7 +3643,7 @@ def grabowski_coding_agent_catalog(include_disabled: bool = False) -> dict[str, 
         },
         "claude_model_freshness": (
             state.get("catalog", {}).get("providers", {}).get("claude", {}).get("model_freshness")
-            if _state_catalog_fresh(state) else None
+            if current else None
         ),
         "frontier_model_policy": catalog["policy"].get("frontier_model_policy"),
         "provider_peer_balance": catalog["policy"].get("provider_peer_balance"),
