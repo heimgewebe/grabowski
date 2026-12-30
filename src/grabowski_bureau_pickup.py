@@ -9865,6 +9865,189 @@ def prepared_task_leases(run_id: str, identity: dict, execution: dict) -> list[d
     return stored["lease_snapshots"]
 
 
+
+@contextmanager
+def _interactive_owner_window(
+    run_id: str, snapshots: list[dict[str, Any]], targets: list[str],
+    *, repository: Path, run: dict[str, Any], edits: list,
+):
+    """Reuse the existing Bureau owner. Never acquire a second file lease."""
+    from contextlib import closing
+
+    if RUN_ID_RE.fullmatch(run_id) is None:
+        raise ValueError("invalid interactive run")
+    owner = "bureau-run:" + run_id
+    with closing(resources._database()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        now = resources._now()
+        resources._require_unretired_bureau_owner(db, owner)
+        resources._require_no_bureau_executor(db, owner)
+        work = Path.home() / "repos" / ".bureau-worktrees" / run_id
+        prefix = f"repo:{work}:operation:agent-competition:"
+        if db.execute(
+            "SELECT 1 FROM leases WHERE substr(resource_key,1,?)=? AND expires_at_unix>?",
+            (len(prefix), prefix, now),
+        ).fetchone():
+            raise ValueError("interactive competition still active")
+
+        rows = db.execute(
+            "SELECT * FROM leases WHERE owner_id=? AND expires_at_unix>? ORDER BY resource_key",
+            (owner, now),
+        ).fetchall()
+        keys = [row["resource_key"] for row in rows]
+        expected = resources._normalize_mutation_lease_snapshots(
+            snapshots, expected_owner_id=owner, resource_keys=keys,
+        )
+        if (not rows or min(row["expires_at_unix"] for row in rows) <= now + 60
+                or [resources._release_lease_snapshot(row) for row in rows] != expected):
+            raise ValueError("interactive lease generation changed")
+        # _acquisition_groups always attaches a complete manifest to
+        # broad repository keys. Validate the actual locked row, not a
+        # second connection or the key name alone. Explicit path leases
+        # still require the exact canonical file in _interactive_file_targets.
+        for row in rows:
+            if not edits or row["resource_key"] != f"repo:{repository}":
+                continue
+            metadata = resources._row_metadata(row)
+            if resources._metadata(metadata)[1] != row["metadata_sha256"]:
+                raise ValueError("interactive scope metadata changed")
+            scope = resources._scope_manifest_from_metadata(metadata, required=True)
+            if (scope["repository"] != str(repository)
+                    or scope["worktree"] != str(work)
+                    or scope["task_id"] != run["task_id"]
+                    or scope["branch"] != run["workspace_branch"]
+                    or "write" not in scope["effects"]
+                    or any(not any(path.is_relative_to(base) for base in scope["paths"])
+                           for path, *_ in edits)):
+                raise ValueError("outside interactive repository write scope")
+        resources._check_work_lane_path_scope_conflicts(
+            db, keys=targets, owner=owner, metadata={}, now=now,
+        )
+        for key in targets:
+            if db.execute(
+                "SELECT 1 FROM leases WHERE resource_key=? AND owner_id<>? AND expires_at_unix>?",
+                (key, owner, now),
+            ).fetchone():
+                raise ValueError("foreign interactive path lease")
+        yield
+
+
+def _interactive_file_targets(worktree, repository, keys, changes):
+    """Project only the explicitly leased canonical paths into this checkout."""
+    import grabowski_mcp as editor
+
+    if not isinstance(changes, list) or not 1 <= len(changes) <= 32:
+        raise ValueError("bounded text changes required")
+    result = []
+    paths = set()
+    for change in changes:
+        if not isinstance(change, dict) or set(change) != {"path", "expected_sha256", "content"}:
+            raise ValueError("expected exact text edit")
+        name, digest, text = change["path"], change["expected_sha256"], change["content"]
+        if (not isinstance(name, str) or not name or Path(name).is_absolute()
+                or str(Path(name)) != name or ".." in Path(name).parts or name in (".", "..")
+                or any(part.lower() == ".git" for part in Path(name).parts)
+                or name in paths or not isinstance(text, str) or "\0" in text):
+            raise ValueError("invalid interactive path or text")
+        paths.add(name)
+        canonical = repository / name
+        target = worktree / name
+        if ("repo:" + str(repository) not in keys and "path:" + str(canonical) not in keys):
+            raise ValueError("file is outside the original Bureau scope")
+        if (canonical.resolve() != canonical or target.resolve() != target
+                or not target.parent.is_dir()):
+            raise ValueError("interactive path changed")
+        resolved, exists = editor._resolve_write_target(str(target))
+        if (resolved != target or exists != (digest is not None)
+                or (exists and (not target.is_file() or target.stat().st_nlink != 1
+                                 or editor._sha256(target) != digest))):
+            raise ValueError("interactive file precondition failed")
+        editor._require_mutations_enabled("file_write", path=str(target))
+        result.append((canonical, target, digest, text))
+    return result
+
+
+def apply_interactive_assignment(
+    native: Any, *, run_id: str, worker_id: str, attempt: int, envelope_sha256: str,
+    expected_coordination_sha256: str, expected_leases: list[dict[str, Any]],
+    changes: list[dict[str, Any]] | None = None, return_without_effects: bool = False,
+) -> dict[str, Any]:
+    """Trusted in-process operator only. A return explicitly attests no effects.
+
+    Validate the existing journal and worktree before locking. File edits have
+    individual native rollback receipts. On an exception inspect the original
+    worktree, never replay the batch or treat partial edits as a clean return.
+    """
+    import grabowski_mcp as editor
+
+    if type(return_without_effects) is not bool or return_without_effects != (changes is None):
+        raise ValueError("select either a bounded edit or an explicit no-effect return")
+    status = grabowski_bureau_pickup_status(run_id)
+    coord = status["coordination"]
+    run = dict(coord["run"])
+    run.pop("heartbeat_projection", None)
+    if (type(attempt) is not int or attempt < 1 or not worker_id
+            or status["coordination_sha256"] != expected_coordination_sha256
+            or status["root_binding_source"] != "journal-bound" or not status["journal_available"]
+            or status["registry_binding_sha256"] != native.binding["identity"]["binding_sha256"]
+            or status["coordination_root"] != str(native.root)
+            or status["execution_binding"]["actively_bound"] is not True
+            or status["execution_binding"]["external_binding"]["present"] is not False
+            or (run["run_id"], run["worker_id"], run["attempt"], run["envelope_sha256"])
+            != (run_id, worker_id, attempt, envelope_sha256)
+            or run["state"] != "assigned" or run["error"] is not None or not run["reservations"]
+            or coord["status"] != "coordinated" or coord["blocking"] is not False
+            or coord["lease"]["status"] != "active-bound"
+            or coord["lease"]["binding"]["lease_snapshots"] != expected_leases):
+        raise ValueError("interactive authority changed")
+    native.verify()
+    envelope = native.v2._claim_bound_envelope(native.reader, run_id, envelope_sha256)
+    intent = envelope["claim_intent"]
+    plan = intent["workspace"]
+    root = Path(plan["repository"])
+    checkout = Path.home() / "repos" / ".bureau-worktrees" / run_id
+    keys = [s["resource_key"] for s in expected_leases]
+    if (envelope["task"]["execution"]["mode"] != "interactive-agent"
+            or intent["intent_sha256"] != coord["claim_intent_sha256"]
+            or intent["lease_owner_id"] != "bureau-run:" + run_id
+            or sorted(intent["required_resource_keys"]) != sorted(keys)
+            or root.parent != Path.home() / "repos" or root.resolve(strict=True) != root
+            or str(checkout) != run["workspace_path"] or checkout.resolve(strict=True) != checkout):
+        raise ValueError("unbound interactive checkout")
+    native.workspace(run)
+    store = native.store
+    edits = [] if return_without_effects else _interactive_file_targets(checkout, root, keys, changes)
+    targets = ["path:" + str(path) for item in edits for path in item[:2]]
+    if return_without_effects:
+        _require_terminal_release_authority(status)
+    with _interactive_owner_window(
+        run_id, expected_leases, targets, repository=root, run=run, edits=edits,
+    ):
+        native.workspace(run)
+        if return_without_effects:
+            native.v2.fail_run(
+                store, run_id, "owner returned unstarted interactive assignment",
+                "cancelled", expected_assignment=run,
+            )
+        else:
+            receipts = []
+            with store.immediate() as db:
+                if store._run_on(db, run_id) != run:
+                    raise ValueError("interactive assignment changed before write")
+                if _interactive_file_targets(checkout, root, keys, changes) != edits:
+                    raise ValueError("file scope changed before write")
+                for _, target, digest, text in edits:
+                    if digest is None:
+                        receipt = editor._leased_create_text(target, False, text)
+                    else:
+                        receipt = editor._leased_replace_text(target, True, text, digest)
+                    receipts.append(receipt)
+            return {"status": "edited", "run_id": run_id, "receipts": receipts}
+    # Release only after the terminal CAS. An interrupted release is reconciled
+    # by the existing terminal pickup path and cannot authorize a second claim.
+    return grabowski_bureau_pickup_release(run_id)
+
+
 def server_bureau_run_lease_delegation_evidence(run_id: str) -> dict[str, Any]:
     """Return exact live lease evidence for one actively bound Bureau run."""
     status = grabowski_bureau_pickup_status(run_id)

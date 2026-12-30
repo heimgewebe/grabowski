@@ -51,11 +51,29 @@ class SubscriptionAwareRoutingTests(unittest.TestCase):
                 self.assertIn("no verified zero-cost billing mode", reasons)
 
     def test_existing_free_and_included_pools_keep_their_own_checks(self) -> None:
-        for name in ("openai-agentic", "claude-pro", "opencode-free"):
+        for name in ("openai-agentic", "grok-com", "claude-pro", "opencode-free"):
             with self.subTest(pool=name):
                 state = {"pools": {name: {
                     "verified_at": router._utc_now().isoformat(), "remaining_ratio": 0.9,
                 }}}
+                if name in ("openai-agentic", "grok-com"):
+                    # Quota is independent from the owner's one-time decision.
+                    account = {"account_binding_sha256": "a" * 64}
+                    provider = ("codex" if name == "openai-agentic" else "grok")
+                    login = {"review_model_inventory": account} if provider == "codex" else account
+                    state["catalog"] = {"providers": {provider: login}}
+                    denied = router._pool_gate(name, self.catalog, state, critical=False)
+                    self.assertFalse(denied[0])
+                    self.assertIn("provider did not exclude paid overage", denied[1])
+                    self.assertFalse(denied[3])
+                    proof = {"status": "excluded", "source": "owner-decision",
+                             "observed_at": router._utc_now().isoformat(),
+                             "account_binding_sha256": "b" * 64}
+                    state["provider_paid_overage"] = {name: proof}
+                    mismatch = router._pool_gate(name, self.catalog, state, critical=False)
+                    self.assertFalse(mismatch[0])
+                    self.assertFalse(mismatch[3])
+                    proof.update(account)
                 allowed, _, _, execution = router._pool_gate(
                     name, self.catalog, state, critical=False,
                 )

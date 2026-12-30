@@ -1735,6 +1735,14 @@ class CodingAgentRouterCliTests(unittest.TestCase):
             self.assertIn("grok-com", probe["verified_quota_pools"])
             self.assertEqual(probe["providers"]["grok"]["entitlement_expires_at_unix"], expires_at)
             self.assertIsNone(router._load_state()["pools"]["grok-com"].get("remaining_ratio"))
+            self.assertFalse(router.coding_agent_pre_dispatch_admission(command)["admitted"])
+            state = router._load_state()
+            state.setdefault("provider_paid_overage", {})["grok-com"] = {
+                "status": "excluded", "source": "owner-decision",
+                "observed_at": probe["observed_at"],
+                "account_binding_sha256": probe["providers"]["grok"]["account_binding_sha256"],
+            }
+            cli._atomic_write_private_json(self.state, state)
             admission = router.coding_agent_pre_dispatch_admission(command)
             self.assertTrue(admission["admitted"], admission["quota_pools"])
             contract = router.review_route_execution_contract("grok-4.7-review-high")

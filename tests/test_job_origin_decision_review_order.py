@@ -144,6 +144,148 @@ def _first_review_worker(root, barrier, outcomes, unit):
 
 
 class DecisionReviewLogicalClockTests(unittest.TestCase):
+    def test_conditional_review_cannot_skip_order_or_identity(self):
+        guard = mock.MagicMock()
+        args = dict(unit="grabowski-job-123456abcdef", owner=f"uid:{os.getuid()}",
+                    argv_sha256="e" * 64, notify_on_done={"requested": False, "channels": []},
+                    created_at_unix=1_787_000_000, started_at="2026-09-15T12:00:00Z",
+                    invoker_tool="grabowski_job_start", first_review_only=True, registration=guard)
+        valid = scope(1_787_000_000_000_000_000)
+        with self.assertRaisesRegex(ValueError, "requires order allocation"):
+            job_origin._build_origin(scope=valid, allocate_decision_review_order=False, **args)
+        without_identity = valid.copy()
+        del without_identity["decision_bound_review"]
+        for invalid in (scope(None), without_identity):
+            with self.assertRaisesRegex(ValueError, "requires bound ordering evidence"):
+                job_origin.build_origin(scope=invalid, **args)
+        guard.__enter__.assert_not_called()
+
+    def test_assignment_generation_must_survive_until_first_order_publication(self):
+        import sqlite3
+        from contextlib import closing
+        import grabowski_resources as resources
+
+        run = "BUR-RUN-20261229T172952Z-123456789a"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            work = root / "repos" / ".bureau-worktrees" / run
+            work.mkdir(parents=True)
+            db = root / "state" / "resources.sqlite3"
+            key = "repo:" + str(root / "repos" / "grabowski")
+            owner = "bureau-run:" + run
+            with mock.patch.object(resources, "RESOURCE_DB", db), mock.patch.object(Path, "home", return_value=root):
+                with closing(resources._database()) as conn, conn:
+                    now = resources._now()
+                    conn.execute(
+                        "INSERT INTO leases (resource_key,owner_id,purpose,acquired_at_unix,updated_at_unix,"
+                        "expires_at_unix,metadata_sha256,metadata_json) VALUES (?,?,?,?,?,?,?,?)",
+                        (key, owner, "test", now-5, now-5, now+1800, "a"*64, "{}"),
+                    )
+                    snapshot = resources._release_lease_snapshot(conn.execute("SELECT * FROM leases").fetchone())
+
+                def allocate(expected, seconds=900):
+                    guard = resources.hold_bureau_review_lease(
+                        expected, repo=REPO, workspace=work, runtime_seconds=seconds,
+                    )
+                    return job_origin.build_origin(
+                        unit="grabowski-job-123456789abc", owner=f"uid:{os.getuid()}", argv_sha256="e"*64,
+                        scope=scope(1_900_000_000_100_000_000), notify_on_done={"requested": False, "channels": []},
+                        created_at_unix=1_900_000_000, started_at="2030-03-17T17:46:40Z",
+                        invoker_tool="grabowski_job_start", first_review_only=True, registration=guard,
+                        jobs_root=root / "jobs", order_root=root / "order",
+                    )
+
+                bureau = root / ".local/state/bureau/bureau.sqlite3"
+                bureau.parent.mkdir(parents=True)
+                with closing(sqlite3.connect(bureau)) as state, state:
+                    state.execute("PRAGMA journal_mode=WAL")
+                    state.execute("CREATE TABLE runs(run_id, workspace_path, state, error, "
+                                  "external_system, external_id, external_state)")
+                    state.execute("CREATE TABLE reservations(run_id)")
+                    state.execute("INSERT INTO runs VALUES (?,?,'assigned',NULL,NULL,NULL,NULL)",
+                                  (run, str(work)))
+                    state.execute("INSERT INTO reservations VALUES (?)", (run,))
+
+                with self.assertRaises(PermissionError):
+                    allocate(snapshot, 1800)
+                with self.assertRaises(ValueError):
+                    allocate(dict(snapshot, owner_id="bureau-run:" + run[:-1] + "b"))
+                # Same owner and expiry, different generation after Penny's last read.
+                with closing(sqlite3.connect(db)) as conn, conn:
+                    conn.execute("UPDATE leases SET acquired_at_unix=?, updated_at_unix=?", (now, now))
+                with self.assertRaises(PermissionError):
+                    allocate(snapshot)
+                current = dict(snapshot, acquired_at_unix=now, updated_at_unix=now)
+                keys = [f"path:{root}/candidate",
+                        f"repo:{work}:operation:agent-competition:isolated"]
+                (root / "candidate").mkdir()
+                def reserve(expected):
+                    return resources.require_bureau_competition_lease(
+                        expected, repo=REPO, workspace=work, runtime_seconds=780, keys=keys,
+                    )
+                def acquire():
+                    return resources.acquire_resources(
+                        "task:" + "1"*24, list(reversed(keys)), purpose="persistent task " + "1"*24,
+                        ttl_seconds=780, metadata={"task_id": "1"*24},
+                    )
+                with self.assertRaisesRegex(PermissionError, "lease changed") as raised:
+                    with reserve(snapshot), resources.competition_lease_pair(keys) as attempt:
+                        acquire()
+                self.assertIs(attempt.refusal, raised.exception)
+                self.assertFalse(attempt.generation_checked)
+                # Simulate the durable gap after a terminal CAS and before
+                # lease cleanup, including a process exit in that interval.
+                with closing(sqlite3.connect(bureau)) as state, state:
+                    state.execute("UPDATE runs SET state='cancelled'")
+                    state.execute("DELETE FROM reservations")
+                with self.assertRaises(resources.BureauLeaseChanged):
+                    allocate(current)
+                with self.assertRaises(resources.BureauLeaseChanged) as cancelled:
+                    with reserve(current), resources.competition_lease_pair(keys) as attempt:
+                        acquire()
+                self.assertIs(attempt.refusal, cancelled.exception)
+                self.assertFalse(attempt.generation_checked)
+                with closing(sqlite3.connect(bureau)) as state, state:
+                    state.execute("UPDATE runs SET state='assigned'")
+                with self.assertRaises(resources.BureauLeaseChanged):
+                    allocate(current)
+                with closing(sqlite3.connect(bureau)) as state, state:
+                    state.execute("INSERT INTO reservations VALUES (?)", (run,))
+                with self.assertRaises(PermissionError) as fault:
+                    with reserve(current), resources.competition_lease_pair(keys) as attempt:
+                        with mock.patch.object(resources, "_check_bureau_generation",
+                                               side_effect=PermissionError("read failed")):
+                            acquire()
+                self.assertIsNone(attempt.refusal)
+                self.assertNotIsInstance(fault.exception, resources.BureauLeaseChanged)
+                with self.assertRaisesRegex(PermissionError, "reservation changed"):
+                    with reserve(current), resources.competition_lease_pair(keys[:1]):
+                        pass
+                with self.assertRaisesRegex(PermissionError, "lease not checked"):
+                    with reserve(current), resources.competition_lease_pair(keys):
+                        pass
+                with closing(sqlite3.connect(db)) as conn:
+                    self.assertEqual(conn.execute("SELECT COUNT(*) FROM leases").fetchone()[0], 1)
+                with reserve(current), resources.competition_lease_pair(keys):
+                    self.assertEqual(len(acquire()["leases"]), 2)
+                self.assertIsNone(resources._competition_pair.get()[1])
+                publish = job_origin._write_decision_review_order_state
+
+                def race(*args, **kwargs):
+                    with closing(sqlite3.connect(db, timeout=0)) as competing:
+                        with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                            competing.execute("DELETE FROM leases")
+                    publish(*args, **kwargs)
+
+                with mock.patch.object(job_origin, "_write_decision_review_order_state", side_effect=race) as write:
+                    allocate(current)
+                    write.assert_called_once()
+                # Publication survives a lost response. No retry, even after release.
+                with closing(sqlite3.connect(db, timeout=0)) as conn, conn:
+                    self.assertEqual(conn.execute("DELETE FROM leases WHERE resource_key=?", (key,)).rowcount, 1)
+                with self.assertRaisesRegex(ValueError, "reconcile"):
+                    allocate(current)
+
     def test_two_processes_only_one_first_review_even_before_job_publication(self):
         # Both processes see an empty jobs directory. Only the existing order
         # point survives a crash between allocation and publishing the origin.
