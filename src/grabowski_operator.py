@@ -8566,8 +8566,9 @@ def _start_job(
         started_at=now_iso,
         invoker_tool=invoker_tool,
         order_root=STATE_DIR / "decision-review-order",
-        first_review_only=first_review_only,
         jobs_root=JOBS_DIR,
+        # Ordinary jobs keep the previous calling convention across a refresh.
+        **({"first_review_only": True} if first_review_only else {}),
     )
     if deployment_observer_request is not None:
         if not allow_reserved_runtime_deploy or finalization_expected_head is None:
