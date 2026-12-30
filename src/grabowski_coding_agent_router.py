@@ -3452,11 +3452,35 @@ def _claude_measurement_defect(pool_id: str, state: dict[str, Any]) -> str | Non
     return None
 
 
+def subscription_cost_binding(pool_id: str, state: dict[str, Any]) -> str | None:
+    """Reuse the owner decision in the native overage record, never a quota."""
+    provider = {"grok-com": "grok", "openai-agentic": "codex"}.get(pool_id)
+    if not provider:
+        return None
+    try:
+        record = state["provider_paid_overage"][pool_id]
+        login = state["catalog"]["providers"][provider]
+        if provider == "codex":
+            login = login["review_model_inventory"]
+        account = login["account_binding_sha256"]
+        if (isinstance(account, str) and re.fullmatch("[a-f0-9]{64}", account)
+                and record["status"] == "excluded"
+                and record["source"] == "owner-decision"
+                and record["account_binding_sha256"] == account
+                and _parse_time(record["observed_at"]) is not None):
+            return account
+    except (KeyError, TypeError, ValueError, AttributeError):
+        pass
+    return None
+
+
 def _paid_overage_possible(pool_id: str, state: dict[str, Any]) -> bool:
     """A provider's overage warning holds until a newer event excludes it.
 
     A record that cannot be read counts as a warning.
     """
+    if pool_id in {"grok-com", "openai-agentic"}:
+        return subscription_cost_binding(pool_id, state) is None
     overage = state.get("provider_paid_overage")
     if not isinstance(overage, dict):
         return overage is not None and (pool_id in CLAUDE_EVENT_POOLS or pool_id == "grok-com")

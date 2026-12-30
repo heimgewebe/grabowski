@@ -2304,7 +2304,7 @@ def _set_quota_locked(
             "reset_at",
         ):
             pool.pop(field, None)
-        if router._paid_overage_possible(arguments.pool, state):
+        if arguments.pool in router.CLAUDE_EVENT_POOLS and router._paid_overage_possible(arguments.pool, state):
             # The owner has settled it now, so a delayed older event cannot undo it.
             if not isinstance(state["provider_paid_overage"], dict):
                 raise CodingAgentRouterCliError("provider paid overage state is invalid")

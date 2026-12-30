@@ -149,6 +149,11 @@ class CodingAgentRouterTests(unittest.TestCase):
         return {
             "schema_version": 2,
             "updated_at": timestamp,
+            "provider_paid_overage": {
+                pool: {"source": "owner-decision", "status": "excluded",
+                       "observed_at": timestamp, "account_binding_sha256": binding}
+                for pool, binding in (("grok-com", "a" * 64), ("openai-agentic", "b" * 64))
+            },
             "catalog_sha256": router._canonical_sha256(self.catalog),
             "catalog": {
                 "schema_version": 2,
@@ -159,6 +164,7 @@ class CodingAgentRouterTests(unittest.TestCase):
                 },
                 "providers": {
                     "codex": {
+                        "review_model_inventory": {"account_binding_sha256": "b" * 64},
                         "models": [
                             route["model"]
                             for route in routes
@@ -184,6 +190,7 @@ class CodingAgentRouterTests(unittest.TestCase):
                         "model_args": sorted(set(agy_model_args)),
                     },
                     "grok": {
+                        "account_binding_sha256": "a" * 64,
                         "logged_in": True,
                         "auth_file_identity_sha256": router._grok_auth_file_identity(),
                         "models": sorted(set(grok_models)),
@@ -232,6 +239,21 @@ class CodingAgentRouterTests(unittest.TestCase):
             },
         }
 
+    def test_owner_cost_exclusion_is_not_inferred_from_an_empty_pool(self):
+        for pool, other in (("grok-com", "openai-agentic"), ("openai-agentic", "grok-com")):
+            for changed in (None, {}, {"status": "excluded"}, {"status": "possible"},
+                            {"account_binding_sha256": "c" * 64}, {"source": "quota"}):
+                state = self._fresh_state()
+                records = state["provider_paid_overage"]
+                if changed is None:
+                    records.pop(pool)
+                elif changed in ({}, {"status": "excluded"}):
+                    records[pool] = changed
+                else:
+                    records[pool].update(changed)
+                self.assertTrue(router._paid_overage_possible(pool, state))
+                self.assertFalse(router._paid_overage_possible(other, state))
+
     def _write_state(self) -> None:
         self.state_path.write_text(
             json.dumps(self.state, sort_keys=True, indent=2) + "\n", encoding="utf-8"
@@ -242,7 +264,8 @@ class CodingAgentRouterTests(unittest.TestCase):
         versions = {"gpt-6.3-astra", "gpt-6.1-terra", "gpt-6-luna"}
         routes = [r for r in self.catalog["routes"] if r["model"] in versions]
         self.assertEqual(len(routes), 7)
-        inventory = {"status": "observed", "remote_usage_authenticated": True,
+        inventory = {"account_binding_sha256": "b" * 64, "status": "observed",
+                     "inventory_observed_at": self.state["catalog"]["observed_at"], "remote_usage_authenticated": True,
                      "models": {name: ["low", "medium", "high", "xhigh"] for name in versions}}
         for r in routes:
             with self.subTest(route=r["id"]):
@@ -572,6 +595,8 @@ class CodingAgentRouterTests(unittest.TestCase):
     def test_catalog_route_health_projects_current_native_admission(self) -> None:
         providers = self.state["catalog"]["providers"]
         providers["codex"]["review_model_inventory"] = {
+            "account_binding_sha256": "b" * 64,
+            "inventory_observed_at": self.state["catalog"]["observed_at"],
             "status": "observed",
             "remote_usage_authenticated": True,
             "models": {"gpt-6.2-sol": ["medium", "high", "xhigh"]},
@@ -602,6 +627,8 @@ class CodingAgentRouterTests(unittest.TestCase):
                       selected["claude-sonnet-5.5-review-high"]["runtime_admission"]["reason"])
 
         providers["codex"]["review_model_inventory"] = {
+            "account_binding_sha256": "b" * 64,
+            "inventory_observed_at": self.state["catalog"]["observed_at"],
             "status": "unavailable", "reason": "remote_quota_exhausted",
         }
         self._write_state()
@@ -3731,7 +3758,7 @@ class ClaudeProviderEventTests(unittest.TestCase):
                 self.assertTrue(router._paid_overage_possible(
                     "claude-pro", {"provider_paid_overage": {"claude-pro": record}}))
         self.assertTrue(router._paid_overage_possible("claude-pro", {"provider_paid_overage": []}))
-        self.assertFalse(router._paid_overage_possible(
+        self.assertTrue(router._paid_overage_possible(
             "openai-agentic", {"provider_paid_overage": []}))
         self.state["provider_paid_overage"] = {
             "claude-pro": {"status": "possible", "observed_at": moment}}
