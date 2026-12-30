@@ -43,6 +43,37 @@ class PreparedSandboxCommand:
 ANTIGRAVITY_PROFILE = "antigravity-cli-readonly-auth-v1"
 ANTIGRAVITY_SANDBOX_EXECUTABLE = Path("/opt/grabowski-external/agy")
 ANTIGRAVITY_SANDBOX_CONFIG_DIR = Path("/tmp/.gemini/antigravity-cli")
+ANTIGRAVITY_SANDBOX_SETTINGS = ANTIGRAVITY_SANDBOX_CONFIG_DIR / "settings.json"
+_MAX_ANTIGRAVITY_SETTINGS_BYTES = 64 * 1024
+_ANTIGRAVITY_SESSION_OVERRIDES = frozenset({"--settings", "--server", "--remote-agent", "--remote-control"})
+# Give agy the checked settings even if the host CLI saves new settings before
+# bubblewrap mounts them. The OAuth file continues to be bound directly RO.
+_ANTIGRAVITY_SETTINGS_LAUNCH_SOURCE = """\
+import fcntl
+import hashlib
+import os
+import sys
+
+index, limit = int(sys.argv[1]), int(sys.argv[2])
+expected, controls = sys.argv[3], sys.argv[4:]
+try:
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(controls[index + 1], flags), "rb") as handle:
+        raw = handle.read(limit + 1)
+    if len(raw) > limit or hashlib.sha256(raw).hexdigest() != expected:
+        raise SystemExit("Antigravity settings changed before sandbox launch")
+    fd = os.memfd_create("grabowski-antigravity-settings", os.MFD_ALLOW_SEALING)
+    if os.write(fd, raw) != len(raw):
+        raise OSError("short settings snapshot")
+    os.lseek(fd, 0, os.SEEK_SET)
+    fcntl.fcntl(fd, fcntl.F_ADD_SEALS,
+                fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
+    os.set_inheritable(fd, True)
+    controls[index:index + 2] = ["--perms", "0400", "--ro-bind-data", str(fd)]
+    os.execv(controls[0], controls)
+except OSError:
+    raise SystemExit("Antigravity settings snapshot unavailable") from None
+"""
 CLAUDE_PROFILE = "claude-cli-readonly-auth-v1"
 CLAUDE_SANDBOX_EXECUTABLE = Path("/opt/grabowski-external/claude")
 CLAUDE_SANDBOX_CONFIG_DIR = Path("/tmp/.claude")
@@ -332,12 +363,64 @@ def _antigravity_sandbox_auth_files(auth_root: Path) -> tuple[Path, Path]:
     token = _private_regular_file(
         root / "antigravity-oauth-token", "Antigravity OAuth token"
     )
-    settings = _private_regular_file(root / "settings.json", "Antigravity settings")
+    try:
+        settings = _private_regular_file(root / "settings.json", "Antigravity settings")
+    except OSError:
+        raise AgentSandboxError("Antigravity settings are unavailable") from None
+    _antigravity_subscription_settings(settings)
     return token, settings
+
+
+def _unique_antigravity_settings(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    settings = dict(pairs)
+    if len(settings) != len(pairs):
+        raise ValueError("duplicate Antigravity settings key")
+    return settings
+
+
+def _invalid_antigravity_setting(_value: str) -> object:
+    raise ValueError("non-JSON Antigravity setting")
+
+
+def _antigravity_subscription_settings(path: Path) -> bytes:
+    try:
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(path, flags), "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                    or info.st_nlink != 1 or info.st_mode & 0o077):
+                raise ValueError("unsafe settings")
+            raw = handle.read(_MAX_ANTIGRAVITY_SETTINGS_BYTES + 1)
+        if len(raw) > _MAX_ANTIGRAVITY_SETTINGS_BYTES:
+            raise ValueError("oversized settings")
+        settings = json.loads(
+            raw.decode("utf-8"), object_pairs_hook=_unique_antigravity_settings,
+            parse_constant=_invalid_antigravity_setting,
+        )
+    except (OSError, ValueError, RecursionError):
+        raise AgentSandboxError("Antigravity settings are unreadable or invalid") from None
+    if not isinstance(settings, dict) or settings.get("useG1Credits") is not False:
+        raise AgentSandboxError("Antigravity requires useG1Credits=false")
+    if (settings.get("modelProvider", "") != ""
+            or any(key in settings for key in ("gcp", "customModelsConfig"))):
+        raise AgentSandboxError("Antigravity requires subscription billing without API overrides")
+    if settings.get("sharedServer", "off") != "off":
+        raise AgentSandboxError("Antigravity requires an isolated local session")
+    return raw
+
+
+def resolve_antigravity_executable(binary: str = "agy") -> Path:
+    return _owner_controlled_executable(
+        os.environ.get("GRABOWSKI_ANTIGRAVITY_BIN") or binary,
+        "Antigravity executable",
+        allow_immutable_nix_package=True,
+    )
 
 
 def _antigravity_command_for_headless_execution(command: list[str]) -> tuple[str, ...]:
     """Turn the catalogued one-prompt Antigravity route into print mode."""
+    if any(argument.partition("=")[0] in _ANTIGRAVITY_SESSION_OVERRIDES for argument in command[1:]):
+        raise AgentSandboxError("Antigravity session override can supersede checked settings")
     if len(command) == 4 and command[1] == "--model" and not command[-1].startswith("-"):
         return (*command[:-1], "--print", command[-1])
     return tuple(command)
@@ -463,11 +546,7 @@ def prepare_external_agent_command(
         return PreparedSandboxCommand(tuple(command))
     if executable_name == "agy":
         antigravity_command = _antigravity_command_for_headless_execution(command)
-        executable_override = os.environ.get("GRABOWSKI_ANTIGRAVITY_BIN")
-        executable = _owner_controlled_executable(
-            executable_override or command[0], "Antigravity executable",
-            allow_immutable_nix_package=True,
-        )
+        executable = resolve_antigravity_executable(command[0])
         auth_root = Path(
             os.environ.get(
                 "GRABOWSKI_ANTIGRAVITY_AUTH_ROOT",
@@ -483,7 +562,7 @@ def prepare_external_agent_command(
                     token,
                     ANTIGRAVITY_SANDBOX_CONFIG_DIR / "antigravity-oauth-token",
                 ),
-                (settings, ANTIGRAVITY_SANDBOX_CONFIG_DIR / "settings.json"),
+                (settings, ANTIGRAVITY_SANDBOX_SETTINGS),
             ),
             extra_directories=(
                 Path("/opt"),
@@ -834,7 +913,7 @@ def safe_git_snapshot_filter_effect(
 def runtime_sandbox_argv(
     arguments: list[str], *, codex_metadata_maintenance: bool = False
 ) -> list[str]:
-    """Pin bubblewrap; serialize Codex *before* mounting the current auth inode.
+    """Pin bubblewrap and bind the checked settings or serialized credentials.
 
     Only fixed, metadata-only app-server inventory may mount its dedicated
     owner-private home for native atomic replacement. Model sandboxes continue
@@ -859,6 +938,14 @@ def runtime_sandbox_argv(
     if not auth_mounts:
         if codex_metadata_maintenance or _CODEX_AUTH_SERIALIZED_LAUNCH_SOURCE in inner:
             raise AgentSandboxError("Codex dedicated auth mount is missing")
+        for index in range(1, len(controls) - 2):
+            if controls[index] == "--ro-bind" and controls[index + 2] == str(ANTIGRAVITY_SANDBOX_SETTINGS):
+                raw = _antigravity_subscription_settings(Path(controls[index + 1]))
+                return [
+                    str(sandbox_python_executable()), "-I", "-S", "-c",
+                    _ANTIGRAVITY_SETTINGS_LAUNCH_SOURCE, str(index),
+                    str(_MAX_ANTIGRAVITY_SETTINGS_BYTES), hashlib.sha256(raw).hexdigest(), *result,
+                ]
         return result
     prefix = [
         str(sandbox_python_executable()), "-I", "-S", "-c",

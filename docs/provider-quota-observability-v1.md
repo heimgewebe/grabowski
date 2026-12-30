@@ -41,7 +41,17 @@ Die Beobachtung wird SHA-256-gebunden und über den bestehenden `agent-route set
 
 ## Andere Provider
 
-Grok, Antigravity, Jules, OpenCode und OpenHands liefern in den aktuell installierten, metadata-only verwendbaren Oberflächen keine belastbare Restquote samt Resetzeit. Für diese Pools wird deshalb kein synthetischer Wert geschrieben. Ihr Zustand bleibt `opaque` beziehungsweise `unknown`, bis ein gleichwertiges Provider-Receipt verfügbar ist.
+Für Grok, Jules, OpenCode und OpenHands ist hier keine native Messung von Restquote und Resetzeit hinterlegt. Der Zustand bleibt `opaque` beziehungsweise `unknown`, bis belastbare Anbieterwerte vorliegen.
+
+### Antigravity CLI
+
+Die bestehende Katalogsonde nutzt `agy models` und `agy usage --json` in der Antigravity-Sandbox. Sie prüft die Bindung an dieselben Dateien über Dateimetadaten. Für `usage` verlangt sie `SUCCESS`, null Turns und null Tokens in allen fünf Zählern. Der beobachtete Modellparameter muss exakt in der authentifizierten Modellliste stehen.
+
+Für `antigravity-gemini` liefert die Gruppe `Gemini Models` die Buckets `gemini-weekly` und `gemini-5h`. Beide brauchen eine numerische Restquote zwischen 0 und 1 sowie einen zukünftigen Reset mit Zeitzone. Der Router verwendet die kleinere Restquote samt zugehörigem Reset. Bei Gleichstand zählt der spätere Reset. Null bedeutet `exhausted`. Fehlende, mehrdeutige, ungültige oder abgelaufene Fenster ergeben `unknown`. Auch beim Lesen des Router-State prüft der Router beide Fenster und das Alter der Sonde erneut.
+
+Im Metadatenlauf `eef9a9c2bf884ad780456333` vom 30.12.2026 meldete `agy` 1.5.29 für beide Gemini-Fenster 100 Prozent. Die gemeldeten Resets waren `2027-01-06T16:05:17Z` für die Woche und `2026-12-30T21:05:17Z` für fünf Stunden. Die Kontingente für Drittanbieter enthielten keine Resetzeit. `antigravity-account` umfasst weitere Modellgruppen und Jules, daher bleibt seine Gesamtquote aus dieser Sonde unbekannt.
+
+Die Sonde akzeptiert den vorhandenen Binär-Override `GRABOWSKI_ANTIGRAVITY_BIN` innerhalb der bestehenden Vertrauensprüfung für ausführbare Dateien. Die Sandbox verlangt ein explizites boolesches `useG1Credits=false` und sperrt API-Abrechnung, `--settings` und die Übergabe an gemeinsam genutzte oder entfernte Sitzungen. Sie mountet die geprüften Einstellungen schreibgeschützt und bindet die OAuth-Datei direkt schreibgeschützt ein. Die bereinigte Umgebung enthält keine API-Schlüssel. Google beschreibt das Basiskontingent und die optionalen Overages in der [Tarifdokumentation](https://antigravity.google/docs/plans/) und den Schalter in den [CLI-Einstellungen](https://antigravity.google/docs/settings/).
 
 ### Claude Code: Rate-Limit-Ereignis des Anbieters
 

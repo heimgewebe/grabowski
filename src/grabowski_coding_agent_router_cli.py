@@ -23,6 +23,7 @@ import tempfile
 import time
 from typing import Any
 
+import grabowski_agent_sandbox as sandbox
 import grabowski_coding_agent_router as router
 from grabowski_codex_preflight import (
     CodexPreflightDenied,
@@ -51,6 +52,7 @@ PROBE_VERIFIABLE_QUOTA_POOLS = (
     "opencode-free",
     "openhands-account",
 )
+ANTIGRAVITY_METADATA_COMMANDS = frozenset({("--version",), ("models",), ("usage", "--json")})
 SENSITIVE_PROBE_FIELD_TOKENS = (
     "password",
     "passwd",
@@ -256,11 +258,44 @@ def _run_harness_metadata(
     return _run_metadata([executable, *arguments], catalog)
 
 
+def _antigravity_metadata(
+    executable: str, catalog: dict[str, Any], commands: tuple[tuple[str, ...], ...],
+) -> list[dict[str, Any]]:
+    """Use the same sandbox admission and login for the fixed metadata commands."""
+
+    if not commands or any(arguments not in ANTIGRAVITY_METADATA_COMMANDS for arguments in commands):
+        return []
+
+    def binding(path: Path) -> tuple[int, ...]:
+        info = path.lstat()
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    try:
+        prepared = sandbox.prepare_external_agent_command(["agy", *commands[0]])
+        if prepared.extra_read_only[0][0] != Path(executable):
+            return []
+        sources = [source for source, _ in prepared.extra_read_only]
+        before = [binding(source) for source in sources]
+        with tempfile.TemporaryDirectory(prefix="grabowski-agy-metadata-") as directory:
+            results = []
+            for arguments in commands:
+                argv = sandbox.runtime_sandbox_argv(sandbox.minimal_sandbox_argv(
+                    workspace=Path(directory),
+                    command=[prepared.command[0], *arguments],
+                    workspace_writable=False,
+                    extra_read_only=prepared.extra_read_only,
+                    extra_directories=prepared.extra_directories,
+                ))
+                results.append(_run_metadata(argv, catalog))
+        return results if before == [binding(source) for source in sources] else []
+    except (OSError, RuntimeError):
+        return []
+
+
 def _binary_versions(catalog: dict[str, Any]) -> dict[str, Any]:
     commands = {
         "codex": ["--version"],
         "claude": ["--version"],
-        "antigravity": ["--version"],
         "opencode": ["--version"],
         "openhands": ["--version"],
         "grok": ["--version"],
@@ -273,6 +308,20 @@ def _binary_versions(catalog: dict[str, Any]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for harness, specification in catalog["harnesses"].items():
         binary = specification.get("binary")
+        if harness == "antigravity":
+            try:
+                path = str(sandbox.resolve_antigravity_executable(binary)) if isinstance(binary, str) else None
+            except (OSError, RuntimeError):
+                path = None
+            native = _antigravity_metadata(path, catalog, (("--version",),)) if path is not None else []
+            version = native[0] if native else {}
+            number = re.search(r"\b[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}\b", str(version.get("stdout", "")))
+            result[harness] = {
+                "binary": path, "available": path is not None,
+                "version_ok": version.get("ok") is True and number is not None,
+                "version": [number[0]] if version.get("ok") is True and number is not None else [],
+            }
+            continue
         if harness == "claude":
             binary = os.environ.get("GRABOWSKI_CLAUDE_BIN") or binary
         elif harness == "codex":
@@ -789,6 +838,64 @@ def _antigravity_models_from_output(
     catalog: dict[str, Any], stdout: str
 ) -> list[str]:
     return _antigravity_model_inventory_from_output(catalog, stdout)["models"]
+
+
+def _antigravity_usage_from_output(stdout: str, *, now: datetime) -> dict[str, Any] | None:
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        value = dict(pairs)
+        if len(pairs) != len(value):
+            raise ValueError("duplicate key in Antigravity usage")
+        return value
+
+    try:
+        envelope = json.loads(stdout, object_pairs_hook=unique_object)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(envelope, dict) or envelope.get("status") != "SUCCESS":
+        return None
+    turns = envelope.get("num_turns")
+    usage = envelope.get("usage")
+    if type(turns) is not int or turns != 0 or not isinstance(usage, dict):
+        return None
+    for field in ("input_tokens", "output_tokens", "thinking_tokens", "cache_read_tokens", "total_tokens"):
+        count = usage.get(field)
+        if type(count) is not int or count != 0:
+            return None
+    command = envelope.get("command")
+    data = command.get("data") if isinstance(command, dict) else None
+    groups = data.get("groups") if isinstance(data, dict) else None
+    if not isinstance(groups, list):
+        return None
+    gemini = [group for group in groups if isinstance(group, dict) and group.get("name") == "Gemini Models"]
+    if len(gemini) != 1:
+        return None
+    return router.project_antigravity_gemini_quota(gemini[0].get("buckets"), now=now)
+
+
+def _antigravity_probe(harness: dict[str, Any], catalog: dict[str, Any]) -> dict[str, Any]:
+    provider = {
+        "available": harness.get("available") is True,
+        "authenticated": False,
+        "models": [],
+        "model_args": [],
+        "gemini_quota": None,
+    }
+    executable = harness.get("binary")
+    if not isinstance(executable, str) or not provider["available"]:
+        return provider
+    observed = _antigravity_metadata(executable, catalog, (("models",), ("usage", "--json")))
+    if len(observed) != 2 or observed[0].get("ok") is not True:
+        return provider
+    models, usage = observed
+    provider.update(_antigravity_model_inventory_from_output(catalog, str(models.get("stdout", ""))))
+    now = router._utc_now()
+    quota = _antigravity_usage_from_output(str(usage.get("stdout", "")), now=now) if usage.get("ok") is True else None
+    if quota is not None:
+        provider["authenticated"] = True
+        provider["gemini_quota"] = {
+            **quota, "source": router.ANTIGRAVITY_GEMINI_QUOTA_SOURCE, "observed_at": now.isoformat(),
+        }
+    return provider
 
 
 def _grok_models_from_output(
@@ -1466,21 +1573,7 @@ def _probe(
             datetime.now(timezone.utc),
         )
 
-    antigravity = _run_harness_metadata(
-        harnesses, "antigravity", ["models"], catalog
-    )
-    antigravity_inventory = (
-        _antigravity_model_inventory_from_output(
-            catalog, str(antigravity.get("stdout", ""))
-        )
-        if antigravity.get("ok") is True
-        else {"models": [], "model_args": []}
-    )
-    providers["antigravity"] = {
-        "available": harnesses.get("antigravity", {}).get("available") is True,
-        **antigravity_inventory,
-        "legacy_state_key": "agy",
-    }
+    providers["antigravity"] = _antigravity_probe(harnesses.get("antigravity", {}), catalog)
     opencode = _run_harness_metadata(harnesses, "opencode", ["models"], catalog)
     opencode_models = (
         [line.strip() for line in str(opencode.get("stdout", "")).splitlines() if line.strip()]

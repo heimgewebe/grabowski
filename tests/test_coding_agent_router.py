@@ -179,6 +179,7 @@ class CodingAgentRouterTests(unittest.TestCase):
                         ],
                     },
                     "antigravity": {
+                        "authenticated": True,
                         "models": sorted(set(agy_models)),
                         "model_args": sorted(set(agy_model_args)),
                     },
@@ -2156,6 +2157,81 @@ class CodingAgentRouterTests(unittest.TestCase):
         self.assertFalse(available)
         self.assertEqual(reason, "Antigravity route model identity is unverified")
 
+    def test_antigravity_neon_is_exact_metadata_only(self) -> None:
+        routes = router._route_map(self.catalog)
+        models = [f"gemini-4-neon-{effort}" for effort in ("low", "medium", "high", "xhigh")]
+        for model in models:
+            with self.subTest(model=model):
+                route = routes[f"antigravity-{model}"]
+                self.assertEqual(route["model"], model)
+                self.assertEqual(route["argv_prefix"], ["agy", "--model", model])
+                self.assertFalse(route["enabled"])
+                self.assertFalse(route.get("review_only", False))
+                self.assertIsNone(self.catalog["models"][model].get("quality_prior_class"))
+                with self.assertRaisesRegex(router.CodingAgentRouterError, "enabled contrast route"):
+                    router.contrast_route_execution_contract(route["id"])
+
+        state = self._fresh_state()
+        provider = state["catalog"]["providers"]["antigravity"]
+        route = routes["antigravity-gemini-4-neon-high"]
+        provider.update(authenticated=False, models=models, model_args=models)
+        self.assertFalse(router._route_available(route, self.catalog, state)[0])
+        provider.update(authenticated=True, model_args=["gemini-4-neon-xhigh"])
+        self.assertFalse(router._route_available(route, self.catalog, state)[0])
+        provider["model_args"] = models
+        self.assertTrue(router._route_available(route, self.catalog, state)[0])
+
+        for legacy_id in ("antigravity-gemini-pro-review-high", "antigravity-gemini-flash-high"):
+            legacy = routes[legacy_id]
+            self.assertFalse(legacy["enabled"])
+            self.assertFalse(router._route_available(legacy, self.catalog, state)[0])
+
+    def test_antigravity_observes_gemini_quota_without_promoting_parent_or_third_party_pools(self) -> None:
+        now = datetime(2026, 12, 30, 16, 5, 17, tzinfo=timezone.utc)
+        state = self._fresh_state()
+        state["pools"] = {}
+        state["catalog"]["observed_at"] = now.isoformat()
+        provider = state["catalog"]["providers"]["antigravity"]
+        provider["gemini_quota"] = {
+            "source": "agy-usage-json", "observed_at": now.isoformat(),
+            "buckets": [
+                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.6,
+                 "reset_time": "2027-01-06T16:05:17Z"},
+                {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.4,
+                 "reset_time": "2026-12-30T21:05:17Z"},
+            ],
+        }
+        with mock.patch.object(router, "_utc_now", return_value=now):
+            pool = router._effective_pool("antigravity-gemini", self.catalog, state)
+            view = router._quota_view(pool, pool["_quota_observation"], current=True)
+            self.assertEqual(view["quota_status"], "measured")
+            self.assertEqual(view["source"], "agy-usage-json")
+            self.assertEqual(view["limiting_window"], "gemini-5h")
+            self.assertEqual(view["remaining_ratio"], 0.4)
+            self.assertEqual(view["reset_at"], "2026-12-30T21:05:17+00:00")
+            for other in ("antigravity-account", "antigravity-claude", "antigravity-gptoss", "jules-account"):
+                other_pool = router._effective_pool(other, self.catalog, state)
+                self.assertEqual(router._quota_view(other_pool, None, current=True)["quota_status"], "unknown")
+                self.assertFalse(router._pool_gate(other, self.catalog, state, critical=False)[3])
+
+            # Even the non-limiting window must have a current measured reset.
+            provider["gemini_quota"]["buckets"][0]["reset_time"] = now.isoformat()
+            state["pools"]["antigravity-gemini"] = {"status": "available", "remaining_ratio": 1}
+            pool = router._effective_pool("antigravity-gemini", self.catalog, state)
+            self.assertEqual(pool["status"], "unknown")
+            self.assertIsNone(pool.get("remaining_ratio"))
+            self.assertFalse(router._pool_gate("antigravity-gemini", self.catalog, state, critical=False)[3])
+
+            provider["gemini_quota"]["buckets"][0]["reset_time"] = "2027-01-06T16:05:17Z"
+            state["pools"]["antigravity-gemini"] = {"status": "blocked"}
+            self.assertFalse(router._pool_gate("antigravity-gemini", self.catalog, state, critical=True)[0])
+            state["pools"].clear()
+            with mock.patch.dict(state, {"catalog_sha256": "0" * 64}):
+                pool = router._effective_pool("antigravity-gemini", self.catalog, state)
+                self.assertEqual(pool["status"], "unknown")
+            provider["gemini_quota"]["buckets"][1]["remaining_fraction"] = 0
+            self.assertFalse(router._pool_gate("antigravity-gemini", self.catalog, state, critical=True)[0])
+
     def test_external_reviewers_are_independent_from_controller(self) -> None:
         for task_class in ("complex-patch", "deep-debug", "architecture"):
             result = self._route(task_class, need_review=True)
@@ -2312,13 +2388,13 @@ class CodingAgentRouterTests(unittest.TestCase):
         self.assertNotEqual(writer["independence_group"], reviewer["independence_group"])
         self.assertEqual(0, delivery["review_gap"])
 
-    def test_google_entitlement_text_remains_historical_not_verified(self) -> None:
+    def test_google_plan_evidence_distinguishes_owner_confirmation_and_metadata_scope(self) -> None:
         google = self.catalog["policy"]["subscription_routing_policy"]["plans"]["google"]
-        self.assertIn("historical Antigravity access", google)
-        self.assertIn("not current entitlement", google)
+        self.assertIn("Google AI Pro (owner-confirmed 2026-12-30", google)
+        self.assertIn("Antigravity baseline only", google)
         plan_evidence = self.catalog["quota_pools"]["antigravity-account"]["plan_evidence"]
-        self.assertIn("historical-antigravity-gemini-3.1-pro-smoke-2026-07-29", plan_evidence)
-        self.assertIn("current-harness-access-unverified", plan_evidence)
+        self.assertIn("agy-1.5.29-authenticated-metadata-only", plan_evidence)
+        self.assertIn("account-wide-quota-unmeasured", plan_evidence)
 
     def test_selected_scoped_writer_fails_closed_without_independent_review_route(
         self,
