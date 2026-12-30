@@ -1236,6 +1236,8 @@ def resolve_provider_executable(
 ) -> str:
     if not command or not isinstance(command[0], str) or not command[0]:
         raise CandidateError("provider command has no executable")
+    if Path(command[0]).name == "agy":
+        raise CandidateError("Antigravity requires the sealed native launcher")
     if packet.get("schema_version") == 3 and packet.get("provider") == "grok":
         home_raw = environment.get("HOME")
         if not home_raw or not Path(home_raw).is_absolute() or "\x00" in home_raw:
@@ -1308,6 +1310,43 @@ def provider_environment() -> dict[str, str]:
     environment["GIT_ASKPASS"] = "/bin/false"
     environment["GIT_CONFIG_NOSYSTEM"] = "1"
     return environment
+
+def prepare_antigravity_launches(
+    command: list[str], packet: dict[str, Any], workspace: Path,
+) -> tuple[list[str], list[str]]:
+    """Reuse the native cost fence for both the version probe and model launch."""
+    try:
+        import grabowski_agent_sandbox as sandbox
+        import grabowski_coding_agent_router as router
+
+        route = packet["route_contract"]
+        if route["paid_only"] or route != router.advisory_route_execution_contract(route["route_id"]):
+            raise CandidateError("Antigravity subscription route has changed")
+        prepared = sandbox.prepare_external_agent_command(command)
+        native = str(sandbox.ANTIGRAVITY_SANDBOX_EXECUTABLE)
+        if (
+            prepared.profile != sandbox.ANTIGRAVITY_PROFILE
+            or prepared.command != (native, *command[1:])
+            or prepared.extra_read_write
+        ):
+            raise CandidateError("Antigravity read-only sandbox binding is invalid")
+
+        def launch(inner: list[str]) -> list[str]:
+            result = sandbox.runtime_sandbox_argv(sandbox.minimal_sandbox_argv(
+                workspace=workspace,
+                command=inner,
+                workspace_writable=False,
+                extra_read_only=prepared.extra_read_only,
+                extra_directories=prepared.extra_directories,
+            ))
+            if result[1:4] != ["-I", "-S", "-c"] or not Path(result[0]).is_absolute():
+                raise CandidateError("Antigravity sealed settings launcher is missing")
+            return result
+
+        return launch([native, "--version"]), launch(list(prepared.command))
+    except (ImportError, OSError, RuntimeError, ValueError, TypeError, KeyError):
+        raise CandidateError("Antigravity sealed sandbox or subscription route is unavailable") from None
+
 
 def verify_provider_workspace(
     workspace_path: Path,
@@ -1511,6 +1550,12 @@ def main(argv: list[str] | None = None) -> int:
         raw_output_path = bound_output_path(args.raw_output, directory=candidate_directory, expected_name="raw-output.json")
         stderr_output_path = bound_output_path(args.stderr_output, directory=candidate_directory, expected_name="stderr.txt")
         packet = validate_packet(load_private_json(packet_path, label="candidate packet"))
+        antigravity = packet["provider"] in {"antigravity", "agy"}
+        if antigravity and (
+            packet["schema_version"] != 3 or packet["provider"] != "antigravity"
+            or packet["route_contract"]["paid_only"] or args.max_budget_usd != 0
+        ):
+            raise CandidateError("Antigravity requires a canonical subscription route and exact zero budget")
         if (
             isinstance(args.max_budget_usd, bool)
             or not math.isfinite(args.max_budget_usd)
@@ -1610,7 +1655,7 @@ def main(argv: list[str] | None = None) -> int:
             max_budget_usd=args.max_budget_usd,
             prompt_path=prompt_path,
         )
-        environment = provider_environment()
+        environment = {} if antigravity else provider_environment()
         def provider_failure(
             phase: str, reason: str, returncode: int | None,
             stdout: bytes = b"", stderr: bytes = b"", runtime_seconds: float = 0.0,
@@ -1661,15 +1706,22 @@ def main(argv: list[str] | None = None) -> int:
 
         phase = "provider_version_preflight"
         try:
-            executable = resolve_provider_executable(
-                command, packet=packet, environment=environment
-            )
+            if antigravity:
+                version_command, launch_command = prepare_antigravity_launches(
+                    command, packet, provider_workspace
+                )
+                executable = launch_command[0]
+            else:
+                executable = resolve_provider_executable(
+                    command, packet=packet, environment=environment
+                )
+                version_command, launch_command = [executable, "--version"], command
         except (CandidateError, OSError):
             return provider_failure(phase, "provider_executable_unavailable", None)
         try:
             version_returncode, version_stdout, version_stderr, version_runtime = run_bounded_process(
-                [executable, "--version"],
-                executable=executable,
+                version_command,
+                executable=version_command[0],
                 cwd=provider_workspace,
                 stdin_path=None,
                 timeout_seconds=60,
@@ -1694,7 +1746,7 @@ def main(argv: list[str] | None = None) -> int:
         phase = "provider_execution"
         try:
             returncode, stdout, stderr, runtime_seconds = run_bounded_process(
-                command,
+                launch_command,
                 executable=executable,
                 cwd=provider_cwd,
                 stdin_path=stdin_path,

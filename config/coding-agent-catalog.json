@@ -397,8 +397,8 @@
       }
     },
     "gemini-4-neon-high": {
-      "availability": "authenticated-metadata-only",
-      "evidence": "agy-1.5.29-models-2026-12-30; grabowski-task:eef9a9c2bf884ad780456333; execution-and-quality-unverified",
+      "availability": "authenticated-readonly-smoke-verified-routing-disabled",
+      "evidence": "agy-1.6.6; grabowski-job-8a66c3509cfc; role-receipt:9b56c28b407abd3bb3be655a0e1e0a74a13edefac5bfadff65bbe0b505baeadc; one public read-only turn verified; production advisory routing and quality unqualified",
       "family": "google-gemini-4-neon",
       "identity_kind": "model",
       "name": "Gemini 4 Neon (high)",
