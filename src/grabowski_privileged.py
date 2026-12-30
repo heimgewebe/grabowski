@@ -18,6 +18,7 @@ try:
 except ModuleNotFoundError:
     import grabowski_operator as operator
 import grabowski_merge_authority as merge_authority
+import grabowski_privileged_broker as privileged_broker
 
 mcp = operator.mcp
 READ_ONLY = operator.READ_ONLY
@@ -218,7 +219,7 @@ def _limit_text(value: str, limit: int) -> tuple[str, bool]:
     return encoded[:limit].decode("utf-8", errors="replace") + "\n<OUTPUT_TRUNCATED>", True
 
 
-def _normalize_power_argv(argv: list[str]) -> list[str]:
+def _normalize_power_argv(argv: list[str], *, cwd: str = "/") -> list[str]:
     if not argv or not all(isinstance(item, str) and item for item in argv):
         raise ValueError("argv must be a non-empty list of non-empty strings")
     if len(argv) > 128:
@@ -239,7 +240,24 @@ def _normalize_power_argv(argv: list[str]) -> list[str]:
             f"({merge_bypass_reason}); use Captain pr-merge so review reconciliation "
             "cannot be bypassed"
         )
+    privileged_broker._reject_power_argv_marker_targets(
+        normalized,
+        cwd=cwd,
+        markers=_power_blockade_markers(),
+    )
     return normalized
+
+
+def _power_blockade_markers() -> list[Path]:
+    base = getattr(operator, "base", None)
+    if base is None:
+        return []
+    markers: list[Path] = []
+    for name in ("KILL_SWITCH_PATH", "LEGACY_KILL_SWITCH_PATH"):
+        value = getattr(base, name, None)
+        if isinstance(value, Path):
+            markers.append(value)
+    return markers
 
 
 def _defer_reboot_until_after_tool_response(argv: list[str]) -> tuple[list[str], bool]:
@@ -2059,9 +2077,9 @@ def _run_power_command(
     # Private transport: both callers enforce power_execute before dispatch.
     # The Day2 caller also binds the host and checks the guard before readback.
     state = dispatch_state if dispatch_state is not None else _PowerDispatchState()
-    requested_command = _normalize_power_argv(argv)
-    command, reboot_deferred = _defer_reboot_until_after_tool_response(requested_command)
     working_directory = _normalize_power_cwd(cwd)
+    requested_command = _normalize_power_argv(argv, cwd=working_directory)
+    command, reboot_deferred = _defer_reboot_until_after_tool_response(requested_command)
     timeout = _normalize_power_timeout(timeout_seconds)
     output_limit = _normalize_power_output_limit(max_output_bytes)
     reason = _normalize_power_justification(justification)

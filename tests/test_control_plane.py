@@ -1586,6 +1586,71 @@ class PrivilegedBrokerTests(unittest.TestCase):
         self.assertEqual(execution["argv"], ["/usr/bin/id", "-u"])
         self.assertNotIn("gate", execution)
 
+    def test_power_argv_rejects_direct_marker_targets_but_not_shell(self) -> None:
+        canonical = Path(self.tmp.name) / "operator-blockade" / "operator-kill-switch"
+        legacy = Path(self.tmp.name) / "state" / "operator-kill-switch"
+        config = {
+            "schema_version": 2,
+            "actions": {
+                "operator_power_argv": {
+                    "enabled": True,
+                    "mode": "argv-json",
+                    "target_pattern": r"\{.{1,49152}\}",
+                    "cwd_pattern": r"/[A-Za-z0-9._/@:+-]{0,999}",
+                    "timeout_seconds": 3600,
+                    "max_argv": 128,
+                    "allow_shell": True,
+                    "policy_intent": "trusted-owner-root-autonomy",
+                    "kill_switch_path": str(canonical),
+                    "legacy_kill_switch_path": str(legacy),
+                    "allowed_peer_unit": "grabowski-operator.service",
+                    "allowed_peer_uid": 1000,
+                }
+            },
+        }
+
+        def resolve(argv: list[str], cwd: str = "/") -> dict[str, object]:
+            reference = self._power_reference(
+                {"argv": argv, "cwd": cwd, "timeout_seconds": 5}
+            )
+            parsed = privileged_broker.parse_reference(
+                json.dumps(reference).encode("utf-8"), now=1000
+            )
+            return privileged_broker.resolve_execution(config, parsed)
+
+        allowed = resolve(["/bin/bash", "-c", "printf ok"])
+        self.assertEqual(allowed["argv"], ["/bin/bash", "-c", "printf ok"])
+        for argv, cwd in (
+            (["/usr/bin/touch", str(canonical)], "/"),
+            (["/usr/bin/rm", "-f", str(legacy)], "/"),
+            (["/bin/bash", "-c", f"touch {canonical}"], "/"),
+            (["/usr/bin/touch", canonical.name], str(canonical.parent)),
+            (["/usr/bin/python3", "-c", f"open({str(legacy)!r}, 'w').close()"], "/"),
+            (["/bin/rm", "-rf", str(canonical.parent)], "/"),
+            (["/bin/mv", str(legacy.parent), "/tmp/moved-marker-dir"], "/"),
+            (["/bin/bash", "-c", f"rm -rf {canonical.parent}"], "/"),
+            (["/bin/bash", "-c", "touch operator-kill-switch;"], str(canonical.parent)),
+            (["/bin/bash", "-c", ": >operator-kill-switch"], str(canonical.parent)),
+            (["/bin/bash", "-c", "a&&touch operator-kill-switch"], str(canonical.parent)),
+            (["/usr/bin/stat", str(canonical)], "/"),
+        ):
+            with self.assertRaisesRegex(PermissionError, "typed blockade lifecycle"):
+                resolve(argv, cwd)
+        with self.assertRaisesRegex(PermissionError, "grabowski_operator_blockade_status") as caught:
+            resolve(["/usr/bin/cat", str(canonical)])
+        self.assertIn("typed blockade lifecycle", str(caught.exception))
+        ancestor = resolve(["/bin/rm", "-rf", str(canonical.parent.parent)])
+        self.assertEqual(ancestor["argv"][0], "/bin/rm")
+        globbed = resolve(["/bin/bash", "-c", "rm -f *"], str(canonical.parent))
+        self.assertEqual(globbed["argv"][0], "/bin/bash")
+        split = (
+            f'base="{canonical.parent.parent}"; leaf="{canonical.parent.name}"; '
+            f'head="{canonical.name[:8]}"; tail="{canonical.name[8:]}"; '
+            'touch "$base/$leaf/$head$tail"'
+        )
+        indirect = resolve(["/bin/bash", "-c", split])
+        self.assertEqual(indirect["argv"][0], "/bin/bash")
+
     def test_power_argv_json_rechecks_kill_switch_on_each_resolve(self) -> None:
         kill_switch = Path(self.tmp.name) / "power-kill-switch-recheck"
         reference = self._power_reference(

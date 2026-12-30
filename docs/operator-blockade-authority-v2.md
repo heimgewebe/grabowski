@@ -142,7 +142,16 @@ If rollback or restore cannot be proven, the system remains fail-closed.
 
 Canonical and legacy markers are observed independently. Either marker, an
 unsafe marker or an uncertain observation blocks matching mutation. A generic
-file, terminal, power or indirect command may mutate neither path.
+file, terminal, power or indirect command may mutate neither path. Power argv
+that names either configured marker, the directory that contains it, or
+resolves to either from the requested cwd, is rejected by the operator
+client and again by the root broker. Shell punctuation attached to a
+relative name is separated before that comparison. Only the typed blockade
+lifecycle may create or clear those paths. Power is not a read path either;
+`grabowski_operator_blockade_status` is the typed observation. The comparison
+does not detect globs, doubled path separators, or deliberately indirect
+construction, and it does not expand `~`. It is not a same-UID isolation
+boundary. Shell execution on the trusted-owner power path stays allowed.
 
 Migration is intentionally separate from installation:
 

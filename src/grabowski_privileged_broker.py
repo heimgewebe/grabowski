@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import tempfile
 import time
@@ -1175,6 +1176,108 @@ def _require_kill_switch_clear(path: Path) -> None:
         raise PermissionError("power kill-switch is engaged")
 
 
+def _punctuation_tokens(value: str) -> list[str]:
+    lexer = shlex.shlex(value, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        return list(lexer)
+    except ValueError:
+        return []
+
+
+def _blockade_marker_candidates(value: str) -> list[str]:
+    candidates = [value]
+    if "=" in value:
+        candidates.append(value.split("=", 1)[1])
+    tokens: list[str] = []
+    try:
+        tokens.extend(shlex.split(value, posix=True))
+    except ValueError:
+        pass
+    tokens.extend(_punctuation_tokens(value))
+    for token in tokens:
+        candidates.append(token)
+        if "=" in token:
+            candidates.append(token.split("=", 1)[1])
+    return candidates
+
+
+def _targets_marker_or_its_directory(resolved: Path, marker: Path) -> bool:
+    if resolved == marker:
+        return True
+    parent = marker.parent
+    # The filesystem root is not a marker directory. Matching it would reject
+    # unrelated absolute commands.
+    if parent == Path(parent.anchor):
+        return False
+    return resolved == parent
+
+
+def argv_targets_blockade_marker(
+    argv: list[str],
+    *,
+    cwd: str,
+    markers: list[Path],
+) -> Path | None:
+    """Return a marker argv names directly or resolves against cwd.
+
+    Literal path gate for the typed blockade lifecycle. A contiguous configured
+    path, an option value, a cwd-relative filename, or the marker's own parent
+    directory is rejected. Shell punctuation is separated before that
+    comparison. Globs, doubled separators and other indirect construction are
+    not detected. Tilde expansion is intentionally not applied: power runs as
+    root without the operator home.
+    """
+    resolved_markers: list[Path] = []
+    for marker in markers:
+        try:
+            resolved_markers.append(marker.resolve(strict=False))
+        except OSError:
+            resolved_markers.append(marker.absolute())
+    if not resolved_markers:
+        return None
+    cwd_path = Path(cwd)
+    for item in argv:
+        for marker in resolved_markers:
+            if str(marker) in item:
+                return marker
+        for candidate in _blockade_marker_candidates(item):
+            if not candidate or candidate.startswith("-"):
+                continue
+            for marker in resolved_markers:
+                if str(marker) in candidate:
+                    return marker
+            path = Path(candidate)
+            if not path.is_absolute():
+                path = cwd_path / path
+            try:
+                resolved = path.resolve(strict=False)
+            except OSError:
+                resolved = path.absolute()
+            for marker in resolved_markers:
+                if _targets_marker_or_its_directory(resolved, marker):
+                    return marker
+    return None
+
+
+def _reject_power_argv_marker_targets(
+    argv: list[str],
+    *,
+    cwd: str,
+    markers: list[Path],
+) -> None:
+    targeted = argv_targets_blockade_marker(argv, cwd=cwd, markers=markers)
+    if targeted is not None:
+        raise PermissionError(
+            "power argv targets an operator blockade marker or the directory "
+            "that contains it; only the typed blockade lifecycle may create "
+            "or clear it, and grabowski_operator_blockade_status is the typed "
+            "read. This check does not detect globs, doubled separators, or "
+            f"arbitrary indirect path construction: {targeted}"
+        )
+
+
 def _acquire_recovery_lock(
     descriptor: int,
     *,
@@ -2015,6 +2118,10 @@ def _resolve_power_argv_action(
         payload["timeout_seconds"],
         configured_max=timeout,
     )
+    marker_paths = [kill_switch]
+    if legacy_switch is not None:
+        marker_paths.append(legacy_switch)
+    _reject_power_argv_marker_targets(argv, cwd=cwd, markers=marker_paths)
     execution = {
         "mode": "argv-json",
         "argv": argv,
