@@ -8409,6 +8409,7 @@ def _start_job(
     *,
     decision_review_binding: dict[str, Any] | None = None,
     registration_input_sha256: str | None = None,
+    first_review_only: bool = False,
     finalization_expected_head: str | None = None,
     reserved_unit: str | None = None,
     allow_reserved_runtime_deploy: bool = False,
@@ -8443,6 +8444,16 @@ def _start_job(
         if reserved_unit is not None
         else JOB_PREFIX + uuid.uuid4().hex[:12]
     )
+    if first_review_only:
+        if decision_review_binding is None:
+            raise ValueError("first review requires bound ordering evidence")
+        # Answer a competing wake before argv binding and provider preflight.
+        # Allocation below repeats this check atomically with its write.
+        job_origin.require_first_decision_review(
+            decision_reviews.normalize_binding(decision_review_binding),
+            order_root=STATE_DIR / "decision-review-order",
+            jobs_root=JOBS_DIR,
+        )
     metadata_temp_cleanup = _cleanup_stale_job_metadata_temps(_jobs_root())
     if decision_review_binding is not None:
         # No orphan job directory for a role-launcher preflight rejection.
@@ -8566,6 +8577,8 @@ def _start_job(
         invoker_tool=invoker_tool,
         order_root=STATE_DIR / "decision-review-order",
         jobs_root=JOBS_DIR,
+        # Ordinary jobs keep the previous calling convention across a refresh.
+        **({"first_review_only": True} if first_review_only else {}),
     )
     if deployment_observer_request is not None:
         if not allow_reserved_runtime_deploy or finalization_expected_head is None:
@@ -8928,6 +8941,11 @@ def grabowski_job_start(
     lock used by Captain merge dispatch.  Captain then discovers every such job
     itself; callers cannot make a started decision-bound reviewer disappear by
     omitting it from later merge evidence.
+
+    Automatic first submissions include ``first_attempt_only: true`` in
+    the binding. This is a launch precondition, not part of review identity.
+    Any prior allocation on that PR head requires reconciliation. An empty
+    lookup after a lost reply never authorizes a retry or a change of slot.
     """
     working_directory = _resolve_cwd(cwd)
     _require_operator_mutation(
@@ -8935,6 +8953,15 @@ def grabowski_job_start(
         path=str(working_directory),
         opaque_command=True,
     )
+    first_review_only = False
+    if isinstance(decision_review_binding, dict) and "first_attempt_only" in decision_review_binding:
+        decision_review_binding = dict(decision_review_binding)
+        if decision_review_binding.pop("first_attempt_only") is not True:
+            raise ValueError("first_attempt_only must be true when supplied")
+        role_options = decision_reviews._review_role_options(argv)
+        if role_options is None or "--refutes-job" in role_options:
+            raise ValueError("first_attempt_only requires a canonical initial review")
+        first_review_only = True
     registration_evidence: dict[str, str] = {}
     normalized_binding = (
         decision_reviews.resolve_registration_binding(
@@ -8959,6 +8986,7 @@ def grabowski_job_start(
             notify_on_done=notify_on_done,
             decision_review_binding=normalized_binding,
             registration_input_sha256=registration_evidence.get("raw_sha256"),
+            first_review_only=first_review_only,
         )
     result["decision_review_contract"] = decision_reviews.result_contract(
         normalized_binding

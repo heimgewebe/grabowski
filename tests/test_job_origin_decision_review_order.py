@@ -2,6 +2,7 @@ from pathlib import Path
 import errno
 import hashlib
 import json
+import multiprocessing
 import os
 import tempfile
 import unittest
@@ -123,7 +124,107 @@ class RepoGroundReservedJobOriginTests(unittest.TestCase):
         )
 
 
+def _first_review_worker(root, barrier, outcomes, unit):
+    barrier.wait(timeout=15)
+    try:
+        job_origin.build_origin(
+            unit=unit, owner=f"uid:{os.getuid()}", argv_sha256="e" * 64,
+            scope=scope(1_900_000_000_100_000_000),
+            notify_on_done={"requested": False, "channels": []},
+            created_at_unix=1_900_000_000, started_at="2030-03-17T17:46:40Z",
+            invoker_tool="grabowski_job_start", first_review_only=True,
+            jobs_root=root / "jobs", order_root=root / "order",
+        )
+    except ValueError as exc:
+        if "reconcile" not in str(exc):
+            raise
+        outcomes.put("reconcile")
+    else:
+        outcomes.put("admitted")
+
+
 class DecisionReviewLogicalClockTests(unittest.TestCase):
+    def test_two_processes_only_one_first_review_even_before_job_publication(self):
+        # Both processes see an empty jobs directory. Only the existing order
+        # point survives a crash between allocation and publishing the origin.
+        ctx = multiprocessing.get_context("spawn")
+        with tempfile.TemporaryDirectory() as temp:
+            barrier, results = ctx.Barrier(2), ctx.Queue()
+            workers = [
+                ctx.Process(target=_first_review_worker, args=(
+                    Path(temp), barrier, results, f"grabowski-job-{n:012x}",
+                )) for n in (1, 2)
+            ]
+            for worker in workers:
+                worker.start()
+            for worker in workers:
+                worker.join(timeout=25)
+                self.assertEqual(worker.exitcode, 0)
+            self.assertCountEqual([results.get(timeout=5) for _ in workers],
+                                  ["admitted", "reconcile"])
+            results.close()
+
+    def test_first_review_follows_head_across_slots_and_clocks(self):
+        with tempfile.TemporaryDirectory() as temp:
+            a, b = self.roots(temp)
+            with a, b:
+                stamp = 1_900_000_000_100_000_000
+                initial, _ = build("000000000001", stamp)
+                state = next(job_origin.DECISION_REVIEW_ORDER_ROOT.glob("*.json"))
+                before = state.read_bytes()
+                other = scope(stamp)
+                other["decision_bound_review"].update(slot="different", base_sha="e" * 40)
+                with self.assertRaisesRegex(ValueError, "reconcile"):
+                    job_origin._allocate_decision_review_order(
+                        other, stamp // 10**9, first_review_only=True,
+                    )
+                self.assertEqual(before, state.read_bytes())
+                # A separately authorized follow-up retains the normal clock.
+                later, _ = build("000000000002", stamp)
+                self.assertEqual(later["scope"]["started_at_unix_ns"], stamp + 1)
+                other["decision_bound_review"]["head_sha"] = "f" * 40
+                job_origin._allocate_decision_review_order(
+                    other, stamp // 10**9, first_review_only=True,
+                )
+                self.assertEqual(initial["scope"]["started_at_unix_ns"], stamp)
+
+    def test_early_first_review_check_writes_no_state_and_matches_allocation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            a, b = self.roots(temp)
+            with a, b:
+                stamp = 1_900_000_000_100_000_000
+                binding = scope(stamp)["decision_bound_review"]
+                job_origin.require_first_decision_review(binding)
+                self.assertEqual(list(job_origin.DECISION_REVIEW_ORDER_ROOT.glob("*.json")), [])
+                build("000000000004", stamp)
+                for slot in (binding["slot"], "different"):
+                    with self.assertRaisesRegex(ValueError, "reconcile only"):
+                        job_origin.require_first_decision_review(dict(binding, slot=slot))
+                job_origin.require_first_decision_review(dict(binding, head_sha="f" * 40))
+                with self.assertRaisesRegex(ValueError, "ordering"):
+                    job_origin.require_first_decision_review(None)
+
+    def test_first_review_requires_bound_ordering_and_checks_legacy_jobs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            a, b = self.roots(temp)
+            with a, b:
+                for value in ({}, scope(None)):
+                    with self.assertRaisesRegex(ValueError, "ordering"):
+                        job_origin._allocate_decision_review_order(
+                            value, 0, first_review_only=True,
+                        )
+                old, digest = build("000000000003", None)
+                folder = job_origin.DECISION_REVIEW_JOBS_ROOT / old["unit"]
+                folder.parent.mkdir(mode=0o700, exist_ok=True)
+                folder.mkdir(mode=0o700)
+                metadata = folder / "metadata.json"
+                metadata.write_text(json.dumps({"origin": old, "origin_sha256": digest}))
+                metadata.chmod(0o600)
+                with self.assertRaisesRegex(ValueError, "reconcile"):
+                    job_origin._allocate_decision_review_order(
+                        scope(1_900_000_000_000_000_000), 1_900_000_000, first_review_only=True,
+                    )
+
     def test_historical_over_10k_job_dirs_keep_causal_frontier(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             a, b = self.roots(temp)
