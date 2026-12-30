@@ -1060,6 +1060,49 @@ class CodingAgentRouterCliTests(unittest.TestCase):
         self.assertFalse(router._bound_claude_qualification(route, current))
         self.assertNotIn(route["model"], catalog["quota_pools"]["claude-pro"]["included_models_live_verified"])
 
+    def test_first_review_after_catalog_change_survives_without_restoring_old_auth(self):
+        catalog, validation = router._load_catalog()
+        route = next(r for r in catalog["routes"] if r["id"] == "claude-opus-5.6-high")
+        model = "claude-opus-5-6"
+        now = datetime.now(timezone.utc)
+        binding = "a"*64
+        auth = {"logged_in": True, "subscription_type": "pro", "auth_method": "claude.ai",
+                "usage_credits_off_confirmed": True}
+        inv = {"status": "observed", "models": {model: ["high"]}, "cli_version": "2.1.358",
+               "inventory_observed_at": now.isoformat(), "inventory_reused": False,
+               "account_binding_sha256": binding, "qualification_required": [model]}
+        probe = {"observed_at": now.isoformat(), "harnesses": {"claude": {"available": True}},
+                 "providers": {"claude": {"auth": auth, "review_model_inventory": inv}}}
+        event = dict(info={"isUsingOverage": False, "overageStatus": "rejected"},
+                     surface="claude-code", model=model, execution_verified=True,
+                     account_binding_sha256=binding, session_id="test-session",
+                     review_receipt_sha256="e"*64, observed_at=now.isoformat())
+        for patch, changes, expect in (
+            ({"account_binding_sha256": "b"*64}, {}, False),
+            ({"execution_verified": False}, {}, False),
+            ({"info": {"isUsingOverage": True}}, {}, False),
+            ({}, {"observed_at": (now - timedelta(days=2)).isoformat()}, False),
+            ({}, {}, True),
+        ):
+            with self.subTest(patch=patch, changes=changes):
+                state = cli._default_state("0"*64)
+                state["catalog"] = {**probe, **changes}
+                cli._atomic_write_private_json(self.state, state)
+                cli.record_claude_provider_event(**{**event, **patch})
+                saved = router._load_state()
+                self.assertEqual(saved["catalog_sha256"], validation["catalog_sha256"])
+                self.assertNotIn("harnesses", saved["catalog"])
+                self.assertFalse(router._bound_claude_qualification(route, saved))
+                current = {**saved, "catalog": probe}
+                self.assertEqual(router._bound_claude_qualification(route, current), expect)
+                if expect:
+                    proof = saved["routes"][route["id"]]["review_qualification"]
+                    self.assertEqual(proof["cli_version"], "2.1.358")
+                    self.assertEqual(proof["receipt_sha256"], event["review_receipt_sha256"])
+                    fresh = {**inv, "cli_version": "2.1.359"}
+                    cli._apply_review_qualifications(catalog, {"review_model_inventory": fresh}, saved)
+                    self.assertEqual(fresh["qualification_required"], [])
+
     def test_review_proof_survives_unrelated_catalog_change_and_first_probe(self):
         catalog, validation = router._load_catalog()
         route = next(r for r in catalog["routes"] if r["id"] == "claude-opus-5.6-high")
@@ -1089,8 +1132,8 @@ class CodingAgentRouterCliTests(unittest.TestCase):
         for snapshot in (state, reset):
             self.assertEqual(pending(snapshot, updated), [])
             self.assertEqual(pending(snapshot, updated, "d"*64), [model])
-            for version in (None, "2.1.359"):
-                self.assertEqual(pending(snapshot, updated, version=version), [model])
+            self.assertEqual(pending(snapshot, updated, version="2.1.359"), [])
+            self.assertEqual(pending(snapshot, updated, version=None), [model])
             for patch in ({"effort": "low"}, {"model": "claude-opus-5.7"},
                           {"enabled": False}, {"argv_prefix": [*route["argv_prefix"], "--other"]}):
                 changed = dict(updated, routes=[dict(route, **patch)])

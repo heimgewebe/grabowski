@@ -2336,11 +2336,22 @@ def record_claude_provider_event(
         return {"recorded": False, "reason": "no_router_state", "observation": observation}
     catalog, validation = router._load_catalog()
     with _exclusive_state_write_lock(router._state_path(), wait_seconds=wait_seconds):
-        state = _load_mutable_state(str(validation["catalog_sha256"]))
+        prior = router._load_state()
+        state = _load_mutable_state(str(validation["catalog_sha256"]), value=prior)
+        # A bound review may finish before the first probe of the new catalog.
+        # Validate its login and picker against the still-fresh preceding probe
+        # under this lock. The new catalog supplies the route. Only the reset
+        # state is persisted, so the prior probe cannot authorize routing.
+        review_state = state
+        if (state is not prior and review_receipt_sha256 is not None
+                and observation.get("execution_verified") is True
+                and router._state_catalog_fresh(prior, require_grok_auth_identity=False)
+                and not router._claude_account_cost_defect(prior)):
+            review_state = {**state, "catalog": prior["catalog"]}
         paid_overage = observation["paid_overage"]
         if surface == "claude-code":
             inventory = router._review_inventory(
-                state["catalog"].get("providers", {}).get("claude")
+                review_state["catalog"].get("providers", {}).get("claude")
             )
             expected = inventory.get("account_binding_sha256")
             if not isinstance(expected, str) or expected != account_binding_sha256:
@@ -2411,7 +2422,7 @@ def record_claude_provider_event(
         pool["updated_at"] = _iso_now()
         observations[pool_id] = observation
         if review_receipt_sha256 is not None:
-            _qualify_bound_review(catalog, state, observation, review_receipt_sha256)
+            _qualify_bound_review(catalog, review_state, observation, review_receipt_sha256)
         state["updated_at"] = _iso_now()
         _atomic_write_private_json(router._state_path(), state)
     return {"recorded": True, "reason": observation["reason"], "observation": observation}

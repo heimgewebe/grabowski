@@ -1831,7 +1831,8 @@ def _bound_claude_qualification(route: dict[str, Any], state: dict[str, Any]) ->
     return (inventory.get("status") == "observed" and isinstance(binding, str)
             and isinstance(inventory.get("cli_version"), str)
             and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", inventory["cli_version"]) is not None
-            and proof.get("cli_version") == inventory["cli_version"]
+            # The probe invalidates cached inventories on a client change.
+            # The receipt records the original version, not a version pin.
             and proof.get("account_binding_sha256") == binding
             and proof.get("route_sha256") == _canonical_sha256(route)
             and proof.get("model") == model and isinstance(efforts, list)
