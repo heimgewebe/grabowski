@@ -8444,6 +8444,16 @@ def _start_job(
         if reserved_unit is not None
         else JOB_PREFIX + uuid.uuid4().hex[:12]
     )
+    if first_review_only:
+        if decision_review_binding is None:
+            raise ValueError("first review requires bound ordering evidence")
+        # Answer a competing wake before argv binding and provider preflight.
+        # Allocation below repeats this check atomically with its write.
+        job_origin.require_first_decision_review(
+            decision_reviews.normalize_binding(decision_review_binding),
+            order_root=STATE_DIR / "decision-review-order",
+            jobs_root=JOBS_DIR,
+        )
     metadata_temp_cleanup = _cleanup_stale_job_metadata_temps(_jobs_root())
     if decision_review_binding is not None:
         # No orphan job directory for a role-launcher preflight rejection.
@@ -8948,7 +8958,8 @@ def grabowski_job_start(
         decision_review_binding = dict(decision_review_binding)
         if decision_review_binding.pop("first_attempt_only") is not True:
             raise ValueError("first_attempt_only must be true when supplied")
-        if tuple(argv[:4]) != decision_reviews.REVIEW_ROLE_LAUNCHER_PREFIX or "--refutes-job" in argv:
+        role_options = decision_reviews._review_role_options(argv)
+        if role_options is None or "--refutes-job" in role_options:
             raise ValueError("first_attempt_only requires a canonical initial review")
         first_review_only = True
     registration_evidence: dict[str, str] = {}

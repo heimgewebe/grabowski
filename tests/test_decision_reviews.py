@@ -112,10 +112,47 @@ class RegistrationBindingTests(unittest.TestCase):
                     operator.grabowski_job_start(
                         self.launcher, decision_review_binding=dict(request, first_attempt_only=value),
                     )
-            for argv in (["true"], [*self.launcher, "--refutes-job"]):
+            output = self.launcher.index("--output")
+            refutation = [
+                *self.launcher[:output], "--refutes-job", "grabowski-job-000000000001",
+                *self.launcher[output:],
+            ]
+            for argv in (["true"], refutation):
                 with self.assertRaisesRegex(ValueError, "canonical initial review"):
                     operator.grabowski_job_start(argv, decision_review_binding=request)
             self.assertEqual(start.call_count, 2)
+            # Reviewer prompt text after the separator is not role grammar.
+            operator.grabowski_job_start(
+                [*self.launcher[:-1], "Check --refutes-job handling"],
+                decision_review_binding=request,
+            )
+            self.assertTrue(start.call_args.kwargs["first_review_only"])
+
+    def test_guarded_first_review_is_refused_before_argv_binding_and_preflight(self):
+        import grabowski_operator as operator
+
+        with (
+            mock.patch.object(operator, "_resolve_cwd", return_value=self.repo),
+            mock.patch.object(operator, "_validate_argv", side_effect=lambda argv, cwd: list(argv)),
+            mock.patch.object(operator, "_job_runtime", return_value=60),
+            mock.patch.object(
+                operator.job_origin, "require_first_decision_review",
+                side_effect=ValueError(operator.job_origin.FIRST_REVIEW_ALREADY_ALLOCATED),
+            ) as first,
+            mock.patch.object(operator.decision_reviews, "bind_job_review_role_argv") as bind,
+            mock.patch.object(operator, "_cleanup_stale_job_metadata_temps") as cleanup,
+        ):
+            with self.assertRaisesRegex(ValueError, "reconcile only"):
+                operator._start_job(
+                    self.launcher, cwd=str(self.repo),
+                    decision_review_binding=self.binding, first_review_only=True,
+                )
+            self.assertEqual(first.call_args.args[0], reviews.normalize_binding(self.binding))
+            bind.assert_not_called()
+            cleanup.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "ordering evidence"):
+                operator._start_job(self.launcher, cwd=str(self.repo), first_review_only=True)
+            self.assertEqual(first.call_count, 1)
 
     def test_registration_resolves_local_raw_canonical_and_omitted_digest(self):
         for material in (

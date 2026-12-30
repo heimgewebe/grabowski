@@ -188,6 +188,22 @@ class DecisionReviewLogicalClockTests(unittest.TestCase):
                 )
                 self.assertEqual(initial["scope"]["started_at_unix_ns"], stamp)
 
+    def test_early_first_review_check_writes_no_state_and_matches_allocation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            a, b = self.roots(temp)
+            with a, b:
+                stamp = 1_900_000_000_100_000_000
+                binding = scope(stamp)["decision_bound_review"]
+                job_origin.require_first_decision_review(binding)
+                self.assertEqual(list(job_origin.DECISION_REVIEW_ORDER_ROOT.glob("*.json")), [])
+                build("000000000004", stamp)
+                for slot in (binding["slot"], "different"):
+                    with self.assertRaisesRegex(ValueError, "reconcile only"):
+                        job_origin.require_first_decision_review(dict(binding, slot=slot))
+                job_origin.require_first_decision_review(dict(binding, head_sha="f" * 40))
+                with self.assertRaisesRegex(ValueError, "ordering"):
+                    job_origin.require_first_decision_review(None)
+
     def test_first_review_requires_bound_ordering_and_checks_legacy_jobs(self):
         with tempfile.TemporaryDirectory() as temp:
             a, b = self.roots(temp)

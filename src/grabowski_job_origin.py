@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
 import errno
@@ -12,7 +13,7 @@ from pathlib import Path
 import re
 import stat
 import tempfile
-from typing import Any
+from typing import Any, Iterator
 
 from grabowski_consumer_surface import canonical_json_bytes
 
@@ -495,6 +496,75 @@ def _write_decision_review_order_state(
             pass
 
 
+FIRST_REVIEW_ALREADY_ALLOCATED = "review already allocated for this PR head, reconcile only"
+
+
+@contextmanager
+def _decision_review_order_locked(
+    key_sha256: str, *, order_root: Path | None = None
+) -> Iterator[Path]:
+    """Hold the per-head ordering lock and yield the persisted state path."""
+    root = DECISION_REVIEW_ORDER_ROOT if order_root is None else Path(order_root)
+    _ensure_private_directory(root, label="decision review ordering root")
+    lock_path = root / f"{key_sha256}.lock"
+    flags = os.O_RDWR | os.O_CREAT | os.O_CLOEXEC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    descriptor = os.open(lock_path, flags, 0o600)
+    try:
+        lock_metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(lock_metadata.st_mode)
+            or lock_metadata.st_nlink != 1
+            or lock_metadata.st_uid != os.geteuid()
+            or stat.S_IMODE(lock_metadata.st_mode) & 0o077
+        ):
+            raise PermissionError("decision review ordering lock file is unsafe")
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield root / f"{key_sha256}.json"
+    finally:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+        finally:
+            os.close(descriptor)
+
+
+def _decision_review_order_frontier(
+    path: Path, key_sha256: str, *, jobs_root: Path | None = None
+) -> int:
+    stored_logical_ns = _read_decision_review_order_state_path(
+        path, key_sha256=key_sha256
+    )
+    existing_logical_ns = _existing_decision_review_max_ns(
+        key_sha256, jobs_root=jobs_root
+    )
+    return max(
+        -1 if stored_logical_ns is None else stored_logical_ns,
+        existing_logical_ns,
+    )
+
+
+def require_first_decision_review(
+    binding: dict[str, Any],
+    *,
+    order_root: Path | None = None,
+    jobs_root: Path | None = None,
+) -> None:
+    """Refuse a guarded first review before any launch preparation.
+
+    This answers competing wakes before argv binding and provider preflight,
+    so a duplicate is told to reconcile instead of seeing preflight contention.
+    It writes no ordering state. Allocation repeats the check atomically with
+    its write; this function never authorizes a start.
+    """
+    key_sha256 = _decision_review_order_key({"decision_bound_review": binding})
+    if key_sha256 is None:
+        raise ValueError("first review requires bound ordering evidence")
+    with _decision_review_order_locked(key_sha256, order_root=order_root) as path:
+        if _decision_review_order_frontier(path, key_sha256, jobs_root=jobs_root) >= 0:
+            raise ValueError(FIRST_REVIEW_ALREADY_ALLOCATED)
+
+
 def _allocate_decision_review_order(
     scope: dict[str, Any],
     created_at_unix: int,
@@ -513,39 +583,15 @@ def _allocate_decision_review_order(
     key_sha256 = _decision_review_order_key(scope)
     if key_sha256 is None:
         return created_at_unix
-    root = DECISION_REVIEW_ORDER_ROOT if order_root is None else Path(order_root)
-    _ensure_private_directory(root, label="decision review ordering root")
-    path = root / f"{key_sha256}.json"
-    lock_path = root / f"{key_sha256}.lock"
-    flags = os.O_RDWR | os.O_CREAT | os.O_CLOEXEC
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    descriptor = os.open(lock_path, flags, 0o600)
-    try:
-        lock_metadata = os.fstat(descriptor)
-        if (
-            not stat.S_ISREG(lock_metadata.st_mode)
-            or lock_metadata.st_nlink != 1
-            or lock_metadata.st_uid != os.geteuid()
-            or stat.S_IMODE(lock_metadata.st_mode) & 0o077
-        ):
-            raise PermissionError("decision review ordering lock file is unsafe")
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
-        stored_logical_ns = _read_decision_review_order_state_path(
-            path, key_sha256=key_sha256
-        )
-        existing_logical_ns = _existing_decision_review_max_ns(
-            key_sha256, jobs_root=jobs_root
-        )
-        last_logical_ns = max(
-            -1 if stored_logical_ns is None else stored_logical_ns,
-            existing_logical_ns,
+    with _decision_review_order_locked(key_sha256, order_root=order_root) as path:
+        last_logical_ns = _decision_review_order_frontier(
+            path, key_sha256, jobs_root=jobs_root
         )
         # An allocated point can outlive the job or precede its publication.
         # It rules out a first start even when the original reply was lost.
         # The existing key spans every slot and model for this PR head.
         if first_review_only and last_logical_ns >= 0:
-            raise ValueError("review already allocated for this PR head, reconcile only")
+            raise ValueError(FIRST_REVIEW_ALREADY_ALLOCATED)
         if last_logical_ns >= DECISION_REVIEW_ORDER_MAX_NS:
             raise OverflowError("decision review logical clock is exhausted")
         logical_ns = max(observed_ns, last_logical_ns + 1)
@@ -558,11 +604,6 @@ def _allocate_decision_review_order(
         )
         scope["started_at_unix_ns"] = logical_ns
         return logical_ns // 1_000_000_000
-    finally:
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
-        finally:
-            os.close(descriptor)
 
 
 def _build_origin(
