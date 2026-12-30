@@ -1268,7 +1268,11 @@ def _check_bureau_generation(
 def hold_bureau_review_lease(
     expected: dict[str, Any], *, repo: str, workspace: Path, runtime_seconds: int,
 ) -> Iterator[None]:
-    """Serialize only first-order publication against native lease mutations."""
+    """Serialize first-order publication, not subsequent process launch.
+
+    Publication consumes the first attempt. Revocation after publication
+    cannot revoke that admission. Reconcile the original job, never resend.
+    """
     snapshot = _bureau_assignment_snapshot(
         expected, repo=repo, workspace=workspace, runtime_seconds=runtime_seconds,
     )
@@ -1947,6 +1951,7 @@ class CompetitionReservation:
 
     refusal: Exception | None = None
     assignment: tuple[tuple[str, ...], dict[str, Any], int] | None = None
+    generation_checked: bool = False
 
 
 _competition_pair: ContextVar[tuple[tuple[str, ...], CompetitionReservation | None]] = ContextVar(
@@ -1978,6 +1983,10 @@ def require_bureau_competition_lease(
     token = _competition_pair.set(((), attempt))
     try:
         yield
+        # A replay or a start outside this synchronous reservation is not
+        # proof of fresh admission. Let Penny reconcile the native record.
+        if not attempt.generation_checked:
+            raise PermissionError("conditional competition lease not checked")
     finally:
         _competition_pair.reset(token)
 
@@ -1990,7 +1999,7 @@ def competition_lease_pair(keys: list[str]) -> Iterator[CompetitionReservation]:
     if parent is not None and parent.assignment is not None:
         if parent.assignment[0] != tuple(sorted(keys)):
             raise PermissionError("competition reservation changed")
-        attempt.assignment = parent.assignment
+        attempt = parent
     token = _competition_pair.set((tuple(sorted(keys)), attempt))
     try:
         yield attempt
@@ -7298,6 +7307,7 @@ def acquire_resources(
                 if tuple(keys) != required_keys or pair != required_keys:
                     raise PermissionError("conditional competition reservation changed")
                 _check_bureau_generation(connection, snapshot, seconds)
+                attempt.generation_checked = True
             if _commit_precondition is not None:
                 _commit_precondition()
             if _active_scope_parent is not None:

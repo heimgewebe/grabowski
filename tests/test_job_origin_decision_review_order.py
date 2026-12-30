@@ -214,14 +214,17 @@ class DecisionReviewLogicalClockTests(unittest.TestCase):
                     )
                 def acquire():
                     return resources.acquire_resources(
-                        "task:" + "1"*24, keys, purpose="persistent task " + "1"*24,
+                        "task:" + "1"*24, list(reversed(keys)), purpose="persistent task " + "1"*24,
                         ttl_seconds=780, metadata={"task_id": "1"*24},
                     )
-                with reserve(snapshot), resources.competition_lease_pair(keys):
-                    with self.assertRaisesRegex(PermissionError, "lease changed"):
+                with self.assertRaisesRegex(PermissionError, "lease changed"):
+                    with reserve(snapshot), resources.competition_lease_pair(keys):
                         acquire()
-                with reserve(current):
-                    with self.assertRaises(PermissionError), resources.competition_lease_pair(keys[:1]):
+                with self.assertRaisesRegex(PermissionError, "reservation changed"):
+                    with reserve(current), resources.competition_lease_pair(keys[:1]):
+                        pass
+                with self.assertRaisesRegex(PermissionError, "lease not checked"):
+                    with reserve(current), resources.competition_lease_pair(keys):
                         pass
                 with closing(sqlite3.connect(db)) as conn:
                     self.assertEqual(conn.execute("SELECT COUNT(*) FROM leases").fetchone()[0], 1)
