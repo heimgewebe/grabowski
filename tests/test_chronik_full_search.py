@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import ClassVar
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -308,6 +309,106 @@ class ChronikFullSearchTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cursor"):
             search.query(selectors=self.filters, configuration=self.config,
                          executor=self.execute, cursor="x" * 4097)
+
+
+class CrossLedgerFallbackTests(unittest.TestCase):
+    ZERO: ClassVar[dict] = {"available": True, "matching_count": 0, "returned": 0,
+                            "events": [], "result_sha256": "p" * 64}
+
+    def attach(self, result, selectors, *, source="agent.ledger", caller="mcp_tool",
+               cursor="", run_other=None):
+        calls = []
+
+        def other(mapped, limit):
+            calls.append((mapped, limit))
+            return {"available": True, "matching_count": 2, "returned": 2,
+                    "has_more": False, "events": [{"e": 1}, {"e": 2}],
+                    "result_sha256": "o" * 64}
+
+        ticks = iter((10.0, 10.25))
+        out = search.attach_cross_ledger_fallback(
+            result, source_ledger=source, selectors=selectors, caller=caller,
+            cursor=cursor, run_other=run_other or other, clock=lambda: next(ticks))
+        return out, calls
+
+    def test_selector_mapping_keeps_every_filter_or_refuses(self):
+        exact = "sha256:" + "a" * 64
+        agent = dict.fromkeys(search.FILTER_NAMES)
+        cases = (
+            ({**agent, "repo": "r", "pr_number": 7}, {"repo": "r", "pr_number": 7}),
+            ({**agent, "subject_component": "c", "keyword": "k"},
+             {"component": "c", "keyword": "k"}),
+            ({**agent, "event_id": exact}, {"event_id": exact}),
+            ({**agent, "operation": "deploy", "repo": "r"}, None),
+            ({**agent, "component": "producer"}, None),
+            ({**agent, "pr_number": 7}, None),
+            ({**agent, "event_id": exact, "repo": "r"}, None),
+            ({**agent, "since": "2026-12-01T00:00:00+00:00"}, None),
+        )
+        for selectors, expected in cases:
+            with self.subTest(selectors={k: v for k, v in selectors.items() if v}):
+                self.assertEqual(
+                    search.cross_ledger_selectors("agent.ledger", selectors), expected)
+        knowledge = {"repo": "", "keyword": "k", "component": "c", "current_only": False,
+                     "cursor": "", "knowledge_type": "", "service": ""}
+        self.assertEqual(search.cross_ledger_selectors("knowledge.ledger", knowledge),
+                         {"keyword": "k", "subject_component": "c"})
+        for extra in ({"current_only": True}, {"knowledge_type": "root_cause"},
+                      {"service": "reader"}, {"epistemic_status": "confirmed"},
+                      {"cursor": "a" * 64 + ":20"}):
+            with self.subTest(extra=extra):
+                self.assertIsNone(search.cross_ledger_selectors(
+                    "knowledge.ledger", {**knowledge, **extra}))
+        self.assertIsNone(search.cross_ledger_selectors("other", {"repo": "r"}))
+
+    def test_complete_zero_result_gets_separate_fallback_block(self):
+        out, calls = self.attach(dict(self.ZERO), {"repo": "r", "keyword": "k"})
+        self.assertEqual(calls, [({"repo": "r", "keyword": "k"}, search.CROSS_LEDGER_LIMIT)])
+        self.assertEqual({k: v for k, v in out.items() if k != "cross_ledger_fallback"},
+                         self.ZERO)
+        block = out["cross_ledger_fallback"]
+        self.assertEqual(block["ledger"], "knowledge.ledger")
+        self.assertEqual(block["trigger"], "primary_complete_zero_match")
+        self.assertEqual((block["matching_count"], block["returned"]), (2, 2))
+        self.assertEqual(block["result_sha256"], "o" * 64)
+        self.assertEqual(block["elapsed_ms"], 250)
+        self.assertGreater(block["context_bytes"], 0)
+        self.assertIn("a match in the requested ledger", block["does_not_establish"])
+
+    def test_nonzero_failed_paged_or_bootstrap_results_stay_untouched(self):
+        hit = {**self.ZERO, "matching_count": 1, "returned": 1, "events": [{"e": 1}]}
+        for result, kwargs in (
+            (hit, {}),
+            ({"available": False, "failure_code": "x", "events": []}, {}),
+            (dict(self.ZERO), {"cursor": "page-2"}),
+            (dict(self.ZERO), {"caller": "agent_bootstrap"}),
+        ):
+            with self.subTest(kwargs=kwargs, result=result.get("failure_code")):
+                out, calls = self.attach(result, {"repo": "r"}, **kwargs)
+                self.assertIs(out, result)
+                self.assertEqual(calls, [])
+
+    def test_fallback_errors_stay_inside_the_block(self):
+        def boom(mapped, limit):
+            raise TimeoutError("slow")
+        out, _ = self.attach(dict(self.ZERO), {"repo": "r"}, run_other=boom)
+        block = out["cross_ledger_fallback"]
+        self.assertFalse(block["available"])
+        self.assertEqual(block["failure_code"], "cross_ledger_TimeoutError")
+        self.assertNotIn("next_action", block)
+        self.assertTrue(out["available"])
+
+    def test_usage_line_records_fallback_outcome_without_values(self):
+        import io
+        out, _ = self.attach(dict(self.ZERO), {"repo": "secret-repo"})
+        stream = io.StringIO()
+        search.record_usage(out, ledger="agent.ledger", caller="mcp_tool",
+                            selectors={"repo": "secret-repo"}, stream=stream)
+        line = json.loads(stream.getvalue().removeprefix(search.USAGE_LINE_PREFIX))
+        self.assertEqual(line["fallback"]["ledger"], "knowledge.ledger")
+        self.assertEqual(line["fallback"]["matching_count"], 2)
+        self.assertEqual(line["fallback"]["elapsed_ms"], 250)
+        self.assertNotIn("secret-repo", stream.getvalue())
 
 
 if __name__ == "__main__":

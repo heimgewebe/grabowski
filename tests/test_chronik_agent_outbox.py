@@ -1184,10 +1184,10 @@ class ChronikKnowledgeCaptureTests(unittest.TestCase):
                 "operation": "deploy", "task_class": "deploy", "pr_number": 2070,
             },
         )
-        missing = chronik.terminal_knowledge_capture_status(value, "completed")
+        missing = chronik.terminal_knowledge_capture_status(value, "failed")
         self.assertEqual(missing["classification"], "capture_missing")
-        first = chronik.record_task_state_safely(value, "completed")
-        retry = chronik.record_task_state_safely(value, "completed")
+        first = chronik.record_task_state_safely(value, "failed")
+        retry = chronik.record_task_state_safely(value, "failed")
         self.assertEqual(first["knowledge_capture"]["classification"], "queued_unverified")
         self.assertFalse(first["knowledge_capture"]["ledger_verified"])
         self.assertTrue(first["knowledge_capture"]["new"])
@@ -1236,7 +1236,7 @@ class ChronikKnowledgeCaptureTests(unittest.TestCase):
             )
         self.assertEqual(list(self.root.rglob("knowledge/*.json")), [])
         self.assertEqual(
-            chronik.capture_terminal_knowledge(value, "completed")["classification"],
+            chronik.capture_terminal_knowledge(value, "timed_out")["classification"],
             "queued_unverified",
         )
 
@@ -1248,7 +1248,7 @@ class ChronikKnowledgeCaptureTests(unittest.TestCase):
             "operation": "deploy", "task_class": "deploy",
             "component": component,
         })
-        result = chronik.capture_terminal_knowledge(value, "completed")
+        result = chronik.capture_terminal_knowledge(value, "failed")
         self.assertEqual(result["classification"], "queued_unverified")
         path = (self.root / "grabowski" / "chronik-outbox" / "knowledge" /
                 (result["event_id"][7:] + ".json"))
@@ -1257,8 +1257,39 @@ class ChronikKnowledgeCaptureTests(unittest.TestCase):
             component,
         )
         self.assertEqual(
-            chronik.capture_terminal_knowledge(value, "completed")["new"], False
+            chronik.capture_terminal_knowledge(value, "failed")["new"], False
         )
+
+    def test_completed_high_value_task_is_not_repeated_as_knowledge(self):
+        self.enable()
+        value = record(chronik_context_json={
+            "subject_scope": "repository", "repo": "heimgewebe/chronik",
+            "operation": "deploy", "task_class": "deploy",
+        })
+        self.assertIsNone(chronik.build_terminal_knowledge(value, "completed"))
+        self.assertEqual(
+            chronik.terminal_knowledge_capture_status(value, "completed")["classification"],
+            "not_required",
+        )
+        result = chronik.record_task_state_safely(value, "completed")
+        self.assertTrue(result["written"])
+        self.assertEqual(result["kind"], "agent.run.completed")
+        self.assertNotIn("knowledge_capture", result)
+        self.assertEqual(list(self.root.rglob("knowledge/*.json")), [])
+        for state in ("failed", "cancelled", "timed_out", "signalled"):
+            with self.subTest(state=state):
+                self.assertIsNotNone(chronik.build_terminal_knowledge(value, state))
+
+    def test_completed_task_stays_knowledge_when_run_events_are_off(self):
+        os.environ[chronik.STATE_ROOT_ENV] = str(self.root)
+        os.environ.pop(chronik.ENABLED_ENV, None)
+        value = record(chronik_context_json={
+            "subject_scope": "repository", "repo": "heimgewebe/chronik",
+            "operation": "deploy", "task_class": "deploy",
+        })
+        result = chronik.record_task_state_safely(value, "completed")
+        self.assertFalse(result["enabled"])
+        self.assertEqual(result["knowledge_capture"]["classification"], "queued_unverified")
 
     def test_missing_and_invalid_capture_are_detectable(self):
         self.enable()
@@ -1300,7 +1331,7 @@ class ChronikKnowledgeCaptureTests(unittest.TestCase):
         self.enable()
         task_id = "f" * 24
         value = record(
-            task_id=task_id, state="completed",
+            task_id=task_id, state="failed",
             chronik_context_json={
                 "subject_scope": "host", "host": "heim-pc",
                 "operation": "recovery", "task_class": "recovery",
@@ -1309,18 +1340,18 @@ class ChronikKnowledgeCaptureTests(unittest.TestCase):
         with (
             patch.object(tasks.operator, "_require_operator_mutation", return_value=None),
             patch.object(tasks, "_task_row_after_scope_snapshot", return_value=value),
-            patch.object(tasks, "_observe", return_value={"state": "completed"}),
-            patch.object(tasks, "_effective_observed_state", return_value="completed"),
+            patch.object(tasks, "_observe", return_value={"state": "failed"}),
+            patch.object(tasks, "_effective_observed_state", return_value="failed"),
             patch.object(tasks, "_maintain_record_resources", return_value=None),
             patch.object(tasks, "_set_state", return_value=value),
-            patch.object(tasks, "_public", return_value={"task_id": task_id, "state": "completed"}),
+            patch.object(tasks, "_public", return_value={"task_id": task_id, "state": "failed"}),
             patch("grabowski_task_attention.terminal_closeout_plan", return_value={}),
         ):
             status = tasks._task_status_after_mutation_guard.__wrapped__(task_id, {})
             self.assertEqual(
                 status["chronik_knowledge_capture"]["classification"], "capture_missing"
             )
-            chronik.capture_terminal_knowledge(value, "completed")
+            chronik.capture_terminal_knowledge(value, "failed")
             status = tasks._task_status_after_mutation_guard.__wrapped__(task_id, {})
             self.assertEqual(
                 status["chronik_knowledge_capture"]["classification"], "queued_unverified"
@@ -1344,7 +1375,7 @@ class ChronikKnowledgeCaptureTests(unittest.TestCase):
             return original(fd)
 
         with patch.object(chronik.os, "fsync", side_effect=observe):
-            first = chronik.capture_terminal_knowledge(value, "completed")
+            first = chronik.capture_terminal_knowledge(value, "failed")
         self.assertTrue(first["new"])
         event_path = source_dir / (first["event_id"][7:] + ".json")
         for expected in (event_path, source_dir, source_dir.parent, source_dir.parent.parent):
@@ -1352,7 +1383,7 @@ class ChronikKnowledgeCaptureTests(unittest.TestCase):
 
         calls.clear()
         with patch.object(chronik.os, "fsync", side_effect=observe):
-            replay = chronik.capture_terminal_knowledge(value, "completed")
+            replay = chronik.capture_terminal_knowledge(value, "failed")
         self.assertFalse(replay["new"])
         for expected in (event_path, source_dir, source_dir.parent, source_dir.parent.parent):
             self.assertIn(str(expected.resolve()), calls)
@@ -1377,11 +1408,11 @@ class ChronikKnowledgeCaptureTests(unittest.TestCase):
 
         with patch.object(chronik.os, "fsync", side_effect=fail_parent_once):
             with self.assertRaisesRegex(OSError, "durability uncertain"):
-                chronik.capture_terminal_knowledge(value, "completed")
+                chronik.capture_terminal_knowledge(value, "failed")
         self.assertTrue(failed)
         self.assertEqual(len(list((outbox_root / "knowledge").glob("*.json"))), 1)
 
-        retried = chronik.capture_terminal_knowledge(value, "completed")
+        retried = chronik.capture_terminal_knowledge(value, "failed")
         self.assertFalse(retried["new"])
         self.assertEqual(retried["classification"], "queued_unverified")
 
@@ -1391,7 +1422,7 @@ class ChronikKnowledgeCaptureTests(unittest.TestCase):
             "subject_scope": "host", "host": "heim-pc",
             "operation": "merge", "task_class": "merge",
         })
-        event = chronik.build_terminal_knowledge(value, "completed")
+        event = chronik.build_terminal_knowledge(value, "failed")
         self.assertIsNotNone(event)
         path = self.root / "grabowski" / "chronik-outbox" / "knowledge" / (
             event["event_id"][7:] + ".json"
@@ -1399,11 +1430,11 @@ class ChronikKnowledgeCaptureTests(unittest.TestCase):
         path.parent.mkdir(parents=True, mode=0o700)
         os.mkfifo(path, 0o600)
         self.assertEqual(
-            chronik.terminal_knowledge_capture_status(value, "completed")["classification"],
+            chronik.terminal_knowledge_capture_status(value, "failed")["classification"],
             "capture_invalid",
         )
         with self.assertRaises(ValueError):
-            chronik.capture_terminal_knowledge(value, "completed")
+            chronik.capture_terminal_knowledge(value, "failed")
 
 
 if __name__ == "__main__":
