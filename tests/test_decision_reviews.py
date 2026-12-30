@@ -88,6 +88,35 @@ class RegistrationBindingTests(unittest.TestCase):
             cwd=self.repo, github_runner=runner,
         )
 
+    def test_first_attempt_is_a_launch_precondition_not_a_second_identity(self):
+        import grabowski_operator as operator
+
+        request = dict(self.binding, first_attempt_only=True)
+        with (
+            mock.patch.object(operator, "_require_operator_mutation") as gate,
+            mock.patch.object(operator, "_resolve_cwd", return_value=self.repo),
+            mock.patch.object(operator.decision_reviews, "LOCKS_ROOT", self.repo / "locks"),
+            mock.patch.object(operator.decision_reviews, "resolve_registration_binding",
+                              side_effect=lambda argv, material, **kw: reviews.normalize_binding(material)),
+            mock.patch.object(operator, "_start_job", return_value={}) as start,
+        ):
+            operator.grabowski_job_start(self.launcher, decision_review_binding=request)
+            gate.assert_called_once()
+            self.assertTrue(start.call_args.kwargs["first_review_only"])
+            self.assertEqual(start.call_args.kwargs["decision_review_binding"], self.binding)
+            self.assertIs(request["first_attempt_only"], True)
+            operator.grabowski_job_start(self.launcher, decision_review_binding=self.binding)
+            self.assertFalse(start.call_args.kwargs["first_review_only"])
+            for value in (False, None, 1, "true"):
+                with self.assertRaisesRegex(ValueError, "first_attempt_only"):
+                    operator.grabowski_job_start(
+                        self.launcher, decision_review_binding=dict(request, first_attempt_only=value),
+                    )
+            for argv in (["true"], [*self.launcher, "--refutes-job"]):
+                with self.assertRaisesRegex(ValueError, "canonical initial review"):
+                    operator.grabowski_job_start(argv, decision_review_binding=request)
+            self.assertEqual(start.call_count, 2)
+
     def test_registration_resolves_local_raw_canonical_and_omitted_digest(self):
         for material in (
             self.binding,

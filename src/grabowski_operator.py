@@ -8409,6 +8409,7 @@ def _start_job(
     *,
     decision_review_binding: dict[str, Any] | None = None,
     registration_input_sha256: str | None = None,
+    first_review_only: bool = False,
     finalization_expected_head: str | None = None,
     reserved_unit: str | None = None,
     allow_reserved_runtime_deploy: bool = False,
@@ -8565,6 +8566,7 @@ def _start_job(
         started_at=now_iso,
         invoker_tool=invoker_tool,
         order_root=STATE_DIR / "decision-review-order",
+        first_review_only=first_review_only,
         jobs_root=JOBS_DIR,
     )
     if deployment_observer_request is not None:
@@ -8928,6 +8930,11 @@ def grabowski_job_start(
     lock used by Captain merge dispatch.  Captain then discovers every such job
     itself; callers cannot make a started decision-bound reviewer disappear by
     omitting it from later merge evidence.
+
+    Automatic first submissions include ``first_attempt_only: true`` in
+    the binding. This is a launch precondition, not part of review identity.
+    Any prior allocation on that PR head requires reconciliation. An empty
+    lookup after a lost reply never authorizes a retry or a change of slot.
     """
     working_directory = _resolve_cwd(cwd)
     _require_operator_mutation(
@@ -8935,6 +8942,14 @@ def grabowski_job_start(
         path=str(working_directory),
         opaque_command=True,
     )
+    first_review_only = False
+    if isinstance(decision_review_binding, dict) and "first_attempt_only" in decision_review_binding:
+        decision_review_binding = dict(decision_review_binding)
+        if decision_review_binding.pop("first_attempt_only") is not True:
+            raise ValueError("first_attempt_only must be true when supplied")
+        if tuple(argv[:4]) != decision_reviews.REVIEW_ROLE_LAUNCHER_PREFIX or "--refutes-job" in argv:
+            raise ValueError("first_attempt_only requires a canonical initial review")
+        first_review_only = True
     registration_evidence: dict[str, str] = {}
     normalized_binding = (
         decision_reviews.resolve_registration_binding(
@@ -8959,6 +8974,7 @@ def grabowski_job_start(
             notify_on_done=notify_on_done,
             decision_review_binding=normalized_binding,
             registration_input_sha256=registration_evidence.get("raw_sha256"),
+            first_review_only=first_review_only,
         )
     result["decision_review_contract"] = decision_reviews.result_contract(
         normalized_binding

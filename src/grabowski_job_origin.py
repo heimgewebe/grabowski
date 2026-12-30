@@ -501,9 +501,14 @@ def _allocate_decision_review_order(
     *,
     order_root: Path | None = None,
     jobs_root: Path | None = None,
+    first_review_only: bool = False,
 ) -> int:
     observed_ns = _validate_decision_review_order_point(scope, created_at_unix)
+    if not isinstance(first_review_only, bool):
+        raise ValueError("first_review_only must be boolean")
     if observed_ns is None:
+        if first_review_only:
+            raise ValueError("first review requires bound ordering evidence")
         return created_at_unix
     key_sha256 = _decision_review_order_key(scope)
     if key_sha256 is None:
@@ -536,6 +541,11 @@ def _allocate_decision_review_order(
             -1 if stored_logical_ns is None else stored_logical_ns,
             existing_logical_ns,
         )
+        # An allocated point can outlive the job or precede its publication.
+        # It rules out a first start even when the original reply was lost.
+        # The existing key spans every slot and model for this PR head.
+        if first_review_only and last_logical_ns >= 0:
+            raise ValueError("review already allocated for this PR head, reconcile only")
         if last_logical_ns >= DECISION_REVIEW_ORDER_MAX_NS:
             raise OverflowError("decision review logical clock is exhausted")
         logical_ns = max(observed_ns, last_logical_ns + 1)
@@ -568,6 +578,7 @@ def _build_origin(
     allocate_decision_review_order: bool,
     order_root: Path | None = None,
     jobs_root: Path | None = None,
+    first_review_only: bool = False,
 ) -> tuple[dict[str, Any], str]:
     match = UNIT_RE.fullmatch(unit) if isinstance(unit, str) else None
     if match is None:
@@ -603,6 +614,7 @@ def _build_origin(
             created_at_unix,
             order_root=order_root,
             jobs_root=jobs_root,
+            first_review_only=first_review_only,
         )
         if created_at_unix != original_created_at_unix:
             started_at = datetime.fromtimestamp(
@@ -638,6 +650,7 @@ def build_origin(
     invoker_tool: str,
     order_root: Path | None = None,
     jobs_root: Path | None = None,
+    first_review_only: bool = False,
 ) -> tuple[dict[str, Any], str]:
     return _build_origin(
         unit=unit,
@@ -649,6 +662,7 @@ def build_origin(
         started_at=started_at,
         invoker_tool=invoker_tool,
         allocate_decision_review_order=True,
+        first_review_only=first_review_only,
         order_root=order_root,
         jobs_root=jobs_root,
     )
