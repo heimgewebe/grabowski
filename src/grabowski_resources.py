@@ -1958,7 +1958,13 @@ _competition_pair: ContextVar[tuple[tuple[str, ...], CompetitionReservation | No
 def require_bureau_competition_lease(
     expected: dict[str, Any], *, repo: str, workspace: Path, runtime_seconds: int, keys: list[str],
 ) -> Iterator[None]:
-    """Carry a start condition into the existing synchronous task reservation."""
+    """Bind the Penny planner's task reservation to its Bureau assignment.
+
+    moneypenny.coordination._plan (heimgewebe/moneypenny#11) enters this
+    scope around grabowski_agent_competition_start. Its competition_lease_pair
+    carries the condition to acquire_resources. Standalone competitions
+    have no Bureau assignment and keep their original admission rules.
+    """
     if (_competition_pair.get()[1] is not None or len(keys) != 2
             or not any(k.startswith(f"repo:{workspace}:operation:agent-competition:") for k in keys)
             or not any(k.startswith("path:") for k in keys)):

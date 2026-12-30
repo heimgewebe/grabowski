@@ -144,6 +144,22 @@ def _first_review_worker(root, barrier, outcomes, unit):
 
 
 class DecisionReviewLogicalClockTests(unittest.TestCase):
+    def test_conditional_review_cannot_skip_order_or_identity(self):
+        guard = mock.MagicMock()
+        args = dict(unit="grabowski-job-123456abcdef", owner=f"uid:{os.getuid()}",
+                    argv_sha256="e" * 64, notify_on_done={"requested": False, "channels": []},
+                    created_at_unix=1_787_000_000, started_at="2026-09-15T12:00:00Z",
+                    invoker_tool="grabowski_job_start", first_review_only=True, registration=guard)
+        valid = scope(1_787_000_000_000_000_000)
+        with self.assertRaisesRegex(ValueError, "requires order allocation"):
+            job_origin._build_origin(scope=valid, allocate_decision_review_order=False, **args)
+        without_identity = valid.copy()
+        del without_identity["decision_bound_review"]
+        for invalid in (scope(None), without_identity):
+            with self.assertRaisesRegex(ValueError, "requires bound ordering evidence"):
+                job_origin.build_origin(scope=invalid, **args)
+        guard.__enter__.assert_not_called()
+
     def test_assignment_generation_must_survive_until_first_order_publication(self):
         import sqlite3
         from contextlib import closing

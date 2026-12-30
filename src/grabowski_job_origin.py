@@ -579,14 +579,10 @@ def _allocate_decision_review_order(
         raise ValueError("conditional registration requires a first review")
     if not isinstance(first_review_only, bool):
         raise ValueError("first_review_only must be boolean")
-    if observed_ns is None:
+    key_sha256 = _decision_review_order_key(scope)
+    if observed_ns is None or key_sha256 is None:
         if first_review_only:
             raise ValueError("first review requires bound ordering evidence")
-        return created_at_unix
-    key_sha256 = _decision_review_order_key(scope)
-    if key_sha256 is None:
-        if registration is not None:
-            raise ValueError("missing conditional review identity")
         return created_at_unix
     with _decision_review_order_locked(key_sha256, order_root=order_root) as path:
         last_logical_ns = _decision_review_order_frontier(
@@ -657,6 +653,8 @@ def _build_origin(
         or ORIGIN_INVOCATION_RE.fullmatch(invoker_tool) is None
     ):
         raise ValueError("origin invoker tool is invalid")
+    if registration is not None and allocate_decision_review_order is not True:
+        raise ValueError("conditional review requires order allocation")
     if allocate_decision_review_order:
         original_created_at_unix = created_at_unix
         created_at_unix = _allocate_decision_review_order(
