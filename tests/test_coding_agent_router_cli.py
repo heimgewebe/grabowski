@@ -1362,6 +1362,7 @@ class CodingAgentRouterCliTests(unittest.TestCase):
         auth = {"logged_in": True, "auth_method": "claude.ai", "subscription_type": "pro"}
         with (
             mock.patch.dict(os.environ, {"GRABOWSKI_CLAUDE_BIN": binary}),
+            mock.patch.object(cli.sandbox, "resolve_antigravity_executable", side_effect=RuntimeError("other harness not under test")),
             mock.patch.object(cli, "_resolve_executable", side_effect=lambda value: value if value == binary else None),
             mock.patch.object(cli, "_run_metadata", return_value={"ok": True, "stdout": "2.1.318"}) as run,
         ):
@@ -1518,6 +1519,148 @@ class CodingAgentRouterCliTests(unittest.TestCase):
             cli._antigravity_models_from_output(catalog, output),
             inventory["models"],
         )
+
+    def _agy_usage(self) -> dict:
+        return {
+            "status": "SUCCESS", "num_turns": 0,
+            "usage": {
+                "input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0,
+                "cache_read_tokens": 0, "total_tokens": 0,
+            },
+            "command": {"data": {"groups": [
+                {"name": "Gemini Models", "buckets": [
+                    {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 1,
+                     "reset_time": "2027-01-06T16:05:17Z"},
+                    {"id": "gemini-5h", "window": "5h", "remaining_fraction": 1,
+                     "reset_time": "2026-12-30T21:05:17Z"},
+                ]},
+                {"name": "Claude and GPT models", "buckets": [
+                    {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1},
+                    {"id": "3p-5h", "window": "5h", "remaining_fraction": 1},
+                ]},
+            ]}},
+        }
+
+    def test_antigravity_usage_preserves_both_resets_and_uses_the_tighter_window(self) -> None:
+        now = datetime(2026, 12, 30, 16, 5, 17, tzinfo=timezone.utc)
+        envelope = self._agy_usage()
+        quota = cli._antigravity_usage_from_output(json.dumps(envelope), now=now)
+        self.assertEqual(quota["remaining_ratio"], 1)
+        self.assertEqual(quota["limiting_window"], "gemini-weekly")
+        self.assertEqual(quota["reset_at"], "2027-01-06T16:05:17+00:00")
+        self.assertEqual({bucket["id"]: bucket["reset_time"] for bucket in quota["buckets"]}, {
+            "gemini-weekly": "2027-01-06T16:05:17+00:00",
+            "gemini-5h": "2026-12-30T21:05:17+00:00",
+        })
+        buckets = envelope["command"]["data"]["groups"][0]["buckets"]
+        buckets[1]["remaining_fraction"] = 0
+        quota = cli._antigravity_usage_from_output(json.dumps(envelope), now=now)
+        self.assertEqual(quota["status"], "exhausted")
+        self.assertEqual(quota["limiting_window"], "gemini-5h")
+        self.assertEqual(quota["reset_at"], "2026-12-30T21:05:17+00:00")
+
+    def test_antigravity_usage_requires_exact_complete_gemini_windows_and_zero_turns(self) -> None:
+        now = datetime(2026, 12, 30, 16, 5, 17, tzinfo=timezone.utc)
+        for field, invalid_values in (
+            ("id", ("other", "gemini-weekly", None)),
+            ("window", ("weekly", None)),
+            ("remaining_fraction", (True, "1", None, -0.01, 1.01, float("nan"), float("inf"))),
+            ("reset_time", (None, "2026-12-30T21:05:17", "2026-12-30T16:05:17Z", "invalid")),
+        ):
+            for value in invalid_values:
+                with self.subTest(field=field, value=value):
+                    usage = self._agy_usage()
+                    usage["command"]["data"]["groups"][0]["buckets"][1][field] = value
+                    self.assertIsNone(cli._antigravity_usage_from_output(json.dumps(usage), now=now))
+        for invalid_turns in (False, None, 1, "0"):
+            usage = self._agy_usage()
+            usage["num_turns"] = invalid_turns
+            self.assertIsNone(cli._antigravity_usage_from_output(json.dumps(usage), now=now))
+        for counter in self._agy_usage()["usage"]:
+            usage = self._agy_usage()
+            usage["usage"][counter] = 1
+            self.assertIsNone(cli._antigravity_usage_from_output(json.dumps(usage), now=now))
+        usage = self._agy_usage()
+        usage["command"]["data"]["groups"].pop(0)
+        self.assertIsNone(cli._antigravity_usage_from_output(json.dumps(usage), now=now))
+        self.assertIsNone(cli._antigravity_usage_from_output('{"num_turns":1,' + json.dumps(self._agy_usage())[1:], now=now))
+
+    def test_antigravity_probe_uses_override_and_binds_exact_authenticated_model_args(self) -> None:
+        catalog, _ = router._load_catalog()
+        executable = self.root / "named-override"
+        executable.write_text("fixture only\n", encoding="utf-8")
+        executable.chmod(0o700)
+        auth_root = self.root / "antigravity-cli"
+        auth_root.mkdir(mode=0o700)
+        token = auth_root / "antigravity-oauth-token"
+        settings = auth_root / "settings.json"
+        for path, content in ((token, "opaque fixture"), (settings, '{"useG1Credits":false}')):
+            path.write_text(content, encoding="utf-8")
+            path.chmod(0o600)
+
+        args = [f"gemini-4-neon-{effort}" for effort in ("high", "low", "medium", "xhigh")]
+        output = {
+            ("--version",): "agy 1.5.29\n",
+            ("models",): "\n".join([*(f"{model}\tGemini 4 Neon" for model in args),
+                                  "gemini-4-neon-high-extra\tGemini 4 Neon", "gemini-4-neon"]),
+            ("usage", "--json"): json.dumps(self._agy_usage()),
+        }
+        now = datetime(2026, 12, 30, 16, 5, 17, tzinfo=timezone.utc)
+        calls = []
+
+        def metadata(argv, _catalog):
+            command = tuple(argv[argv.index("--") + 1:])
+            self.assertEqual(command[0], str(cli.sandbox.ANTIGRAVITY_SANDBOX_EXECUTABLE))
+            self.assertIn(str(executable), argv)
+            self.assertIn("--clearenv", argv)
+            calls.append(command[1:])
+            return {"ok": True, "stdout": output[command[1:]]}
+
+        with (
+            mock.patch.dict(os.environ, {
+                "GRABOWSKI_ANTIGRAVITY_BIN": str(executable),
+                "GRABOWSKI_ANTIGRAVITY_AUTH_ROOT": str(auth_root),
+            }),
+            mock.patch.object(cli, "_resolve_executable", return_value=None),
+            mock.patch.object(cli.sandbox, "_NIX_STORE", self.root / "absent-nix-store"),
+            mock.patch.object(cli.sandbox, "runtime_sandbox_argv", side_effect=lambda argv: argv),
+            mock.patch.object(cli, "_run_metadata", side_effect=metadata),
+            mock.patch.object(router, "_utc_now", return_value=now),
+        ):
+            harness = cli._binary_versions(catalog)["antigravity"]
+            provider = cli._antigravity_probe(harness, catalog)
+            self.assertEqual(calls, [("--version",), ("models",), ("usage", "--json")])
+            self.assertEqual(harness["version"], ["1.5.29"])
+            self.assertTrue(provider["authenticated"])
+            self.assertEqual(provider["model_args"], args)
+            self.assertEqual(provider["models"], args)
+            self.assertEqual(provider["gemini_quota"]["source"], "agy-usage-json")
+            self.assertNotIn("antigravity-account", provider)
+
+            output[("usage", "--json")] = '{"status":"ERROR"}'
+            denied = cli._antigravity_probe(harness, catalog)
+            self.assertEqual(denied["model_args"], args)
+            self.assertFalse(denied["authenticated"])
+            self.assertIsNone(denied["gemini_quota"])
+
+            def rotate_login(argv, active_catalog):
+                result = metadata(argv, active_catalog)
+                if calls[-1] == ("models",):
+                    token.write_text("replacement fixture", encoding="utf-8")
+                return result
+
+            output[("usage", "--json")] = json.dumps(self._agy_usage())
+            with mock.patch.object(cli, "_run_metadata", side_effect=rotate_login):
+                rotated = cli._antigravity_probe(harness, catalog)
+            self.assertFalse(rotated["authenticated"])
+            self.assertEqual(rotated["model_args"], [])
+            self.assertIsNone(rotated["gemini_quota"])
+
+            executable.chmod(0o720)
+            unavailable = cli._binary_versions(catalog)["antigravity"]
+            self.assertFalse(unavailable["available"])
+            self.assertIsNone(unavailable["binary"])
+            self.assertEqual(calls, [("--version",)] + [("models",), ("usage", "--json")] * 3)
 
     def test_grok_model_discovery_accepts_legacy_and_inline_sections_only(self) -> None:
         catalog, _ = router._load_catalog()

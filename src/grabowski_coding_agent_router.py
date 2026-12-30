@@ -29,6 +29,8 @@ MAX_CATALOG_BYTES = 512 * 1024
 MAX_STATE_BYTES = 16 * 1024 * 1024
 CATALOG_FRESHNESS_SECONDS = 3600
 GROK_AUTH_EXPIRY_MARGIN_SECONDS = 30
+ANTIGRAVITY_GEMINI_QUOTA_SOURCE = "agy-usage-json"
+ANTIGRAVITY_GEMINI_WINDOWS = {"gemini-weekly": "weekly", "gemini-5h": "5h"}
 QUALITY_DIMENSIONS = (
     "coding",
     "debugging",
@@ -1314,6 +1316,62 @@ def _physical_pool_occupancy() -> dict[str, Any]:
     }
 
 
+def project_antigravity_gemini_quota(buckets: Any, *, now: datetime) -> dict[str, Any] | None:
+    """Use both native Gemini buckets and the reset of the tighter bucket."""
+    if not isinstance(buckets, list) or len(buckets) != len(ANTIGRAVITY_GEMINI_WINDOWS):
+        return None
+    windows = {}
+    for bucket in buckets:
+        if not isinstance(bucket, dict):
+            return None
+        bucket_id = bucket.get("id")
+        if (not isinstance(bucket_id, str) or bucket_id not in ANTIGRAVITY_GEMINI_WINDOWS
+                or bucket_id in windows or bucket.get("window") != ANTIGRAVITY_GEMINI_WINDOWS[bucket_id]):
+            return None
+        remaining = bucket.get("remaining_fraction")
+        reset = _parse_time(bucket.get("reset_time"))
+        if (type(remaining) not in (int, float) or not 0 <= remaining <= 1
+                or reset is None or reset <= now):
+            return None
+        windows[bucket_id] = (float(remaining), reset)
+
+    limiting = max(windows, key=lambda bucket_id: (-windows[bucket_id][0], windows[bucket_id][1]))
+    remaining, reset = windows[limiting]
+    return {
+        "buckets": [
+            {"id": bucket_id, "window": ANTIGRAVITY_GEMINI_WINDOWS[bucket_id],
+             "remaining_fraction": ratio, "reset_time": resets_at.isoformat()}
+            for bucket_id, (ratio, resets_at) in sorted(windows.items())
+        ],
+        "limiting_window": limiting,
+        "remaining_ratio": remaining,
+        "reset_at": reset.isoformat(),
+        "status": "exhausted" if remaining == 0 else "available",
+    }
+
+
+def _antigravity_gemini_observation(
+    catalog: dict[str, Any], state: dict[str, Any], *, now: datetime,
+) -> dict[str, Any] | None:
+    if (state.get("catalog_sha256") != _canonical_sha256(catalog)
+            or not _state_catalog_fresh(state, require_grok_auth_identity=False)):
+        return None
+    providers = state["catalog"].get("providers")
+    provider = providers.get("antigravity") if isinstance(providers, dict) else None
+    if not isinstance(provider, dict) or provider.get("authenticated") is not True:
+        return None
+    observation = provider.get("gemini_quota")
+    if not isinstance(observation, dict) or observation.get("source") != ANTIGRAVITY_GEMINI_QUOTA_SOURCE:
+        return None
+    observed_at = _parse_time(observation.get("observed_at"))
+    if observed_at is None or not 0 <= (now - observed_at).total_seconds() <= CATALOG_FRESHNESS_SECONDS:
+        return None
+    quota = project_antigravity_gemini_quota(observation.get("buckets"), now=now)
+    if quota is None:
+        return None
+    return {**quota, "source": ANTIGRAVITY_GEMINI_QUOTA_SOURCE, "observed_at": observed_at.isoformat()}
+
+
 def _effective_pool(
     pool_id: str,
     catalog: dict[str, Any],
@@ -1477,6 +1535,19 @@ def _effective_pool(
             if status in {"available", "constrained"}:
                 status = "unknown"
             pool["_quota_defect"] = defect
+    if pool_id == "antigravity-gemini" and status not in {"exhausted", "blocked", "cooldown"}:
+        observation = _antigravity_gemini_observation(catalog, state, now=now)
+        if observation is None:
+            for field in ("remaining_ratio", "reset_at", "verified_at"):
+                pool.pop(field, None)
+            status = "unknown"
+            pool["_quota_defect"] = "no_current_gemini_usage"
+        else:
+            for field in ("remaining_ratio", "reset_at"):
+                pool[field] = observation[field]
+            pool["verified_at"] = observation["observed_at"]
+            pool["_quota_observation"] = observation
+            status = observation["status"]
     pool["status"] = status
     return pool
 
@@ -1898,8 +1969,11 @@ def _route_available(
         if not _claude_subscription_route_authenticated(auth):
             return False, "Claude plan authentication is unavailable"
     if harness == "antigravity":
-        antigravity = providers.get("antigravity", providers.get("agy", {}))
-        if model_id not in antigravity.get("models", []):
+        antigravity = providers.get("antigravity")
+        if not isinstance(antigravity, dict) or antigravity.get("authenticated") is not True:
+            return False, "Antigravity authenticated metadata is unavailable"
+        observed_models = antigravity.get("models")
+        if not isinstance(observed_models, list) or model_id not in observed_models:
             return False, "Antigravity model is absent"
         observed_model_args = antigravity.get("model_args")
         if not isinstance(observed_model_args, list):
@@ -3719,7 +3793,8 @@ def grabowski_coding_agent_catalog(include_disabled: bool = False) -> dict[str, 
         }
         quota_pool_runtime[pool_id].update(_quota_view(
             effective,
-            _claude_provider_observation(pool_id, state) or observations.get(pool_id),
+            effective.get("_quota_observation") or _claude_provider_observation(pool_id, state)
+            or observations.get(pool_id),
             current=current,
         ))
         if effective.get("_quota_defect"):
