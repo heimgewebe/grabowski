@@ -1554,6 +1554,30 @@ def _claude_account_binding() -> str | None:
         return None
 
 
+def _successful_claude_review(payload: dict[str, Any]) -> bool:
+    """Only a completed native job on an unchanged, clean revision can qualify."""
+    return (
+        payload.get("role") == "review"
+        and payload.get("returncode") == 0
+        and not payload.get("error") and not payload.get("review_refutation_error")
+        and payload.get("verdict") in {"PASS", "NEEDS_CHANGE", "BLOCK"}
+        and payload.get("review_provider_contract") == CLAUDE_REVIEW_JSON_CONTRACT
+        and payload.get("review_document_contract") == REVIEW_DOCUMENT_CONTRACT
+        and payload.get("review_actual_model") is not None
+        and payload["review_actual_model"] == payload.get("review_requested_model")
+        and payload.get("expected_dirty") is False
+        and payload.get("worktree_dirty_after") is False
+        and isinstance(payload.get("expected_head"), str)
+        and SHA40.fullmatch(payload["expected_head"]) is not None
+        and isinstance(payload.get("expected_diff_sha256"), str)
+        and SHA256.fullmatch(payload["expected_diff_sha256"]) is not None
+        and payload["expected_head"] == payload.get("head_before") == payload.get("head_after")
+        and payload.get("expected_diff_sha256") == payload.get("diff_after")
+        and REVIEW_ATTEMPT_UNIT.fullmatch(payload.get("review_attempt_unit") or "") is not None
+        and SHA256.fullmatch(payload.get("review_attempt_origin_sha256") or "") is not None
+    )
+
+
 def _record_claude_quota_evidence(evidence: dict[str, Any]) -> None:
     """Update shared quota metadata; never alter a finished review's outcome."""
     try:
@@ -2357,6 +2381,8 @@ def main(argv: list[str] | None = None) -> int:
     payload["receipt_sha256"] = digest(stable)
     write_receipt(output, payload, create_only=True)
     if claude_quota_evidence is not None:
+        if _successful_claude_review(payload):
+            claude_quota_evidence["review_receipt_sha256"] = payload["receipt_sha256"]
         _record_claude_quota_evidence(claude_quota_evidence)
     return int(payload["returncode"])
 

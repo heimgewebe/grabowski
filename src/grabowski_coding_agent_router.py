@@ -1603,8 +1603,8 @@ def _claude_login_cost_defect(
 
 
 def claude_review_cost_defect(command: list[str], cwd: str) -> str | None:
-    """Say why a bound review could cost extra right before its sandbox starts."""
-    catalog, _ = _load_catalog()
+    """Recheck the bound login, costs and candidate admission just before launch."""
+    catalog, validation = _load_catalog()
     routes = [
         route for route in catalog["routes"]
         if route.get("harness") == "claude" and route.get("enabled") is True
@@ -1612,7 +1612,24 @@ def claude_review_cost_defect(command: list[str], cwd: str) -> str | None:
     ]
     if not routes:
         return "no enabled catalog route matches this review"
-    state = _load_state()
+    if any(_unqualified_claude_review(route, catalog) for route in routes):
+        if len(routes) != 1:
+            return "ambiguous qualification route"
+        state, status, _ = _current_contrast_state(catalog, validation, require_grok_auth_identity=False)
+        if state is None:
+            return f"qualification requires a current catalog: {status}"
+        route = routes[0]
+        available, reason = _route_available(route, catalog, state)
+        if not available:
+            return reason
+        if defect := _claude_cost_defect(route, state):
+            return defect
+        for pool_id in _route_quota_pools(route, catalog):
+            allowed, _, _, execution = _pool_gate(pool_id, catalog, state, critical=False)
+            if not (allowed and execution):
+                return "qualification pool admission denied"
+    else:
+        state = _load_state()
     if any(
         _paid_overage_possible(pool_id, state)
         for route in routes for pool_id in _route_quota_pools(route, catalog)
@@ -1792,6 +1809,37 @@ def _review_inventory(provider: Any) -> dict[str, Any]:
     return inventory
 
 
+def _unqualified_claude_review(route: dict[str, Any], catalog: dict[str, Any]) -> bool:
+    verified = catalog.get("quota_pools", {}).get("claude-pro", {}).get("included_models_live_verified", [])
+    return (route.get("harness") == "claude" and route.get("review_only") is True
+            and route.get("paid_only") is not True and route.get("quota_pools") == ["claude-pro"]
+            and (not isinstance(verified, list) or route.get("model") not in verified))
+
+
+def _bound_claude_qualification(route: dict[str, Any], state: dict[str, Any]) -> bool:
+    """Role evidence never replaces live picker, cost, pool or execution checks."""
+    record = state.get("routes", {}).get(route.get("id"))
+    proof = record.get("review_qualification") if isinstance(record, dict) else None
+    if not isinstance(proof, dict) or not _claude_read_only_review_route(route):
+        return False
+    inventory = _review_inventory(state.get("catalog", {}).get("providers", {}).get("claude"))
+    binding = inventory.get("account_binding_sha256")
+    model = _configured_model_arg(route)
+    models = inventory.get("models")
+    efforts = models.get(model) if isinstance(models, dict) else None
+    receipt = proof.get("receipt_sha256")
+    return (inventory.get("status") == "observed" and isinstance(binding, str)
+            and isinstance(inventory.get("cli_version"), str)
+            and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", inventory["cli_version"]) is not None
+            # The probe invalidates cached inventories on a client change.
+            # The receipt records the original version, not a version pin.
+            and proof.get("account_binding_sha256") == binding
+            and proof.get("route_sha256") == _canonical_sha256(route)
+            and proof.get("model") == model and isinstance(efforts, list)
+            and route.get("effort") in efforts and isinstance(receipt, str)
+            and re.fullmatch(r"[a-f0-9]{64}", receipt) is not None)
+
+
 def _route_available(
     route: dict[str, Any],
     catalog: dict[str, Any],
@@ -1927,6 +1975,16 @@ def _route_available(
     if harness == "claude":
         if route.get("review_only") is True and route.get("paid_only") is not True:
             inventory = _review_inventory(providers.get("claude"))
+            if _unqualified_claude_review(route, catalog):
+                models = inventory.get("models")
+                efforts = models.get(model_arg) if isinstance(models, dict) else None
+                if (inventory.get("status") != "observed" or not isinstance(efforts, list)
+                        or not isinstance(model_arg, str) or model_arg != model_id.replace(".", "-")
+                        or route.get("effort") not in efforts or not _route_uses_plan_mode(route)):
+                    return False, "qualification requires an exact local reviewer and effort"
+                if _bound_claude_qualification(route, state):
+                    return True, "exact reviewer qualified on this subscription"
+                return True, "explicit review qualification only"
             if isinstance(inventory, dict) and inventory.get("status") == "observed":
                 aliases = inventory.get("aliases", {})
                 pending = inventory.get("qualification_required", [])
@@ -2105,6 +2163,8 @@ def _score_route(
         capabilities = _route_capabilities(route, catalog)
     if route.get("enabled") is not True or route.get("controller") is True:
         return None, 0.0, 0.0, reasons, ["disabled or controller route"], False
+    if _unqualified_claude_review(route, catalog):
+        return None, 0.0, 0.0, reasons, ["explicit review qualification only"], False
     if route.get("session_bound") is True:
         return None, 0.0, 0.0, reasons, ["session-bound route is executed by its own cloud session and never dispatched"], False
     if route.get("paid_only") is True and not allow_paid:
@@ -2368,9 +2428,17 @@ def _automatic_scoped_writer_exclusion_reason(candidate: dict[str, Any]) -> str 
     return None
 
 
+def _route_family(route: str) -> str:
+    family = re.sub(r"^(claude-(?:opus|sonnet)-)[0-9]+(?:\.[0-9]+)*-", r"\1", route)
+    return re.sub(r"-v[0-9]+-", "-", family)
+
+
 def _model_revision(item: dict[str, Any]) -> tuple[int, ...]:
     """Break equal suitability scores by pinned version, never by inventing a model."""
     name = item["model"]
+    claude = re.fullmatch(r"claude-(?:sonnet|opus)-([0-9]+(?:[.-][0-9]+)*)", name)
+    if claude:
+        return tuple(map(int, re.split(r"[.-]", claude[1])))
     match = re.fullmatch(r"gpt-(\d+(?:\.\d+)*)(?:-[a-z]+)?", name)
     return tuple(map(int, match[1].split("."))) if match else ()
 
@@ -2434,7 +2502,7 @@ def _rank_routes(
             if item["adaptive_reorder_eligible"]
             else item["quality_score"],
             item["quality_score"],
-            re.sub(r"-v[0-9]+-", "-", item["route"]),
+            _route_family(item["route"]),
             _model_revision(item),
             item["route"],
         ),
@@ -2625,7 +2693,7 @@ def select_contrast_routes(
         key=lambda item: (
             item["score"],
             item["quality_score"],
-            re.sub(r"-v[0-9]+-", "-", item["route"]),
+            _route_family(item["route"]),
             _model_revision(item),
             item["route"],
         ),
@@ -2887,6 +2955,8 @@ def _advisory_route_execution_contract(
         raise CodingAgentRouterError(
             f"route_id is not an enabled {label} route"
         )
+    if _unqualified_claude_review(route, catalog):
+        raise CodingAgentRouterError("qualification requires a bound native review role")
     paid_only = route.get("paid_only") is True
     if paid_only and route_id not in set(
         catalog["policy"].get("explicit_paid_route_exceptions", [])
@@ -3381,6 +3451,9 @@ def _catalog_route_health(
             defect = _claude_cost_defect(route, state)
             if defect is not None:
                 pending.append(defect)
+            elif _unqualified_claude_review(route, catalog):
+                pending.append("automatic routing not enabled" if _bound_claude_qualification(route, state)
+                               else "bound review required")
             elif _effective_pool("claude-pro", catalog, state).get("remaining_ratio") is None:
                 reason = "regular subscription attempt permitted; model access and quota unverified"
         if route["harness"] == "codex" and route.get("review_only") is True:
@@ -3595,6 +3668,10 @@ def grabowski_coding_agent_catalog(include_disabled: bool = False) -> dict[str, 
         } if _state_catalog_fresh(state) else {
             provider: {"status": "stale"} for provider in ("codex", "claude")
         },
+        "claude_model_freshness": (
+            state.get("catalog", {}).get("providers", {}).get("claude", {}).get("model_freshness")
+            if current else None
+        ),
         "frontier_model_policy": catalog["policy"].get("frontier_model_policy"),
         "provider_peer_balance": catalog["policy"].get("provider_peer_balance"),
         "quality_classes": catalog["policy"].get("quality_classes"),

@@ -199,6 +199,16 @@ def _alert_render_row(row: dict[str, Any]) -> dict[str, Any]:
 def render_alert_notification(row: dict[str, Any]) -> dict[str, str]:
     # Validate the full canonical receipt before using any producer fields.
     rendered = render_notification(_alert_render_row(row))
+    if (row.get("producer") == "coding-agent-probe" and rendered["event_class"] == "blocked_operation"
+            and row["fields"].get("operation") == "model-qualification"):
+        model = row["fields"].get("model", "")
+        match = re.fullmatch(r"claude-(opus|sonnet)-[0-9]{1,3}(?:-[0-9]{1,3}){0,2}", model)
+        if match and row.get("subject") == f"claude-{match[1]}":
+            body = (f"{model} im lokalen Abo prüfen. Falls verfügbar, beim nächsten passenden Auftrag einen "
+                    "gebundenen Grabowski-Review im Planmodus mit genau diesem Modell ausführen. "
+                    "Kein automatischer Start.")
+            return {**rendered, "title": "Grabowski: Claude-Review offen",
+                    "body": f"{body} (Ref. {rendered['correlation_id'][-8:]})"}
     if row.get("producer") != "netdata_watch" or row.get("subject") != "heim-pc-netdata":
         return rendered
 
