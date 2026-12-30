@@ -377,6 +377,78 @@ class ExternalProgrammingCandidateTests(unittest.TestCase):
         self.assertEqual(cwd, prompt.parent)
         self.assertFalse(prompt_in_argv)
 
+    def test_antigravity_launch_reuses_sealed_native_sandbox_for_version_and_turn(self) -> None:
+        import grabowski_agent_sandbox as sandbox
+        import grabowski_coding_agent_router as router
+
+        route = {"route_id": "test-subscription", "paid_only": False}
+        command = ["agy", "--model", "test-model", "--mode", "plan", "--sandbox", "--print", "test"]
+        native = str(sandbox.ANTIGRAVITY_SANDBOX_EXECUTABLE)
+        prepared = mock.Mock(
+            profile=sandbox.ANTIGRAVITY_PROFILE,
+            command=(native, *command[1:]),
+            extra_read_only=((Path("/nix/store/fake-agy"), sandbox.ANTIGRAVITY_SANDBOX_EXECUTABLE),),
+            extra_read_write=(),
+            extra_directories=(sandbox.ANTIGRAVITY_SANDBOX_CONFIG_DIR,),
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            workspace = Path(temp)
+            with (
+                mock.patch.object(router, "advisory_route_execution_contract", return_value=route) as contract,
+                mock.patch.object(sandbox, "prepare_external_agent_command", return_value=prepared) as prepare,
+                mock.patch.object(sandbox, "minimal_sandbox_argv", side_effect=lambda **kw: ["bwrap", *kw["command"]]) as minimal,
+                mock.patch.object(sandbox, "runtime_sandbox_argv", side_effect=lambda argv: ["/native/python", "-I", "-S", "-c", "sealed", *argv]) as runtime,
+            ):
+                version, launch = candidate_tool.prepare_antigravity_launches(command, {"route_contract": route}, workspace)
+            contract.assert_called_once_with("test-subscription")
+            prepare.assert_called_once_with(command)
+            self.assertEqual(len(minimal.call_args_list), 2)
+            for call in minimal.call_args_list:
+                self.assertEqual(call.kwargs["workspace"], workspace)
+                self.assertIs(call.kwargs["workspace_writable"], False)
+                self.assertEqual(call.kwargs["extra_read_only"], prepared.extra_read_only)
+                self.assertEqual(call.kwargs["extra_directories"], prepared.extra_directories)
+            self.assertEqual(minimal.call_args_list[0].kwargs["command"], [native, "--version"])
+            self.assertEqual(minimal.call_args_list[1].kwargs["command"], [native, *command[1:]])
+            self.assertEqual(runtime.call_count, 2)
+            self.assertEqual(version[:5], ["/native/python", "-I", "-S", "-c", "sealed"])
+            self.assertEqual(launch[:5], version[:5])
+
+    def test_antigravity_rejects_raw_or_nonsealed_launch(self) -> None:
+        import grabowski_agent_sandbox as sandbox
+        import grabowski_coding_agent_router as router
+
+        route = {"route_id": "test-subscription", "paid_only": False}
+        command = ["agy", "--model", "test-model", "--print", "test"]
+        with self.assertRaisesRegex(candidate_tool.CandidateError, "sealed native launcher"):
+            candidate_tool.resolve_provider_executable(command, packet={}, environment={"PATH": "/bin"})
+        with (
+            mock.patch.object(router, "advisory_route_execution_contract", return_value=route),
+            mock.patch.object(sandbox, "prepare_external_agent_command", side_effect=sandbox.AgentSandboxError("credits on")),
+            mock.patch.object(sandbox, "minimal_sandbox_argv") as minimal,
+        ):
+            with self.assertRaisesRegex(candidate_tool.CandidateError, "sealed sandbox"):
+                candidate_tool.prepare_antigravity_launches(command, {"route_contract": route}, Path("/tmp"))
+        minimal.assert_not_called()
+        native = str(sandbox.ANTIGRAVITY_SANDBOX_EXECUTABLE)
+        prepared = mock.Mock(profile=sandbox.ANTIGRAVITY_PROFILE, command=(native, *command[1:]),
+                             extra_read_only=(), extra_read_write=(), extra_directories=())
+        with (
+            mock.patch.object(router, "advisory_route_execution_contract", return_value=route),
+            mock.patch.object(sandbox, "prepare_external_agent_command", return_value=prepared),
+            mock.patch.object(sandbox, "minimal_sandbox_argv", return_value=["bwrap", native]),
+            mock.patch.object(sandbox, "runtime_sandbox_argv", return_value=["/bwrap", native]),
+        ):
+            with self.assertRaisesRegex(candidate_tool.CandidateError, "sealed sandbox"):
+                candidate_tool.prepare_antigravity_launches(command, {"route_contract": route}, Path("/tmp"))
+        with (
+            mock.patch.object(router, "advisory_route_execution_contract", return_value={"route_id": "other", "paid_only": False}),
+            mock.patch.object(sandbox, "prepare_external_agent_command") as prepare,
+        ):
+            with self.assertRaisesRegex(candidate_tool.CandidateError, "sealed sandbox"):
+                candidate_tool.prepare_antigravity_launches(command, {"route_contract": route}, Path("/tmp"))
+        prepare.assert_not_called()
+
     def test_grok_direct_download_install_and_redirects(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             home = Path(temp).resolve()
@@ -888,7 +960,8 @@ class ExternalProgrammingCandidateTests(unittest.TestCase):
             directory = root / "candidate"
             directory.mkdir(mode=0o700)
             runner, runner_bytes, provider_workspace = self._prepare_frozen_runner(directory)
-            packet_path = self._packet(directory, repo, runner_bytes=runner_bytes)
+            packet_path = self._packet(directory, repo, runner_bytes=runner_bytes,
+                                       provider="antigravity", schema_version=3, max_budget_usd=0)
             output = directory / "receipt.json"
             raw = directory / "raw-output.json"
             stderr = directory / "stderr.txt"
@@ -915,17 +988,19 @@ class ExternalProgrammingCandidateTests(unittest.TestCase):
             def fake_bounded(argv, **kwargs):
                 bounded_calls.append((argv, kwargs))
                 self.assertEqual(kwargs["cwd"], provider_workspace)
-                self.assertNotIn("SECRET_TOKEN", kwargs["environment"])
-                if argv[1:] == ["--version"]:
+                self.assertEqual(kwargs["environment"], {})
+                self.assertEqual(kwargs["executable"], "/native/python")
+                if argv == ["/native/python", "sealed-version"]:
                     return 0, b"agy 1.1.1\n", b"", 0.01
-                self.assertEqual(argv[0], "agy")
+                self.assertEqual(argv, ["/native/python", "sealed-launch"])
                 self.assertIsNone(kwargs["stdin_path"])
                 return 0, external, b"", 0.1
 
             with (
                 mock.patch.object(candidate_tool, "__file__", str(runner)),
                 mock.patch.object(candidate_tool, "run_git", side_effect=fake_git),
-                mock.patch.object(candidate_tool.shutil, "which", return_value=sys.executable),
+                mock.patch.object(candidate_tool, "prepare_antigravity_launches",
+                                  return_value=(["/native/python", "sealed-version"], ["/native/python", "sealed-launch"])) as native_launch,
                 mock.patch.object(candidate_tool, "run_bounded_process", side_effect=fake_bounded),
                 mock.patch.dict(os.environ, {"PATH": "/usr/bin", "HOME": str(root), "SECRET_TOKEN": "hidden"}, clear=True),
             ):
@@ -934,8 +1009,9 @@ class ExternalProgrammingCandidateTests(unittest.TestCase):
                     "--output", str(output),
                     "--raw-output", str(raw),
                     "--stderr-output", str(stderr),
-                    "--timeout-seconds", "60",
+                    "--timeout-seconds", "60", "--max-budget-usd", "0",
                 ])
+            native_launch.assert_called_once()
             self.assertEqual(result, 0)
             receipt = json.loads(output.read_text())
             self.assertEqual(receipt["expected_head"], "a" * 40)

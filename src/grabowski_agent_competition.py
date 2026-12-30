@@ -2408,6 +2408,9 @@ def grabowski_agent_competition_start(
         paid_execution_authorized, "paid_execution_authorized"
     )
     route_value = route_id.strip() if isinstance(route_id, str) else ""
+    antigravity = provider_value == "antigravity"
+    if antigravity and (not route_value or paid_authorized or max_budget_usd != 0):
+        raise AgentCompetitionError("Antigravity requires a canonical subscription route and exact zero budget")
     route_contract: dict[str, Any] | None = None
     if route_value:
         try:
@@ -2468,14 +2471,20 @@ def grabowski_agent_competition_start(
     if EXACT_BUILD_DIAGNOSTICS_SOURCE in allowed and EXACT_BUILD_DIAGNOSTICS_SOURCE not in context_paths:
         raise AgentCompetitionError("special build source admission requires exact committed context")
     contexts = _context(repo, head, context_paths, allowed, forbidden)
-    execution_binary = (
-        route_contract["argv_prefix"][0]
-        if route_contract is not None
-        else provider_value
-    )
-    executable = shutil.which(execution_binary)
-    if not executable:
-        raise AgentCompetitionError(f"provider executable is unavailable: {execution_binary}")
+    if antigravity:
+        python = tasks.GRABOWSKI_RUNTIME_PYTHON
+        if not python.is_absolute() or not python.is_file() or not os.access(python, os.X_OK):
+            raise AgentCompetitionError("Grabowski serving Python is unavailable for Antigravity")
+        # The frozen candidate reuses the installed native sandbox module;
+        # never substitute host Python or a caller-provided module path.
+        python_argv = [str(python), "-I", "-B"]
+    else:
+        execution_binary = (
+            route_contract["argv_prefix"][0] if route_contract is not None else provider_value
+        )
+        if not shutil.which(execution_binary):
+            raise AgentCompetitionError(f"provider executable is unavailable: {execution_binary}")
+        python_argv = ["/usr/bin/python3"]
     runner_bytes = _load_regular_bytes(
         RUNNER,
         label="external candidate runner source",
@@ -2612,7 +2621,7 @@ def grabowski_agent_competition_start(
         stderr_path = directory / "stderr.txt"
         _atomic_json(packet_path, packet)
         command = [
-            "/usr/bin/python3", str(frozen_runner_path),
+            *python_argv, str(frozen_runner_path),
             "--packet", str(packet_path),
             "--output", str(receipt_path),
             "--raw-output", str(raw_path),

@@ -360,6 +360,78 @@
       },
       "quality_prior_class": "C"
     },
+    "gemini-4-neon-low": {
+      "availability": "authenticated-metadata-only",
+      "evidence": "agy-1.5.29-models-2026-12-30; grabowski-task:eef9a9c2bf884ad780456333; execution-and-quality-unverified",
+      "family": "google-gemini-4-neon",
+      "identity_kind": "model",
+      "name": "Gemini 4 Neon (low)",
+      "provider_family": "google",
+      "quality": {
+        "architecture": 0,
+        "autonomy": 0,
+        "coding": 0,
+        "context": 0,
+        "debugging": 0,
+        "reliability": 0,
+        "review": 0,
+        "speed": 0
+      }
+    },
+    "gemini-4-neon-medium": {
+      "availability": "authenticated-metadata-only",
+      "evidence": "agy-1.5.29-models-2026-12-30; grabowski-task:eef9a9c2bf884ad780456333; execution-and-quality-unverified",
+      "family": "google-gemini-4-neon",
+      "identity_kind": "model",
+      "name": "Gemini 4 Neon (medium)",
+      "provider_family": "google",
+      "quality": {
+        "architecture": 0,
+        "autonomy": 0,
+        "coding": 0,
+        "context": 0,
+        "debugging": 0,
+        "reliability": 0,
+        "review": 0,
+        "speed": 0
+      }
+    },
+    "gemini-4-neon-high": {
+      "availability": "authenticated-readonly-smoke-verified-routing-disabled",
+      "evidence": "agy-1.6.6; grabowski-job-8a66c3509cfc; role-receipt:9b56c28b407abd3bb3be655a0e1e0a74a13edefac5bfadff65bbe0b505baeadc; one public read-only turn verified; production advisory routing and quality unqualified",
+      "family": "google-gemini-4-neon",
+      "identity_kind": "model",
+      "name": "Gemini 4 Neon (high)",
+      "provider_family": "google",
+      "quality": {
+        "architecture": 0,
+        "autonomy": 0,
+        "coding": 0,
+        "context": 0,
+        "debugging": 0,
+        "reliability": 0,
+        "review": 0,
+        "speed": 0
+      }
+    },
+    "gemini-4-neon-xhigh": {
+      "availability": "authenticated-metadata-only",
+      "evidence": "agy-1.5.29-models-2026-12-30; grabowski-task:eef9a9c2bf884ad780456333; execution-and-quality-unverified",
+      "family": "google-gemini-4-neon",
+      "identity_kind": "model",
+      "name": "Gemini 4 Neon (xhigh)",
+      "provider_family": "google",
+      "quality": {
+        "architecture": 0,
+        "autonomy": 0,
+        "coding": 0,
+        "context": 0,
+        "debugging": 0,
+        "reliability": 0,
+        "review": 0,
+        "speed": 0
+      }
+    },
     "gpt-5.3-codex-spark": {
       "availability": "live-verified-via-codex-app-server",
       "base_quality_rank": 64,
@@ -1104,7 +1176,7 @@
       ],
       "plans": {
         "anthropic": "Claude Pro",
-        "google": "Google AI subscription (exact tier owner-asserted; historical Antigravity access observed 2026-07-29, not current entitlement)",
+        "google": "Google AI Pro (owner-confirmed 2026-12-30; Antigravity baseline only; native Gemini metadata observed)",
         "openai": "ChatGPT Pro (owner-asserted, Codex ChatGPT login verified)",
         "xai": "SuperGrok"
       },
@@ -1180,7 +1252,7 @@
       ],
       "overage_action": "block_and_surface",
       "plan": "Google AI subscription",
-      "plan_evidence": "historical-owner-plan-assertion-2026-07-29; historical-antigravity-gemini-3.1-pro-smoke-2026-07-29; unauthenticated-agy-1.4.4-model-inventory-2026-10-21; current-harness-access-unverified"
+      "plan_evidence": "google-ai-pro-owner-confirmation-2026-12-30; chronik:55f347bc98f5baabd3766d4f35fac751047ef41005db2b13eb394003d5abded5; agy-1.5.29-authenticated-metadata-only; account-wide-quota-unmeasured"
     },
     "antigravity-claude": {
       "cost_mode": "subscription_included",
@@ -1204,7 +1276,7 @@
       "max_concurrency": 2,
       "parent_pool": "antigravity-account",
       "payg_fallback_allowed": false,
-      "quota_mode": "opaque-child-family",
+      "quota_mode": "google-ai-antigravity-gemini-baseline",
       "reserve_floor": 0.1,
       "unknown_execution": "advisory-only",
       "automatic_overage": false,
@@ -2527,6 +2599,86 @@
       ],
       "tier": "deep",
       "contrast_only": true
+    },
+    {
+      "argv_prefix": [
+        "agy",
+        "--model",
+        "gemini-4-neon-low"
+      ],
+      "base_quality_rank": 0,
+      "disabled_reason": "Catalog metadata only. Bounded execution and model quality must be verified before routing.",
+      "effort": "low",
+      "enabled": false,
+      "harness": "antigravity",
+      "id": "antigravity-gemini-4-neon-low",
+      "independence_group": "google-gemini-4-neon",
+      "model": "gemini-4-neon-low",
+      "quality_class": "HARNESS",
+      "quota_pools": [
+        "antigravity-gemini"
+      ],
+      "task_classes": []
+    },
+    {
+      "argv_prefix": [
+        "agy",
+        "--model",
+        "gemini-4-neon-medium"
+      ],
+      "base_quality_rank": 0,
+      "disabled_reason": "Catalog metadata only. Bounded execution and model quality must be verified before routing.",
+      "effort": "medium",
+      "enabled": false,
+      "harness": "antigravity",
+      "id": "antigravity-gemini-4-neon-medium",
+      "independence_group": "google-gemini-4-neon",
+      "model": "gemini-4-neon-medium",
+      "quality_class": "HARNESS",
+      "quota_pools": [
+        "antigravity-gemini"
+      ],
+      "task_classes": []
+    },
+    {
+      "argv_prefix": [
+        "agy",
+        "--model",
+        "gemini-4-neon-high"
+      ],
+      "base_quality_rank": 0,
+      "disabled_reason": "Catalog metadata only. Bounded execution and model quality must be verified before routing.",
+      "effort": "high",
+      "enabled": false,
+      "harness": "antigravity",
+      "id": "antigravity-gemini-4-neon-high",
+      "independence_group": "google-gemini-4-neon",
+      "model": "gemini-4-neon-high",
+      "quality_class": "HARNESS",
+      "quota_pools": [
+        "antigravity-gemini"
+      ],
+      "task_classes": []
+    },
+    {
+      "argv_prefix": [
+        "agy",
+        "--model",
+        "gemini-4-neon-xhigh"
+      ],
+      "base_quality_rank": 0,
+      "disabled_reason": "Catalog metadata only. Bounded execution and model quality must be verified before routing.",
+      "effort": "xhigh",
+      "enabled": false,
+      "harness": "antigravity",
+      "id": "antigravity-gemini-4-neon-xhigh",
+      "independence_group": "google-gemini-4-neon",
+      "model": "gemini-4-neon-xhigh",
+      "quality_class": "HARNESS",
+      "quota_pools": [
+        "antigravity-gemini"
+      ],
+      "task_classes": []
     },
     {
       "argv_prefix": [

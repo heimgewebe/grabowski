@@ -43,16 +43,16 @@ Codex has a dedicated `codex-sol-review-high` route in addition to its contrast 
 
 ## Verified subscription baselines
 
-Subscription baseline observations date from 2026-07-29; xAI model discovery was refreshed on 2026-08-22, and Claude Opus 5.5 exact-model and alias-resolution evidence was recorded on 2026-09-29. The catalog snapshot now dates from 2026-10-21 to include the installed Antigravity CLI model inventory from that date. Updating this aggregate snapshot timestamp does not re-date or revalidate individual providers’ historical entitlement, model access or quota observations:
+Subscription baseline evidence is dated per provider. The Google entry incorporates the authenticated Antigravity metadata observed on 2026-12-30.
 
 | Provider | Canonical local plan label | Live evidence | Included routing surface | Excluded cost surfaces |
 | --- | --- | --- | --- | --- |
 | OpenAI | ChatGPT Pro | owner assertion; `codex login status` reports ChatGPT login; `gpt-5.6-sol` xhigh smoke passed | Codex CLI review and contrast | OpenAI API, purchased Codex credits |
 | Anthropic | Claude Pro | `claude auth status` reports `subscriptionType: pro`; Sonnet 5 and Opus 5 smokes passed; recorded Opus 5.5 exact-model and alias evidence refreshed on 2026-09-29 | Claude Code review and contrast | Anthropic API, usage credits |
-| Google | Google AI subscription | owner assertion; historical 2026-07-29 `gemini-3.1-pro-high` smoke, no longer current model support evidence | Antigravity only for separately verified available model routes; Jules baseline | Vertex AI API, Google AI Studio API, purchased AI credits |
+| Google | Google AI subscription (AI Pro, owner-confirmed) | Sandbox metadata from `agy` 1.5.29 with exact model IDs and Gemini quota windows | Antigravity baseline and Jules baseline, each subject to its own route admission | Vertex AI API, Google AI Studio API, AI credit overages |
 | xAI | SuperGrok | Current account-bound OIDC tier and authenticated `grok models` readback for the exact routed model | Grok Build review and contrast | xAI API, extra usage credits, pay-as-you-go overage |
 
-The exact Google AI tier is not exposed by the local harness. The catalog records the subscription family and dated earlier Antigravity evidence without inventing a narrower tier. On 2026-10-21, the installed Antigravity CLI 1.4.4 `agy models` inventory did not list either `gemini-3.1-pro-low` or `gemini-3.1-pro-high`; the read-only probe also reported no active Antigravity login. These observations do not prove current authenticated entitlement or an executable Gemini Pro route. The old Pro model identities remain in the catalog for history, but all three matching Pro routes (the low/high routes and the dedicated high-critical reviewer) are disabled until exact model capability and authentication are reverified. No automatic substitution to Gemini Flash or a different provider is permitted.
+The owner confirmed Google AI Pro and baseline-only use on 2026-12-30 (Chronik `55f347bc98f5baabd3766d4f35fac751047ef41005db2b13eb394003d5abded5`). At 16:05 UTC, the sandbox adapter at `3631901225cb2b64b3b2fb76dd267f3c424fb417` ran `--version`, `models`, and `usage --json` with the existing immutable `agy` 1.5.29 candidate through `GRABOWSKI_ANTIGRAVITY_BIN`. The candidate was outside the service `PATH`. Task `eef9a9c2bf884ad780456333` exited successfully with zero model turns and zero tokens. Antigravity exposes optional AI credit overages alongside the plan baseline. The sandbox admits an explicit `useG1Credits=false` with the subscription login. [Google Antigravity plans](https://antigravity.google/docs/plans/) · [CLI settings](https://antigravity.google/docs/settings/)
 
 The user-facing phrase “Claude Plus” is normalized to the server-reported product label **Claude Pro**.
 
@@ -63,11 +63,16 @@ The live harness probes supersede stale catalog generations:
 - Claude alias `opus` resolves to Claude Opus 5.5.
 - Claude alias `sonnet` resolves to Claude Sonnet 5.
 - Fable 5 returns `usage-credits-required`; it is not part of the Claude Pro baseline.
-- Historical Antigravity observations reported Gemini 3.1 Pro and Gemini 3.6 Flash. The 2026-10-21 installed CLI 1.4.4 lists Gemini 3.8 Flash low/medium/high instead; exact Gemini 3.1 Pro low/high and Gemini 3.6 Flash low/medium/high model identifiers are absent. All corresponding routes are therefore disabled, with their original identities retained. This unauthenticated local inventory does not establish available remote inference, quota or model-quality equivalence; no automatic rebind to Gemini 3.8 Flash or another provider is authorized.
+- The catalog records `gemini-4-neon-low`, `gemini-4-neon-medium`, `gemini-4-neon-high`, and `gemini-4-neon-xhigh` as separate exact IDs. These entries are disabled and carry no model or review quality prior. The same authenticated inventory listed Carbon (`gemini-4-carbon-{low,medium,high}`), Helium (`gemini-helium-{low,medium,high,xhigh}`), Hydrogen (`gemini-4-hydrogen-{low,medium,high,xhigh}`), and both Gemini Pro Orchestrator IDs. Catalog registration in this change covers Neon.
+
+- Verified on the protected Grabowski release `107387eb` with native Antigravity 1.6.6: one explicitly authorized read-only public-document test using `gemini-4-neon-high`, provider stream exact model, one completed `read_file`, one successful turn and independently checked correct source facts (job `grabowski-job-8a66c3509cfc`, role receipt `9b56c28b407abd3bb3be655a0e1e0a74a13edefac5bfadff65bbe0b505baeadc`). Both live subscription baseline windows fell from 100% to 99.731326% and 99.93283%; the sealed `useG1Credits=false` profile remained intact. The proof does not establish advisory quality, writer or independent-review authority; Neon remains disabled for production routing. The existing external-candidate Antigravity launch must reuse the same native sealed, read-only sandbox for both version and inference, and legacy provider-only or paid-budget launches fail closed. No second model turn is needed to establish this boundary.
+- The original Gemini 3.1 Pro and Gemini 3.6 Flash IDs remain disabled. Their exact route IDs were absent from the Antigravity 1.4.4 inventory on 2026-10-21 and from the authenticated 1.5.29 inventory on 2026-12-30.
 - Codex resolves its current high-end subscription route to GPT-5.6 Sol.
 - Grok review routes for `grok-4.6` and `grok-4.7` require the exact model in the current subscription probe.
 
 Old model identifiers may remain as disabled compatibility records. They are not preferred routes.
+
+Pin the verified `agy` package in managed Heim-PC separately. Before enabling any Neon route, verify one explicitly authorized, bounded inference using the subscription baseline and assess the exact model for its intended role. Review quality requires a review acceptance result.
 
 ## Routing policy
 

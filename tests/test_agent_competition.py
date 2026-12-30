@@ -499,7 +499,19 @@ class AgentCompetitionTests(unittest.TestCase):
 
     def _start(self, *, provider: str = "claude", mode: str = "competitor", task: str = "Improve sample") -> dict:
         task_id = f"task-{provider}-{mode}"
-        with mock.patch.object(competition.tasks, "grabowski_task_start", return_value=self._task_start(task_id)) as start:
+        extra = {}
+        route_context = mock.patch.object(competition.coding_router, "advisory_route_execution_contract")
+        if provider == "antigravity":
+            route_id = "antigravity-gemini-flash-medium"
+            route_context = mock.patch.object(
+                competition.coding_router, "advisory_route_execution_contract",
+                return_value=self._route_contract(route_id),
+            )
+            extra = {"route_id": route_id, "max_budget_usd": 0}
+        with (
+            mock.patch.object(competition.tasks, "grabowski_task_start", return_value=self._task_start(task_id)) as start,
+            route_context,
+        ):
             result = self._authorized_start(
                 request_id=f"test-{provider}-{mode}",
                 provider=provider,
@@ -511,6 +523,7 @@ class AgentCompetitionTests(unittest.TestCase):
                 context_paths=["src/sample.py", "tests/test_sample.py"],
                 forbidden_paths=[],
                 timeout_seconds=120,
+                **extra,
             )
         call = start.call_args.kwargs
         self.assertEqual(call["resume_policy"], "never")
@@ -2166,24 +2179,23 @@ class AgentCompetitionTests(unittest.TestCase):
                     require_hard_budget=True,
                 )
 
-    def test_agy_budget_contract_is_explicit_and_hard_requirement_fails_closed(self) -> None:
+    def test_agy_requires_canonical_subscription_zero_budget(self) -> None:
         started = self._start(provider="antigravity")
-        self.assertFalse(started["budget_contract"]["hard_limit"])
-        self.assertEqual(started["budget_contract"]["enforcement"], "not_supported_by_provider")
-        self.assertTrue(started["budget_contract"]["timeout_is_not_budget"])
-        with self.assertRaisesRegex(competition.AgentCompetitionError, "cannot enforce a hard USD budget"):
-            self._authorized_start(
-                request_id="antigravity-hard-budget",
-                provider="antigravity",
-                mode="contrast",
-                repository=str(self.repo),
-                expected_head=self.head,
-                task="Review sample",
-                allowed_paths=["src", "tests"],
-                context_paths=["src/sample.py"],
-                timeout_seconds=120,
-                require_hard_budget=True,
-            )
+        self.assertEqual(started["budget_contract"]["requested_max_usd"], 0)
+        self.assertFalse(started["budget_contract"]["paid_execution_authorized"])
+        for overrides in ({}, {"route_id": "antigravity-gemini-flash-medium"},
+                          {"route_id": "antigravity-gemini-flash-medium",
+                           "max_budget_usd": 0, "paid_execution_authorized": True}):
+            with self.subTest(overrides=overrides):
+                with mock.patch.object(competition.tasks, "grabowski_task_start") as start:
+                    with self.assertRaisesRegex(competition.AgentCompetitionError, "canonical subscription route and exact zero budget"):
+                        self._authorized_start(
+                            request_id="antigravity-unsafe-budget", provider="antigravity",
+                            mode="contrast", repository=str(self.repo), expected_head=self.head,
+                            task="Review sample", allowed_paths=["src", "tests"],
+                            context_paths=["src/sample.py"], timeout_seconds=120, **overrides
+                        )
+                    start.assert_not_called()
 
     def test_v3_reconciliation_rejects_path_only_task_resource_binding(self) -> None:
         started = self._start()
