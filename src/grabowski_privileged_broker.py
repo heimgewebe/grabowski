@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import stat
 import tempfile
 import time
@@ -1175,6 +1176,80 @@ def _require_kill_switch_clear(path: Path) -> None:
         raise PermissionError("power kill-switch is engaged")
 
 
+def _blockade_marker_candidates(value: str) -> list[str]:
+    candidates = [value]
+    if "=" in value:
+        candidates.append(value.split("=", 1)[1])
+    try:
+        tokens = shlex.split(value, posix=True)
+    except ValueError:
+        tokens = []
+    for token in tokens:
+        candidates.append(token)
+        if "=" in token:
+            candidates.append(token.split("=", 1)[1])
+    return candidates
+
+
+def argv_targets_blockade_marker(
+    argv: list[str],
+    *,
+    cwd: str,
+    markers: list[Path],
+) -> Path | None:
+    """Return a marker argv names directly or resolves against cwd.
+
+    Literal path gate for the typed blockade lifecycle. A contiguous configured
+    path, an option value, or a cwd-relative filename that resolves to a marker
+    is rejected. Split, encoded and other indirect construction is not detected.
+    """
+    resolved_markers: list[Path] = []
+    for marker in markers:
+        try:
+            resolved_markers.append(marker.resolve(strict=False))
+        except OSError:
+            resolved_markers.append(marker.absolute())
+    if not resolved_markers:
+        return None
+    cwd_path = Path(cwd)
+    for item in argv:
+        for marker in resolved_markers:
+            if str(marker) in item:
+                return marker
+        for candidate in _blockade_marker_candidates(item):
+            if not candidate or candidate.startswith("-"):
+                continue
+            for marker in resolved_markers:
+                if str(marker) in candidate:
+                    return marker
+            path = Path(candidate).expanduser()
+            if not path.is_absolute():
+                path = cwd_path / path
+            try:
+                resolved = path.resolve(strict=False)
+            except OSError:
+                resolved = path.absolute()
+            for marker in resolved_markers:
+                if resolved == marker:
+                    return marker
+    return None
+
+
+def _reject_power_argv_marker_targets(
+    argv: list[str],
+    *,
+    cwd: str,
+    markers: list[Path],
+) -> None:
+    targeted = argv_targets_blockade_marker(argv, cwd=cwd, markers=markers)
+    if targeted is not None:
+        raise PermissionError(
+            "power argv targets an operator blockade marker; only the typed "
+            "blockade lifecycle may create or clear it. This check does not "
+            f"detect arbitrary indirect path construction: {targeted}"
+        )
+
+
 def _acquire_recovery_lock(
     descriptor: int,
     *,
@@ -2015,6 +2090,10 @@ def _resolve_power_argv_action(
         payload["timeout_seconds"],
         configured_max=timeout,
     )
+    marker_paths = [kill_switch]
+    if legacy_switch is not None:
+        marker_paths.append(legacy_switch)
+    _reject_power_argv_marker_targets(argv, cwd=cwd, markers=marker_paths)
     execution = {
         "mode": "argv-json",
         "argv": argv,

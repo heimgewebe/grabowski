@@ -907,6 +907,26 @@ class RootbrokerCutoverTests(unittest.TestCase):
         self.assertEqual(artifact.mode, 0o644)
         self.assertTrue(artifact.python_source)
 
+    def test_broker_marker_gate_is_delivered_from_the_bound_commit(self) -> None:
+        artifacts = {artifact.target: artifact for artifact in cutover.ARTIFACTS}
+        artifact = artifacts[cutover.BROKER_MODULE_TARGET]
+        self.assertEqual(artifact.source_relative, "src/grabowski_privileged_broker.py")
+        self.assertEqual(artifact.target, Path("/usr/local/lib/grabowski/grabowski_privileged_broker.py"))
+        self.assertEqual(artifact.mode, 0o644)
+        source = (ROOT / artifact.source_relative).read_text(encoding="utf-8")
+        self.assertIn("def _reject_power_argv_marker_targets", source)
+        runner = FakeRunner(blobs={artifact.source_relative: source})
+        delivered = cutover._repository_blob(
+            ROOT,
+            commit_id=HEAD,
+            relative_path=artifact.source_relative,
+            runner=runner,
+        )
+        self.assertEqual(delivered, source.encode("utf-8"))
+        self.assertIn(b"def argv_targets_blockade_marker", delivered)
+        show = next(call for call in runner.calls if "show" in call)
+        self.assertEqual(show[-1], f"{HEAD}:{artifact.source_relative}")
+
     def test_cutover_artifacts_include_flowlines_operator_dropin(self) -> None:
         artifacts = {artifact.target: artifact for artifact in cutover.ARTIFACTS}
 

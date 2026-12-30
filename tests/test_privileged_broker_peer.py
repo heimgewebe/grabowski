@@ -759,6 +759,29 @@ class PrivilegedBrokerPeerTests(unittest.TestCase):
                 ["/usr/bin/gh", "pr", "merge", "350"]
             )
 
+    def test_power_client_rejects_direct_marker_targets_without_banning_shell(self) -> None:
+        canonical = Path("/tmp/grabowski-power-marker/operator-kill-switch")
+        legacy = Path("/tmp/grabowski-power-marker/legacy-operator-kill-switch")
+        with (
+            mock.patch.object(privileged_client.operator.base, "KILL_SWITCH_PATH", canonical),
+            mock.patch.object(
+                privileged_client.operator.base, "LEGACY_KILL_SWITCH_PATH", legacy
+            ),
+        ):
+            self.assertEqual(
+                privileged_client._normalize_power_argv(
+                    ["/bin/bash", "-c", "printf ok"], cwd="/"
+                ),
+                ["/bin/bash", "-c", "printf ok"],
+            )
+            for argv, cwd in (
+                (["/usr/bin/touch", str(canonical)], "/"),
+                (["/usr/bin/rm", str(legacy)], "/"),
+                (["/usr/bin/touch", canonical.name], str(canonical.parent)),
+            ):
+                with self.assertRaisesRegex(PermissionError, "typed blockade lifecycle"):
+                    privileged_client._normalize_power_argv(argv, cwd=cwd)
+
     def test_blockade_lifecycle_oversize_response_is_outcome_unknown(self) -> None:
         class OversizeSocket:
             def __init__(self) -> None:
