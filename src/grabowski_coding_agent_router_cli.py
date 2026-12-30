@@ -1349,8 +1349,8 @@ def _apply_review_qualifications(catalog: dict[str, Any], provider: dict[str, An
     inventory = provider.get("review_model_inventory")
     if not isinstance(inventory, dict) or not inventory.get("qualification_required"):
         return
-    if state.get("catalog_sha256") != router._canonical_sha256(catalog):
-        return
+    # The first probe after a catalog change still sees the preceding state.
+    # Match the exact route digest against the current picker and account.
     current = {"catalog": {"providers": {"claude": provider}}, "routes": state.get("routes", {})}
     qualified = {router._configured_model_arg(route) for route in catalog["routes"]
                  if route.get("enabled") is True and route.get("effort") == "high"
@@ -1641,6 +1641,12 @@ def _load_mutable_state(
     if value.get("catalog_sha256") != catalog_sha256:
         reset = _default_state(catalog_sha256)
         reset["history"] = value["history"]
+        # Keep only receipt evidence. A changed route, effort or login cannot
+        # use it because _bound_claude_qualification rechecks these on read.
+        for route_id, stats in value["routes"].items():
+            proof = stats.get("review_qualification") if isinstance(stats, dict) else None
+            if isinstance(proof, dict):
+                reset["routes"][route_id] = {"review_qualification": proof}
         # A catalog update cannot release a session or lift an existing block.
         for pool_id in ("grok-com", "claude-pro"):
             pool = value["pools"].get(pool_id, {})

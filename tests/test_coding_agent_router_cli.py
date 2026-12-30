@@ -1014,6 +1014,54 @@ class CodingAgentRouterCliTests(unittest.TestCase):
         self.assertFalse(router._bound_claude_qualification(route, current))
         self.assertNotIn(route["model"], catalog["quota_pools"]["claude-pro"]["included_models_live_verified"])
 
+    def test_review_proof_survives_unrelated_catalog_change_and_first_probe(self):
+        catalog, validation = router._load_catalog()
+        route = next(r for r in catalog["routes"] if r["id"] == "claude-opus-5.6-high")
+        model = "claude-opus-5-6"
+        binding = "a"*64
+        proof = {"receipt_sha256": "b"*64, "route_sha256": router._canonical_sha256(route),
+                 "account_binding_sha256": binding, "model": model}
+        state = cli._default_state(validation["catalog_sha256"])
+        state["routes"][route["id"]] = {"review_qualification": proof, "last_outcome": "failure"}
+        state["routes"]["other"] = {"last_outcome": "success"}
+        updated = {**catalog, "routes": [*catalog["routes"], {"id": "unrelated", "enabled": False}]}
+        digest = router._canonical_sha256(updated)
+        self.assertNotEqual(digest, state["catalog_sha256"])
+        reset = cli._load_mutable_state(digest, value=state)
+        self.assertEqual(reset["routes"], {route["id"]: {"review_qualification": proof}})
+        self.assertEqual(reset["catalog"], {})
+
+        def pending(snapshot, candidate, account=binding):
+            inv = {"status": "observed", "models": {model: ["high"]},
+                   "qualification_required": [model], "account_binding_sha256": account,
+                   "inventory_observed_at": datetime.now(timezone.utc).isoformat(),
+                   "inventory_reused": False}
+            cli._apply_review_qualifications(candidate, {"review_model_inventory": inv}, snapshot)
+            return inv["qualification_required"]
+
+        for snapshot in (state, reset):
+            self.assertEqual(pending(snapshot, updated), [])
+            self.assertEqual(pending(snapshot, updated, "d"*64), [model])
+            for patch in ({"effort": "low"}, {"model": "claude-opus-5.7"},
+                          {"enabled": False}, {"argv_prefix": [*route["argv_prefix"], "--other"]}):
+                changed = dict(updated, routes=[dict(route, **patch)])
+                self.assertEqual(pending(snapshot, changed), [model])
+
+    def test_first_review_alert_renders_action_without_dispatching_a_model(self):
+        from grabowski_ntfy_dispatch import render_alert_notification
+        root = self.root / "alert-test"
+        gap = {"model": "claude-sonnet-5-6", "initial_reason": "qualification_required",
+               "reason": "qualification_required", "overdue": True, "since": "2026-12-25T00:00:00Z"}
+        provider = {"model_freshness": {"gaps": {"sonnet": gap}}}
+        with mock.patch.dict(os.environ, {"GRABOWSKI_ALERT_OUTBOX_ROOT": str(root)}), \
+                mock.patch("grabowski_alert_outbox.schedule_dispatch", return_value=True):
+            self.assertTrue(cli._notify_model_delays({}, {"providers": {"claude": provider}}))
+            receipt = json.loads(next(root.glob("*.json")).read_text())
+            rendered = render_alert_notification(receipt)
+            self.assertIn("claude-sonnet-5-6", rendered["body"])
+            self.assertIn("Review", rendered["body"])
+            self.assertIn("Planmodus", rendered["body"])
+
     def test_local_review_candidates_require_live_picker_and_real_qualification(self):
         catalog, _ = router._load_catalog()
         for family in ("opus", "sonnet"):
