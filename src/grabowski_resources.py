@@ -1253,6 +1253,10 @@ def _bureau_assignment_snapshot(
     return snapshot
 
 
+class BureauLeaseChanged(PermissionError):
+    """The assignment failed its transactional admission check."""
+
+
 def _check_bureau_generation(
     connection: sqlite3.Connection, snapshot: dict[str, Any], runtime_seconds: int,
 ) -> None:
@@ -1261,7 +1265,7 @@ def _check_bureau_generation(
     ).fetchone()
     if (row is None or _release_lease_snapshot(row) != snapshot
             or snapshot["expires_at_unix"] <= _now() + runtime_seconds):
-        raise PermissionError("Bureau assignment lease changed or too short")
+        raise BureauLeaseChanged("Bureau assignment lease changed or too short")
 
 
 @contextmanager
@@ -7306,7 +7310,13 @@ def acquire_resources(
                 required_keys, snapshot, seconds = attempt.assignment
                 if tuple(keys) != required_keys or pair != required_keys:
                     raise PermissionError("conditional competition reservation changed")
-                _check_bureau_generation(connection, snapshot, seconds)
+                try:
+                    _check_bureau_generation(connection, snapshot, seconds)
+                except BureauLeaseChanged as error:
+                    # Only this exact refusal precedes the initial task write.
+                    # The competition still requires a separate no-match readback.
+                    note_competition_refusal(keys, error)
+                    raise
                 attempt.generation_checked = True
             if _commit_precondition is not None:
                 _commit_precondition()

@@ -217,9 +217,18 @@ class DecisionReviewLogicalClockTests(unittest.TestCase):
                         "task:" + "1"*24, list(reversed(keys)), purpose="persistent task " + "1"*24,
                         ttl_seconds=780, metadata={"task_id": "1"*24},
                     )
-                with self.assertRaisesRegex(PermissionError, "lease changed"):
-                    with reserve(snapshot), resources.competition_lease_pair(keys):
+                with self.assertRaisesRegex(PermissionError, "lease changed") as raised:
+                    with reserve(snapshot), resources.competition_lease_pair(keys) as attempt:
                         acquire()
+                self.assertIs(attempt.refusal, raised.exception)
+                self.assertFalse(attempt.generation_checked)
+                with self.assertRaises(PermissionError) as fault:
+                    with reserve(current), resources.competition_lease_pair(keys) as attempt:
+                        with mock.patch.object(resources, "_check_bureau_generation",
+                                               side_effect=PermissionError("read failed")):
+                            acquire()
+                self.assertIsNone(attempt.refusal)
+                self.assertNotIsInstance(fault.exception, resources.BureauLeaseChanged)
                 with self.assertRaisesRegex(PermissionError, "reservation changed"):
                     with reserve(current), resources.competition_lease_pair(keys[:1]):
                         pass

@@ -7274,6 +7274,10 @@ def _cleanup_stale_job_metadata_temps(
     return {"inspected": inspected, "removed": removed, "errors": errors}
 
 
+class JobNotStarted(RuntimeError):
+    """Native dispatch readback definitively excluded a launch."""
+
+
 class JobDispatchUnknown(RuntimeError):
     """The launcher outcome could not be resolved to started or not-started.
 
@@ -8849,7 +8853,7 @@ def _start_job(
                 _replace_job_metadata(directory, metadata)
             except Exception:  # noqa: BLE001 - definitive non-start remains primary
                 pass
-            raise RuntimeError(message)
+            raise JobNotStarted(message)
         if dispatch_readback["outcome"] != "started":
             # Preserve the ambiguity durably when possible.  A later status
             # readback may still resolve it, but this call must not claim that
