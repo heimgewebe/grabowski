@@ -13103,13 +13103,14 @@ class TaskTests(unittest.TestCase):
 
             with (
                 patch.object(tasks.operator, "_require_operator_mutation", side_effect=gate),
-                patch.object(tasks.time, "sleep") as pause,
+                # Observe task retries without patching sleep in unrelated threads.
+                patch.object(tasks, "time", wraps=tasks.time) as task_clock,
                 patch.object(
                     tasks, "_read_task_output_files", return_value={"stdout": "ok"},
                 ) as output,
             ):
                 result = tasks.grabowski_task_logs(task_id, max_lines=5)
-            pause.assert_not_called()
+            task_clock.sleep.assert_not_called()
             output.assert_called_once()
             self.assertEqual(task_id, output.call_args.args[0]["task_id"])
             self.assertEqual("private-task-files-v1", result["output_source"])
