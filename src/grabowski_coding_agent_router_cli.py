@@ -1194,8 +1194,11 @@ def _claude_review_binding(executable: str | None) -> str | None:
                 or stat.S_IMODE(metadata.st_mode) & 0o077
             ):
                 return None
+            # A dedicated owner's persistent binding must survive a btrfs
+            # remount. The sealed launcher separately pins st_dev per start.
+            device = [] if headless is not None else [metadata.st_dev]
             identities.append([
-                str(target), metadata.st_dev, metadata.st_ino,
+                str(target), *device, metadata.st_ino,
                 metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns,
             ])
         if not identities:

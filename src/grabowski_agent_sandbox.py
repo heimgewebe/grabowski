@@ -1078,10 +1078,17 @@ def runtime_sandbox_argv(
             index = mounts[0] - 2
             workspace = Path(controls[-1])
             common = None
-            if index >= 6 and controls[index - 3] == "--ro-bind":
-                candidate = Path(controls[index - 4])
-                if candidate != workspace and candidate.name == ".git":
-                    common = candidate
+            # Native layout puts the common directory immediately after
+            # the workspace. An optional Adler inbox can follow either.
+            work_bind = ["--ro-bind", str(workspace), str(workspace)]
+            for pos in range(index - 5):
+                if controls[pos:pos + 3] != work_bind:
+                    continue
+                flag, source, target_path = controls[pos + 3:pos + 6]
+                if (flag == "--ro-bind" and source == target_path
+                        and Path(source) != workspace and Path(source).name == ".git"):
+                    common = Path(source)
+                break
             binary = claude_executable()
             if (not binary or dedicated.is_relative_to(workspace.resolve())
                     or (common and dedicated.is_relative_to(common.resolve()))

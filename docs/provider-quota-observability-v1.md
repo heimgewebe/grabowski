@@ -153,5 +153,10 @@ generation (no token or digest in argv or persistent new credential storage).
 The existing catalog probe provides the firstParty observation; exact local
 identity is rechecked without an additional provider status/billing request at
 each review. Known provider denials and local potential project overrides remain
-fail-closed. Provider settings are the primary billing limit; if billing changes,
+fail-closed. The dedicated owner binding retains the inode, size and nanosecond mtime
+and ctime across device renumbering. Each sealed launch also verifies the
+device number. With dedicated settings present, ordinary local Claude
+write routes remain unavailable. The legacy external candidate runner
+cannot use this approval and refuses Claude before executable discovery.
+Provider settings are the primary billing limit; if billing changes,
 revoke the owner attestation before further use.

@@ -27,6 +27,16 @@ candidate_tool = _load_tool()
 
 
 class ExternalProgrammingCandidateTests(unittest.TestCase):
+    def test_ambient_claude_is_never_an_admitted_review_launcher(self):
+        for command, provider in [(["claude"], "claude"), (["/bin/claude"], "other"),
+                                  (["wrapper"], "claude")]:
+            with self.subTest(command=command), mock.patch.object(
+                    candidate_tool.shutil, "which", return_value=candidate_tool.__file__) as lookup:
+                with self.assertRaisesRegex(candidate_tool.CandidateError, "sealed native review"):
+                    candidate_tool.resolve_provider_executable(
+                        command, packet={"provider": provider}, environment={"PATH": "/bin"})
+                lookup.assert_not_called()
+
     def test_broad_ancestor_does_not_admit_special_build_source(self) -> None:
         source = "apps/web/src/routes/build/+page.svelte"
         with tempfile.TemporaryDirectory() as temp:

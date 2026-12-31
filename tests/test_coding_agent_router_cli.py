@@ -3129,6 +3129,28 @@ class ClaudeProviderEventRecordTests(unittest.TestCase):
 
 
 class DedicatedClaudeOwnerCostTests(unittest.TestCase):
+    def test_only_dedicated_binding_survives_device_renumbering(self):
+        import grabowski_agent_sandbox as sandbox
+        source = mock.Mock()
+        fields = dict(st_ino=12, st_size=34, st_mtime_ns=56, st_ctime_ns=78)
+        def identity(dev, **changes):
+            source.lstat.return_value = mock.Mock(
+                st_mode=0o100600, st_uid=os.getuid(), st_dev=dev, **{**fields, **changes})
+            return cli._claude_review_binding("/opt/claude")
+        for dedicated in (True, False):
+            name = "settings.json" if dedicated else ".credentials.json"
+            target = Path("/tmp/.claude") / name
+            prepared = mock.Mock(profile="dedicated" if dedicated else "standard",
+                                 extra_read_only=((source, target),))
+            with mock.patch.object(sandbox, "claude_headless_settings_path",
+                                   return_value=source if dedicated else None), \
+                    mock.patch.object(sandbox, "prepare_external_agent_command", return_value=prepared):
+                original = identity(52)
+                self.assertIsNotNone(original)
+                self.assertEqual(original == identity(53), dedicated)
+                for key in fields:
+                    self.assertNotEqual(original, identity(52, **{key: fields[key] + 1}))
+
     def test_owner_attestation_exact_generation_expiry_and_permissions(self):
         import grabowski_agent_sandbox as sandbox
         with tempfile.TemporaryDirectory() as directory:
@@ -3203,6 +3225,11 @@ class DedicatedClaudeOwnerCostTests(unittest.TestCase):
                     sandbox._CLAUDE_HEADLESS_SETTINGS_LAUNCH_SOURCE, "3", stamp,
                     sys.executable, "-c", receiver, "--ro-bind", str(path),
                     "/tmp/.claude/settings.json"]
+            wrong_device = list(argv)
+            wrong_device[6] = json.dumps([st.st_dev + 1, *fields[2:]])
+            denied = subprocess.run(wrong_device, capture_output=True, text=True)
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertEqual(denied.stdout, "")
             result = subprocess.run(argv, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.strip(), "sealed synthetic settings")
@@ -3245,6 +3272,22 @@ class DedicatedClaudeOwnerCostTests(unittest.TestCase):
                 result = sandbox.runtime_sandbox_argv(args)
                 self.assertIn(sandbox._CLAUDE_HEADLESS_SETTINGS_LAUNCH_SOURCE, result)
                 self.assertNotIn("a" * 64, result)
+            inbox = Path(td) / "inbox.json"
+            inbox.write_text("{}")
+            inbox_target = workspace / ".adler" / "inbox.json"
+            adler = (((inbox, inbox_target),), (inbox_target.parent,))
+            linked = Path(td) / "primary" / ".git"
+            linked.mkdir(parents=True)
+            with mock.patch.object(sandbox, "_adler_inbox_sandbox_binding", return_value=adler):
+                for git in (linked, None):
+                    args = build(plan, git)
+                    self.assertIn(str(inbox_target), args)
+                    self.assertIn(sandbox._CLAUDE_HEADLESS_SETTINGS_LAUNCH_SOURCE,
+                                  sandbox.runtime_sandbox_argv(args))
+                    tampered = args.copy()
+                    tampered[tampered.index(str(inbox))] = str(path)
+                    with self.assertRaises(sandbox.AgentSandboxError):
+                        sandbox.runtime_sandbox_argv(tampered)
             full = build(plan, common)
             split = full.index("--")
             for invalid in (["bwrap", *mount, "--", *plan], [*full[:1], *mount, *full[1:]],
