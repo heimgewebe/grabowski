@@ -2127,6 +2127,17 @@ class DecisionReviewReconciliationTests(unittest.TestCase):
                     outcome, independent_required=False)
                 # Neither policy may infer success or proven non-execution.
                 self.assertTrue(optional["errors"])
+                if mode == "exact":
+                    make_job(jobs, suffix="d11111111111", slot="independent-claude",
+                             terminal_status="succeeded", review_result=None,
+                             review_role=True, attempt_bound=True, attempt_epoch=2,
+                             created_at_unix=1_786_999_900)
+                    make_job(jobs, suffix="e11111111111", slot="independent-claude",
+                             terminal_status="succeeded", created_at_unix=1_787_000_100,
+                             review_result=result("independent-claude", "PASS_THIS_REVISION", 0))
+                    mixed = self.reconcile(jobs)
+                    self.assertTrue(any("infrastructure_not_superseded" in err
+                                        for err in mixed["errors"]), mixed["errors"])
                 make_job(jobs, suffix="c55555555555", slot="independent-claude",
                          terminal_status="succeeded", review_result=None,
                          review_role=True, attempt_bound=True, attempt_epoch=2,
@@ -2136,7 +2147,7 @@ class DecisionReviewReconciliationTests(unittest.TestCase):
                     self.assertTrue(later["errors"])
                     continue
                 self.assertEqual(later["status"], "settled", later["errors"])
-                self.assertEqual(later["slots"][0]["independent_pass_count"], 1)
+                self.assertEqual(later["slots"][0]["independent_pass_count"], 2)
                 self.assertEqual(outcome["attempts"][0]["classification"],
                                  "finalized_without_published_review")
                 make_job(jobs, suffix="b99999999999", slot="independent-other",

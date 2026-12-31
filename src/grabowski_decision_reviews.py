@@ -4144,6 +4144,11 @@ def _reconcile_once(
         unsuperseded_infrastructure = []
         for infrastructure_attempt in infrastructure:
             eligible_passes = passes
+            if (infrastructure_attempt["classification"] == "finalized_without_published_review"
+                    and infrastructure_attempt.get("terminal_status") == "timed_out"):
+                # The evidence that postdates this timeout must itself be
+                # independent. An older PASS cannot lend that property.
+                eligible_passes = independent_passes
             if (
                 infrastructure_attempt.get("pre_result_quota_failure_verified") is True
                 or infrastructure_attempt.get("pre_result_cli_failure_verified") is True
