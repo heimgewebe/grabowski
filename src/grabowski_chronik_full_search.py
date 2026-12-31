@@ -286,6 +286,10 @@ def record_usage(result: Any, *, ledger: str, caller: str, selectors: dict[str, 
             "related_hints": len(related.get("hints") or []),
             "stale": (data.get("snapshot_freshness") or {}).get("stale"),
         }
+        pending = data.get("pending_import")
+        if isinstance(pending, dict):
+            line["pending_import"] = {"status": pending.get("status"),
+                                      "age_seconds": pending.get("age_seconds")}
         fallback = data.get("cross_ledger_fallback")
         if isinstance(fallback, dict):
             line["fallback"] = {
@@ -304,39 +308,30 @@ def record_usage(result: Any, *, ledger: str, caller: str, selectors: dict[str, 
         return
 
 
-# Cross-ledger fallback: a complete, error-free zero result in one ledger is
-# checked once in the other ledger, but only when every bound selector has an
-# exact counterpart there. Filters are never dropped to make a query fit.
+# Cross-ledger fallback: a complete, error-free zero result in agent.ledger is
+# checked once in knowledge.ledger, but only when every bound selector has an
+# exact counterpart there. Filters are never dropped to make a query fit. The
+# reverse direction was measured in production (0 of 54 hits in 24 h) and removed.
 CROSS_LEDGER_LIMIT = 5
 AGENT_TO_KNOWLEDGE = {
     "event_id": "event_id", "repo": "repo", "host": "host",
     "subject_component": "component", "pr_number": "pr_number",
     "task_id": "task_id", "since": "since", "until": "until", "keyword": "keyword",
 }
-KNOWLEDGE_TO_AGENT = {
-    "event_id": "event_id", "repo": "repo", "host": "host",
-    "component": "subject_component", "pr_number": "pr_number",
-    "task_id": "task_id", "since": "since", "until": "until", "keyword": "keyword",
-}
+# Longer than the slowest import seen in production (13 min; timer: 2 min).
+PENDING_IMPORT_DELAYED_AFTER_SECONDS = 1800
 
 
-def cross_ledger_selectors(source_ledger: str, selectors: dict[str, Any]) -> dict[str, Any] | None:
-    """Map bound selectors to the other ledger, or None if any would be lost."""
-    if source_ledger == "agent.ledger":
-        mapping = AGENT_TO_KNOWLEDGE
-    elif source_ledger == "knowledge.ledger":
-        mapping = KNOWLEDGE_TO_AGENT
-    else:
-        return None
+def cross_ledger_selectors(selectors: dict[str, Any]) -> dict[str, Any] | None:
+    """Map bound agent.ledger selectors to knowledge.ledger, or None if any would be lost."""
     bound = {k: v for k, v in selectors.items() if v not in (None, "", False)}
-    if not bound or bound.get("cursor") or not set(bound) <= set(mapping):
+    if not bound or not set(bound) <= set(AGENT_TO_KNOWLEDGE):
         return None
-    mapped = {mapping[k]: v for k, v in bound.items()}
+    mapped = {AGENT_TO_KNOWLEDGE[k]: v for k, v in bound.items()}
     if "pr_number" in mapped and not mapped.get("repo"):
         return None
     if "event_id" in mapped and len(mapped) != 1:
-        # The knowledge reader resolves an ID only on its own; keep both
-        # directions symmetric so a fallback never widens or narrows a lookup.
+        # The knowledge reader resolves an ID only on its own.
         return None
     if not mapped.keys() - {"since", "until"}:
         return None
@@ -354,11 +349,11 @@ def cross_ledger_eligible(result: Any, *, caller: str, cursor: Any) -> bool:
 
 
 def attach_cross_ledger_fallback(
-    result: dict[str, Any], *, source_ledger: str, selectors: dict[str, Any],
+    result: dict[str, Any], *, selectors: dict[str, Any],
     caller: str, cursor: Any, run_other: Callable[[dict[str, Any], int], dict[str, Any]],
     clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
-    """Return result plus a separate block with the other ledger's answer.
+    """Return an agent.ledger result plus a separate block with knowledge.ledger's answer.
 
     The primary result keeps its fields, counts and hash. The fallback carries
     its own origin, query and hash so an agent never mistakes where a hit came
@@ -366,10 +361,9 @@ def attach_cross_ledger_fallback(
     """
     if not cross_ledger_eligible(result, caller=caller, cursor=cursor):
         return result
-    mapped = cross_ledger_selectors(source_ledger, selectors)
+    mapped = cross_ledger_selectors(selectors)
     if mapped is None:
         return result
-    other = "knowledge.ledger" if source_ledger == "agent.ledger" else "agent.ledger"
     started = clock()
     try:
         found = run_other(mapped, CROSS_LEDGER_LIMIT)
@@ -379,8 +373,8 @@ def attach_cross_ledger_fallback(
     found = found if isinstance(found, dict) else {"available": False,
                                                    "failure_code": "cross_ledger_invalid"}
     block: dict[str, Any] = {
-        "ledger": other, "trigger": "primary_complete_zero_match",
-        "primary_ledger": source_ledger, "query": mapped,
+        "ledger": "knowledge.ledger", "trigger": "primary_complete_zero_match",
+        "primary_ledger": "agent.ledger", "query": mapped,
         "available": found.get("available") is True,
         "failure_code": found.get("failure_code"),
         "matching_count": found.get("matching_count"),
@@ -396,12 +390,50 @@ def attach_cross_ledger_fallback(
     }
     if block["available"] and block["matching_count"]:
         block["next_action"] = (
-            f"These records come from {other}, not {source_ledger}. "
-            f"Repeat the search with ledger={other} to page or refine."
+            "These records come from knowledge.ledger, not agent.ledger. "
+            "Repeat the search with ledger=knowledge.ledger to page or refine."
         )
     block["context_bytes"] = len(json.dumps(block, ensure_ascii=False,
                                             separators=(",", ":")).encode("utf-8"))
     return {**result, "cross_ledger_fallback": block}
+
+
+def attach_pending_import(
+    result: dict[str, Any], *, selectors: dict[str, Any],
+    captured_at: Callable[[str], float | None], now: float | None = None,
+) -> dict[str, Any]:
+    """Explain an empty exact knowledge ID lookup whose record still awaits import.
+
+    captured_at reads the existing capture outbox: the record's capture time, or
+    None when it holds no valid record with this ID. The primary result stays a
+    miss; an unreadable outbox adds nothing instead of a guess.
+    """
+    bound = {k: v for k, v in selectors.items() if v not in (None, "", False)}
+    if set(bound) != {"event_id"} or not cross_ledger_eligible(
+            result, caller="mcp_tool", cursor=None):
+        return result
+    try:
+        captured = captured_at(bound["event_id"])
+    except (OSError, ValueError, RecursionError):
+        return result
+    if captured is None:
+        return result
+    age = max(0, round((time.time() if now is None else now) - captured))
+    delayed = age > PENDING_IMPORT_DELAYED_AFTER_SECONDS
+    return {**result, "pending_import": {
+        "status": "import_delayed" if delayed else "captured_not_imported",
+        "event_id": bound["event_id"],
+        "captured_at": datetime.fromtimestamp(captured, timezone.utc).isoformat(
+            timespec="seconds"),
+        "age_seconds": age,
+        "next_action": (
+            "Check chronik-outbox-import.service: this record waits far longer than usual."
+            if delayed else
+            "The record is captured. Do not publish it again; the import timer runs about "
+            "every 2 minutes, then repeat this lookup if you need ledger proof."
+        ),
+        "does_not_establish": ["ledger membership", "a successful later import"],
+    }}
 
 
 def snapshot_freshness(snapshot: dict[str, Any], *, now: float | None = None) -> dict[str, Any] | None:

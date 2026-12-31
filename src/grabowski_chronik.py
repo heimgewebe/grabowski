@@ -1003,6 +1003,28 @@ def _knowledge_capture_status(root: Path, event: dict[str, Any]) -> dict[str, An
 
 
 
+def knowledge_captured_at(event_id: str) -> float | None:
+    """Capture time of one knowledge outbox record, or None if it holds none.
+
+    Sources stay in the outbox after import, so this alone never proves that a
+    record is pending: combine it with a complete ledger miss.
+    """
+    if (not isinstance(event_id, str) or not event_id.startswith("sha256:")
+            or not _valid_sha256(event_id[7:])):
+        return None
+    loaded = _read_regular_file(
+        state_root() / "grabowski" / "chronik-outbox" / "knowledge" / (event_id[7:] + ".json"),
+        maximum=16385, label="knowledge outbox record", allow_missing=True,
+    )
+    if loaded is None:
+        return None
+    raw, identity = loaded
+    event = json.loads(raw)
+    if not isinstance(event, dict) or event.get("event_id") != event_id:
+        raise ValueError("knowledge outbox record does not match its identity")
+    return identity[3] / 1e9
+
+
 def _fsync_knowledge_directory_chain(directory: Path) -> None:
     # A newly created outbox or knowledge/ directory is not durable simply
     # because its contents are fsynced. Replays must also close this gap.

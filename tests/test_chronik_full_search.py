@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import ClassVar
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -315,8 +316,7 @@ class CrossLedgerFallbackTests(unittest.TestCase):
     ZERO: ClassVar[dict] = {"available": True, "matching_count": 0, "returned": 0,
                             "events": [], "result_sha256": "p" * 64}
 
-    def attach(self, result, selectors, *, source="agent.ledger", caller="mcp_tool",
-               cursor="", run_other=None):
+    def attach(self, result, selectors, *, caller="mcp_tool", cursor="", run_other=None):
         calls = []
 
         def other(mapped, limit):
@@ -327,8 +327,8 @@ class CrossLedgerFallbackTests(unittest.TestCase):
 
         ticks = iter((10.0, 10.25))
         out = search.attach_cross_ledger_fallback(
-            result, source_ledger=source, selectors=selectors, caller=caller,
-            cursor=cursor, run_other=run_other or other, clock=lambda: next(ticks))
+            result, selectors=selectors, caller=caller, cursor=cursor,
+            run_other=run_other or other, clock=lambda: next(ticks))
         return out, calls
 
     def test_selector_mapping_keeps_every_filter_or_refuses(self):
@@ -348,18 +348,7 @@ class CrossLedgerFallbackTests(unittest.TestCase):
         for selectors, expected in cases:
             with self.subTest(selectors={k: v for k, v in selectors.items() if v}):
                 self.assertEqual(
-                    search.cross_ledger_selectors("agent.ledger", selectors), expected)
-        knowledge = {"repo": "", "keyword": "k", "component": "c", "current_only": False,
-                     "cursor": "", "knowledge_type": "", "service": ""}
-        self.assertEqual(search.cross_ledger_selectors("knowledge.ledger", knowledge),
-                         {"keyword": "k", "subject_component": "c"})
-        for extra in ({"current_only": True}, {"knowledge_type": "root_cause"},
-                      {"service": "reader"}, {"epistemic_status": "confirmed"},
-                      {"cursor": "a" * 64 + ":20"}):
-            with self.subTest(extra=extra):
-                self.assertIsNone(search.cross_ledger_selectors(
-                    "knowledge.ledger", {**knowledge, **extra}))
-        self.assertIsNone(search.cross_ledger_selectors("other", {"repo": "r"}))
+                    search.cross_ledger_selectors(selectors), expected)
 
     def test_complete_zero_result_gets_separate_fallback_block(self):
         out, calls = self.attach(dict(self.ZERO), {"repo": "r", "keyword": "k"})
@@ -397,6 +386,76 @@ class CrossLedgerFallbackTests(unittest.TestCase):
         self.assertEqual(block["failure_code"], "cross_ledger_TimeoutError")
         self.assertNotIn("next_action", block)
         self.assertTrue(out["available"])
+
+    def pending(self, result, selectors, captured=1000.0, now=1042.4):
+        def captured_at(event_id):
+            if isinstance(captured, Exception):
+                raise captured
+            return captured
+        return search.attach_pending_import(
+            result, selectors=selectors, captured_at=captured_at, now=now)
+
+    def test_empty_id_lookup_names_a_captured_record_without_becoming_a_hit(self):
+        exact = "sha256:" + "d" * 64
+        out = self.pending(dict(self.ZERO), {"event_id": exact, "current_only": False})
+        self.assertEqual({k: v for k, v in out.items() if k != "pending_import"}, self.ZERO)
+        block = out["pending_import"]
+        self.assertEqual((block["status"], block["event_id"], block["age_seconds"]),
+                         ("captured_not_imported", exact, 42))
+        self.assertIn("ledger membership", block["does_not_establish"])
+        late = self.pending(dict(self.ZERO), {"event_id": exact}, now=1000.0 + 7200)
+        self.assertEqual(late["pending_import"]["status"], "import_delayed")
+        self.assertIn("chronik-outbox-import", late["pending_import"]["next_action"])
+
+    def test_pending_import_needs_an_exact_complete_miss_and_a_readable_record(self):
+        exact = "sha256:" + "d" * 64
+        hit = {**self.ZERO, "matching_count": 1, "returned": 1, "events": [{"e": 1}]}
+        for result, selectors, captured in (
+            (hit, {"event_id": exact}, 1000.0),
+            ({"available": False, "events": []}, {"event_id": exact}, 1000.0),
+            (dict(self.ZERO), {"keyword": "k"}, 1000.0),
+            (dict(self.ZERO), {"event_id": exact}, None),
+            (dict(self.ZERO), {"event_id": exact}, ValueError("unsafe")),
+            (dict(self.ZERO), {"event_id": exact}, PermissionError("denied")),
+        ):
+            with self.subTest(selectors=selectors, captured=captured):
+                self.assertIs(self.pending(result, selectors, captured), result)
+
+    def test_outbox_capture_time_is_bound_to_the_record_identity(self):
+        import os
+        import grabowski_chronik as chronik
+        exact, other = "sha256:" + "d" * 64, "sha256:" + "e" * 64
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(
+                os.environ, {chronik.STATE_ROOT_ENV: root}):
+            outbox = Path(root) / "grabowski" / "chronik-outbox" / "knowledge"
+            self.assertIsNone(chronik.knowledge_captured_at(exact))
+            outbox.mkdir(parents=True)
+            path = outbox / ("d" * 64 + ".json")
+            path.write_text(json.dumps({"event_id": exact}))
+            os.utime(path, (1000, 1000))
+            self.assertEqual(chronik.knowledge_captured_at(exact), 1000.0)
+            self.assertIsNone(chronik.knowledge_captured_at(other))
+            for unsafe in ("sha256:../../x", "d" * 64, ""):
+                self.assertIsNone(chronik.knowledge_captured_at(unsafe))
+            path.write_text(json.dumps({"event_id": other}))
+            with self.assertRaises(ValueError):
+                chronik.knowledge_captured_at(exact)
+            path.unlink()
+            path.symlink_to(outbox / "elsewhere.json")
+            with self.assertRaises(ValueError):
+                chronik.knowledge_captured_at(exact)
+
+    def test_usage_line_counts_pending_imports_without_the_id(self):
+        import io
+        exact = "sha256:" + "d" * 64
+        out = self.pending(dict(self.ZERO), {"event_id": exact})
+        stream = io.StringIO()
+        search.record_usage(out, ledger="knowledge.ledger", caller="mcp_tool",
+                            selectors={"event_id": exact}, stream=stream)
+        self.assertNotIn("d" * 64, stream.getvalue())
+        line = json.loads(stream.getvalue().removeprefix(search.USAGE_LINE_PREFIX))
+        self.assertEqual(line["pending_import"],
+                         {"status": "captured_not_imported", "age_seconds": 42})
 
     def test_usage_line_records_fallback_outcome_without_values(self):
         import io
