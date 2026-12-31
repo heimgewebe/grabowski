@@ -10482,10 +10482,32 @@ def _release_published_pr_locked(
             ):
                 raise BureauPickupError("pr-retirement-original-owner-drift")
             snapshots.append(_lease_snapshot(observed))
+        starts = [_lease_snapshot(original[key]) for key in keys]
+        expiry = {}
+        if resources.retired_expiry_case(
+            run_id, claim, publication_digest, starts, snapshots, run.get("reservations"),
+        ):
+            # One expired row predating the transition journal. Pin both
+            # authorities, never claim continuity or infer retirement from Git.
+            import grabowski_mcp as editor
+
+            audit = editor._verify_audit_log()
+            if audit.get("valid") is not True or audit.get("chain_valid") is not True:
+                raise BureauPickupError("pr-retirement-expiry-audit-invalid")
+            _, fresh_run, fresh_release = current_status()
+            if (
+                fresh_run != run or fresh_release != release
+                or run.get("external_state") != "succeeded"
+                or release.get("confirmed") is not False
+                or len(run["reservations"]) != 1
+            ):
+                raise BureauPickupError("pr-retirement-expiry-state-drift")
+            observe_liveness(head)
+            expiry["retired_reservations"] = run["reservations"]
         receipt = resources.release_bureau_pr_owner(
             run_id, keys, claim_intent_sha256=claim,
             publication_sha256=publication_digest, expected_leases=snapshots,
-            original_leases=[original[key] for key in keys],
+            original_leases=starts, **expiry,
         )
     else:
         # Native DB receipt survives lost reply before journal materialization.
