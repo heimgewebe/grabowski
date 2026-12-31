@@ -1069,13 +1069,18 @@ class CodingAgentRouterCliTests(unittest.TestCase):
         auth = dict(logged_in=True, subscription_type=None, auth_method="oauth_token",
                     usage_credits_off_confirmed=False, dedicated_owner_cost_binding_sha256=generation)
         for reset in (False, True):
-            for live, observed, expect in ((generation, generation, True), (None, generation, False),
-                                            ("b"*64, generation, False), (generation, "b"*64, False)):
-                with self.subTest(reset=reset, live=live, observed=observed):
+            for live, observed, expect, denied in (
+                    (generation, generation, True, None), (None, generation, False, None),
+                    ("b"*64, generation, False, None), (generation, "b"*64, False, None),
+                    (generation, generation, False, "blocked"), (generation, generation, False, "cooldown"),
+                    (generation, generation, False, "exhausted")):
+                with self.subTest(reset=reset, live=live, observed=observed, denied=denied):
                     inv = dict(status="observed", models={model: ["high"]}, cli_version="2.1.358",
                                inventory_observed_at=now, inventory_reused=False,
                                account_binding_sha256=observed, qualification_required=[model])
                     state = cli._default_state("0"*64 if reset else validation["catalog_sha256"])
+                    if denied:
+                        state["pools"]["claude-pro"] = dict(status=denied)
                     state["catalog"] = {"observed_at": now, "harnesses": {"claude": {"available": True}},
                                         "providers": {"claude": {"auth": auth, "review_model_inventory": inv}}}
                     cli._atomic_write_private_json(self.state, state)
@@ -1090,7 +1095,11 @@ class CodingAgentRouterCliTests(unittest.TestCase):
                     self.assertEqual(bool(proof), expect)
                     if proof:
                         self.assertEqual(proof["account_binding_sha256"], generation)
-                    if reset:
+                    if denied:
+                        self.assertEqual(saved["pools"], state["pools"])
+                        self.assertEqual(saved["routes"], state["routes"])
+                        self.assertEqual(saved["catalog_sha256"], state["catalog_sha256"])
+                    elif reset:
                         self.assertNotIn("harnesses", saved["catalog"])
 
     def test_first_review_after_catalog_change_survives_without_restoring_old_auth(self):
@@ -3134,11 +3143,27 @@ class DedicatedClaudeOwnerCostTests(unittest.TestCase):
                       "confirmed_at": now.isoformat(),
                       "expires_at": (now + timedelta(days=30)).isoformat(),
                       "owner_evidence_ref": "sha256:" + "c" * 64}
+            import grabowski_chronik as chronik
+            event = dict(event_id=record["owner_evidence_ref"], ts=record["confirmed_at"],
+                         subject={"component": "claude-review-auth"}, statement="a" * 64,
+                         knowledge_type="decision", epistemic_status="decided")
+            record["owner_evidence_sha256"] = chronik._sha256_bytes(chronik._canonical_bytes(event))
+            root = home / "grabowski/chronik-outbox/knowledge"
+            root.mkdir(parents=True)
+            source = root / ("c" * 64 + ".json")
             attestation = auth / "owner-cost-attestation.json"
             attestation.write_text(json.dumps(record))
             attestation.chmod(0o600)
             with mock.patch.object(Path, "home", return_value=home), mock.patch.dict(os.environ, {}, clear=True):
+                state = mock.patch.object(chronik, "state_root", return_value=home)
+                state.start()
+                self.addCleanup(state.stop)
                 fn = sandbox.claude_headless_owner_cost_attestation
+                self.assertFalse(fn("a" * 64, "b" * 64, now=now))
+                source.write_text(json.dumps({**event, "statement": "d" * 64}))
+                source.chmod(0o600)
+                self.assertFalse(fn("a" * 64, "b" * 64, now=now))
+                source.write_text(json.dumps(event))
                 self.assertTrue(fn("a" * 64, "b" * 64, now=now))
                 self.assertFalse(fn("d" * 64, "b" * 64, now=now))
                 self.assertFalse(fn("a" * 64, "d" * 64, now=now))
@@ -3161,11 +3186,7 @@ class DedicatedClaudeOwnerCostTests(unittest.TestCase):
             st = path.stat()
             fields = ["/tmp/.claude/settings.json", st.st_dev, st.st_ino,
                       st.st_size, st.st_mtime_ns, st.st_ctime_ns]
-            binding = hashlib.sha256(
-                b"grabowski-claude-review-profile-v1\0" +
-                json.dumps([sandbox.CLAUDE_HEADLESS_PROFILE, [fields]],
-                           separators=(",", ":")).encode()
-            ).hexdigest()
+            stamp = json.dumps(fields[1:])
             # Fake receiving process validates sealed data through the inherited fd.
             # It is not a Claude process and never emits the fixture.
             receiver = (
@@ -3177,7 +3198,7 @@ class DedicatedClaudeOwnerCostTests(unittest.TestCase):
                 "print('sealed synthetic settings')"
             )
             argv = [sys.executable, "-I", "-S", "-c",
-                    sandbox._CLAUDE_HEADLESS_SETTINGS_LAUNCH_SOURCE, "3", binding,
+                    sandbox._CLAUDE_HEADLESS_SETTINGS_LAUNCH_SOURCE, "3", stamp,
                     sys.executable, "-c", receiver, "--ro-bind", str(path),
                     "/tmp/.claude/settings.json"]
             result = subprocess.run(argv, capture_output=True, text=True)
@@ -3188,13 +3209,37 @@ class DedicatedClaudeOwnerCostTests(unittest.TestCase):
             self.assertNotEqual(denied.returncode, 0)
             self.assertEqual(denied.stdout, "")
 
+    def test_only_unique_sealed_dedicated_mount_and_exact_metadata(self):
+        import grabowski_agent_sandbox as sandbox
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(sandbox, "require_bwrap", return_value=Path("/bin/bwrap")), \
+                mock.patch.object(cli, "claude_dedicated_cost_binding", return_value="a" * 64):
+            path = Path(td) / "settings.json"
+            path.touch(mode=0o600)
+            target = str(sandbox.CLAUDE_HEADLESS_SETTINGS)
+            exe = str(sandbox.CLAUDE_SANDBOX_EXECUTABLE)
+            mount = ["--ro-bind", str(path), target]
+            plan = [exe, "-p", "--permission-mode", "plan"]
+            with mock.patch.object(sandbox, "claude_headless_settings_path", return_value=path):
+                for command in (plan, [exe, "auth", "status"]):
+                    result = sandbox.runtime_sandbox_argv(["bwrap", *mount, "--", *command])
+                    self.assertIn(sandbox._CLAUDE_HEADLESS_SETTINGS_LAUNCH_SOURCE, result)
+                    self.assertNotIn("a" * 64, result)
+                for controls, command in (([], plan), (mount + mount, plan),
+                                          (["--bind", *mount[1:]], plan),
+                                          (mount, [exe, "task"]), (mount, [exe, "auth", "login"]),
+                                          (mount, [exe, "-p", "--permission-mode", "default"])):
+                    with self.assertRaises(sandbox.AgentSandboxError):
+                        sandbox.runtime_sandbox_argv(["bwrap", *controls, "--", *command])
+
     def test_metadata_only_exception_is_fixed_initialize_command(self):
         import grabowski_agent_sandbox as sandbox
         expected = [str(sandbox.CLAUDE_SANDBOX_EXECUTABLE), "-p", "--safe-mode",
                     "--strict-mcp-config", "--tools=", "--permission-mode", "plan",
                     "--no-session-persistence", "--model", "opus", "--input-format",
                     "stream-json", "--output-format", "stream-json", "--verbose"]
-        with mock.patch.object(sandbox, "require_bwrap", return_value=Path("/bin/bwrap")):
+        with mock.patch.object(sandbox, "require_bwrap", return_value=Path("/bin/bwrap")), \
+                mock.patch.object(sandbox, "claude_headless_settings_path", return_value=None):
             args = ["/bin/bwrap", "--", *expected]
             self.assertEqual(sandbox.runtime_sandbox_argv(args, claude_metadata_only=True), args)
             with self.assertRaises(sandbox.AgentSandboxError):

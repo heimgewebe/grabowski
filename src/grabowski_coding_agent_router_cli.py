@@ -2400,7 +2400,7 @@ def _qualify_bound_review(catalog: dict[str, Any], state: dict[str, Any],
     if (not isinstance(receipt, str) or not re.fullmatch(r"[a-f0-9]{64}", receipt)
             or event.get("surface") != "claude-code" or event.get("execution_verified") is not True
             or not event.get("session_id_sha256") or event.get("paid_overage") != "excluded"
-            or event.get("status") == "exhausted"
+            or event.get("status") in {"exhausted", "blocked", "cooldown"}
             or router._claude_account_cost_defect(state, review_only=True)
             or not router._state_catalog_fresh(state, require_grok_auth_identity=False)):
         return
@@ -2419,6 +2419,10 @@ def _qualify_bound_review(catalog: dict[str, Any], state: dict[str, Any],
     if len(matches) != 1 or not router._route_available(matches[0], catalog, state)[0]:
         return
     route = matches[0]
+    if any(router._claude_review_pool_denied(pool, catalog, state)
+           or router._paid_overage_possible(pool, state)
+           for pool in router._route_quota_pools(route, catalog)):
+        return
     inventory = router._review_inventory(state["catalog"]["providers"]["claude"])
     version = inventory.get("cli_version")
     if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
@@ -2481,8 +2485,10 @@ def record_claude_provider_event(
         if (state is not prior and review_receipt_sha256 is not None
                 and observation.get("execution_verified") is True
                 and router._state_catalog_fresh(prior, require_grok_auth_identity=False)
-                and not router._claude_account_cost_defect(
-                    prior, review_only=surface == "claude-code")):
+                and surface == "claude-code"
+                and not router._claude_review_pool_denied(pool_id, catalog, prior)
+                and not router._paid_overage_possible(pool_id, prior)
+                and not router._claude_account_cost_defect(prior, review_only=True)):
             review_state = {**state, "catalog": prior["catalog"]}
         paid_overage = observation["paid_overage"]
         if surface == "claude-code":

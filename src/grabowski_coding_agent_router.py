@@ -1575,6 +1575,11 @@ def _claude_cost_defect(route: dict[str, Any], state: dict[str, Any]) -> str | N
     return None
 
 
+def _claude_review_pool_denied(pool_id: str, catalog: dict[str, Any], state: dict[str, Any]) -> bool:
+    pool = _effective_pool(pool_id, catalog, state)
+    return bool(pool.get("blocked_reason") or pool.get("status") in {"exhausted", "blocked", "cooldown"})
+
+
 def _claude_account_cost_defect(
     state: dict[str, Any], *, review_only: bool = False,
 ) -> str | None:
@@ -1724,8 +1729,7 @@ def claude_review_cost_defect(command: list[str], cwd: str) -> str | None:
     # Never permit a directly launched review to bypass a known quota denial.
     for route in routes:
         for pool_id in _route_quota_pools(route, catalog):
-            effective = _effective_pool(pool_id, catalog, state)
-            if effective.get("status") in {"exhausted", "blocked", "cooldown"}:
+            if _claude_review_pool_denied(pool_id, catalog, state):
                 return "review pool is exhausted or blocked"
     try:
         from grabowski_agent_sandbox import claude_headless_settings_path

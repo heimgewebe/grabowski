@@ -138,7 +138,12 @@ review only, the canonical owner-private dedicated settings generation may
 be explicitly tied to the existing catalog credits-off account by a separate
 owner-private 0600 non-secret `owner-cost-attestation.json` in the same private
 directory. Its schema, exact binding, known account hash, plan, credits-off,
-owner Chronik evidence reference and finite expiry are checked. Rotation,
+owner Chronik decision and finite expiry are checked. At provisioning verify
+the exact decision in the intact knowledge ledger once. Store its event ID
+as owner_evidence_ref and its canonical record SHA-256 as owner_evidence_sha256.
+The matching retained local Chronik source must identify the confirmed generation
+and timestamp. Missing or changed evidence blocks the route without a ledger
+scan or an additional provider call. Rotation,
 missing evidence, changed account, alternate provider, paid-overage warnings,
 known exhaustion or ordinary task/cloud-message routes fail closed. Native
 provider status must show firstParty OAuth; owner confirmation does not invent
