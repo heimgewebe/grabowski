@@ -81,6 +81,17 @@ class AgentInstructionsTests(unittest.TestCase):
             grabowski_mcp.AGENT_INSTRUCTIONS,
         )
 
+    def test_discovery_survives_short_client_preview_and_reaches_workers(self) -> None:
+        preview = grabowski_mcp.mcp._mcp_server.instructions[:500]
+        worker = grabowski_mcp.grabowski_grips.DIAGNOSTIC_HINT
+        for hint in (preview, worker):
+            for token in ("grabowski_host_capability_resolve", "Transkribiere=audio.transcribe",
+                          "doctor", "document.ocr", "display.outputs", "host.diagnostics",
+                          "provider.assist", "transferPolicy"):
+                self.assertIn(token, hint)
+        self.assertIn("entryArgvPrefix", worker)
+        self.assertIn("grabowski_coding_agent_route", worker)
+
     def test_wire_payload_preserves_all_rules_and_reserves_headroom(self) -> None:
         instructions = grabowski_mcp.mcp._mcp_server.instructions
         expected = [

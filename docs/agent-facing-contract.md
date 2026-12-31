@@ -30,7 +30,22 @@ would weaken the deployment identity.
 The rendered contract requires the agent to:
 
 1. treat live runtime state and concrete receipts as higher-authority than prose;
-2. use the narrowest typed read tool that can answer the question before broader
+2. reuse existing capability infrastructure before building a parallel path: prefer
+   a native typed Grabowski capability first. For a host-local capability with no
+   native surface, use `grabowski_host_capability_resolve`. For example, map
+   “Transkribiere die Sprachnachricht” to `audio.transcribe` without submitting
+   private text or file paths to discovery. Follow the returned entry prefix
+   for `doctor` and use the declared local operation with authorized input
+   only if ready. Prefer the installed transfer policy for mobile files and
+   the existing model router for coding. Only an explicit host
+   `not_found` may fall through to an already declared specialized route, while host
+   `blocked` stops that discovery. Non-host intents do not depend on the host contract
+   and may proceed to their already declared specialized route. Re-read the selected
+   authority's live readiness and policy, treat not-ready as distinct from not-found,
+   and exhaust this order before creating a venv, install, cache, service, worker,
+   bridge, transfer path, provider integration or cloud fallback; discovery grants
+   no execution or setup authority and must not duplicate provider or model choices;
+3. use the narrowest typed read tool that can answer the question before broader
    surfaces. For repository-crossing stable truth ownership, system roles,
    responsibility boundaries, canonical entrypoints or stable relations, call
    `grabowski_systemkatalog_query` with `operation=system` for a known system,
@@ -46,16 +61,6 @@ The rendered contract requires the agent to:
    `tools/systemkatalog_usage_receipt.py` using only its fixed metadata categories
    and no conversation text or free prose. Do not add a connectivity-only health
    ping when the required typed read can serve as the probe;
-3. reuse existing capability infrastructure before building a parallel path: prefer
-   a native typed Grabowski capability first. For a host-local capability with no
-   native surface, use `grabowski_host_capability_resolve`; only an explicit host
-   `not_found` may fall through to an already declared specialized route, while host
-   `blocked` stops that discovery. Non-host intents do not depend on the host contract
-   and may proceed to their already declared specialized route. Re-read the selected
-   authority's live readiness and policy, treat not-ready as distinct from not-found,
-   and exhaust this order before creating a venv, install, cache, service, worker,
-   bridge, transfer path, provider integration or cloud fallback; discovery grants
-   no execution or setup authority and must not duplicate provider or model choices;
 4. determine mutation target, expected result, validation, stop condition and
    rollback before changing state;
 5. verify target state after transport, platform-filter or policy failures and

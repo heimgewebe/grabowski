@@ -10586,10 +10586,23 @@ def _agent_execution_build_plan(
     return execution_plan.validate_execution_plan(plan)
 
 
+# Discovery examples only. Operator-Entry owns the intents, policy and commands.
+HOST_EXAMPLES = "Transkribiere=audio.transcribe OCR=document.ocr display.outputs host.diagnostics provider.assist"
+ENTRY_HINT = (
+    "Use native typed tools first. For host work without one, use "
+    f"grabowski_host_capability_resolve (local agents: installed Operator-Entry). {HOST_EXAMPLES}. "
+    "For a resolved intent use resolved_locator.entryArgvPrefix with its declared "
+    "readinessOperation (doctor) before setup. If ready, use its defaultOperation "
+    "only with authorized input. Blocked or not ready: stop, no parallel install or cloud. "
+    "For mobile files use transferPolicy/transferPaths. For model advice use provider.assist "
+    "or provider.text_advice, for coding use grabowski_coding_agent_route. No new authority."
+)
+
 DIAGNOSTIC_HINT = (
+    ENTRY_HINT + "\n"
     "For failures, hangs or regressions, check current evidence before edits. "
-    "For missing Heim-PC data use native reads, then host.diagnostics in the installed "
-    "Operator-Entry (diagnosticToolkit). Stay within scope. Recheck the affected path after a fix."
+    "For missing Heim-PC data follow host.diagnostics (diagnosticToolkit). "
+    "Stay within scope. Recheck the affected path after a fix."
 )
 
 
