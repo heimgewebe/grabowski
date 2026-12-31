@@ -1086,8 +1086,20 @@ def runtime_sandbox_argv(
                     continue
                 flag, source, target_path = controls[pos + 3:pos + 6]
                 if (flag == "--ro-bind" and source == target_path
-                        and Path(source) != workspace and Path(source).name == ".git"):
+                        and Path(source) != workspace and Path(source).is_dir()):
                     common = Path(source)
+                    if common != workspace / ".git":
+                        # Linked worktrees, submodules and --separate-git-dir
+                        # can use arbitrary names. Verify the specific mount
+                        # against Git instead of trusting an extra directory.
+                        from grabowski_agent_role import git_text
+                        try:
+                            actual = git_text(workspace, "rev-parse", "--path-format=absolute",
+                                              "--git-common-dir")
+                        except (OSError, RuntimeError) as exc:
+                            raise AgentSandboxError("cannot verify Git common directory") from exc
+                        if Path(actual) != common:
+                            raise AgentSandboxError("unexpected Git common directory")
                 break
             binary = claude_executable()
             if (not binary or dedicated.is_relative_to(workspace.resolve())

@@ -3276,9 +3276,17 @@ class DedicatedClaudeOwnerCostTests(unittest.TestCase):
             inbox.write_text("{}")
             inbox_target = workspace / ".adler" / "inbox.json"
             adler = (((inbox, inbox_target),), (inbox_target.parent,))
-            linked = Path(td) / "primary" / ".git"
-            linked.mkdir(parents=True)
+            import subprocess
+            linked = Path(td) / "primary" / "metadata"
+            linked.parent.mkdir()
+            separate = Path(td) / "separate"
+            subprocess.run(["git", "init", "-q", "--separate-git-dir", str(linked),
+                            str(separate)], check=True)
+            original = workspace
+            workspace = separate
             with mock.patch.object(sandbox, "_adler_inbox_sandbox_binding", return_value=adler):
+                with self.assertRaises(sandbox.AgentSandboxError):
+                    sandbox.runtime_sandbox_argv(build(plan, linked.parent))
                 for git in (linked, None):
                     args = build(plan, git)
                     self.assertIn(str(inbox_target), args)
@@ -3288,6 +3296,7 @@ class DedicatedClaudeOwnerCostTests(unittest.TestCase):
                     tampered[tampered.index(str(inbox))] = str(path)
                     with self.assertRaises(sandbox.AgentSandboxError):
                         sandbox.runtime_sandbox_argv(tampered)
+            workspace = original
             full = build(plan, common)
             split = full.index("--")
             for invalid in (["bwrap", *mount, "--", *plan], [*full[:1], *mount, *full[1:]],
