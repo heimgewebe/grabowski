@@ -7718,12 +7718,6 @@ class BureauPickupTests(unittest.TestCase):
         )
 
     def test_published_pr_handoff_recovers_after_lost_confirmation(self):
-        self._lost_pr_confirmation(expired=False)
-
-    def test_retired_expiry_requires_live_audit_and_replays_after_loss(self):
-        self._lost_pr_confirmation(expired=True)
-
-    def _lost_pr_confirmation(self, *, expired):
         from contextlib import ExitStack
         import grabowski_checkouts as checkouts
 
@@ -7748,9 +7742,6 @@ class BureauPickupTests(unittest.TestCase):
                 owner, keys, purpose="isolated PR handoff fixture",
                 metadata={"run_id": run_id, "claim_intent_sha256": intent["intent_sha256"]},
             )["leases"][0]
-            current = pickup._lease_snapshot(lease)
-            if expired:
-                lease = dict(lease, acquired_at_unix=11, updated_at_unix=11, expires_at_unix=12)
             run_dir, _ = self.create_acquisition_journal(intent, lease)
             pickup._write_bound_json(run_dir / "intent.json", intent)
             committed = pickup._read_bound_json(
@@ -7792,8 +7783,6 @@ class BureauPickupTests(unittest.TestCase):
                         state="verifying", external_system="github-pr",
                         external_id=f"github-pr:heimgewebe/example#7@{head}",
                     )
-                    if expired:
-                        status["run"]["external_state"] = "succeeded"
                     status["release"].update(
                         writer_retired=True, publication=publication, confirmed=False,
                     )
@@ -7827,26 +7816,6 @@ class BureauPickupTests(unittest.TestCase):
                     "blocking_counts": {"resource_leases": 0, "tasks": 0, "processes": 0},
                 },
             ))
-            if expired:
-                import grabowski_mcp as editor
-
-                reservations = [{"resource_id": "repo.example", "mode": "write"}]
-                case = pickup._sha256([
-                    "retired-pr-expiry-v1", run_id, intent["intent_sha256"],
-                    pickup._sha256(publication), [pickup._lease_snapshot(lease)],
-                    [current], reservations,
-                ])
-                status["run"].update(reservations=reservations)
-                stamp = current["expires_at_unix"] + 1
-                stack.enter_context(mock.patch.object(pickup.resources, "_now", return_value=stamp))
-                stack.enter_context(mock.patch.object(pickup.resources, "_RETIRED_EXPIRY_CASE", case))
-                stack.enter_context(mock.patch.object(pickup.resources, "_RETIRED_EXPIRY_END", stamp + 1))
-                audit = stack.enter_context(mock.patch.object(editor, "_verify_audit_log"))
-                audit.return_value = {"valid": True, "chain_valid": False}
-                with self.assertRaisesRegex(pickup.BureauPickupError, "expiry-audit-invalid"):
-                    pickup._release_published_pr_locked(run_id, binding, run_dir, 7)
-                self.assertIsNone(pickup.resources.read_bureau_pr_owner_release(run_id))
-                audit.return_value = {"valid": True, "chain_valid": True}
             with self.assertRaisesRegex(
                 pickup.BureauPickupError, "pr-retirement-release-confirmation-pending",
             ):

@@ -9265,18 +9265,6 @@ def _pr_continuity(before, after, links):
         return False
 
 
-# Single protected decision shared with the Bureau reader. Never infer
-# missing transitions. Remove issuance after this window, retain fence/replay.
-_RETIRED_EXPIRY_CASE = "4085e4c107603f8424b7ec797796c59a875e1cd344bd7aeff48edb6f59314d3a"
-_RETIRED_EXPIRY_END = 1798761600  # 2027-01-01 UTC
-
-
-def retired_expiry_case(run_id, claim, publication, original, current, reservations):
-    return hashlib.sha256(_canonical_json([
-        "retired-pr-expiry-v1", run_id, claim, publication, original, current, reservations,
-    ]).encode("utf-8")).hexdigest() == _RETIRED_EXPIRY_CASE
-
-
 def release_bureau_pr_owner(
     run_id: str,
     resource_keys: Iterable[str],
@@ -9285,7 +9273,6 @@ def release_bureau_pr_owner(
     publication_sha256: str,
     expected_leases: list[dict[str, Any]],
     original_leases: list[dict[str, Any]] | None = None,
-    retired_reservations: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Internal exact native PR-retirement release and atomic durable readback.
 
@@ -9352,34 +9339,19 @@ def release_bureau_pr_owner(
                 expected_owner_id=owner, resource_keys=keys,
             )
             histories = {}
-            decision = {}
-            issued = _now()
             for start, end in zip(original, expected, strict=True):
                 key = end["resource_key"]
                 links = _reentries(connection, owner, key)
                 if not _pr_continuity(start, end, links):
-                    if (
-                        links != [] or len(keys) != 1 or retired_reservations is None
-                        or connection.execute(
-                            "SELECT 1 FROM metadata WHERE key=?", (_reentry_key(owner, key),),
-                        ).fetchone() is not None
-                        or not end["expires_at_unix"] < issued < _RETIRED_EXPIRY_END
-                        or not retired_expiry_case(
-                            run_id, claim_intent_sha256, publication_sha256,
-                            original, expected, retired_reservations,
-                        )
-                    ):
-                        raise RuntimeError("PR owner generation chain incomplete")
-                    decision["unproven_history_expiry"] = _RETIRED_EXPIRY_CASE
+                    raise RuntimeError("PR owner generation chain incomplete")
                 if links:
                     histories[key] = links
             receipt = {
                 **binding,
                 "released": expected,
                 **({"reentries": histories} if histories else {}),
-                **decision,
                 "release_confirmed": True,
-                "released_at_unix": issued,
+                "released_at_unix": _now(),
             }
             receipt["receipt_sha256"] = hashlib.sha256(
                 _canonical_json(receipt).encode("utf-8")
