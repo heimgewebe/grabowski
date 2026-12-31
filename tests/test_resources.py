@@ -3365,6 +3365,52 @@ class ResourceTests(unittest.TestCase):
         snapshots = [resources.inspect_resource(key) for key in keys]
         return run_id, owner, claim, publication, keys, snapshots
 
+    def test_expired_pr_owner_two_atomic_reentries_and_reply_loss(self):
+        run, owner, claim, publication, keys, original = self._bureau_pr_release_fixture()
+        previous = original
+        for _ in range(2):
+            with patch.object(resources, "_now", return_value=previous[0]["expires_at_unix"] + 1):
+                previous = resources.acquire_resources(
+                    owner, keys, purpose="isolated PR retirement fixture",
+                    metadata={"run_id": run, "claim_intent_sha256": claim},
+                )["leases"]
+        def release(origin, latest):
+            return resources.release_bureau_pr_owner(
+                run, keys, claim_intent_sha256=claim, publication_sha256=publication,
+                expected_leases=latest, original_leases=origin,
+            )
+        invalid = [dict(x, acquired_at_unix=x["acquired_at_unix"] - 1) for x in original]
+        with self.assertRaisesRegex(RuntimeError, "generation chain"):
+            release(invalid, previous)
+        self.assertIsNone(resources.read_bureau_pr_owner_release(run))
+        with patch.object(resources, "_now", return_value=previous[0]["updated_at_unix"] + 1):
+            receipt = release(original, previous)
+            self.assertEqual(receipt, release(original, original))
+        self.assertEqual(receipt, resources.read_bureau_pr_owner_release(run))
+        for first, last in zip(original, previous, strict=True):
+            links = receipt["reentries"][first["resource_key"]]
+            self.assertEqual(2, len(links))
+            self.assertTrue(resources._pr_continuity(first, last, links))
+            self.assertFalse(resources._pr_continuity(first, last, links[1:]))
+            self.assertFalse(resources._pr_continuity(first, last, links[:-1]))
+            self.assertFalse(resources._pr_continuity(first, last, links[::-1]))
+            self.assertFalse(resources._pr_continuity(first, dict(last, owner_id="foreign"), links))
+
+    def test_pr_reentry_rejects_scope_change(self):
+        run, owner, claim, publication, keys, original = self._bureau_pr_release_fixture()
+        with patch.object(resources, "_now", return_value=original[0]["expires_at_unix"] + 1):
+            current = resources.acquire_resources(
+                owner, keys, purpose="isolated PR retirement fixture",
+                metadata={"run_id": run, "claim_intent_sha256": claim, "task_id": "changed"},
+            )["leases"]
+            with self.assertRaisesRegex(RuntimeError, "generation chain"):
+                resources.release_bureau_pr_owner(
+                    run, keys, claim_intent_sha256=claim, publication_sha256=publication,
+                    expected_leases=current, original_leases=original,
+                )
+            self.assertEqual(2, len(resources.list_resources(owner_id=owner)))
+            self.assertIsNone(resources.read_bureau_pr_owner_release(run))
+
     def test_bureau_pr_owner_release_is_atomic_and_replays_after_lost_reply(self):
         run_id, owner, claim, publication, keys, snapshots = (
             self._bureau_pr_release_fixture()
