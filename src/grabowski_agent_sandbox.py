@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 import errno
 import fcntl
 import hashlib
@@ -79,6 +80,43 @@ CLAUDE_SANDBOX_EXECUTABLE = Path("/opt/grabowski-external/claude")
 CLAUDE_SANDBOX_CONFIG_DIR = Path("/tmp/.claude")
 CLAUDE_HEADLESS_PROFILE = "claude-cli-dedicated-headless-auth-v1"
 CLAUDE_HEADLESS_SETTINGS = Path("/tmp/.claude/settings.json")
+
+_CLAUDE_HEADLESS_SETTINGS_LAUNCH_SOURCE = """\
+import fcntl
+import json
+import os
+import stat
+import sys
+
+index, expected = int(sys.argv[1]), json.loads(sys.argv[2])
+controls = sys.argv[3:]
+def identity(st):
+    if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+            or st.st_nlink != 1 or stat.S_IMODE(st.st_mode) != 0o600
+            or not 0 < st.st_size <= 16384):
+        raise OSError("unsafe credential")
+    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+try:
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(controls[index + 1], flags), "rb") as handle:
+        before = os.fstat(handle.fileno())
+        if identity(before) != expected:
+            raise OSError("credential generation changed")
+        raw = handle.read(16385)
+        if len(raw) != before.st_size or identity(os.fstat(handle.fileno())) != expected:
+            raise OSError("credential generation changed")
+    fd = os.memfd_create("grabowski-claude-dedicated-settings", os.MFD_ALLOW_SEALING)
+    if os.write(fd, raw) != len(raw):
+        raise OSError("short settings snapshot")
+    os.lseek(fd, 0, os.SEEK_SET)
+    fcntl.fcntl(fd, fcntl.F_ADD_SEALS,
+                fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
+    os.set_inheritable(fd, True)
+    controls[index:index + 2] = ["--perms", "0400", "--ro-bind-data", str(fd)]
+    os.execv(controls[0], controls)
+except OSError:
+    raise SystemExit("Claude dedicated settings generation changed or unavailable") from None
+"""
 
 CODEX_PROFILE = "codex-cli-dedicated-durable-auth-v1"
 CODEX_SANDBOX_EXECUTABLE = Path("/opt/grabowski-external/codex")
@@ -533,6 +571,90 @@ def claude_headless_settings_path() -> Path | None:
     return settings
 
 
+def _dedicated_owner_decision(value: dict) -> bool:
+    # Provisioning verifies the ledger once. Match the retained local source
+    # to the exact committed event bytes; no CLI, network or ledger scan.
+    import grabowski_chronik as chronik
+
+    ref = value["owner_evidence_ref"]
+    path = chronik.state_root() / "grabowski/chronik-outbox/knowledge" / (ref[7:] + ".json")
+    entry = chronik._read_regular_file(path, maximum=16385, label="Claude owner decision",
+                                        allow_missing=True)
+    if entry is None:
+        return False
+    event = json.loads(entry[0])
+    return (isinstance(event, dict)
+            and chronik._sha256_bytes(chronik._canonical_bytes(event)) == value["owner_evidence_sha256"]
+            and event.get("event_id") == ref
+            and event.get("ts") == value["confirmed_at"]
+            and event.get("knowledge_type") == "decision"
+            and event.get("epistemic_status") == "decided"
+            and event.get("subject", {}).get("component") == "claude-review-auth"
+            and value["binding_sha256"] in event.get("statement", "").split())
+
+
+def claude_headless_owner_cost_attestation(
+    binding_sha256: str, account_sha256: str, *, now: datetime | None = None,
+) -> bool:
+    """Validate owner-private, non-secret evidence for one dedicated login generation.
+
+    The provider's OAuth status omits account and plan. This separate owner
+    attestation is not a provider identity claim or a credential store.
+    Only the canonical dedicated profile may use it.
+    """
+    try:
+        if any(len(x) != 64 or any(c not in "0123456789abcdef" for c in x)
+               for x in (binding_sha256, account_sha256)):
+            return False
+        canonical = Path.home() / ".local/state/grabowski/claude-auth/settings.json"
+        if claude_headless_settings_path() != canonical or canonical.is_symlink():
+            return False
+        path = _private_regular_file(canonical.with_name("owner-cost-attestation.json"),
+                                     "Claude owner cost attestation")
+        flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+        fd = os.open(path, flags)
+        try:
+            before = os.fstat(fd)
+            if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
+                    or before.st_nlink != 1 or stat.S_IMODE(before.st_mode) != 0o600
+                    or not 0 < before.st_size <= 4096):
+                return False
+            with os.fdopen(os.dup(fd), "rb") as stream:
+                raw = stream.read(4097)
+            after = os.fstat(fd)
+            if (len(raw) != before.st_size or before.st_ino != after.st_ino
+                    or before.st_mtime_ns != after.st_mtime_ns
+                    or before.st_ctime_ns != after.st_ctime_ns):
+                return False
+        finally:
+            os.close(fd)
+        value = json.loads(raw)
+        fields = {"schema_version", "kind", "binding_sha256", "account_sha256",
+                  "subscription_type", "usage_credits_off", "confirmed_at",
+                  "expires_at", "owner_evidence_ref", "owner_evidence_sha256"}
+        if (not isinstance(value, dict) or set(value) != fields
+                or value["schema_version"] != 1
+                or value["kind"] != "claude-dedicated-owner-cost-attestation-v1"
+                or value["binding_sha256"] != binding_sha256
+                or value["account_sha256"] != account_sha256
+                or value["subscription_type"] not in {"pro", "max"}
+                or value["usage_credits_off"] is not True):
+            return False
+        evidence = value["owner_evidence_ref"]
+        if (not isinstance(evidence, str) or not evidence.startswith("sha256:")
+                or len(evidence) != 71
+                or any(c not in "0123456789abcdef" for c in evidence[7:])
+                or not _dedicated_owner_decision(value)):
+            return False
+        confirmed = datetime.fromisoformat(value["confirmed_at"].replace("Z", "+00:00"))
+        expiry = datetime.fromisoformat(value["expires_at"].replace("Z", "+00:00"))
+        generated = datetime.fromtimestamp(canonical.stat().st_mtime, timezone.utc)
+        now = now or datetime.now(timezone.utc)
+        return generated <= confirmed <= now < expiry <= generated + timedelta(days=365)
+    except (OSError, ValueError, TypeError, AttributeError, AgentSandboxError):
+        return False
+
+
 def prepare_external_agent_command(
     command: list[str], *, claude_executable: str | None = None,
 ) -> PreparedSandboxCommand:
@@ -911,7 +1033,8 @@ def safe_git_snapshot_filter_effect(
         os.close(fd)
 
 def runtime_sandbox_argv(
-    arguments: list[str], *, codex_metadata_maintenance: bool = False
+    arguments: list[str], *, codex_metadata_maintenance: bool = False,
+    claude_metadata_only: bool = False,
 ) -> list[str]:
     """Pin bubblewrap and bind the checked settings or serialized credentials.
 
@@ -926,10 +1049,105 @@ def runtime_sandbox_argv(
     try:
         boundary = result.index("--")
     except ValueError:
-        if codex_metadata_maintenance:
-            raise AgentSandboxError("Codex metadata sandbox is missing")
+        if codex_metadata_maintenance or claude_metadata_only:
+            raise AgentSandboxError("metadata sandbox is missing")
         return result
     controls, inner = result[:boundary], result[boundary + 1:]
+    if claude_metadata_only:
+        # Metadata-only caller sends exactly the initialize request in
+        # _claude_review_inventory; never make this a generic print exception.
+        expected = [str(CLAUDE_SANDBOX_EXECUTABLE), "-p", "--safe-mode",
+                    "--strict-mcp-config", "--tools=", "--permission-mode", "plan",
+                    "--no-session-persistence", "--model", "opus", "--input-format",
+                    "stream-json", "--output-format", "stream-json", "--verbose"]
+        if codex_metadata_maintenance or inner != expected:
+            raise AgentSandboxError("Claude metadata-only sandbox command mismatch")
+    target = str(CLAUDE_HEADLESS_SETTINGS)
+    executable = str(CLAUDE_SANDBOX_EXECUTABLE)
+    mounts = [i for i, item in enumerate(controls)
+              if item.startswith("/") and os.path.normpath(item) == target]
+    if mounts or (inner and inner[0] == executable):
+        dedicated = claude_headless_settings_path()
+        if dedicated is not None:
+            from grabowski_coding_agent_router_cli import claude_executable
+            if (len(mounts) != 1 or mounts[0] < 3 or not inner or inner[0] != executable
+                    or codex_metadata_maintenance or controls[-2:-1] != ["--chdir"]):
+                raise AgentSandboxError("Claude dedicated settings mount mismatch")
+            # Reconstruct the native read-only sandbox. Do not accept extra
+            # bindings or a caller-supplied environment, even before the mount.
+            index = mounts[0] - 2
+            workspace = Path(controls[-1])
+            common = None
+            # Native layout puts the common directory immediately after
+            # the workspace. An optional Adler inbox can follow either.
+            work_bind = ["--ro-bind", str(workspace), str(workspace)]
+            for pos in range(index - 5):
+                if controls[pos:pos + 3] != work_bind:
+                    continue
+                flag, source, target_path = controls[pos + 3:pos + 6]
+                if (flag == "--ro-bind" and source == target_path
+                        and Path(source) != workspace and Path(source).is_dir()):
+                    common = Path(source)
+                    if common != workspace / ".git":
+                        # Linked worktrees, submodules and --separate-git-dir
+                        # can use arbitrary names. Verify the specific mount
+                        # against Git instead of trusting an extra directory.
+                        from grabowski_agent_role import git_text
+                        try:
+                            actual = git_text(workspace, "rev-parse", "--path-format=absolute",
+                                              "--git-common-dir")
+                        except (OSError, RuntimeError) as exc:
+                            raise AgentSandboxError("cannot verify Git common directory") from exc
+                        if Path(actual) != common:
+                            raise AgentSandboxError("unexpected Git common directory")
+                break
+            binary = claude_executable()
+            if (not binary or dedicated.is_relative_to(workspace.resolve())
+                    or (common and dedicated.is_relative_to(common.resolve()))
+                    or os.path.samefile(binary, dedicated)):
+                raise AgentSandboxError("Claude dedicated sandbox source mismatch")
+            expected_argv = minimal_sandbox_argv(
+                workspace=workspace, command=inner, workspace_writable=False, git_common_dir=common,
+                extra_read_only=((Path(binary).resolve(strict=True), CLAUDE_SANDBOX_EXECUTABLE),
+                                 (dedicated, CLAUDE_HEADLESS_SETTINGS)),
+                extra_directories=(Path("/opt"), Path("/opt/grabowski-external"), CLAUDE_SANDBOX_CONFIG_DIR),
+            )
+            if result[1:] != expected_argv[1:]:
+                raise AgentSandboxError("Claude dedicated sandbox differs from native read-only layout")
+            meta = dedicated.stat()
+            if inner[1:] not in (["auth", "status"], ["auth", "status", "--text"]):
+                modes = [inner[i + 1] for i, item in enumerate(inner[:-1])
+                         if item == "--permission-mode"]
+                if (not ("--print" in inner or "-p" in inner)
+                        or modes != ["plan"] or inner.count("--permission-mode") != 1
+                        or any(item.startswith("--permission-mode=")
+                               or item == "--dangerously-skip-permissions" for item in inner)):
+                    raise AgentSandboxError("Claude dedicated token permitted only for bound plan-mode review")
+                from grabowski_coding_agent_router_cli import claude_dedicated_cost_binding
+                if claude_dedicated_cost_binding() is None:
+                    raise AgentSandboxError("Claude dedicated owner cost evidence unavailable")
+                if claude_metadata_only:
+                    from grabowski_coding_agent_router import (
+                        _load_catalog, _load_state, _paid_overage_possible, _claude_review_pool_denied,
+                    )
+                    catalog, _ = _load_catalog()
+                    state = _load_state()
+                    if (_paid_overage_possible("claude-pro", state)
+                            or _claude_review_pool_denied("claude-pro", catalog, state)):
+                        raise AgentSandboxError("Claude metadata inventory denied by pool")
+                elif "--json-schema" not in inner or "--safe-mode" not in inner or "--tools=" not in inner:
+                    raise AgentSandboxError("Claude dedicated settings require structured review")
+            # The launcher rechecks the same inode around the sealed snapshot.
+            # No credential or account/generation digest travels in argv.
+            stamp = [meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns]
+            return [
+                str(sandbox_python_executable()), "-I", "-S", "-c",
+                _CLAUDE_HEADLESS_SETTINGS_LAUNCH_SOURCE, str(index), json.dumps(stamp), *result,
+            ]
+        if str(Path.home() / ".local/state/grabowski/claude-auth/settings.json") in controls:
+            raise AgentSandboxError("Claude dedicated settings disappeared")
+    if claude_metadata_only:
+        return result
     auth_target = str(CODEX_SANDBOX_CONFIG_DIR / "auth.json")
     auth_mounts = [
         i for i in range(1, len(controls) - 2)
@@ -1493,7 +1711,14 @@ def minimal_sandbox_argv(
     )
     writable = _normalized_writable_paths(worktree, writable_paths)
     nix_store = _trusted_nix_store()
-    extra_read_only = tuple(extra_read_only)
+    # The executable-discovery process needs the binary, never the dedicated
+    # login. Strip it before constructing argv for any non-Claude probe.
+    extra_read_only = tuple(
+        (source, target) for source, target in extra_read_only
+        if not (command[0] != str(CLAUDE_SANDBOX_EXECUTABLE)
+                and target == CLAUDE_HEADLESS_SETTINGS and source.name == "settings.json"
+                and source == Path.home() / ".local/state/grabowski/claude-auth/settings.json")
+    )
     # Only vendor binaries need the generic ELF compatibility loader. Nix-built
     # Python and test processes keep their own RPATH/loader and clean environment.
     needs_nix_elf_runtime = (

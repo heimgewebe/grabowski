@@ -396,7 +396,10 @@ def _claude_credits_off_confirmed(value: dict[str, Any], catalog: dict[str, Any]
     )
 
 
-def _claude_observed_auth(status: dict[str, Any], catalog: dict[str, Any]) -> dict[str, Any]:
+def _claude_observed_auth(
+    status: dict[str, Any], catalog: dict[str, Any], *,
+    review_binding: str | None = None,
+) -> dict[str, Any]:
     if status.get("ok") is not True and status.get("returncode") != 1:
         return {}
     try:
@@ -409,10 +412,38 @@ def _claude_observed_auth(status: dict[str, Any], catalog: dict[str, Any]) -> di
         return {}
     if status.get("ok") is not True and value["loggedIn"] is True:
         return {}
-    return {
+    result = {
         **_claude_auth_summary(value),
         "usage_credits_off_confirmed": _claude_credits_off_confirmed(value, catalog),
     }
+    # Keep provider plan/account fields honest: for setup-token they are omitted.
+    # An owner attestation is separate from the provider observation.
+    if (review_binding is not None and value.get("loggedIn") is True
+            and value.get("authMethod") == "oauth_token"
+            and value.get("apiProvider") == "firstParty"
+            and value.get("subscriptionType") in (None, "", "pro", "max")
+            and (value.get("orgId") in (None, "")
+                 or _claude_credits_off_confirmed(value, catalog))
+            and claude_dedicated_cost_binding(catalog) == review_binding):
+        result["dedicated_owner_cost_binding_sha256"] = review_binding
+    return result
+
+
+def claude_dedicated_cost_binding(catalog: dict[str, Any] | None = None) -> str | None:
+    """Revalidate current local identity and owner-private cost evidence."""
+    try:
+        from grabowski_agent_sandbox import claude_headless_owner_cost_attestation
+        if catalog is None:
+            catalog, _ = router._load_catalog()
+        confirmed = catalog["quota_pools"]["claude-pro"]["usage_credits_off"]
+        account = confirmed["account_sha256"]
+        binding = _claude_review_binding(claude_executable())
+        if (isinstance(binding, str) and isinstance(account, str)
+                and claude_headless_owner_cost_attestation(binding, account)):
+            return binding
+    except Exception:
+        pass
+    return None
 
 
 def claude_executable() -> str | None:
@@ -432,11 +463,15 @@ def claude_current_auth(*, review: bool) -> dict[str, Any]:
     catalog, _ = router._load_catalog()
     harnesses = {"claude": {"binary": claude_executable()}}
     arguments = ["auth", "status"]
+    before = _claude_review_binding(harnesses["claude"]["binary"]) if review else None
     status = (
         _claude_auth_metadata(harnesses, catalog, arguments) if review
         else _run_harness_metadata(harnesses, "claude", arguments, catalog)
     )
-    return _claude_observed_auth(status, catalog)
+    after = _claude_review_binding(harnesses["claude"]["binary"]) if review else None
+    return _claude_observed_auth(
+        status, catalog, review_binding=before if before == after else None,
+    )
 
 
 def _claude_signin_lifetime(
@@ -1159,8 +1194,11 @@ def _claude_review_binding(executable: str | None) -> str | None:
                 or stat.S_IMODE(metadata.st_mode) & 0o077
             ):
                 return None
+            # A dedicated owner's persistent binding must survive a btrfs
+            # remount. The sealed launcher separately pins st_dev per start.
+            device = [] if headless is not None else [metadata.st_dev]
             identities.append([
-                str(target), metadata.st_dev, metadata.st_ino,
+                str(target), *device, metadata.st_ino,
                 metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns,
             ])
         if not identities:
@@ -1329,6 +1367,10 @@ def _claude_review_inventory(
         from grabowski_agent_sandbox import (
             prepare_external_agent_command, minimal_sandbox_argv, runtime_sandbox_argv,
         )
+        from grabowski_agent_sandbox import claude_headless_settings_path
+        if claude_headless_settings_path() is not None and (
+                not account_binding or auth.get("dedicated_owner_cost_binding_sha256") != account_binding):
+            return unavailable("missing_dedicated_cost_binding")
         # The alias selects a startup configuration only. No user prompt or
         # model turn is sent; all actual review jobs remain exact-ID bound.
         prepared = prepare_external_agent_command([
@@ -1349,7 +1391,7 @@ def _claude_review_inventory(
                 extra_read_only=prepared.extra_read_only,
                 extra_read_write=prepared.extra_read_write,
                 extra_directories=prepared.extra_directories,
-            ))
+            ), claude_metadata_only=True)
             result = _run_metadata(
                 argv, catalog, stdin_data=(json.dumps(request) + "\n").encode("utf-8"),
                 timeout=10,
@@ -1539,15 +1581,15 @@ def _probe(
     }
 
     claude_executable = harnesses.get("claude", {}).get("binary")
-    claude_binding_before = _claude_review_binding(claude_executable) if routine else None
+    claude_binding_before = _claude_review_binding(claude_executable)
     claude_status = _claude_auth_metadata(harnesses, catalog, ["auth", "status"])
-    claude_auth = _claude_observed_auth(claude_status, catalog)
-    claude_lifetime = _claude_native_signin_status(
-        harnesses, catalog, claude_status, claude_auth
-    )
-    claude_binding_after = _claude_review_binding(claude_executable) if routine else None
+    claude_binding_after = _claude_review_binding(claude_executable)
     claude_binding = (
         claude_binding_before if claude_binding_before == claude_binding_after else None
+    )
+    claude_auth = _claude_observed_auth(claude_status, catalog, review_binding=claude_binding)
+    claude_lifetime = _claude_native_signin_status(
+        harnesses, catalog, claude_status, claude_auth
     )
     providers["claude"] = {
         "available": harnesses.get("claude", {}).get("available") is True,
@@ -2365,8 +2407,19 @@ def _qualify_bound_review(catalog: dict[str, Any], state: dict[str, Any],
     if (not isinstance(receipt, str) or not re.fullmatch(r"[a-f0-9]{64}", receipt)
             or event.get("surface") != "claude-code" or event.get("execution_verified") is not True
             or not event.get("session_id_sha256") or event.get("paid_overage") != "excluded"
-            or event.get("status") == "exhausted" or router._claude_account_cost_defect(state)
+            or event.get("status") in {"exhausted", "blocked", "cooldown"}
+            or router._claude_account_cost_defect(state, review_only=True)
             or not router._state_catalog_fresh(state, require_grok_auth_identity=False)):
+        return
+    # A qualified local receipt must belong to the same generation as
+    # the dedicated login observed by the provider, including after a reset.
+    provider = state.get("catalog", {}).get("providers", {}).get("claude")
+    auth = provider.get("auth") if isinstance(provider, dict) else None
+    bound = event.get("account_binding_sha256")
+    if (not isinstance(auth, dict) or not isinstance(bound, str)
+            or router._review_inventory(provider).get("account_binding_sha256") != bound
+            or (auth.get("auth_method") == "oauth_token"
+                and bound != auth.get("dedicated_owner_cost_binding_sha256"))):
         return
     matches = [
         route for route in catalog["routes"]
@@ -2377,7 +2430,11 @@ def _qualify_bound_review(catalog: dict[str, Any], state: dict[str, Any],
     if len(matches) != 1 or not router._route_available(matches[0], catalog, state)[0]:
         return
     route = matches[0]
-    inventory = router._review_inventory(state["catalog"]["providers"]["claude"])
+    if any(router._claude_review_pool_denied(pool, catalog, state)
+           or router._paid_overage_possible(pool, state)
+           for pool in router._route_quota_pools(route, catalog)):
+        return
+    inventory = router._review_inventory(provider)
     version = inventory.get("cli_version")
     if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         return
@@ -2430,6 +2487,16 @@ def record_claude_provider_event(
     catalog, validation = router._load_catalog()
     with _exclusive_state_write_lock(router._state_path(), wait_seconds=wait_seconds):
         prior = router._load_state()
+        # A late success is not authority to replace a denied generation.
+        # Keep negative provider evidence flowing through ordinary recording.
+        if (prior.get("catalog_sha256") != validation["catalog_sha256"]
+                and review_receipt_sha256 is not None and surface == "claude-code"
+                and observation.get("execution_verified") is True
+                and observation.get("paid_overage") != "possible"
+                and observation.get("status") not in {"exhausted", "blocked", "cooldown"}
+                and (router._claude_review_pool_denied(pool_id, catalog, prior)
+                     or router._paid_overage_possible(pool_id, prior))):
+            return {"recorded": False, "reason": "prior_review_denial_retained", "observation": observation}
         state = _load_mutable_state(str(validation["catalog_sha256"]), value=prior)
         # A bound review may finish before the first probe of the new catalog.
         # Validate its login and picker against the still-fresh preceding probe
@@ -2439,7 +2506,10 @@ def record_claude_provider_event(
         if (state is not prior and review_receipt_sha256 is not None
                 and observation.get("execution_verified") is True
                 and router._state_catalog_fresh(prior, require_grok_auth_identity=False)
-                and not router._claude_account_cost_defect(prior)):
+                and surface == "claude-code"
+                and observation["paid_overage"] == "excluded"
+                and observation["status"] not in {"exhausted", "blocked", "cooldown"}
+                and not router._claude_account_cost_defect(prior, review_only=True)):
             review_state = {**state, "catalog": prior["catalog"]}
         paid_overage = observation["paid_overage"]
         if surface == "claude-code":

@@ -129,3 +129,34 @@ Ein beobachteter Restwert unterhalb der statischen `reserve_floor` (für `claude
 ## Betriebsfolge
 
 `grabowski-coding-agent-probe.timer` führt weiterhin ausschließlich metadata-only Arbeit aus. Nach der Zugangssonde wird die lokale Quotenbeobachtung ausgewertet. Fehlt frische Evidenz, bleibt ein vorhandener Poolstand unverändert und das Receipt meldet `quota_state_updated=false`. Ist dessen gebundene `reset_at`-Zeit jedoch bereits abgelaufen, setzt der Scheduler den Pool über `set-quota` auf `unknown` zurück und entfernt den alten Restwert. Dadurch entsteht weder eine Verfügbarkeitsbehauptung noch eine dauerhafte Scheinsperre durch eine abgelaufene `remaining_ratio=0`.
+
+### Dedicated Claude setup-token account cost admission
+
+The native headless OAuth status on CLI 2.x can omit the account and plan.
+The ordinary provider-proven `claude.ai` route is unchanged. For RO plan-mode
+review only, the canonical owner-private dedicated settings generation may
+be explicitly tied to the existing catalog credits-off account by a separate
+owner-private 0600 non-secret `owner-cost-attestation.json` in the same private
+directory. Its schema, exact binding, known account hash, plan, credits-off,
+owner Chronik decision and finite expiry are checked. At provisioning verify
+the exact decision in the intact knowledge ledger once. Store its event ID
+as owner_evidence_ref and its canonical record SHA-256 as owner_evidence_sha256.
+The matching retained local Chronik source must identify the confirmed generation
+and timestamp. Missing or changed evidence blocks the route without a ledger
+scan or an additional provider call. Rotation,
+missing evidence, changed account, alternate provider, paid-overage warnings,
+known exhaustion or ordinary task/cloud-message routes fail closed. Native
+provider status must show firstParty OAuth; owner confirmation does not invent
+a provider account ID or plan. The actual launch seals the selected private
+settings in a transient in-memory descriptor tied to the exact metadata
+generation (no token or digest in argv or persistent new credential storage).
+The existing catalog probe provides the firstParty observation; exact local
+identity is rechecked without an additional provider status/billing request at
+each review. Known provider denials and local potential project overrides remain
+fail-closed. The dedicated owner binding retains the inode, size and nanosecond mtime
+and ctime across device renumbering. Each sealed launch also verifies the
+device number. With dedicated settings present, ordinary local Claude
+write routes remain unavailable. The legacy external candidate runner
+cannot use this approval and refuses Claude before executable discovery.
+Provider settings are the primary billing limit; if billing changes,
+revoke the owner attestation before further use.

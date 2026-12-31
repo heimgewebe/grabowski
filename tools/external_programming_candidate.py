@@ -1236,6 +1236,10 @@ def resolve_provider_executable(
 ) -> str:
     if not command or not isinstance(command[0], str) or not command[0]:
         raise CandidateError("provider command has no executable")
+    # This legacy runner uses the ambient home. It cannot consume the
+    # sealed Claude review login or inherit its subscription approval.
+    if packet.get("provider") == "claude" or Path(command[0]).name == "claude":
+        raise CandidateError("Claude requires the sealed native review launcher")
     if Path(command[0]).name == "agy":
         raise CandidateError("Antigravity requires the sealed native launcher")
     if packet.get("schema_version") == 3 and packet.get("provider") == "grok":

@@ -1566,20 +1566,40 @@ def _claude_cost_defect(route: dict[str, Any], state: dict[str, Any]) -> str | N
         return None
     if route.get("paid_only") is True:
         return "route bills paid usage credits"
-    defect = _claude_account_cost_defect(state)
-    if defect is not None or _claude_read_only_review_route(route):
+    review_only = _claude_read_only_review_route(route)
+    defect = _claude_account_cost_defect(state, review_only=review_only)
+    if defect is not None or review_only:
         return defect
     if CLAUDE_EXACT_MODEL_RE.fullmatch(_configured_model_arg(route) or "") is None:
         return "route names a model alias instead of an exact model"
     return None
 
 
-def _claude_account_cost_defect(state: dict[str, Any]) -> str | None:
+def _claude_review_pool_denied(pool_id: str, catalog: dict[str, Any], state: dict[str, Any]) -> bool:
+    pool = _effective_pool(pool_id, catalog, state)
+    return bool(pool.get("blocked_reason") or pool.get("status") in {"exhausted", "blocked", "cooldown"})
+
+
+def _claude_account_cost_defect(
+    state: dict[str, Any], *, review_only: bool = False,
+) -> str | None:
     """Say why the signed-in account could be billed beyond its plan."""
     probed = state.get("catalog")
     providers = probed.get("providers") if isinstance(probed, dict) else None
     claude = providers.get("claude") if isinstance(providers, dict) else None
     auth = claude.get("auth") if isinstance(claude, dict) else None
+    if (review_only and isinstance(auth, dict)
+            and auth.get("logged_in") is True
+            and auth.get("auth_method") == "oauth_token"
+            and auth.get("subscription_type") in (None, "pro", "max")
+            and isinstance(auth.get("dedicated_owner_cost_binding_sha256"), str)):
+        try:
+            from grabowski_coding_agent_router_cli import claude_dedicated_cost_binding
+            if (claude_dedicated_cost_binding()
+                    == auth["dedicated_owner_cost_binding_sha256"]):
+                return None
+        except Exception:
+            pass
     if (
         not isinstance(auth, dict)
         or auth.get("logged_in") is not True
@@ -1706,6 +1726,32 @@ def claude_review_cost_defect(command: list[str], cwd: str) -> str | None:
         for route in routes for pool_id in _route_quota_pools(route, catalog)
     ):
         return "provider did not exclude paid overage"
+    # Never permit a directly launched review to bypass a known quota denial.
+    for route in routes:
+        for pool_id in _route_quota_pools(route, catalog):
+            if _claude_review_pool_denied(pool_id, catalog, state):
+                return "review pool is exhausted or blocked"
+    try:
+        from grabowski_agent_sandbox import claude_headless_settings_path
+        dedicated = claude_headless_settings_path() is not None
+    except Exception:
+        return "Claude dedicated login selection is unavailable"
+    if dedicated:
+        # The existing periodic catalog probe has observed firstParty OAuth
+        # on this exact generation. Its owner still controls provider billing.
+        # Do not make a second provider auth/billing call for each review.
+        if (state.get("catalog_sha256") != validation["catalog_sha256"]
+                or not _state_catalog_fresh(state, require_grok_auth_identity=False)):
+            return "dedicated review requires current bound catalog observation"
+        if not all(_claude_read_only_review_route(route) for route in routes):
+            return "dedicated token is permitted only for read-only review"
+        for route in routes:
+            defect = _claude_cost_defect(route, state)
+            if defect is not None:
+                return defect
+        # Existing project config may still be visible in the RO workspace;
+        # preserve the local override guard until the native sandbox excludes it.
+        return _claude_config_cost_defect(cwd)
     return _claude_config_cost_defect(cwd) or _claude_login_cost_defect(routes, review=True)
 
 
