@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 import grabowski_friction
+from grabowski_grips import ENTRY_HINT
 try:
     import grabowski_operator_core as operator
 except ModuleNotFoundError:
@@ -141,6 +142,7 @@ NATIVE_LANE_ADVICE = {
 
 
 REUSE_BEFORE_BUILD = {
+    "selection_hint": ENTRY_HINT,
     "authority": "discovery_order_only",
     "ordered_discovery": [
         "native_typed_surface",
@@ -785,6 +787,12 @@ def _diagnostic_practice(
             "Check reclaim for file cache, slab for kernel growth and tracemalloc or Memray "
             "on a reproducer for growing anonymous Python memory."
         )
+    elif tokens & {"asr", "transcribe", "transcription", "transkription", "transkribiere", "transkribieren", "sprachnachricht"} or {"speech", "to", "text"} <= tokens:
+        next_step = (
+            "For audio.transcribe use grabowski_host_capability_resolve, then the returned "
+            "entryArgvPrefix with doctor. With ready local policy and authorized audio use "
+            "the declared transcribe operation. No new environment, download or cloud fallback."
+        )
     elif tokens & {"audio", "pipewire", "xrun"}:
         next_step = (
             "Correlate PipeWire errors in pw-top with the affected node, quantum and user session. "
@@ -815,6 +823,12 @@ def _diagnostic_practice(
             "Locate queue, job and slow step on the failing revision. For hung pytest retain "
             "thread stacks before the job limit. For closure growth use nvd diff then nix why-depends."
         )
+    elif tokens & {"display", "bildschirm", "monitor"}:
+        next_step = "Resolve display.outputs and check its doctor and active session before any authorized change."
+    elif tokens & {"dateitransfer", "transfer", "taildrop"}:
+        next_step = "Check endpoints and transferPolicy for mobile handoff. Verify delivery before any resend."
+    elif tokens & {"modellwahl", "assist"}:
+        next_step = "Check provider.assist for advice or grabowski_coding_agent_route for coding. Verify quota before use."
     elif focus == "bureau":
         next_step = (
             "Inspect original run, last transition, resource owner and release event. "
@@ -828,7 +842,8 @@ def _diagnostic_practice(
         )
     elif focus == "digitalisierer":
         next_step = (
-            "Compare input metadata, stage timing and output quality on the same sample. "
+            ("For OCR resolve document.ocr and check its doctor. " if "ocr" in tokens else "")
+            + "Compare input metadata, stage timing and output quality on the same sample. "
             "Use nvidia-smi before profiling a suspected GPU stage."
         )
     else:

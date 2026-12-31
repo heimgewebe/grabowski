@@ -76,15 +76,19 @@ AGENT_INSTRUCTION_RULES: tuple[tuple[str, str], ...] = (
         "Live runtime state and receipts outrank prose.",
     ),
     (
+        "host-capability-resolution",
+        "Native typed first. Host-local/no native: grabowski_host_capability_resolve "
+        f"{grabowski_grips.HOST_EXAMPLES}. doctor then entry. Mobil=transferPolicy. "
+        "Host not_found/non-host: declared route; host blocked: stop. Follow selected authority; "
+        "reread live policy/readiness at execution; not-ready!=not-found; reuse before new infra. "
+        "Discovery: no execution/setup authority/provider/model pinning.",
+    ),
+    (
         "narrowest-typed-read-first",
         "grabowski_systemkatalog_query: system=system;repo=repository;domain=truth-owner;"
         "relation=relations;entry=entrypoints;else=authority-matrix;Decision=>hash-bound "
         "tools/systemkatalog_usage_receipt.py; fixed fields/no prose. Narrowest read; "
         "no extra health ping if read probes.",
-    ),
-    (
-        "host-capability-resolution",
-        "Native typed first. Host-local/no native: grabowski_host_capability_resolve (e.g. host.diagnostics). Host not_found/non-host: declared route; host blocked: stop. Follow selected authority; reread live policy/readiness at execution; not-ready!=not-found; reuse before new infra. Discovery: no execution/setup authority/provider/model pinning.",
     ),
     (
         "mutation-preconditions",

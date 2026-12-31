@@ -84,6 +84,23 @@ class AgentBootstrapTests(unittest.TestCase):
                 practice = module._diagnostic_practice(repo, component)
                 self.assertIn(expected, practice["next_observation"])
 
+    def test_operator_entry_hints_preserve_specific_failure_handling(self) -> None:
+        module = self.load_module()
+        for key in ("audio.transcribe", "speech_to_text", "transkribiere", "Transkription"):
+            step = module._diagnostic_practice("heim-pc", key)["next_observation"]
+            self.assertIn("audio.transcribe", step)
+            self.assertIn("entryArgvPrefix", step)
+            self.assertIn("doctor", step)
+            self.assertNotIn("pw-top", step)
+        for key, needle in (
+            ("audio-xrun", "pw-top"), ("audio.transcribe-timeout", "worker exit"),
+            ("audio.transcribe-lost-response", "operation_identity"), ("nonasr", "actual worker"),
+            ("document.ocr", "document.ocr"), ("Display", "display.outputs"),
+            ("Dateitransfer", "transferPolicy"), ("Modellwahl", "grabowski_coding_agent_route"),
+        ):
+            self.assertIn(needle, module._diagnostic_practice("heim-pc", key)["next_observation"])
+        self.assertIn("Transkribiere=audio.transcribe", module.REUSE_BEFORE_BUILD["selection_hint"])
+
     def test_specific_failures_and_history_change_only_the_observation(self) -> None:
         module = self.load_module()
         for symptom, clue in (

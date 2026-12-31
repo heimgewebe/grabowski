@@ -9000,10 +9000,11 @@ import os, socket, sys
 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
     server.bind(sys.argv[1])
     os.chmod(sys.argv[1], 0o600)
-    server.listen(1)
+    attempts = 4
+    server.listen(attempts)  # Parent can connect all peers before accept runs.
     server.settimeout(8)
     print("ready", flush=True)
-    for _ in range(4):
+    for _ in range(attempts):
         conn, _ = server.accept()
         with conn:
             conn.settimeout(5)
