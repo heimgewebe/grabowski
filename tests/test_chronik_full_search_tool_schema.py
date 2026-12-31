@@ -265,31 +265,29 @@ class ChronikFullSearchToolSchemaTests(unittest.TestCase):
         _real_schema_dependencies_available(),
         "real FastMCP and Pydantic required for routing assertions",
     )
-    def test_knowledge_zero_event_id_checks_agent_ledger(self):
+    def test_knowledge_zero_event_id_reports_pending_import_not_agent_ledger(self):
         import grabowski_tasks as tasks
 
         exact = "sha256:" + "c" * 64
         primary = {"available": True, "matching_count": 0, "returned": 0, "events": []}
-        agent = {"available": True, "matching_count": 1, "returned": 1,
-                 "has_more": False, "events": [{"event_id": exact}]}
         with (
             mock.patch.object(tasks.operator, "_require_operator_capability"),
             mock.patch.object(tasks, "_knowledge_search_result", return_value=primary),
-            mock.patch.object(tasks, "_agent_search_result", return_value=agent) as read,
-            mock.patch.object(tasks.full_search, "record_usage"),
+            mock.patch.object(tasks, "_agent_search_result") as agent,
+            mock.patch.object(tasks.chronik, "knowledge_captured_at",
+                              return_value=1000.0) as captured,
+            mock.patch.object(tasks.full_search, "record_usage") as usage,
         ):
             actual = tasks.grabowski_chronik_full_search(
                 ledger="knowledge.ledger", event_id=exact)
-            tasks.grabowski_chronik_full_search(
-                ledger="knowledge.ledger", event_id=exact, current_only=False)
-            tasks.grabowski_chronik_full_search(
-                ledger="knowledge.ledger", keyword="x", knowledge_type="root_cause")
-        self.assertEqual(read.call_count, 2)
-        selectors, limit, cursor = read.call_args_list[0].args
-        self.assertEqual({k: v for k, v in selectors.items() if v}, {"event_id": exact})
-        self.assertEqual(set(selectors), set(tasks.full_search.FILTER_NAMES))
-        self.assertEqual((limit, cursor), (5, ""))
-        self.assertEqual(actual["cross_ledger_fallback"]["ledger"], "agent.ledger")
+            plain = tasks.grabowski_chronik_full_search(
+                ledger="knowledge.ledger", keyword="x")
+        agent.assert_not_called()
+        captured.assert_called_once_with(exact)
+        self.assertEqual(actual["pending_import"]["event_id"], exact)
+        self.assertNotIn("cross_ledger_fallback", actual)
+        self.assertIs(usage.call_args_list[0].args[0], actual)
+        self.assertEqual(plain, primary)
 
 
 if __name__ == "__main__":

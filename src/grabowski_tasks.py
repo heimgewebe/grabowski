@@ -16654,14 +16654,15 @@ def grabowski_chronik_full_search(
     Require at least one selector. limit accepts 1..20 (default 10).
     since/until require timezone-aware ISO 8601 timestamps
     (for example 2026-11-05T00:00:00+01:00); date-only values are invalid.
-    A complete zero result with selectors valid in both ledgers adds
-    cross_ledger_fallback: up to 5 matches from the other ledger, never merged.
+    A complete agent.ledger zero result with selectors valid in both ledgers adds
+    cross_ledger_fallback: up to 5 knowledge.ledger matches, never merged.
+    An empty knowledge event_id lookup adds pending_import when that record is
+    captured but not yet imported.
     Historical evidence is never a present-state or successful-deployment claim.
     """
     if ledger == "knowledge.ledger":
         # Reuse the already deployed, read-only semantic provider. No second
-        # MCP tool or authority boundary. A complete zero result is checked
-        # once in agent.ledger, reported separately (cross_ledger_fallback).
+        # MCP tool or authority boundary.
         if (
             component or kind or operation or task_class or outcome
             or bureau_task_id or run_id
@@ -16678,11 +16679,9 @@ def grabowski_chronik_full_search(
             "current_only": current_only,
         }
         result = _knowledge_search_result(knowledge_selectors, limit)
-        result = full_search.attach_cross_ledger_fallback(
-            result, source_ledger="knowledge.ledger", selectors=knowledge_selectors,
-            caller="mcp_tool", cursor=cursor,
-            run_other=lambda mapped, n: _agent_search_result(
-                {name: mapped.get(name) for name in full_search.FILTER_NAMES}, n, ""),
+        result = full_search.attach_pending_import(
+            result, selectors=knowledge_selectors,
+            captured_at=chronik.knowledge_captured_at,
         )
         full_search.record_usage(result, ledger="knowledge.ledger", caller="mcp_tool",
                                  selectors=knowledge_selectors)
@@ -16706,7 +16705,7 @@ def grabowski_chronik_full_search(
     caller = full_search.USAGE_CALLER.get()
     result = _agent_search_result(selectors, limit, cursor)
     result = full_search.attach_cross_ledger_fallback(
-        result, source_ledger="agent.ledger", selectors=selectors,
+        result, selectors=selectors,
         caller=caller, cursor=cursor,
         run_other=lambda mapped, n: _knowledge_search_result(mapped, n),
     )
