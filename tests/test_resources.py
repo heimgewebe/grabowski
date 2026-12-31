@@ -3365,53 +3365,36 @@ class ResourceTests(unittest.TestCase):
         snapshots = [resources.inspect_resource(key) for key in keys]
         return run_id, owner, claim, publication, keys, snapshots
 
-    def test_expired_retired_pr_case_is_exact_bounded_and_fenced(self):
+    def test_retired_expiry_receipt_replays_but_a_gap_cannot_issue(self):
         run = "BUR-RUN-20261211T060000Z-0123456789"
         owner = "bureau-run:" + run
         claim, publication = "a" * 64, "b" * 64
         keys = ["component:retired-test"]
-        reservations = [{"resource_id": "repo.example", "mode": "write"}]
         resources.acquire_resources(
             owner, keys, purpose="isolated PR retirement fixture",
             metadata={"run_id": run, "claim_intent_sha256": claim},
         )
         last = resources._release_lease_snapshot(resources.inspect_resource(keys[0]))
         first = dict(last, acquired_at_unix=11, updated_at_unix=11, expires_at_unix=12)
-        stamp = last["expires_at_unix"] + 1
 
-        def release(origin=first, rows=reservations):
+        def release(origin):
             return resources.release_bureau_pr_owner(
                 run, keys, claim_intent_sha256=claim, publication_sha256=publication,
-                expected_leases=[last], original_leases=[origin], retired_reservations=rows,
+                expected_leases=[last], original_leases=[origin],
             )
 
-        import hashlib
-        value = ["retired-pr-expiry-v1", run, claim, publication, [first], [last], reservations]
-        case = hashlib.sha256(resources._canonical_json(value).encode()).hexdigest()
-        with patch.object(resources, "_now", return_value=stamp), patch.object(
-            resources, "_RETIRED_EXPIRY_END", stamp + 1,
-        ):
+        with patch.object(resources, "_now", return_value=last["expires_at_unix"] + 1):
             with self.assertRaisesRegex(RuntimeError, "generation chain"):
-                release()
-            with patch.object(resources, "_RETIRED_EXPIRY_CASE", case):
-                for invalid in (stamp - 1, stamp + 1):
-                    with patch.object(resources, "_now", return_value=invalid):
-                        with self.assertRaisesRegex(RuntimeError, "generation chain"):
-                            release()
-                for rows in (None, [], reservations * 2):
-                    with self.assertRaisesRegex(RuntimeError, "generation chain"):
-                        release(rows=rows)
-                with self.assertRaisesRegex(RuntimeError, "generation chain"):
-                    release(dict(first, metadata_sha256="d" * 64))
-                self.assertIsNone(resources.read_bureau_pr_owner_release(run))
-                receipt = release()
-        self.assertEqual(receipt["unproven_history_expiry"], case)
-        self.assertNotIn("reentries", receipt)
+                release(first)
+            self.assertIsNone(resources.read_bureau_pr_owner_release(run))
+            receipt = release(last)
+        self.assertNotIn("unproven_history_expiry", receipt)
+        marked = dict(receipt, unproven_history_expiry="c" * 64)
+        # Model a previously authenticated legacy record at the reader boundary.
+        with patch.object(resources, "_read_bureau_pr_owner_release", return_value=marked):
+            self.assertEqual(marked, release(first))
         with self.assertRaises(PermissionError):
             resources.acquire_resources(owner, keys, purpose="no resurrection")
-        resources.acquire_resources("operator:successor", keys, purpose="successor")
-        self.assertEqual(receipt, release(rows=None))
-        self.assertEqual("operator:successor", resources.inspect_resource(keys[0])["owner_id"])
 
     def test_expired_pr_owner_two_atomic_reentries_and_reply_loss(self):
         run, owner, claim, publication, keys, original = self._bureau_pr_release_fixture()
