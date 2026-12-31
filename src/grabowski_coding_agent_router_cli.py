@@ -1364,6 +1364,10 @@ def _claude_review_inventory(
         from grabowski_agent_sandbox import (
             prepare_external_agent_command, minimal_sandbox_argv, runtime_sandbox_argv,
         )
+        from grabowski_agent_sandbox import claude_headless_settings_path
+        if claude_headless_settings_path() is not None and (
+                not account_binding or auth.get("dedicated_owner_cost_binding_sha256") != account_binding):
+            return unavailable("missing_dedicated_cost_binding")
         # The alias selects a startup configuration only. No user prompt or
         # model turn is sent; all actual review jobs remain exact-ID bound.
         prepared = prepare_external_agent_command([
@@ -2406,9 +2410,13 @@ def _qualify_bound_review(catalog: dict[str, Any], state: dict[str, Any],
         return
     # A qualified local receipt must belong to the same generation as
     # the dedicated login observed by the provider, including after a reset.
-    auth = state["catalog"]["providers"]["claude"]["auth"]
-    if (auth.get("auth_method") == "oauth_token" and
-            event.get("account_binding_sha256") != auth.get("dedicated_owner_cost_binding_sha256")):
+    provider = state.get("catalog", {}).get("providers", {}).get("claude")
+    auth = provider.get("auth") if isinstance(provider, dict) else None
+    bound = event.get("account_binding_sha256")
+    if (not isinstance(auth, dict) or not isinstance(bound, str)
+            or router._review_inventory(provider).get("account_binding_sha256") != bound
+            or (auth.get("auth_method") == "oauth_token"
+                and bound != auth.get("dedicated_owner_cost_binding_sha256"))):
         return
     matches = [
         route for route in catalog["routes"]
@@ -2423,7 +2431,7 @@ def _qualify_bound_review(catalog: dict[str, Any], state: dict[str, Any],
            or router._paid_overage_possible(pool, state)
            for pool in router._route_quota_pools(route, catalog)):
         return
-    inventory = router._review_inventory(state["catalog"]["providers"]["claude"])
+    inventory = router._review_inventory(provider)
     version = inventory.get("cli_version")
     if not isinstance(version, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         return
@@ -2476,6 +2484,16 @@ def record_claude_provider_event(
     catalog, validation = router._load_catalog()
     with _exclusive_state_write_lock(router._state_path(), wait_seconds=wait_seconds):
         prior = router._load_state()
+        # A late success is not authority to replace a denied generation.
+        # Keep negative provider evidence flowing through ordinary recording.
+        if (prior.get("catalog_sha256") != validation["catalog_sha256"]
+                and review_receipt_sha256 is not None and surface == "claude-code"
+                and observation.get("execution_verified") is True
+                and observation.get("paid_overage") != "possible"
+                and observation.get("status") not in {"exhausted", "blocked", "cooldown"}
+                and (router._claude_review_pool_denied(pool_id, catalog, prior)
+                     or router._paid_overage_possible(pool_id, prior))):
+            return {"recorded": False, "reason": "prior_review_denial_retained", "observation": observation}
         state = _load_mutable_state(str(validation["catalog_sha256"]), value=prior)
         # A bound review may finish before the first probe of the new catalog.
         # Validate its login and picker against the still-fresh preceding probe
@@ -2486,8 +2504,8 @@ def record_claude_provider_event(
                 and observation.get("execution_verified") is True
                 and router._state_catalog_fresh(prior, require_grok_auth_identity=False)
                 and surface == "claude-code"
-                and not router._claude_review_pool_denied(pool_id, catalog, prior)
-                and not router._paid_overage_possible(pool_id, prior)
+                and observation["paid_overage"] == "excluded"
+                and observation["status"] not in {"exhausted", "blocked", "cooldown"}
                 and not router._claude_account_cost_defect(prior, review_only=True)):
             review_state = {**state, "catalog": prior["catalog"]}
         paid_overage = observation["paid_overage"]

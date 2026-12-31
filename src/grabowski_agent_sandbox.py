@@ -1069,20 +1069,34 @@ def runtime_sandbox_argv(
     if mounts or (inner and inner[0] == executable):
         dedicated = claude_headless_settings_path()
         if dedicated is not None:
-            # One canonical read-only mount, last in the native mount list.
-            # Only the standard environment and chdir controls may follow.
+            from grabowski_coding_agent_router_cli import claude_executable
             if (len(mounts) != 1 or mounts[0] < 3 or not inner or inner[0] != executable
-                    or codex_metadata_maintenance or controls.count(str(dedicated)) != 1):
+                    or codex_metadata_maintenance or controls[-2:-1] != ["--chdir"]):
                 raise AgentSandboxError("Claude dedicated settings mount mismatch")
+            # Reconstruct the native read-only sandbox. Do not accept extra
+            # bindings or a caller-supplied environment, even before the mount.
             index = mounts[0] - 2
-            tail = controls[index + 3:]
-            if (controls[index:index + 3] != ["--ro-bind", str(dedicated), target]
-                    or any(item.startswith("--") and item not in {
-                        "--clearenv", "--setenv", "--chdir", "--unsetenv"
-                    } for item in tail)):
-                raise AgentSandboxError("Claude dedicated settings mount mismatch")
+            workspace = Path(controls[-1])
+            common = None
+            if index >= 6 and controls[index - 3] == "--ro-bind":
+                candidate = Path(controls[index - 4])
+                if candidate != workspace and candidate.name == ".git":
+                    common = candidate
+            binary = claude_executable()
+            if (not binary or dedicated.is_relative_to(workspace.resolve())
+                    or (common and dedicated.is_relative_to(common.resolve()))
+                    or os.path.samefile(binary, dedicated)):
+                raise AgentSandboxError("Claude dedicated sandbox source mismatch")
+            expected_argv = minimal_sandbox_argv(
+                workspace=workspace, command=inner, workspace_writable=False, git_common_dir=common,
+                extra_read_only=((Path(binary).resolve(strict=True), CLAUDE_SANDBOX_EXECUTABLE),
+                                 (dedicated, CLAUDE_HEADLESS_SETTINGS)),
+                extra_directories=(Path("/opt"), Path("/opt/grabowski-external"), CLAUDE_SANDBOX_CONFIG_DIR),
+            )
+            if result[1:] != expected_argv[1:]:
+                raise AgentSandboxError("Claude dedicated sandbox differs from native read-only layout")
             meta = dedicated.stat()
-            if not claude_metadata_only and inner[1:] not in (["auth", "status"], ["auth", "status", "--text"]):
+            if inner[1:] not in (["auth", "status"], ["auth", "status", "--text"]):
                 modes = [inner[i + 1] for i, item in enumerate(inner[:-1])
                          if item == "--permission-mode"]
                 if (not ("--print" in inner or "-p" in inner)
@@ -1093,6 +1107,17 @@ def runtime_sandbox_argv(
                 from grabowski_coding_agent_router_cli import claude_dedicated_cost_binding
                 if claude_dedicated_cost_binding() is None:
                     raise AgentSandboxError("Claude dedicated owner cost evidence unavailable")
+                if claude_metadata_only:
+                    from grabowski_coding_agent_router import (
+                        _load_catalog, _load_state, _paid_overage_possible, _claude_review_pool_denied,
+                    )
+                    catalog, _ = _load_catalog()
+                    state = _load_state()
+                    if (_paid_overage_possible("claude-pro", state)
+                            or _claude_review_pool_denied("claude-pro", catalog, state)):
+                        raise AgentSandboxError("Claude metadata inventory denied by pool")
+                elif "--json-schema" not in inner or "--safe-mode" not in inner or "--tools=" not in inner:
+                    raise AgentSandboxError("Claude dedicated settings require structured review")
             # The launcher rechecks the same inode around the sealed snapshot.
             # No credential or account/generation digest travels in argv.
             stamp = [meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns]
@@ -1667,7 +1692,14 @@ def minimal_sandbox_argv(
     )
     writable = _normalized_writable_paths(worktree, writable_paths)
     nix_store = _trusted_nix_store()
-    extra_read_only = tuple(extra_read_only)
+    # The executable-discovery process needs the binary, never the dedicated
+    # login. Strip it before constructing argv for any non-Claude probe.
+    extra_read_only = tuple(
+        (source, target) for source, target in extra_read_only
+        if not (command[0] != str(CLAUDE_SANDBOX_EXECUTABLE)
+                and target == CLAUDE_HEADLESS_SETTINGS and source.name == "settings.json"
+                and source == Path.home() / ".local/state/grabowski/claude-auth/settings.json")
+    )
     # Only vendor binaries need the generic ELF compatibility loader. Nix-built
     # Python and test processes keep their own RPATH/loader and clean environment.
     needs_nix_elf_runtime = (

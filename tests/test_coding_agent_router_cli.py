@@ -1099,6 +1099,8 @@ class CodingAgentRouterCliTests(unittest.TestCase):
                         self.assertEqual(saved["pools"], state["pools"])
                         self.assertEqual(saved["routes"], state["routes"])
                         self.assertEqual(saved["catalog_sha256"], state["catalog_sha256"])
+                        if reset:
+                            self.assertEqual(saved, state)
                     elif reset:
                         self.assertNotIn("harnesses", saved["catalog"])
 
@@ -3212,25 +3214,60 @@ class DedicatedClaudeOwnerCostTests(unittest.TestCase):
     def test_only_unique_sealed_dedicated_mount_and_exact_metadata(self):
         import grabowski_agent_sandbox as sandbox
         with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(Path, "home", return_value=Path(td)), \
                 mock.patch.object(sandbox, "require_bwrap", return_value=Path("/bin/bwrap")), \
-                mock.patch.object(cli, "claude_dedicated_cost_binding", return_value="a" * 64):
-            path = Path(td) / "settings.json"
-            path.touch(mode=0o600)
+                mock.patch.object(cli, "claude_executable", return_value=str(Path(sys.executable).resolve())), \
+                mock.patch.object(cli, "claude_dedicated_cost_binding", return_value="a" * 64) as proof:
+            path = Path(td) / ".local/state/grabowski/claude-auth/settings.json"
+            path.parent.mkdir(mode=0o700, parents=True)
+            path.write_text('{"env":{"CLAUDE_CODE_OAUTH_TOKEN":"synthetic-fixture"}}')
+            path.chmod(0o600)
+            workspace = Path(td) / "repo"
+            workspace.mkdir()
+            common = workspace / ".git"
+            common.mkdir()
             target = str(sandbox.CLAUDE_HEADLESS_SETTINGS)
             exe = str(sandbox.CLAUDE_SANDBOX_EXECUTABLE)
             mount = ["--ro-bind", str(path), target]
-            plan = [exe, "-p", "--permission-mode", "plan"]
-            with mock.patch.object(sandbox, "claude_headless_settings_path", return_value=path):
-                for command in (plan, [exe, "auth", "status"]):
-                    result = sandbox.runtime_sandbox_argv(["bwrap", *mount, "--", *command])
-                    self.assertIn(sandbox._CLAUDE_HEADLESS_SETTINGS_LAUNCH_SOURCE, result)
-                    self.assertNotIn("a" * 64, result)
-                for controls, command in (([], plan), (mount + mount, plan),
-                                          (["--bind", *mount[1:]], plan),
-                                          (mount, [exe, "task"]), (mount, [exe, "auth", "login"]),
-                                          (mount, [exe, "-p", "--permission-mode", "default"])):
-                    with self.assertRaises(sandbox.AgentSandboxError):
-                        sandbox.runtime_sandbox_argv(["bwrap", *controls, "--", *command])
+            plan = [exe, "-p", "--permission-mode", "plan", "--safe-mode", "--tools=", "--json-schema", "{}"]
+            prepared = sandbox.prepare_external_agent_command(["claude", "auth", "status"],
+                                                               claude_executable=cli.claude_executable())
+
+            def build(inner, git=None):
+                return sandbox.minimal_sandbox_argv(
+                    workspace=workspace, command=inner, workspace_writable=False, git_common_dir=git,
+                    extra_read_only=prepared.extra_read_only, extra_directories=prepared.extra_directories)
+
+            discovery = build([sys.executable, "-I", "-S", "-c", "pass", exe], common)
+            self.assertNotIn(str(path), discovery)
+            self.assertNotIn(target, discovery)
+            for args in (build(plan, common), build([exe, "auth", "status"])):
+                result = sandbox.runtime_sandbox_argv(args)
+                self.assertIn(sandbox._CLAUDE_HEADLESS_SETTINGS_LAUNCH_SOURCE, result)
+                self.assertNotIn("a" * 64, result)
+            full = build(plan, common)
+            split = full.index("--")
+            for invalid in (["bwrap", *mount, "--", *plan], [*full[:1], *mount, *full[1:]],
+                            [*full[:split], "--setenv", "EXTRA", "x", *full[split:]],
+                            build([exe, "task"]), build([exe, "auth", "login"]),
+                            build([exe, "-p", "--permission-mode", "default"])):
+                with self.assertRaises(sandbox.AgentSandboxError):
+                    sandbox.runtime_sandbox_argv(invalid)
+            inventory = build([exe, "-p", "--safe-mode", "--strict-mcp-config", "--tools=",
+                               "--permission-mode", "plan", "--no-session-persistence", "--model", "opus",
+                               "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
+            proof.return_value = None
+            with self.assertRaises(sandbox.AgentSandboxError):
+                sandbox.runtime_sandbox_argv(inventory, claude_metadata_only=True)
+            proof.return_value = "a" * 64
+            for state in ({"pools": {"claude-pro": {"status": "blocked"}}},
+                          {"provider_paid_overage": {"claude-pro": {"status": "possible"}}}):
+                with mock.patch.object(router, "_load_state", return_value=state), \
+                        self.assertRaises(sandbox.AgentSandboxError):
+                    sandbox.runtime_sandbox_argv(inventory, claude_metadata_only=True)
+            with mock.patch.object(router, "_load_state", return_value={}):
+                self.assertIn(sandbox._CLAUDE_HEADLESS_SETTINGS_LAUNCH_SOURCE,
+                              sandbox.runtime_sandbox_argv(inventory, claude_metadata_only=True))
 
     def test_metadata_only_exception_is_fixed_initialize_command(self):
         import grabowski_agent_sandbox as sandbox
