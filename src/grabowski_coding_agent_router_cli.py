@@ -2400,8 +2400,15 @@ def _qualify_bound_review(catalog: dict[str, Any], state: dict[str, Any],
     if (not isinstance(receipt, str) or not re.fullmatch(r"[a-f0-9]{64}", receipt)
             or event.get("surface") != "claude-code" or event.get("execution_verified") is not True
             or not event.get("session_id_sha256") or event.get("paid_overage") != "excluded"
-            or event.get("status") == "exhausted" or router._claude_account_cost_defect(state)
+            or event.get("status") == "exhausted"
+            or router._claude_account_cost_defect(state, review_only=True)
             or not router._state_catalog_fresh(state, require_grok_auth_identity=False)):
+        return
+    # A qualified local receipt must belong to the same generation as
+    # the dedicated login observed by the provider, including after a reset.
+    auth = state["catalog"]["providers"]["claude"]["auth"]
+    if (auth.get("auth_method") == "oauth_token" and
+            event.get("account_binding_sha256") != auth.get("dedicated_owner_cost_binding_sha256")):
         return
     matches = [
         route for route in catalog["routes"]
@@ -2474,7 +2481,8 @@ def record_claude_provider_event(
         if (state is not prior and review_receipt_sha256 is not None
                 and observation.get("execution_verified") is True
                 and router._state_catalog_fresh(prior, require_grok_auth_identity=False)
-                and not router._claude_account_cost_defect(prior)):
+                and not router._claude_account_cost_defect(
+                    prior, review_only=surface == "claude-code")):
             review_state = {**state, "catalog": prior["catalog"]}
         paid_overage = observation["paid_overage"]
         if surface == "claude-code":

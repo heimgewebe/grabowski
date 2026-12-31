@@ -1060,6 +1060,39 @@ class CodingAgentRouterCliTests(unittest.TestCase):
         self.assertFalse(router._bound_claude_qualification(route, current))
         self.assertNotIn(route["model"], catalog["quota_pools"]["claude-pro"]["included_models_live_verified"])
 
+    def test_dedicated_review_proof_follows_exact_generation_across_catalog_reset(self):
+        catalog, validation = router._load_catalog()
+        route = next(r for r in catalog["routes"] if r["id"] == "claude-opus-5.6-high")
+        model = "claude-opus-5-6"
+        now = datetime.now(timezone.utc).isoformat()
+        generation = "a"*64
+        auth = dict(logged_in=True, subscription_type=None, auth_method="oauth_token",
+                    usage_credits_off_confirmed=False, dedicated_owner_cost_binding_sha256=generation)
+        for reset in (False, True):
+            for live, observed, expect in ((generation, generation, True), (None, generation, False),
+                                            ("b"*64, generation, False), (generation, "b"*64, False)):
+                with self.subTest(reset=reset, live=live, observed=observed):
+                    inv = dict(status="observed", models={model: ["high"]}, cli_version="2.1.358",
+                               inventory_observed_at=now, inventory_reused=False,
+                               account_binding_sha256=observed, qualification_required=[model])
+                    state = cli._default_state("0"*64 if reset else validation["catalog_sha256"])
+                    state["catalog"] = {"observed_at": now, "harnesses": {"claude": {"available": True}},
+                                        "providers": {"claude": {"auth": auth, "review_model_inventory": inv}}}
+                    cli._atomic_write_private_json(self.state, state)
+                    with mock.patch.object(cli, "claude_dedicated_cost_binding", return_value=live):
+                        cli.record_claude_provider_event(
+                            {"isUsingOverage": False, "overageStatus": "rejected"},
+                            surface="claude-code", model=model, execution_verified=True,
+                            account_binding_sha256=observed, session_id="test-session",
+                            review_receipt_sha256="e"*64, observed_at=now)
+                    saved = router._load_state()
+                    proof = saved["routes"].get(route["id"], {}).get("review_qualification")
+                    self.assertEqual(bool(proof), expect)
+                    if proof:
+                        self.assertEqual(proof["account_binding_sha256"], generation)
+                    if reset:
+                        self.assertNotIn("harnesses", saved["catalog"])
+
     def test_first_review_after_catalog_change_survives_without_restoring_old_auth(self):
         catalog, validation = router._load_catalog()
         route = next(r for r in catalog["routes"] if r["id"] == "claude-opus-5.6-high")
