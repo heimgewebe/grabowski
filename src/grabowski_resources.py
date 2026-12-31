@@ -1598,7 +1598,12 @@ def peer_command_prefix() -> list[str]:
         return []
     from grabowski_agent_sandbox import require_bwrap
 
-    return [str(require_bwrap()), "--die-with-parent", "--bind", "/", "/", *mounts, "--"]
+    # The root bind is nodev. Git opens /dev/null even for rev-parse.
+    # Preserve the peer overlays and expose only this single null device.
+    return [
+        str(require_bwrap()), "--die-with-parent", "--bind", "/", "/",
+        "--dev-bind", "/dev/null", "/dev/null", *mounts, "--",
+    ]
 
 
 def _row_metadata(row: sqlite3.Row) -> dict[str, Any]:
@@ -7484,6 +7489,8 @@ def acquire_resources(
                 "ORDER BY resource_key",
                 keys,
             ).fetchall()
+            for acquired_row in rows:
+                _track_pr_reentry(connection, existing.get(acquired_row["resource_key"]), acquired_row)
             result = {
                 "owner_id": owner,
                 "acquired_at_unix": now,
@@ -9184,6 +9191,80 @@ def _require_unretired_bureau_owner(connection: sqlite3.Connection, owner: str) 
         raise PermissionError("retired Bureau PR owner cannot acquire or renew resources")
 
 
+def _reentry_key(owner, key):
+    return "bureau-pr-reentry-v1:" + owner + ":" + key
+
+
+def _reentries(connection, owner, key):
+    row = connection.execute(
+        "SELECT value FROM metadata WHERE key=?", (_reentry_key(owner, key),)
+    ).fetchone()
+    return [] if row is None else json.loads(row["value"])
+
+
+def _track_pr_reentry(connection, old, new):
+    # Same SQLite transaction as the upsert. Never infer a missing transition
+    # from owner equality, a later observation, or a reconstructed timestamp.
+    owner, key = new["owner_id"], new["resource_key"]
+    if (not BUREAU_RUN_OWNER_RE.fullmatch(owner) or old is None
+            or old["owner_id"] != owner or new["acquired_at_unix"] < old["expires_at_unix"]):
+        return
+    left, right = _row_metadata(old), _row_metadata(new)
+    if (old["purpose"] != new["purpose"] or left.get("run_id") != owner.removeprefix("bureau-run:")
+            or not SHA256_RE.fullmatch(str(left.get("claim_intent_sha256", "")))
+            or BRANCH_MUTATION_ATTEMPT_METADATA_KEY in left
+            or _metadata(left)[1] != old["metadata_sha256"]
+            or _metadata(right)[1] != new["metadata_sha256"]
+            or _lease_identity_metadata(left, preserve_task_attempt=False)
+            != _lease_identity_metadata(right, preserve_task_attempt=False)):
+        return
+    links = _reentries(connection, owner, key)
+    edge = [_release_lease_snapshot(old), _release_lease_snapshot(new)]
+    if not isinstance(links, list) or len(links) >= 128:
+        raise RuntimeError("PR owner history invalid or full")
+    links.append(edge)
+    connection.execute(
+        "INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) "
+        "DO UPDATE SET value=excluded.value",
+        (_reentry_key(owner, key), _canonical_json(links)),
+    )
+
+
+def _pr_renewed(before, after):
+    """Same generation, allowing only monotone heartbeat movement."""
+    return (
+        all(after[k] == before[k] for k in (
+            "owner_id", "resource_key", "metadata_sha256", "acquired_at_unix",
+        ))
+        and all(type(s[k]) is int for s in (before, after)
+                for k in ("acquired_at_unix", "updated_at_unix", "expires_at_unix"))
+        and before["acquired_at_unix"] <= before["updated_at_unix"] < before["expires_at_unix"]
+        and before["updated_at_unix"] <= after["updated_at_unix"] < after["expires_at_unix"]
+        and before["expires_at_unix"] <= after["expires_at_unix"]
+    )
+
+
+def _pr_continuity(before, after, links):
+    """Replay only the resource writer's atomic expired-owner transitions."""
+    try:
+        if not isinstance(links, list) or len(links) > 128:
+            return False
+        for expired, acquired in links:
+            if (not _pr_renewed(before, expired)
+                    or not _pr_renewed(acquired, acquired)
+                    or acquired["resource_key"] != expired["resource_key"]
+                    or acquired["owner_id"] != expired["owner_id"]
+                    or expired["expires_at_unix"] > acquired["acquired_at_unix"]
+                    or acquired["updated_at_unix"] != acquired["acquired_at_unix"]
+                    or not isinstance(acquired["metadata_sha256"], str)
+                    or re.fullmatch("[0-9a-f]{64}", acquired["metadata_sha256"]) is None):
+                return False
+            before = acquired
+        return _pr_renewed(before, after)
+    except (ValueError, KeyError, TypeError):
+        return False
+
+
 def release_bureau_pr_owner(
     run_id: str,
     resource_keys: Iterable[str],
@@ -9191,6 +9272,7 @@ def release_bureau_pr_owner(
     claim_intent_sha256: str,
     publication_sha256: str,
     expected_leases: list[dict[str, Any]],
+    original_leases: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Internal exact native PR-retirement release and atomic durable readback.
 
@@ -9250,9 +9332,24 @@ def release_bureau_pr_owner(
                     or BRANCH_MUTATION_ATTEMPT_METADATA_KEY in metadata
                 ):
                     raise RuntimeError("native PR owner lease claim or effect binding changed")
+            if original_leases is None and any(row["reclaimed_from_owner"] == owner for row in rows):
+                raise RuntimeError("PR owner reentry requires original acquisition snapshots")
+            original = _normalize_mutation_lease_snapshots(
+                original_leases if original_leases is not None else expected,
+                expected_owner_id=owner, resource_keys=keys,
+            )
+            histories = {}
+            for start, end in zip(original, expected, strict=True):
+                key = end["resource_key"]
+                links = _reentries(connection, owner, key)
+                if not _pr_continuity(start, end, links):
+                    raise RuntimeError("PR owner generation chain incomplete")
+                if links:
+                    histories[key] = links
             receipt = {
                 **binding,
                 "released": expected,
+                **({"reentries": histories} if histories else {}),
                 "release_confirmed": True,
                 "released_at_unix": _now(),
             }
@@ -9267,6 +9364,8 @@ def release_bureau_pr_owner(
             )
             if _read_bureau_pr_owner_release(connection, owner) != receipt:
                 raise RuntimeError("native PR owner release readback mismatch")
+            for key in histories:
+                connection.execute("DELETE FROM metadata WHERE key=?", (_reentry_key(owner, key),))
             connection.commit()
             return receipt
         except Exception:

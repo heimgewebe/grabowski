@@ -10478,14 +10478,14 @@ def _release_published_pr_locked(
             observed = resources.inspect_resource(key, include_expired=True)
             if (
                 observed is None or observed.get("owner_id") != owner
-                or not _owner_lease_matches_terminal_lineage(original[key], observed)
-                or observed.get("acquired_at_unix") != original[key].get("acquired_at_unix")
+                # Generation continuity is checked inside the Resource CAS.
             ):
                 raise BureauPickupError("pr-retirement-original-owner-drift")
             snapshots.append(_lease_snapshot(observed))
         receipt = resources.release_bureau_pr_owner(
             run_id, keys, claim_intent_sha256=claim,
             publication_sha256=publication_digest, expected_leases=snapshots,
+            original_leases=[original[key] for key in keys],
         )
     else:
         # Native DB receipt survives lost reply before journal materialization.

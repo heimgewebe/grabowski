@@ -3957,6 +3957,54 @@ class DedicatedClaudeReviewCostGateTests(unittest.TestCase):
                 self.assertIsNotNone(router._claude_account_cost_defect(state, review_only=True))
 
 
+    def test_isolated_admission_cannot_authorize_direct_claude(self):
+        import grabowski_decision_reviews as decisions
+
+        prefix = ["claude", "--model", "exact", "--effort", "high", "--permission-mode", "plan"]
+        command = [*prefix, "Review"]
+        argv = ["launcher", "--", *command]
+        route = dict(harness="claude", id="bound", model="exact", review_only=True,
+                     enabled=True, argv_prefix=prefix)
+        provenance = dict(review_route=dict(route_id="bound", provider_family="anthropic"))
+        pool = dict(max_concurrency=1, active_sessions=0)
+        with (mock.patch.object(decisions, "review_role_provenance", return_value=provenance) as role,
+              mock.patch.object(router, "_load_catalog", return_value=(
+                  {"routes": [route]}, {"catalog_sha256": "c" * 64})),
+              mock.patch.object(router, "_route_quota_pools", return_value=["claude-pro"]),
+              mock.patch.object(router, "_current_contrast_state", return_value=({}, "current", None)),
+              mock.patch.object(router, "_physical_pool_occupancy", return_value={}),
+              mock.patch.object(router, "_route_available", return_value=(True, "")),
+              mock.patch.object(router, "_effective_pool", return_value=pool),
+              mock.patch.object(router, "_pool_gate", return_value=(True, [], 0, True)) as gate,
+              mock.patch.object(router, "_claude_cost_defect", return_value=None),
+              mock.patch.object(router, "_claude_launch_cost_defect", return_value=None),
+              mock.patch.object(router, "_claude_login_cost_defect", return_value="denied") as direct,
+              mock.patch.object(router, "claude_review_cost_defect", return_value=None) as sealed):
+            def admit(args):
+                return router.coding_agent_pre_dispatch_admission(
+                    args, cwd="/fixture", decision_review_binding={"slot": "claude"},
+                )
+
+            self.assertTrue(admit(argv)["admitted"])
+            self.assertEqual(router._canonical_sha256(argv), admit(argv)["argv_sha256"])
+            direct.assert_not_called()
+            self.assertFalse(router.coding_agent_pre_dispatch_admission(
+                command, cwd="/fixture")["admitted"])
+            direct.assert_called_once()
+            sealed.return_value = "account changed"
+            self.assertFalse(admit(argv)["admitted"])
+            sealed.return_value = None
+            gate.return_value = (False, ["full"], 1, False)
+            self.assertFalse(admit(argv)["admitted"])
+            with self.assertRaises(router.CodingAgentRouterError):
+                admit(argv + ["--settings"])
+            route["id"] = "changed"
+            with self.assertRaises(router.CodingAgentRouterError):
+                admit(argv)
+            role.return_value = None
+            with self.assertRaises(router.CodingAgentRouterError):
+                admit(command)
+
     def test_dedicated_review_launch_reuses_bound_observation_no_provider_precheck(self):
         import grabowski_agent_sandbox as sandbox
         import grabowski_coding_agent_router_cli as cli

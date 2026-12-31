@@ -2855,7 +2855,8 @@ def _pre_dispatch_admission_receipt(material: dict[str, Any]) -> dict[str, Any]:
 
 
 def coding_agent_pre_dispatch_admission(
-    argv: list[str], *, cwd: str | None = None
+    argv: list[str], *, cwd: str | None = None,
+    decision_review_binding: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Revalidate one catalogued coding-agent command immediately before release.
 
@@ -2870,12 +2871,28 @@ def coding_agent_pre_dispatch_admission(
     ):
         raise CodingAgentRouterError("coding-agent admission argv is invalid")
 
+    review_route_id = None
+    submitted_sha256 = _canonical_sha256(argv)
+    if decision_review_binding is not None:
+        # The receipt binds the entire isolated launcher, never a naked CLI.
+        from grabowski_decision_reviews import review_role_provenance
+
+        if not cwd:
+            raise CodingAgentRouterError("review requires a workspace")
+        provenance = review_role_provenance(argv, decision_review_binding, cwd=Path(cwd))
+        if not provenance or provenance["review_route"]["provider_family"] != "anthropic":
+            raise CodingAgentRouterError("unverified Claude review launcher")
+        review_route_id = provenance["review_route"]["route_id"]
+        argv = argv[argv.index("--") + 1:]
+        if not review_route_id or not argv or argv[0] != "claude":
+            raise CodingAgentRouterError("invalid review command")
+
     catalog, validation = _load_catalog()
     base = {
         "schema_version": 1,
         "kind": "coding_agent_pre_dispatch_admission",
         "policy_scope": "hard_execution_gates_only",
-        "argv_sha256": _canonical_sha256(argv),
+        "argv_sha256": submitted_sha256,
         "catalog_sha256": validation["catalog_sha256"],
         "reservation": {
             "status": "not_reserved",
@@ -2897,6 +2914,15 @@ def coding_agent_pre_dispatch_admission(
         if route.get("controller") is not True
         and _route_prefix_matches_command(argv, route.get("argv_prefix"))
     ]
+    if review_route_id is not None and (
+        len(matched) != 1
+        or matched[0].get("enabled") is not True
+        or matched[0]["id"] != review_route_id
+        or not _claude_read_only_review_route(matched[0])
+        or len(argv) != len(matched[0]["argv_prefix"]) + 1
+        or argv[-1].startswith("-")
+    ):
+        raise CodingAgentRouterError("bound Claude review route changed")
     if not matched:
         return _pre_dispatch_admission_receipt(
             {
@@ -2998,7 +3024,10 @@ def coding_agent_pre_dispatch_admission(
             _claude_cost_defect(route, runtime_state) for route in enabled
         )), None) or _claude_launch_cost_defect(
             argv[min(len(route["argv_prefix"]) for route in enabled):], cwd
-        ) or _claude_login_cost_defect(enabled)
+        ) or (
+            claude_review_cost_defect(argv, cwd)
+            if review_route_id is not None else _claude_login_cost_defect(enabled)
+        )
     pool_evidence: list[dict[str, Any]] = []
     blocked = False
     for pool_id in capacity_contract["quota_pools"]:

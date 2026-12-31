@@ -113,6 +113,7 @@ class PeerFileLeaseTests(unittest.TestCase):
         self.peer.return_value = "claude-code-cloud"
         with patch("grabowski_agent_sandbox.require_bwrap", return_value="/test/bwrap"):
             prefix = resources.peer_command_prefix()
+        self.assertEqual(prefix[5:-4], ["--dev-bind", "/dev/null", "/dev/null"])
         self.assertEqual(prefix[-4:], ["--ro-bind", str(self.path), str(self.path), "--"])
         self.clock.return_value += 60
         self.assertEqual(resources.peer_command_prefix(), [])
