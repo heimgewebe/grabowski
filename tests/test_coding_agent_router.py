@@ -3569,7 +3569,8 @@ class ClaudeProviderEventTests(unittest.TestCase):
         good = self.state["catalog"]["providers"]["claude"]["auth"]
 
         def defect(argv: list[str] = command) -> str | None:
-            return router.claude_review_cost_defect(argv, str(self.root))
+            with mock.patch("grabowski_agent_sandbox.claude_headless_settings_path", return_value=None):
+                return router.claude_review_cost_defect(argv, str(self.root))
 
         self.assertIsNone(defect())
         self.current_login_mock.assert_called_once_with(review=True)
@@ -3940,6 +3941,53 @@ class ClaudeProviderEventTests(unittest.TestCase):
                 router.CodingAgentRouterError
             ):
                 router._validate_catalog(catalog)
+
+
+class DedicatedClaudeReviewCostGateTests(unittest.TestCase):
+    def test_owner_attested_oauth_is_review_only_and_live_generation_bound(self):
+        import grabowski_coding_agent_router_cli as cli
+        auth = {"logged_in": True, "auth_method": "oauth_token", "subscription_type": None,
+                "usage_credits_off_confirmed": False, "dedicated_owner_cost_binding_sha256": "a" * 64}
+        state = {"catalog": {"providers": {"claude": {"auth": auth}}}}
+        with mock.patch.object(cli, "claude_dedicated_cost_binding", return_value="a" * 64):
+            self.assertIsNone(router._claude_account_cost_defect(state, review_only=True))
+            self.assertIsNotNone(router._claude_account_cost_defect(state))
+        for binding in (None, "b" * 64):
+            with mock.patch.object(cli, "claude_dedicated_cost_binding", return_value=binding):
+                self.assertIsNotNone(router._claude_account_cost_defect(state, review_only=True))
+
+
+    def test_dedicated_review_launch_reuses_bound_observation_no_provider_precheck(self):
+        import grabowski_agent_sandbox as sandbox
+        import grabowski_coding_agent_router_cli as cli
+        route = {"harness": "claude", "enabled": True, "review_only": True,
+                 "argv_prefix": ["claude", "--permission-mode", "plan"]}
+        catalog = {"routes": [route]}
+        validation = {"catalog_sha256": "c" * 64}
+        auth = {"logged_in": True, "auth_method": "oauth_token", "subscription_type": None,
+                "dedicated_owner_cost_binding_sha256": "a" * 64}
+        state = {"catalog_sha256": "c" * 64, "catalog": {
+            "observed_at": datetime.now(timezone.utc).isoformat(),
+            "providers": {"claude": {"auth": auth}}}}
+        with (mock.patch.object(router, "_load_catalog", return_value=(catalog, validation)),
+              mock.patch.object(router, "_unqualified_claude_review", return_value=False),
+              mock.patch.object(router, "_load_state", return_value=state),
+              mock.patch.object(router, "_route_quota_pools", return_value=["claude-pro"]),
+              mock.patch.object(router, "_effective_pool", return_value={"status": "available"}) as pool,
+              mock.patch.object(sandbox, "claude_headless_settings_path", return_value=Path("/fixture")),
+              mock.patch.object(cli, "claude_dedicated_cost_binding", return_value="a" * 64),
+              mock.patch.object(router, "_claude_config_cost_defect", return_value=None),
+              mock.patch.object(router, "_claude_login_cost_defect") as fresh):
+            self.assertIsNone(router.claude_review_cost_defect(route["argv_prefix"], "/fixture"))
+            fresh.assert_not_called()
+            pool.return_value = {"status": "exhausted"}
+            self.assertIn("exhausted", router.claude_review_cost_defect(route["argv_prefix"], "/fixture"))
+            fresh.assert_not_called()
+            pool.return_value = {"status": "available"}
+            auth["dedicated_owner_cost_binding_sha256"] = "b" * 64
+            self.assertIsNotNone(router.claude_review_cost_defect(route["argv_prefix"], "/fixture"))
+            fresh.assert_not_called()
+
 
 
 if __name__ == "__main__":

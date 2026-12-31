@@ -396,7 +396,10 @@ def _claude_credits_off_confirmed(value: dict[str, Any], catalog: dict[str, Any]
     )
 
 
-def _claude_observed_auth(status: dict[str, Any], catalog: dict[str, Any]) -> dict[str, Any]:
+def _claude_observed_auth(
+    status: dict[str, Any], catalog: dict[str, Any], *,
+    review_binding: str | None = None,
+) -> dict[str, Any]:
     if status.get("ok") is not True and status.get("returncode") != 1:
         return {}
     try:
@@ -409,10 +412,38 @@ def _claude_observed_auth(status: dict[str, Any], catalog: dict[str, Any]) -> di
         return {}
     if status.get("ok") is not True and value["loggedIn"] is True:
         return {}
-    return {
+    result = {
         **_claude_auth_summary(value),
         "usage_credits_off_confirmed": _claude_credits_off_confirmed(value, catalog),
     }
+    # Keep provider plan/account fields honest: for setup-token they are omitted.
+    # An owner attestation is separate from the provider observation.
+    if (review_binding is not None and value.get("loggedIn") is True
+            and value.get("authMethod") == "oauth_token"
+            and value.get("apiProvider") == "firstParty"
+            and value.get("subscriptionType") in (None, "", "pro", "max")
+            and (value.get("orgId") in (None, "")
+                 or _claude_credits_off_confirmed(value, catalog))
+            and claude_dedicated_cost_binding(catalog) == review_binding):
+        result["dedicated_owner_cost_binding_sha256"] = review_binding
+    return result
+
+
+def claude_dedicated_cost_binding(catalog: dict[str, Any] | None = None) -> str | None:
+    """Revalidate current local identity and owner-private cost evidence."""
+    try:
+        from grabowski_agent_sandbox import claude_headless_owner_cost_attestation
+        if catalog is None:
+            catalog, _ = router._load_catalog()
+        confirmed = catalog["quota_pools"]["claude-pro"]["usage_credits_off"]
+        account = confirmed["account_sha256"]
+        binding = _claude_review_binding(claude_executable())
+        if (isinstance(binding, str) and isinstance(account, str)
+                and claude_headless_owner_cost_attestation(binding, account)):
+            return binding
+    except Exception:
+        pass
+    return None
 
 
 def claude_executable() -> str | None:
@@ -432,11 +463,15 @@ def claude_current_auth(*, review: bool) -> dict[str, Any]:
     catalog, _ = router._load_catalog()
     harnesses = {"claude": {"binary": claude_executable()}}
     arguments = ["auth", "status"]
+    before = _claude_review_binding(harnesses["claude"]["binary"]) if review else None
     status = (
         _claude_auth_metadata(harnesses, catalog, arguments) if review
         else _run_harness_metadata(harnesses, "claude", arguments, catalog)
     )
-    return _claude_observed_auth(status, catalog)
+    after = _claude_review_binding(harnesses["claude"]["binary"]) if review else None
+    return _claude_observed_auth(
+        status, catalog, review_binding=before if before == after else None,
+    )
 
 
 def _claude_signin_lifetime(
@@ -1349,7 +1384,7 @@ def _claude_review_inventory(
                 extra_read_only=prepared.extra_read_only,
                 extra_read_write=prepared.extra_read_write,
                 extra_directories=prepared.extra_directories,
-            ))
+            ), claude_metadata_only=True)
             result = _run_metadata(
                 argv, catalog, stdin_data=(json.dumps(request) + "\n").encode("utf-8"),
                 timeout=10,
@@ -1539,15 +1574,15 @@ def _probe(
     }
 
     claude_executable = harnesses.get("claude", {}).get("binary")
-    claude_binding_before = _claude_review_binding(claude_executable) if routine else None
+    claude_binding_before = _claude_review_binding(claude_executable)
     claude_status = _claude_auth_metadata(harnesses, catalog, ["auth", "status"])
-    claude_auth = _claude_observed_auth(claude_status, catalog)
-    claude_lifetime = _claude_native_signin_status(
-        harnesses, catalog, claude_status, claude_auth
-    )
-    claude_binding_after = _claude_review_binding(claude_executable) if routine else None
+    claude_binding_after = _claude_review_binding(claude_executable)
     claude_binding = (
         claude_binding_before if claude_binding_before == claude_binding_after else None
+    )
+    claude_auth = _claude_observed_auth(claude_status, catalog, review_binding=claude_binding)
+    claude_lifetime = _claude_native_signin_status(
+        harnesses, catalog, claude_status, claude_auth
     )
     providers["claude"] = {
         "available": harnesses.get("claude", {}).get("available") is True,
