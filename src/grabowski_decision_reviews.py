@@ -1347,21 +1347,27 @@ def _finalized_without_published_review(
     Missing/invalid evidence, extra output and successful jobs remain unresolved.
     This establishes absence of a *published* review, not provider non-execution.
     """
-    if finalization.get("final_status") != "failed":
+    status = finalization.get("final_status")
+    expected = {
+        "created": False, "reason": "notification_not_requested",
+        "finalization": {"created": True, "receipt": finalization},
+    }
+    if status == "timed_out":
+        # The validated V2 finalizer is the entire transcript. A timeout is
+        # neither a PASS nor evidence that a provider invocation never began.
+        # Reject mixed status, trailing output and duplicate JSON fields.
+        if (finalization.get("completion_status") != "failed"
+                or finalization.get("failure_type") != "timed_out"
+                or stdout_text != json.dumps(expected, sort_keys=True) + "\n"):
+            return False
+    elif status != "failed":
         return False
     try:
         log = json.loads(stdout_text)
         stderr = _read_private_bytes(directory / "stderr.log", 1, parent_fd=parent_fd)
     except (ValueError, OSError):
         return False
-    return (
-        not stderr
-        and log == {
-            "created": False,
-            "reason": "notification_not_requested",
-            "finalization": {"created": True, "receipt": finalization},
-        }
-    )
+    return not stderr and log == expected
 
 
 def _parse_result_marker(stdout_text: str, binding: dict[str, Any]) -> dict[str, Any] | None:
@@ -4138,6 +4144,11 @@ def _reconcile_once(
         unsuperseded_infrastructure = []
         for infrastructure_attempt in infrastructure:
             eligible_passes = passes
+            if (infrastructure_attempt["classification"] == "finalized_without_published_review"
+                    and infrastructure_attempt.get("terminal_status") == "timed_out"):
+                # The evidence that postdates this timeout must itself be
+                # independent. An older PASS cannot lend that property.
+                eligible_passes = independent_passes
             if (
                 infrastructure_attempt.get("pre_result_quota_failure_verified") is True
                 or infrastructure_attempt.get("pre_result_cli_failure_verified") is True
