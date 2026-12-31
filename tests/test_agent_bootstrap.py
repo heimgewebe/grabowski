@@ -101,6 +101,21 @@ class AgentBootstrapTests(unittest.TestCase):
             self.assertIn(needle, module._diagnostic_practice("heim-pc", key)["next_observation"])
         self.assertIn("Transkribiere=audio.transcribe", module.REUSE_BEFORE_BUILD["selection_hint"])
 
+    def test_lost_reply_precedes_host_operations(self) -> None:
+        module = self.load_module()
+        for component in (
+            "response-loss", "audio.transcribe-Antwortverlust", "ocr-antwort-verloren",
+            "display.outputs-reply_lost", "transfer-reply-loss", "assist-Antwort.Verlust",
+        ):
+            with self.subTest(component=component):
+                step = module._diagnostic_practice("heim-pc", component)["next_observation"]
+                self.assertIn("operation_identity={'readback': original}", step)
+                self.assertIn("never relaunch", step)
+                self.assertNotIn("doctor", step)
+        for component in ("audio.transcribe-lossless", "audio.transcribe-response", "asr-loss"):
+            step = module._diagnostic_practice("heim-pc", component)["next_observation"]
+            self.assertIn("audio.transcribe", step)
+
     def test_specific_failures_and_history_change_only_the_observation(self) -> None:
         module = self.load_module()
         for symptom, clue in (
@@ -560,6 +575,8 @@ class AgentBootstrapTests(unittest.TestCase):
         practice = capsule["diagnostic_practice"]
         self.assertIn("regression", practice["when"])
         self.assertIn("actual worker context", practice["next_observation"])
+        self.assertIn("countercheck.diagnostics.tool", practice["host_fallback"])
+        self.assertIn("countercheck.diagnostics.intent", practice["host_fallback"])
         self.assertIn("resolved_locator.diagnosticToolkit", practice["host_fallback"])
         self.assertEqual(capsule["countercheck"]["diagnostics"], {
             "tool": policy["host_capability_tool"], "intent": "host.diagnostics",

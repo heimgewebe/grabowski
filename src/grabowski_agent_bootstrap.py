@@ -754,7 +754,12 @@ def _diagnostic_practice(
         focus = "digitalisierer"
 
     transport = tokens & {"transport", "handshake", "retry", "mcp", "connector", "disconnect"}
-    if transport or {"lost", "response"} <= tokens:
+    lost_reply = (
+        "antwortverlust" in tokens
+        or ("antwort" in tokens and bool(tokens & {"verlust", "verloren"}))
+        or (bool(tokens & {"response", "reply"}) and bool(tokens & {"loss", "lost"}))
+    )
+    if transport or lost_reply:
         next_step = (
             "Reconcile the original effect before any retry. For a lost task_start reply with "
             "prebound identity pass operation_identity={'readback': original} with identical "
@@ -856,7 +861,7 @@ def _diagnostic_practice(
         "when": ["failure", "hang", "resource_pressure", "regression"],
         "first": prior or "Use current scoped evidence for the affected process, revision or CI step before edits.",
         "next_observation": next_step,
-        "host_fallback": "For missing Heim-PC data follow countercheck.diagnostics and resolved_locator.diagnosticToolkit.",
+        "host_fallback": "For missing Heim-PC data call countercheck.diagnostics.tool with countercheck.diagnostics.intent, then inspect resolved_locator.diagnosticToolkit.",
         "verification": "Measure only if it can change the decision. Recheck the affected user path and report residual uncertainty.",
     }
 
