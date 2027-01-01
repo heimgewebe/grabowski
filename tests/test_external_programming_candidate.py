@@ -1317,6 +1317,26 @@ class ExternalProgrammingCandidateTests(unittest.TestCase):
         with self.assertRaisesRegex(candidate_tool.CandidateError, "one completed turn"):
             candidate_tool.parse_grok_json(json.dumps(incomplete))
 
+    def test_grok_rejects_ambiguous_or_nonfinite_json(self) -> None:
+        envelope = dict(stopReason="end_turn", type="result", subtype="success",
+                        is_error=False, num_turns=1, total_cost_usd=0.01,
+                        structuredOutput={"x": True}, text='{"x": true}')
+        valid = json.dumps(envelope)
+        bad_replies = [
+            '{"is_error":true,' + valid[1:],
+            valid.replace('{"x": true}', '{"x": false, "x": true}'),
+            json.dumps(dict(envelope, text='{"x": false, "x": true}')),
+            json.dumps(dict(envelope, text='{"x": 1}')),
+        ]
+        for number in ("Infinity", "-Infinity", "NaN", "1e999"):
+            raw = '{"x": ' + number + '}'
+            bad_replies.append(json.dumps(dict(envelope, text=raw)).replace('{"x": true}', raw))
+            bad_replies.append(json.dumps(dict(envelope, text=raw)))
+            bad_replies.append(valid.replace('0.01', number))
+        for index, reply in enumerate(bad_replies):
+            with self.subTest(case=index), self.assertRaises(candidate_tool.CandidateError):
+                candidate_tool.parse_grok_json(reply)
+
     def test_parse_agent_jsonl_extracts_final_text_object(self) -> None:
         candidate = {key: [] for key in (
             "assumptions", "design_invariants", "tradeoffs", "risks",

@@ -883,11 +883,28 @@ def parse_claude_json(stdout: str) -> tuple[dict[str, Any], dict[str, Any]]:
     return envelope, candidate
 
 
-def parse_grok_json(stdout: str) -> tuple[dict[str, Any], dict[str, Any]]:
+def _grok_json(raw: str) -> Any:
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise CandidateError("duplicate Grok JSON key")
+        return obj
+
+    def finite_number(token: str) -> float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise CandidateError("non-finite Grok JSON number")
+        return value
+
     try:
-        envelope = json.loads(stdout)
-    except json.JSONDecodeError as exc:
-        raise CandidateError(f"Grok output is invalid JSON: {exc}") from exc
+        return json.loads(raw, object_pairs_hook=unique_object,
+                          parse_constant=finite_number, parse_float=finite_number)
+    except (ValueError, RecursionError) as exc:
+        raise CandidateError("invalid Grok JSON") from exc
+
+
+def parse_grok_json(stdout: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    envelope = _grok_json(stdout)
     if (
         not isinstance(envelope, dict)
         or envelope.get("stopReason") not in ("EndTurn", "end_turn")
@@ -906,18 +923,14 @@ def parse_grok_json(stdout: str) -> tuple[dict[str, Any], dict[str, Any]]:
     text = envelope.get("text")
     if not isinstance(text, str):
         raise CandidateError("Grok result has no structured text")
-    try:
-        text_candidate = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise CandidateError(f"Grok structured text is invalid JSON: {exc}") from exc
-    if text_candidate != candidate:
+    text_candidate = _grok_json(text)
+    if canonical_json(text_candidate) != canonical_json(candidate):
         raise CandidateError("Grok structured text disagrees with structuredOutput")
     total_cost = envelope.get("total_cost_usd")
     if (
         isinstance(total_cost, bool)
         or not isinstance(total_cost, (int, float))
-        or not math.isfinite(float(total_cost))
-        or float(total_cost) < 0
+        or total_cost < 0
     ):
         raise CandidateError("Grok result cost metadata is invalid")
     return envelope, candidate
