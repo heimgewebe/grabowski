@@ -3048,6 +3048,24 @@ class BureauPickupTests(unittest.TestCase):
     def test_expired_same_scope_native_transport_and_lost_reply(self):
         self._exercise_scope_transport(["host:test", "path:/tmp/orphan-scope"], mixed=False)
 
+    def test_orphan_scope_keeps_existing_singleton_history(self):
+        key = f"repo:{self.root / 'repository'}"
+        fixture = self.orphan_recovery_fixture(keys=[key])
+        row = fixture["acquisition"]["leases"][0]
+        with mock.patch.object(pickup, "_persisted_resource_lease", return_value=row):
+            self.assertTrue(pickup._scope_recovery_keys_supported(fixture["intent"]))
+            self.assertFalse(pickup._needs_scope_preview(fixture["intent"], fixture["acquisition"]))
+        # Acquisition committed, process lost before its generation journal.
+        successor = {**row, "metadata_sha256": "e" * 64, "expires_at_unix": 50}
+        with mock.patch.object(pickup, "_persisted_resource_lease", return_value=successor):
+            self.assertTrue(pickup._needs_scope_preview(fixture["intent"], fixture["acquisition"]))
+            successor["owner_id"] = "foreign"
+            with self.assertRaisesRegex(pickup.BureauPickupError, "lease-history-drift"):
+                pickup._needs_scope_preview(fixture["intent"], fixture["acquisition"])
+
+    def test_orphan_scope_preserves_single_implicit_guard(self):
+        self._exercise_scope_transport([f"repo:{self.root / 'repository'}"], mixed=True)
+
     def test_orphan_scope_keeps_exact_repo_guard_and_paths(self):
         repo = self.root / "repository"
         keys = [f"path:{repo}/a", f"path:{repo}/b", f"repo:{repo}"]
@@ -3143,12 +3161,18 @@ class BureauPickupTests(unittest.TestCase):
             release.assert_not_called()
 
     def test_orphan_scope_native_guard_after_claim_change(self):
+        self._native_orphan_guard(with_path=True)
+
+    def test_orphan_scope_single_native_guard_after_claim_change(self):
+        self._native_orphan_guard(with_path=False)
+
+    def _native_orphan_guard(self, *, with_path):
         import subprocess
 
         root = self.root / "repository"
         root.mkdir()
         key = f"repo:{root}"
-        keys = [f"path:{root}/file", key]
+        keys = [f"path:{root}/file", key] if with_path else [key]
         fixture = self.orphan_recovery_fixture(keys=keys)
         prior, status = fixture["intent"], fixture["orphaned"]
         run = status["run"]
@@ -3318,7 +3342,7 @@ class BureauPickupTests(unittest.TestCase):
         digest = amendment["amendment_sha256"] = pickup._sha256(amendment)
         preview = {"status": "scope-amendment-preview", "intent": successor,
                    "amendment": amendment, "approval_decision": {"allowed": True}}
-        for field, drift in (("lease_owner_id", "foreign"), ("required_resource_keys", keys[:1])):
+        for field, drift in (("lease_owner_id", "foreign"), ("required_resource_keys", keys[:-1])):
             altered = {**preview, "intent": {**successor, field: drift}}
             with self.assertRaisesRegex(pickup.BureauPickupError, "orphan-scope-preview-drift"):
                 pickup._checked_scope_preview(altered, prior, run, spec, head, "d" * 64, addition)
@@ -3403,6 +3427,8 @@ class BureauPickupTests(unittest.TestCase):
         def acquire(bound_owner, bound_keys, **kw):
             self.assertEqual(owner, bound_owner)
             self.assertIn(bound_keys, [keys[-1:], keys[:-1]] if mixed else [keys])
+            if bound_keys[0].startswith("repo:"):
+                self.assertTrue(callable(kw["admission_assessor"]))
             self.assertEqual(claim, kw["metadata"]["claim_intent_sha256"])
             kw["_commit_precondition"]()
             subset = [row for row in leases if row["resource_key"] in bound_keys]
@@ -3417,6 +3443,7 @@ class BureauPickupTests(unittest.TestCase):
                               side_effect=lambda *a, **k: active if len(calls) == 3 else status),
             mock.patch.object(pickup.bureau, "_invoke_bureau", side_effect=invoke),
             mock.patch.object(pickup.resources, "inspect_resources", return_value=live),
+            mock.patch.object(pickup, "_persisted_resource_lease", side_effect=live.get),
             mock.patch.object(pickup.resources, "inspect_resource",
                               side_effect=lambda key: leases[keys.index(key)]),
             mock.patch.object(pickup.resources, "acquire_resources", side_effect=acquire) as effect,
@@ -3435,7 +3462,7 @@ class BureauPickupTests(unittest.TestCase):
                 self.assertEqual((run["run_id"], claim),
                                  (result["run_id"], result["claim_intent_sha256"]))
             self.assertEqual(3, len(calls))
-            self.assertEqual(2 if mixed else 1, effect.call_count)
+            self.assertEqual(2 if mixed and len(keys) > 1 else 1, effect.call_count)
             rebind.assert_not_called()
             active.update(blocking=True, lease={"status": "active-binding-drift"})
             with mock.patch.object(pickup, "_reacquire_orphaned_assignment_leases",
@@ -6298,6 +6325,96 @@ class BureauPickupTests(unittest.TestCase):
         for attempt in (1, 2):
             current = {**f["current_request"], "expected_claim": {**request["expected_claim"], "attempt": attempt}}
             self.assertIsNone(pickup._journaled_orphan_recovery_candidate(current, f["current_binding"]))
+
+    def test_pinned_interactive_recovery_never_creates_a_claim(self):
+        _, request = self._pinned_intent()
+        pin = {**request["expected_claim"], "attempt": 3}
+        f = self.orphan_recovery_fixture(pin=pin, keys=[f"repo:{self.root / 'repository'}"])
+        status = f["orphaned"]
+        status["lease"] = {"status": "terminal-released-or-expired"}
+        rid = f["intent"]["run_id"]
+        digest = pickup._coordination_cas_sha256(status)
+        normalized = f["current_request"]
+        binding = {**f["current_binding"], "explicit": False}
+        with (
+            mock.patch.object(pickup, "_prepare_request", side_effect=lambda r: (r, binding)),
+            mock.patch.object(pickup.operator, "_require_operator_mutation"),
+            mock.patch.object(pickup, "_own_pr_convergence_pending_guard"),
+            mock.patch.object(pickup, "_coordination_status", return_value=status),
+            mock.patch.object(pickup, "_claim_intent_or_closeout") as claim,
+            mock.patch.object(pickup, "_recover_selected_orphan", return_value="resumed") as recover,
+        ):
+            with self.assertRaisesRegex(pickup.BureauPickupError, "readback-required"):
+                pickup._recover_orphaned_journal_before_claim(normalized, binding, "b" * 64)
+            for change, expected in (
+                ({}, "0" * 64), ({"worker_id": "foreign"}, digest),
+                ({"expected_claim": {**pin, "attempt": 4}}, digest),
+                ({"approval_source": "changed"}, digest),
+            ):
+                with self.assertRaisesRegex(pickup.BureauPickupError, "readback-required"):
+                    pickup.resume_interactive_orphan(
+                        {**normalized, **change}, run_id=rid, expected_coordination_sha256=expected,
+                    )
+            recover.assert_not_called()
+            self.assertEqual("resumed", pickup.resume_interactive_orphan(
+                normalized, run_id=rid, expected_coordination_sha256=digest,
+            ))
+            recover.assert_called_once()
+            self.assertEqual(rid, recover.call_args.args[-1]["intent"]["run_id"])
+            claim.assert_not_called()
+
+    def test_pinned_orphan_revision_checked_before_any_effect_and_again_at_commit(self):
+        _, request = self._pinned_intent()
+        pin = {**request["expected_claim"], "attempt": 3}
+        f = self.orphan_recovery_fixture(pin=pin, keys=[f"repo:{self.root / 'repository'}"])
+        status = f["orphaned"]
+        status["lease"] = {"status": "terminal-released-or-expired"}
+        rid = f["intent"]["run_id"]
+        digest = pickup._coordination_cas_sha256(status)
+        normalized = f["current_request"]
+        binding = {**f["current_binding"], "explicit": False}
+        authority = {"revision": 1, "spec_sha256": pin["expected_task_spec_sha256"]}
+        proof = {"task_authority": authority, "task_state": "ready"}
+
+        def resume():
+            return pickup.resume_interactive_orphan(
+                normalized, run_id=rid, expected_coordination_sha256=digest,
+            )
+
+        def preview(_request, _binding, _candidate, _revision, guard, _observe):
+            self.assertEqual(status["run"], guard())
+            raise RuntimeError("verified preview reached")
+
+        with (
+            mock.patch.object(pickup, "_prepare_request", return_value=(normalized, binding)),
+            mock.patch.object(pickup.operator, "_require_operator_mutation"),
+            mock.patch.object(pickup, "_own_pr_convergence_pending_guard"),
+            mock.patch.object(pickup, "_coordination_status", return_value=status),
+            mock.patch.object(pickup, "_persisted_resource_lease", return_value=None),
+            mock.patch.object(pickup, "_registry_successor_proof", return_value={}),
+            mock.patch.object(pickup, "_current_registry_revision_proof") as read,
+            mock.patch.object(pickup, "_ensure_registry_binding_recovery_receipt") as receipt,
+            mock.patch.object(pickup, "_resume_same_scope", side_effect=preview) as effect,
+            mock.patch.object(pickup.resources, "acquire_resources") as acquire,
+            mock.patch.object(pickup.bureau, "_invoke_bureau") as invoke,
+        ):
+            for changed in (
+                {"task_authority": {**authority, "revision": 2}},
+                {"task_authority": {**authority, "spec_sha256": "c" * 64}},
+                {"task_state": "blocked"}, {"file_successor": {"revision": 2}},
+            ):
+                read.return_value = {**proof, **changed}
+                with self.assertRaisesRegex(pickup.BureauPickupError, "pinned-orphan-task-revision-drift"):
+                    resume()
+            receipt.assert_not_called()
+            effect.assert_not_called()
+            read.side_effect = [proof, {**proof, "task_state": "blocked"}, proof, proof]
+            with self.assertRaisesRegex(pickup.BureauPickupError, "orphan-recovery-task-drift"):
+                resume()
+            with self.assertRaisesRegex(RuntimeError, "verified preview reached"):
+                resume()
+            acquire.assert_not_called()
+            invoke.assert_not_called()
 
     def test_pinned_predecessor_requires_readback_across_attempts(self):
         _, request = self._pinned_intent()

@@ -4767,7 +4767,8 @@ def _completed_orphan_reconciliation(
 
 
 def _journaled_orphan_recovery_candidate(
-    request: dict[str, Any], current_binding: RegistryBinding
+    request: dict[str, Any], current_binding: RegistryBinding,
+    *, resume_only: tuple[str, str] | None = None,
 ) -> dict[str, Any] | None:
     pinned = "expected_claim" in request
     if current_binding["explicit"] and not pinned:
@@ -4873,7 +4874,14 @@ def _journaled_orphan_recovery_candidate(
             journal_identity, stored_binding,
         ):
             continue
-        if pinned:
+        if pinned and not (
+            resume_only is not None and resume_only == (run_id, _coordination_cas_sha256(coordination))
+            and state == "orphaned" and intent["kind"] == "interactive-agent"
+            and requested_identity == _request_without_registry_root(stored_request)
+            and request["expected_claim"]["attempt"] == run["attempt"]
+            and request["approval_level"] == "operator" and request["create_workspace"]
+            and coordination.get("lease", {}).get("status") == "terminal-released-or-expired"
+        ):
             raise BureauPickupError(
                 "expected-claim-readback-required", details={"run_id": run_id, "state": state}
             )
@@ -5926,6 +5934,16 @@ def _scope_recovery_keys_supported(intent):
     if not isinstance(repo, str) or not Path(repo).is_absolute() or repo == "/":
         return False
     guard = f"repo:{repo}"
+    if keys == [guard]:
+        # Only a coordinated interactive checkout can request this preview.
+        # Bureau still proves the original guard, clean baseline and expiry.
+        rid = intent.get("run_id")
+        return bool(intent.get("kind") == "interactive-agent"
+                    and isinstance(rid, str)
+                    and RUN_ID_RE.fullmatch(rid)
+                    and intent.get("lease_owner_id") == "bureau-run:" + rid
+                    and intent["workspace"].get("workspace_path")
+                    and intent["workspace"].get("workspace_branch"))
     paths = [k for k in keys if k != guard]
     return bool(
         keys == sorted(set(keys)) and guard in keys and paths
@@ -6080,7 +6098,8 @@ def _resume_same_scope(request, binding, candidate, revision, guard, observe):
     )
     keys = successor["required_resource_keys"]
     groups = _preflight_acquisition_groups(successor, request)
-    expected = {"other": [k for k in keys if not k.startswith("repo:")]}
+    other = [k for k in keys if not k.startswith("repo:")]
+    expected = {"other": other} if other else {}
     expected.update({k: [k] for k in keys if k.startswith("repo:")})
     if (
         not _scope_recovery_keys_supported(successor) or len(groups) != len(expected)
@@ -6116,7 +6135,8 @@ def _resume_same_scope(request, binding, candidate, revision, guard, observe):
     else:
         acquisition = _acquire_scope_generation(
             successor, groups, guard, run, directory, digest, live,
-            _scope_guard_admission(candidate, successor, run) if len(groups) > 1 else None,
+            _scope_guard_admission(candidate, successor, run)
+            if any(k.startswith("repo:") for k in keys) else None,
         )
         generation = [_lease_snapshot(row) for row in acquisition["leases"]]
         try:
@@ -6427,6 +6447,48 @@ def _recover_orphaned_journal_before_claim(
         )
 
 
+def _needs_scope_preview(intent, acquisition):
+    keys = intent["required_resource_keys"]
+    if not _scope_recovery_keys_supported(intent):
+        return False
+    if len(keys) != 1 or not keys[0].startswith("repo:"):
+        return True
+    # Only the original binding can take ordinary singleton recovery.
+    # A successor may have committed just before losing its journal write.
+    # Its live generation still requires an exact receipt in _resume_same_scope.
+    row = _persisted_resource_lease(keys[0])
+    if row is None:
+        return True
+    original, = acquisition["leases"]
+    if (row["owner_id"] != intent["lease_owner_id"]
+            or row["purpose"] != original["purpose"]):
+        raise BureauPickupError("orphan-recovery-lease-history-drift")
+    return row["metadata_sha256"] != original["metadata_sha256"]
+
+
+def resume_interactive_orphan(
+    request: BureauPickupRequest, *, run_id: str, expected_coordination_sha256: str,
+) -> dict[str, Any]:
+    """Resume a verified pinned run in-process. No fallback to a new claim or dispatch."""
+    normalized, binding = _prepare_request(request)
+    if (binding["explicit"] or "expected_claim" not in normalized
+            or normalized["kind"] != "interactive-agent" or not RUN_ID_RE.fullmatch(run_id)):
+        raise BureauPickupError("pinned-orphan-request-required")
+    for root in ("registry_root", "coordination_root"):
+        operator._require_operator_mutation("bureau_mutation", path=normalized[root])
+    operator._require_operator_mutation("resource_lease")
+    _own_pr_convergence_pending_guard(normalized, binding)
+    with _own_pr_convergence_attempt_lock(
+        _absolute_path(STATE_ROOT) / "runs" / run_id, operation="orphan-recovery"
+    ):
+        candidate = _journaled_orphan_recovery_candidate(
+            normalized, binding, resume_only=(run_id, expected_coordination_sha256),
+        )
+        if candidate is None or candidate["intent"]["run_id"] != run_id:
+            raise BureauPickupError("pinned-orphan-journal-required")
+        return _recover_selected_orphan(normalized, binding, _sha256(normalized), candidate)
+
+
 def _recover_selected_orphan(
     request: dict[str, Any],
     current_binding: RegistryBinding,
@@ -6452,7 +6514,7 @@ def _recover_selected_orphan(
         and request["approval_level"] == "operator" and request["create_workspace"]
         and initial.get("lease", {}).get("status") == "terminal-released-or-expired"
         and journal_identity["workspace_path"] and intent["required_resource_keys"]
-        and _scope_recovery_keys_supported(intent)
+        and _needs_scope_preview(intent, acquisition)
     )
     options = {}
     if (
@@ -6463,6 +6525,14 @@ def _recover_selected_orphan(
     revision = _current_registry_revision_proof(
         current_binding, intent, coordination_root=request["coordination_root"], **options,
     )
+    pin = request.get("expected_claim")
+    if pin is not None and (
+        revision["task_authority"]["revision"] != pin["expected_task_revision"]
+        or revision["task_authority"]["spec_sha256"] != pin["expected_task_spec_sha256"]
+        or revision["task_state"] != pin["expected_task_state"]
+        or revision.get("file_successor")
+    ):
+        raise BureauPickupError("pinned-orphan-task-revision-drift")
     # Registry ancestry remains anchored to the immutable original journal.
     registry_candidate = candidate
     if _has_scope_link(intent):
@@ -6506,7 +6576,7 @@ def _recover_selected_orphan(
             current_binding, intent, coordination_root=request["coordination_root"], **options,
         )
         if (
-            ("file_successor" in revision or "file_successor" in current_revision)
+            (pin is not None or "file_successor" in revision or "file_successor" in current_revision)
             and current_revision != revision
         ):
             raise BureauPickupError("orphan-recovery-task-drift")
