@@ -26,6 +26,7 @@ import sys
 from typing import Any, Callable
 
 import grabowski_self_review_execution as provenance
+import grabowski_sqlite_store as sqlite_store
 
 MAX_PLAN_BYTES = 128 * 1024  # Five pinned outer Python worker argv records exceed 32 KiB.
 TASK_DB = Path(os.environ.get("GRABOWSKI_TASK_DB", str(Path.home() / ".local/state/grabowski/tasks.sqlite3"))).expanduser()
@@ -812,20 +813,21 @@ def _task_row(task_db: Path, task_id: str) -> dict[str, Any]:
         or stat.S_IMODE(metadata.st_mode) & 0o077
     ):
         raise provenance.ReviewExecutionRejected("server task database authority invalid")
-    from urllib.parse import quote
-    uri = "file:" + quote(str(task_db.resolve(strict=True)), safe="/") + "?mode=ro"
+    # Workspace status also verifies historical tasks. A normal SQLite
+    # read-only connection can create WAL/SHM files or change SHM read marks.
+    # Reject active WAL instead of reading stale or copied task evidence.
     try:
-        connection = sqlite3.connect(uri, uri=True, timeout=4)
-        connection.row_factory = sqlite3.Row
-        with connection:
-            connection.execute("PRAGMA query_only=ON")
+        with sqlite_store.inventory_readonly_sqlite(
+            task_db, temporary_prefix="unused-writer-evidence.",
+            error_type=provenance.ReviewExecutionRejected,
+            allow_wal_copy=False, allow_checkpointed_empty_wal=True,
+        ) as connection:
             row = connection.execute(
                 "SELECT task_id, host, cwd, argv_json, argv_sha256, "
                 "unit, state, attempt, lifecycle_receipt_sha256, "
                 "execution_backend, systemd_scope FROM tasks WHERE task_id=?",
                 (task_id,),
             ).fetchone()
-        connection.close()
     except (sqlite3.Error, OSError) as exc:
         raise provenance.ReviewExecutionRejected("server task state unavailable") from exc
     if row is None:

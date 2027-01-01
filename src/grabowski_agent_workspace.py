@@ -3095,24 +3095,66 @@ def _writer_task_argv(
     ]
 
 
+def _observed_writer_argv_sha256(
+    manifest: dict[str, Any], task_id: str, argv: list[str], *,
+    expected_digest: str | None, pinned: str | None = None,
+) -> str:
+    """Verify completed attempts across releases. Never launch a recorded interpreter."""
+    current = _task_argv_sha256(argv)
+    if pinned is not None or not expected_digest or expected_digest == current:
+        return current
+    import grabowski_self_review_producer as producer
+
+    try:
+        recorded = producer._candidate_recorded_task_argv(
+            task_id, module="grabowski_agent_writer",
+        )
+        expected = _task_argv_sha256([recorded[0], *argv[1:]])
+        if recorded[1:] != argv[1:] or expected_digest != expected:
+            raise AgentWorkspaceError("historical writer task argv mismatch")
+        producer._candidate_task_evidence(
+            task_id, expected, Path(manifest["writer_worktree"]),
+        )
+    except Exception as exc:
+        raise AgentWorkspaceError("historical writer task evidence invalid") from exc
+    return expected
+
+
 def _writer_attempts(
     manifest: dict[str, Any], *, initial_python_executable: str | None = None,
 ) -> list[dict[str, Any]]:
     command = list(manifest["commands"]["writer"])
+    stored = manifest.get("writer_attempts")
+    collection = manifest.get("collection")
+    initial = (
+        stored[0] if isinstance(stored, list) and stored
+        else collection.get("writer_task") if isinstance(collection, dict) else None
+    )
+    hint = None
+    if isinstance(initial, dict) and initial.get("task_id") == manifest["tasks"]["writer"]:
+        hint = initial.get("task_argv_sha256" if stored else "argv_sha256")
+    try:
+        initial_digest = _observed_writer_argv_sha256(
+            manifest, manifest["tasks"]["writer"],
+            _writer_task_argv(manifest, python_executable=initial_python_executable),
+            expected_digest=hint, pinned=initial_python_executable,
+        )
+    except AgentWorkspaceError:
+        if stored is not None:
+            raise
+        # A legacy attempt is still enumerable. Never endorse an unverified hint.
+        initial_digest = None
     legacy = {
         "attempt": 1,
         "actor": "initial_writer",
         "task_id": manifest["tasks"]["writer"],
         "command": command,
         "command_sha256": _sha256_json(command),
-        "task_argv_sha256": _task_argv_sha256(
-            _writer_task_argv(manifest, python_executable=initial_python_executable)
-        ),
+        "task_argv_sha256": initial_digest,
         "receipt_path": str(_role_receipt_path(manifest, "writer")),
         "expected_base_head": manifest["expected_base_head"],
         "expected_branch": manifest["writer_branch"],
     }
-    stored = manifest.get("writer_attempts")
     if stored is None:
         return [legacy]
     if not isinstance(stored, list) or not stored:
@@ -3240,7 +3282,12 @@ def _effective_writer_attempt(
         dirty_preimage_sha256=dirty_preimage_sha256,
         python_executable=final_python_executable,
     )
-    if selected.get("task_argv_sha256") != _task_argv_sha256(argv):
+    if not selected.get("task_argv_sha256"):
+        raise AgentWorkspaceError("historical writer task evidence invalid")
+    if selected.get("task_argv_sha256") != _observed_writer_argv_sha256(
+        manifest, task_id, argv, expected_digest=selected.get("task_argv_sha256"),
+        pinned=final_python_executable,
+    ):
         raise AgentWorkspaceError("effective writer task argv hash mismatch")
     if selected.get("receipt_path") != str(_role_receipt_path(manifest, "writer", attempt=final)):
         raise AgentWorkspaceError("effective writer receipt path mismatch")
@@ -3261,7 +3308,7 @@ def _writer_task_binding_reasons(
         reasons.append("writer_task_id_mismatch")
     if writer.get("host") != _bound_task_host(manifest):
         reasons.append("writer_task_host_mismatch")
-    if writer.get("argv_sha256") != attempt.get("task_argv_sha256"):
+    if not attempt.get("task_argv_sha256") or writer.get("argv_sha256") != attempt.get("task_argv_sha256"):
         reasons.append("writer_task_argv_mismatch")
     if writer.get("cwd") != manifest.get("writer_worktree"):
         reasons.append("writer_task_cwd_mismatch")
@@ -6931,7 +6978,9 @@ def _status_data(manifest: dict[str, Any], runner: CommandRunner = _run) -> dict
         snapshot = _git_snapshot(manifest, runner)
     except Exception as exc:
         snapshot = {"error": _error_summary(exc), "dirty": None}
+    attempt_refs = []
     try:
+        attempt_refs = _writer_attempt_refs(manifest)
         writer_attempt = _effective_writer_attempt(manifest)
         writer_attempts = _writer_attempts(manifest)
         writer_final_attempt = _writer_final_attempt(manifest)
@@ -7069,7 +7118,7 @@ def _status_data(manifest: dict[str, Any], runner: CommandRunner = _run) -> dict
         "roles": manifest["roles"],
         "tasks": task_state,
         "original_writer_task": _task_public(manifest.get("tasks", {}).get("writer"), read_only=True),
-        "writer_attempts": _writer_attempt_refs(manifest) if writer_attempt_error is None else [],
+        "writer_attempts": attempt_refs,
         "writer_final_attempt": writer_final_attempt,
         "writer_attempt_error": writer_attempt_error,
         "writer_handoff": writer_handoff,
@@ -7737,7 +7786,14 @@ def _existing_workspace_response(
         runtime_errors.append("writer_task_id_mismatch")
     if writer_task.get("host") != AGENT_WORKSPACE_TASK_HOST:
         runtime_errors.append("writer_task_host_mismatch")
-    if writer_task.get("argv_sha256") != _task_argv_sha256(_writer_task_argv(manifest)):
+    try:
+        expected_argv = _observed_writer_argv_sha256(
+            manifest, expected_writer_task_id, _writer_task_argv(manifest),
+            expected_digest=writer_task.get("argv_sha256"),
+        )
+    except AgentWorkspaceError:
+        expected_argv = None
+    if not expected_argv or writer_task.get("argv_sha256") != expected_argv:
         runtime_errors.append("writer_task_argv_mismatch")
     if writer_task.get("cwd") != manifest["writer_worktree"]:
         runtime_errors.append("writer_task_cwd_mismatch")
