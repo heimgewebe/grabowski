@@ -546,6 +546,8 @@ class DirectTaskRoutingShadowTests(unittest.TestCase):
         }
         self.assertFalse(verified())
         observation["properties"] = {"LoadState": "not-found"}
+        self.assertFalse(verified())
+        observation["exit_evidence"]["invocation_id"] = "a" * 32
         self.assertTrue(verified())
         observation["exit_evidence"]["argv_sha256"] = "b" * 64
         self.assertFalse(verified())
@@ -616,6 +618,7 @@ class DirectTaskRoutingShadowTests(unittest.TestCase):
             "service_result": "success", "exit_code": "exited", "exit_status": "0",
             "source": "systemd-journal-terminal-v1",
             "unit": tasks._task_unit(self.task_id, 1), "argv_sha256": "2" * 64,
+            "invocation_id": "a" * 32,
         }
         row = {
             "cwd": "/repo", "host": "heim-pc", "state": "completed", "attempt": 1,

@@ -121,9 +121,15 @@ def _static_tool_guard_requirements() -> tuple[dict[str, tuple[str, ...]], set[s
                 continue
             capabilities = []
             has_operator_guard = False
-            for child in ast.walk(node):
-                if not isinstance(child, ast.Call):
-                    continue
+            # Include the shared release guard only where the tool calls it.
+            # Derive its permissions from the actual body, never from a tool allowlist.
+            calls = [child for child in ast.walk(node) if isinstance(child, ast.Call)]
+            if any(isinstance(c.func, ast.Name) and c.func.id == "_require_terminal_release_authority"
+                   for c in calls):
+                guard, = (fn for fn in module.body if isinstance(fn, ast.FunctionDef)
+                          and fn.name == "_require_terminal_release_authority")
+                calls.extend(c for c in ast.walk(guard) if isinstance(c, ast.Call))
+            for child in calls:
                 function = child.func
                 function_name = (
                     function.id

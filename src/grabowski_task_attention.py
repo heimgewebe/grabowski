@@ -1085,12 +1085,23 @@ def terminal_closeout_plan(record: dict[str, Any]) -> dict[str, Any]:
             lifecycle_evidence_valid = outcome_receipt_sha256 is not None
     elif terminal:
         try:
-            _outcome, outcome_receipt_sha256, _outcome_file_sha256 = _read_valid_outcome(
+            outcome, outcome_receipt_sha256, _outcome_file_sha256 = _read_valid_outcome(
                 record,
                 expected_receipt_sha256=None,
                 allowed_states=frozenset(tasks.TASK_STATE_PROJECTIONS["terminal"]),
             )
-            lifecycle_evidence_valid = True
+            observation = outcome["observation"]
+            properties = observation.get("properties")
+            if (
+                state == "completed"
+                and ("exit_evidence" in observation or (
+                    isinstance(properties, dict) and properties.get("LoadState") == "not-found"
+                ))
+                and not tasks._verified_collected_exit(binding, observation)
+            ):
+                lifecycle_evidence_error = "unverified_collected_exit"
+            else:
+                lifecycle_evidence_valid = True
         except (
             FileNotFoundError,
             OSError,
@@ -2751,6 +2762,14 @@ def _reconcile_archived_task_outputs_owned(
                 archive_binding=archive_binding,
                 projection=projection_binding,
             )
+            if (cleanup is None and record["state"] == "completed"
+                    and not terminal_closeout_plan(record)["archive_ready"]):
+                # An older archive may predate reliable exit evidence. Preserve
+                # completed cleanup receipts but never infer new deletion rights.
+                cleanup = _task_output_retirement_deferred(
+                    record, retention_boundary_unix=proposed_retention_boundary_unix
+                )
+                cleanup["reason"] = "terminal_evidence_required"
             if cleanup is None:
                 # The batch snapshot is sufficient only for historical readback.
                 # Any possible effect keeps the fresh projection check.

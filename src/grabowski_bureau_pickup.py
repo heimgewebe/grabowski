@@ -10350,21 +10350,13 @@ def grabowski_bureau_pickup_release(
     if published_pr is not None and (type(published_pr) is not int or published_pr <= 0):
         raise ValueError("published_pr must be a positive pull request number")
     normalized_run_id = _text(run_id, label="run_id", maximum=128)
+    if RUN_ID_RE.fullmatch(normalized_run_id) is None:
+        raise ValueError("run_id is invalid")
     binding = _root_binding_for_run(normalized_run_id)
-    registry_root = binding["registry_root"]
-    operator._require_operator_mutation(
-        "bureau_mutation", path=registry_root
-    )
-    coordination_effect_root = (
-        Path(binding["coordination_root"])
-        if binding["coordination_root"] is not None
-        else _legacy_coordination_root()
-    )
-    operator._require_operator_mutation(
-        "bureau_mutation", path=str(coordination_effect_root)
-    )
-    operator._require_operator_mutation("resource_lease")
-    run_dir = _run_directory(normalized_run_id)
+    _require_terminal_release_authority(binding)
+    # Release consumes an existing journal. No creation or blocking wait
+    # between admission and the nonblocking exclusive attempt.
+    run_dir = _absolute_path(STATE_ROOT) / "runs" / normalized_run_id
     with _own_pr_convergence_attempt_lock(run_dir, operation="terminal-release"):
         if published_pr is not None:
             return _release_published_pr_locked(
@@ -10379,7 +10371,6 @@ def _release_published_pr_locked(
     """The direct controller's native, resumable publication-to-verification handoff."""
     import grabowski_checkouts as checkouts
 
-    _require_terminal_release_authority(binding)
     intent = _scope_document(run_dir, "intent")
     acquisition = _scope_document(run_dir, "acquisition")
     _validate_acquisition(acquisition)
@@ -10589,7 +10580,6 @@ def _release_published_pr_locked(
 def _release_terminal_run_locked(
     normalized_run_id: str, binding: dict[str, Any], run_dir: Path,
 ) -> dict[str, Any]:
-    _require_terminal_release_authority(binding)
     registry_root = binding["registry_root"]
     acquisition = _scope_document(run_dir, "acquisition")
     _validate_acquisition(acquisition)
@@ -11063,19 +11053,7 @@ def grabowski_bureau_pickup_orphan_reconcile(
     normalized = _normalize_orphan_reconcile_request(request)
     run_id = normalized["run_id"]
     binding = _root_binding_for_run(run_id)
-    registry_root = binding["registry_root"]
-    operator._require_operator_mutation(
-        "bureau_mutation", path=registry_root
-    )
-    coordination_effect_root = (
-        Path(binding["coordination_root"])
-        if binding["coordination_root"] is not None
-        else _legacy_coordination_root()
-    )
-    operator._require_operator_mutation(
-        "bureau_mutation", path=str(coordination_effect_root)
-    )
-    operator._require_operator_mutation("resource_lease")
+    _require_terminal_release_authority(binding)
     mutation_registry_root = bureau._prepare_registry_root(
         str(bureau.BUREAU_ROOT), refresh=True, mutation=True
     )
@@ -11368,6 +11346,8 @@ def _reconcile_orphan_locked(
     terminal_readback = _write_or_reuse_terminal_readback(
         run_dir / "terminal-readback.json", status
     )
+    # Reconciliation has intervening effects. Recheck before releasing.
+    _require_terminal_release_authority(binding)
     release_result = _release_terminal_run_locked(run_id, binding, run_dir)
     receipt = {
         "schema_version": SCHEMA_VERSION,

@@ -742,6 +742,42 @@ class TaskAttentionTests(unittest.TestCase):
         self.assertEqual("not_required", plan["attention_classification"])
         self.assertIsNone(plan["operator_obligation"])
 
+    def test_collected_exit_requires_bound_proof_before_archive(self) -> None:
+        for change in (None, {}, {"unit": "other.service"}, {"argv_sha256": "0"*64},
+                       {"invocation_id": ""}, {"exit_status": "1"}, {"exit_code": "killed"},
+                       {"service_result": "timeout"}, {"exit_code": []}, {"source": "defaults"},
+                       {"LoadState": "loaded"}, {"LoadState": None}):
+            with self.subTest(change=change):
+                task_id = self._start()["task"]["task_id"]
+                row = tasks._row(task_id)
+                observation = {
+                    "state": "completed",
+                    "properties": {"LoadState": "not-found", "ActiveState": "inactive",
+                                   "Result": "success", "ExecMainStatus": "0"},
+                }
+                if change is not None:
+                    observation["exit_evidence"] = {
+                        "source": "systemd-journal-terminal-v1",
+                        "unit": tasks._authoritative_unit(row), "argv_sha256": row["argv_sha256"],
+                        "invocation_id": "a"*32, "service_result": "success",
+                        "exit_code": "exited", "exit_status": "0", **change,
+                    }
+                    if "LoadState" in change:
+                        observation["properties"]["LoadState"] = observation["exit_evidence"].pop("LoadState")
+                tasks._set_state(task_id, "completed", observation=observation)
+                record = tasks._row(task_id)
+                plan = attention.terminal_closeout_plan(record)
+                self.assertEqual(plan["outcome_receipt_sha256"], record["lifecycle_receipt_sha256"])
+                params = self._archive_parameters(record)
+                if change == {}:
+                    self.assertTrue(attention._validate_archive_target(params, record)["archive_ready"])
+                else:
+                    self.assertFalse(plan["archive_ready"])
+                    self.assertEqual(plan["lifecycle_evidence_error"], "unverified_collected_exit")
+                    with self.assertRaises(attention.TaskAttentionConflictError):
+                        attention._validate_archive_target(params, record)
+                self.assertEqual(tasks._row(task_id), record)
+
     def test_task_archive_plan_owns_attention_authority_observation(self) -> None:
         record = self._failed_task()
         task_id = str(record["task_id"])
@@ -1786,6 +1822,29 @@ class TaskAttentionTests(unittest.TestCase):
         lease.assert_not_called()
         probe.assert_not_called()
         output.assert_not_called()
+
+    def test_collected_exit_blocks_new_cleanup_but_keeps_historical_replay(self) -> None:
+        task_id = self._start()["task"]["task_id"]
+        tasks._set_state(task_id, "completed", observation={
+            "state": "completed", "properties": {"LoadState": "not-found", "Result": "success"}
+        })
+        record = tasks._row(task_id)
+        with patch.object(self, "_completed_task", return_value=record):
+            _, projection, manifest = self._automatic_cleanup_fixture(1)
+        with (
+            patch.object(tasks, "_task_current_projection", return_value=projection),
+            patch.object(lifecycle_archive, "verify_task_archive_segment", return_value={"manifest": manifest}),
+            patch.object(attention, "_task_output_cleanup_all_attempts_after_archive",
+                         side_effect=AssertionError("unverified exit reached cleanup")) as cleanup,
+        ):
+            result = attention.reconcile_archived_task_outputs(limit=1)
+            self.assertEqual(result["counts"]["deferred"], 1)
+            self.assertEqual(result["results"][0]["reason"], "terminal_evidence_required")
+            boundary = self._publish_completed_output_fixture(record, projection, manifest)
+            with patch.object(attention, "_task_output_cleanup_now_unix", return_value=boundary + 10):
+                replay = attention.reconcile_archived_task_outputs(limit=1)
+            self.assertEqual(replay["results"][0]["reason"], "already_completed")
+            cleanup.assert_not_called()
 
     def test_automatic_archived_output_reconcile_holds_without_retirement(self) -> None:
         _records, projection, manifest = self._automatic_cleanup_fixture(1)

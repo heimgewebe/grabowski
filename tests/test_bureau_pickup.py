@@ -7972,6 +7972,32 @@ class BureauPickupTests(unittest.TestCase):
         with self.assertRaisesRegex(pickup.BureauPickupError, "writer-retired"):
             pickup._existing_assignment_repair_external_binding(run)
 
+    def test_release_never_creates_a_missing_run(self) -> None:
+        run_id = self.intent()["run_id"]
+        path = pickup.STATE_ROOT / "runs" / run_id
+        self.assertFalse(path.exists())
+        with self.assertRaises(pickup.BureauPickupError):
+            pickup.grabowski_bureau_pickup_release(run_id)
+        self.assertFalse(path.exists())
+
+    def test_release_denied_before_run_lock(self) -> None:
+        intent = self.intent()
+        with (
+            mock.patch.object(pickup, "_own_pr_convergence_attempt_lock") as lock,
+            mock.patch.object(pickup.operator, "_require_operator_mutation", side_effect=PermissionError),
+            self.assertRaises(PermissionError),
+        ):
+            pickup.grabowski_bureau_pickup_release(intent["run_id"])
+        lock.assert_not_called()
+
+    def test_release_rejects_noncanonical_run_before_lock(self) -> None:
+        with (
+            mock.patch.object(pickup, "_own_pr_convergence_attempt_lock") as lock,
+            self.assertRaises(ValueError),
+        ):
+            pickup.grabowski_bureau_pickup_release("../" + self.intent()["run_id"])
+        lock.assert_not_called()
+
     def test_release_requires_terminal_readback(self) -> None:
         intent = self.intent()
         key = intent["required_resource_keys"][0]
@@ -8096,8 +8122,12 @@ class BureauPickupTests(unittest.TestCase):
                 return_value={"released": [lease]},
             ) as release,
         ):
+            gate = pickup.operator._require_operator_mutation
+            gate.reset_mock()
             result = pickup.grabowski_bureau_pickup_release(intent["run_id"])
         self.assertEqual(result["status"], "released")
+        self.assertEqual([c.args[0] for c in gate.call_args_list],
+                         ["bureau_mutation", "bureau_mutation", "resource_lease"])
         release.assert_called_once_with(
             intent["lease_owner_id"],
             [key],
