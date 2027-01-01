@@ -9,6 +9,8 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import subprocess
+import sys
 import tempfile
 from typing import TypeVar
 
@@ -250,6 +252,22 @@ def inventory_readonly_sqlite(
             connection.execute("PRAGMA query_only=ON")
             if assert_origin is not None:
                 connection.execute("PRAGMA trusted_schema=OFF")
+                # Immutable SQLite reports DELETE even for a WAL database.
+                # Check the on-disk read/write versions in a child. Closing
+                # a second descriptor here can drop this process's POSIX locks.
+                try:
+                    mode = subprocess.run(
+                        [sys.executable, "-I", "-B", "-S", "-c",
+                         "import os,sys; fd=os.open(sys.argv[1], os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK); "
+                         "sys.exit(os.pread(fd,2,18)!=bytes((2,2)))", str(path.absolute())],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL, timeout=3,
+                    )
+                    if mode.returncode:
+                        raise _changed(error_type, message)
+                    connection.execute("SELECT name FROM sqlite_master LIMIT 1").fetchall()
+                except (OSError, sqlite3.Error, subprocess.TimeoutExpired) as exc:
+                    raise _changed(error_type, message, cause=exc)
             assert_snapshot()
             yield connection
         finally:

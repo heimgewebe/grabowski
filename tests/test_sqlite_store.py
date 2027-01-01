@@ -529,6 +529,28 @@ class SQLiteStoreTests(unittest.TestCase):
             finally:
                 writer.close()
 
+    def test_empty_sidecars_do_not_prove_wal_mode(self) -> None:
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "other.sqlite3"
+            writer = sqlite3.connect(path)
+            try:
+                self.assertEqual(writer.execute("PRAGMA journal_mode=DELETE").fetchone()[0], "delete")
+                writer.execute("CREATE TABLE sample(value INTEGER)")
+                writer.commit()
+            finally:
+                writer.close()
+            for suffix in ("-wal", "-shm"):
+                Path(str(path) + suffix).touch(mode=0o600)
+            exposed = []
+            with self.assertRaises(InventoryChanged):
+                with sqlite_store.inventory_coherent_readonly_sqlite(
+                    path, temporary_prefix="unused-", error_type=InventoryChanged,
+                    allow_checkpointed_empty_wal=True,
+                    wal_mutation_admission=lambda: self.fail("unexpected SHM admission"),
+                ):
+                    exposed.append(True)
+            self.assertEqual(exposed, [])
+
     def test_empty_wal_preserves_private_origin(self) -> None:
         with TemporaryDirectory() as directory:
             path = Path(directory) / "origin.sqlite3"
