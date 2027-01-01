@@ -1345,6 +1345,12 @@ class ExternalProgrammingCandidateTests(unittest.TestCase):
         legacy = dict(envelope, num_turns=1.0, structuredOutput={"x": 2**60},
                       text='{"x": 1152921504606846976.0}')
         self.assertEqual(candidate_tool.parse_grok_json(json.dumps(legacy))[1], {"x": 2**60})
+        reverse = dict(legacy, structuredOutput={"x": float(2**60)}, text='{"x": 1152921504606846976}')
+        raw = json.dumps(reverse).replace(str(float(2**60)), "1152921504606846976.0")
+        parsed, _ = candidate_tool.parse_grok_json(raw)
+        canonical = candidate_tool.canonical_json(parsed)
+        self.assertIn('"x":1152921504606846976', canonical)
+        self.assertEqual(candidate_tool.parse_grok_json(canonical)[0], parsed)
         for bad in (
             valid.replace("0.01", "-1e-999"),
             valid.replace("0.01", "9" * 400),

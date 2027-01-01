@@ -891,13 +891,18 @@ def _grok_json(raw: str) -> Any:
             raise CandidateError("duplicate Grok JSON key")
         return obj
 
-    def finite_number(token: str) -> float:
+    def finite_number(token: str) -> int | float:
         value = float(token)
         if not math.isfinite(value):
             raise CandidateError("non-finite Grok JSON number")
         # Do not let rounding or underflow turn different inputs into one value.
         exact = Decimal(token)
-        if (int(value) if value.is_integer() else Decimal(str(value))) != exact:
+        if value.is_integer():
+            # A float's shortest JSON spelling can denote a different integer.
+            if int(value) != exact:
+                raise CandidateError("lossy Grok JSON number")
+            return int(value)
+        if Decimal(str(value)) != exact:
             raise CandidateError("lossy Grok JSON number")
         return value
 
