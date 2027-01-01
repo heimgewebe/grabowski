@@ -1286,6 +1286,55 @@ class ExternalProgrammingCandidateTests(unittest.TestCase):
             bounded.assert_not_called()
 
 
+    def test_grok_end_turn_reaches_advisory_receipt_without_paid_authority(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            repo = root / "repo"
+            repo.mkdir(mode=0o700)
+            directory = root / "candidate"
+            directory.mkdir(mode=0o700)
+            runner, frozen, _ = self._prepare_frozen_runner(directory)
+            path = self._packet(directory, repo, runner_bytes=frozen, provider="grok",
+                                schema_version=3, max_budget_usd=0)
+            packet = json.loads(path.read_text())
+            packet.update(mode="contrast", primary_summary="Review the proposed fix independently.",
+                          competition_id=packet["competition_id"].replace("-competitor-", "-contrast-"))
+            del packet["packet_sha256"]
+            packet["packet_sha256"] = candidate_tool.sha256_json(packet)
+            path.write_text(json.dumps(packet))
+            candidate = dict(self._candidate(), changed_paths=[])
+            response = json.dumps(dict(type="result", subtype="success", is_error=False,
+                                       stopReason="end_turn", num_turns=1, total_cost_usd=0.01,
+                                       structuredOutput=candidate, text=json.dumps(candidate))).encode()
+            output = directory / "receipt.json"
+            with (
+                mock.patch.object(candidate_tool, "__file__", str(runner)),
+                mock.patch.object(candidate_tool, "repo_snapshot", return_value={"head": "a" * 40}),
+                mock.patch.object(candidate_tool, "resolve_provider_executable", return_value="/mock/grok"),
+                mock.patch.object(candidate_tool, "run_bounded_process", side_effect=[
+                    (0, b"grok test", b"", 0.01), (0, response, b"", 0.1),
+                ]) as process,
+                mock.patch.dict(os.environ, {"HOME": str(root), "PATH": "/usr/bin",
+                                            candidate_tool.EXTERNAL_PROVIDER_BUDGET_CAP_ENV: "0"}, clear=True),
+            ):
+                result = candidate_tool.main([
+                    "--packet", str(path), "--output", str(output),
+                    "--raw-output", str(directory / "raw-output.json"),
+                    "--stderr-output", str(directory / "stderr.txt"),
+                    "--timeout-seconds", "60", "--max-budget-usd", "0",
+                ])
+            self.assertEqual(result, 0)
+            self.assertEqual(process.call_count, 2)  # version and one response
+            receipt = json.loads(output.read_text())
+            self.assertEqual(receipt["request_id"], packet["request_id"])
+            self.assertEqual(receipt["total_cost_usd"], 0.01)
+            self.assertFalse(receipt["budget_contract"]["paid_execution_authorized"])
+            self.assertEqual(receipt["budget_contract"]["requested_max_usd"], 0)
+            self.assertEqual(receipt["authority"], "advisory_only")
+            self.assertFalse(receipt["automatic_apply"])
+            self.assertEqual(receipt["candidate"]["contrast_observations"], candidate["contrast_observations"])
+            self.assertEqual(receipt.pop("receipt_sha256"), candidate_tool.sha256_json(receipt))
+
     def test_parse_grok_json_requires_one_matching_structured_turn(self) -> None:
         candidate = self._candidate()
         envelope = {
@@ -1300,6 +1349,14 @@ class ExternalProgrammingCandidateTests(unittest.TestCase):
         )
         self.assertEqual(observed_envelope, envelope)
         self.assertEqual(observed_candidate, candidate)
+        current = dict(envelope, stopReason="end_turn", type="result", subtype="success", is_error=False)
+        self.assertEqual(candidate_tool.parse_grok_json(json.dumps(current)), (current, candidate))
+        for bad in (dict(current, is_error=True), dict(current, subtype="error"),
+                    dict(current, type="progress"), dict(current, num_turns=True),
+                    dict(current, stopReason="timeout"), dict(envelope, stopReason="end_turn"),
+                    dict(envelope, is_error=True), dict(current, text="{}")):
+            with self.subTest(keys=sorted(bad)), self.assertRaises(candidate_tool.CandidateError):
+                candidate_tool.parse_grok_json(json.dumps(bad))
         mismatched = dict(envelope)
         mismatched["structuredOutput"] = {**candidate, "confidence": "high"}
         with self.assertRaisesRegex(candidate_tool.CandidateError, "disagrees"):
@@ -1308,6 +1365,52 @@ class ExternalProgrammingCandidateTests(unittest.TestCase):
         incomplete["num_turns"] = 2
         with self.assertRaisesRegex(candidate_tool.CandidateError, "one completed turn"):
             candidate_tool.parse_grok_json(json.dumps(incomplete))
+
+    def test_grok_rejects_ambiguous_or_nonfinite_json(self) -> None:
+        envelope = dict(stopReason="end_turn", type="result", subtype="success",
+                        is_error=False, num_turns=1, total_cost_usd=0.01,
+                        structuredOutput={"x": True}, text='{"x": true}')
+        valid = json.dumps(envelope)
+        bad_replies = [
+            '{"is_error":true,' + valid[1:],
+            valid.replace('{"x": true}', '{"x": false, "x": true}'),
+            json.dumps(dict(envelope, text='{"x": false, "x": true}')),
+            json.dumps(dict(envelope, text='{"x": 1}')),
+        ]
+        for number in ("Infinity", "-Infinity", "NaN", "1e999"):
+            raw = '{"x": ' + number + '}'
+            bad_replies.append(json.dumps(dict(envelope, text=raw)).replace('{"x": true}', raw))
+            bad_replies.append(json.dumps(dict(envelope, text=raw)))
+            bad_replies.append(valid.replace('0.01', number))
+        for index, reply in enumerate(bad_replies):
+            with self.subTest(case=index), self.assertRaises(candidate_tool.CandidateError):
+                candidate_tool.parse_grok_json(reply)
+
+    def test_grok_exact_numeric_agreement_and_cost(self) -> None:
+        envelope = dict(stopReason="EndTurn", num_turns=1, total_cost_usd=0.01,
+                        structuredOutput={"x": [1]}, text='{"x": [1.0]}')
+        valid = json.dumps(envelope)
+        self.assertEqual(candidate_tool.parse_grok_json(valid)[1], {"x": [1]})
+        legacy = dict(envelope, num_turns=1.0, structuredOutput={"x": 2**60},
+                      text='{"x": 1152921504606846976.0}')
+        self.assertEqual(candidate_tool.parse_grok_json(json.dumps(legacy))[1], {"x": 2**60})
+        reverse = dict(legacy, structuredOutput={"x": float(2**60)}, text='{"x": 1152921504606846976}')
+        raw = json.dumps(reverse).replace(str(float(2**60)), "1152921504606846976.0")
+        parsed, _ = candidate_tool.parse_grok_json(raw)
+        canonical = candidate_tool.canonical_json(parsed)
+        self.assertIn('"x":1152921504606846976', canonical)
+        self.assertEqual(candidate_tool.parse_grok_json(canonical)[0], parsed)
+        exponent = raw.replace("1152921504606846976.0", "1e23").replace("1152921504606846976", str(10**23))
+        self.assertEqual(candidate_tool.parse_grok_json(exponent)[1], {"x": 10**23})
+        for bad in (
+            valid.replace("0.01", "-1e-999"),
+            valid.replace("0.01", "9" * 400),
+            valid.replace("[1]", "[9007199254740992.0]").replace("[1.0]", "[9007199254740993.0]"),
+            valid.replace("[1.0]", "[true]"),
+            valid.replace("[1.0]", "[1.00000000000000001]"),
+        ):
+            with self.assertRaises(candidate_tool.CandidateError):
+                candidate_tool.parse_grok_json(bad)
 
     def test_parse_agent_jsonl_extracts_final_text_object(self) -> None:
         candidate = {key: [] for key in (

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import math
@@ -883,14 +884,55 @@ def parse_claude_json(stdout: str) -> tuple[dict[str, Any], dict[str, Any]]:
     return envelope, candidate
 
 
-def parse_grok_json(stdout: str) -> tuple[dict[str, Any], dict[str, Any]]:
+def _grok_json(raw: str) -> Any:
+    def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise CandidateError("duplicate Grok JSON key")
+        return obj
+
+    def finite_number(token: str) -> int | float:
+        value = float(token)
+        if not math.isfinite(value):
+            raise CandidateError("non-finite Grok JSON number")
+        # Do not let rounding or underflow turn different inputs into one value.
+        exact = Decimal(token)
+        # Float finiteness above bounds the integer expansion even for exponents.
+        if exact == exact.to_integral_value():
+            return int(exact)
+        if Decimal(str(value)) != exact:
+            raise CandidateError("lossy Grok JSON number")
+        return value
+
     try:
-        envelope = json.loads(stdout)
-    except json.JSONDecodeError as exc:
-        raise CandidateError(f"Grok output is invalid JSON: {exc}") from exc
+        return json.loads(raw, object_pairs_hook=unique_object,
+                          parse_constant=finite_number, parse_float=finite_number)
+    except (ValueError, InvalidOperation, RecursionError) as exc:
+        raise CandidateError("invalid Grok JSON") from exc
+
+
+def _grok_comparable(value: Any) -> Any:
+    """Compare JSON numbers by value, keeping bool distinct from 0 and 1."""
+    if isinstance(value, dict):
+        return {key: _grok_comparable(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_grok_comparable(item) for item in value]
+    if isinstance(value, bool):
+        return (bool, value)  # JSON itself cannot contain tuples.
+    return value
+
+
+def parse_grok_json(stdout: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    envelope = _grok_json(stdout)
     if (
         not isinstance(envelope, dict)
-        or envelope.get("stopReason") != "EndTurn"
+        or envelope.get("stopReason") not in ("EndTurn", "end_turn")
+        or envelope.get("is_error", False) is not False
+        or ("type" in envelope and envelope["type"] != "result")
+        or ("subtype" in envelope and envelope["subtype"] != "success")
+        or (envelope.get("stopReason") == "end_turn"
+            and not {"type", "subtype", "is_error"} <= envelope.keys())
+        or isinstance(envelope.get("num_turns"), bool)
         or envelope.get("num_turns") != 1
     ):
         raise CandidateError("Grok result envelope is not one completed turn")
@@ -900,18 +942,18 @@ def parse_grok_json(stdout: str) -> tuple[dict[str, Any], dict[str, Any]]:
     text = envelope.get("text")
     if not isinstance(text, str):
         raise CandidateError("Grok result has no structured text")
+    text_candidate = _grok_json(text)
     try:
-        text_candidate = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise CandidateError(f"Grok structured text is invalid JSON: {exc}") from exc
-    if text_candidate != candidate:
+        matches = _grok_comparable(text_candidate) == _grok_comparable(candidate)
+    except RecursionError as exc:
+        raise CandidateError("Grok JSON nested too deeply") from exc
+    if not matches:
         raise CandidateError("Grok structured text disagrees with structuredOutput")
     total_cost = envelope.get("total_cost_usd")
     if (
         isinstance(total_cost, bool)
         or not isinstance(total_cost, (int, float))
-        or not math.isfinite(float(total_cost))
-        or float(total_cost) < 0
+        or not 0 <= total_cost <= sys.float_info.max
     ):
         raise CandidateError("Grok result cost metadata is invalid")
     return envelope, candidate
