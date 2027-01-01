@@ -257,7 +257,10 @@ def inventory_readonly_sqlite(
                 # a second descriptor here can drop this process's POSIX locks.
                 try:
                     mode = subprocess.run(
-                        [sys.executable, "-I", "-B", "-S", "-c",
+                        # The Linux service launcher uses exec -a. Its argv[0]
+                        # names the service wrapper, not the running Python.
+                        ["/proc/self/exe" if sys.platform == "linux" else sys.executable,
+                         "-I", "-B", "-S", "-c",
                          "import os,sys; fd=os.open(sys.argv[1], os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK); "
                          "sys.exit(os.pread(fd,2,18)!=bytes((2,2)))", str(path.absolute())],
                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,

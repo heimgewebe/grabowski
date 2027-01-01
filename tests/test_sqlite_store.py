@@ -529,6 +529,29 @@ class SQLiteStoreTests(unittest.TestCase):
             finally:
                 writer.close()
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux service launcher")
+    def test_empty_wal_header_ignores_service_argv0(self) -> None:
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "service.sqlite3"
+            writer = sqlite3.connect(path)
+            try:
+                writer.execute("PRAGMA journal_mode=WAL")
+                writer.execute("CREATE TABLE sample(value INTEGER)")
+                writer.execute("INSERT INTO sample VALUES(42)")
+                writer.commit()
+                writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                # exec -a changes sys.executable to a service wrapper, not Python.
+                launcher = str(Path(directory) / "not-a-python-launcher")
+                with patch.object(sys, "executable", launcher):
+                    with sqlite_store.inventory_coherent_readonly_sqlite(
+                        path, temporary_prefix="unused-", error_type=InventoryChanged,
+                        allow_checkpointed_empty_wal=True,
+                        wal_mutation_admission=lambda: self.fail("unexpected SHM admission"),
+                    ) as reader:
+                        self.assertEqual(reader.execute("SELECT value FROM sample").fetchone()[0], 42)
+            finally:
+                writer.close()
+
     def test_empty_sidecars_do_not_prove_wal_mode(self) -> None:
         with TemporaryDirectory() as directory:
             path = Path(directory) / "other.sqlite3"
