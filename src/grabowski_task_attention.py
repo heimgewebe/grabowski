@@ -1093,8 +1093,10 @@ def terminal_closeout_plan(record: dict[str, Any]) -> dict[str, Any]:
             observation = outcome["observation"]
             properties = observation.get("properties")
             if (
-                state == "completed" and isinstance(properties, dict)
-                and properties.get("LoadState") == "not-found"
+                state == "completed"
+                and ("exit_evidence" in observation or (
+                    isinstance(properties, dict) and properties.get("LoadState") == "not-found"
+                ))
                 and not tasks._verified_collected_exit(binding, observation)
             ):
                 lifecycle_evidence_error = "unverified_collected_exit"

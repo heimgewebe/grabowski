@@ -11559,8 +11559,10 @@ def _direct_route_scope(cwd: str, host: str, head: str) -> dict[str, Any]:
 def _verified_collected_exit(binding: dict[str, Any], observation: dict[str, Any]) -> bool:
     """A missing unit can only prove success through its bound journal result."""
     proof = observation.get("exit_evidence")
+    properties = observation.get("properties")
     return (
-        isinstance(proof, dict) and observation.get("state") == "completed"
+        isinstance(properties, dict) and properties.get("LoadState") == "not-found"
+        and isinstance(proof, dict) and observation.get("state") == "completed"
         and proof.get("source") == "systemd-journal-terminal-v1"
         and proof.get("unit") == binding["authoritative_unit"]
         and proof.get("argv_sha256") == binding["argv_sha256"]
@@ -11578,12 +11580,10 @@ def _verified_direct_exit(row: dict[str, Any]) -> bool:
     unit = row["authoritative_unit"]
     if unit != _task_unit(row["task_id"], 1) or observation.get("state") != "completed":
         return False
-    properties = observation.get("properties") or {}
     if "exit_evidence" in observation:
         # Never fall back from an invalid journal proof to manager properties.
-        return properties.get("LoadState") == "not-found" and _verified_collected_exit(
-            row, observation
-        )
+        return _verified_collected_exit(row, observation)
+    properties = observation.get("properties") or {}
     probe = observation.get("probe") or {}
     return (
         probe.get("argv", [])[:4] == ["systemctl", "--user", "show", unit]

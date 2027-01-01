@@ -745,7 +745,8 @@ class TaskAttentionTests(unittest.TestCase):
     def test_collected_exit_requires_bound_proof_before_archive(self) -> None:
         for change in (None, {}, {"unit": "other.service"}, {"argv_sha256": "0"*64},
                        {"invocation_id": ""}, {"exit_status": "1"}, {"exit_code": "killed"},
-                       {"service_result": "timeout"}, {"exit_code": []}, {"source": "defaults"}):
+                       {"service_result": "timeout"}, {"exit_code": []}, {"source": "defaults"},
+                       {"LoadState": "loaded"}, {"LoadState": None}):
             with self.subTest(change=change):
                 task_id = self._start()["task"]["task_id"]
                 row = tasks._row(task_id)
@@ -761,6 +762,8 @@ class TaskAttentionTests(unittest.TestCase):
                         "invocation_id": "a"*32, "service_result": "success",
                         "exit_code": "exited", "exit_status": "0", **change,
                     }
+                    if "LoadState" in change:
+                        observation["properties"]["LoadState"] = observation["exit_evidence"].pop("LoadState")
                 tasks._set_state(task_id, "completed", observation=observation)
                 record = tasks._row(task_id)
                 plan = attention.terminal_closeout_plan(record)
