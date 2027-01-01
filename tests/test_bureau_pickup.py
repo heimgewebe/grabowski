@@ -6363,6 +6363,59 @@ class BureauPickupTests(unittest.TestCase):
             self.assertEqual(rid, recover.call_args.args[-1]["intent"]["run_id"])
             claim.assert_not_called()
 
+    def test_pinned_orphan_revision_checked_before_any_effect_and_again_at_commit(self):
+        _, request = self._pinned_intent()
+        pin = {**request["expected_claim"], "attempt": 3}
+        f = self.orphan_recovery_fixture(pin=pin, keys=[f"repo:{self.root / 'repository'}"])
+        status = f["orphaned"]
+        status["lease"] = {"status": "terminal-released-or-expired"}
+        rid = f["intent"]["run_id"]
+        digest = pickup._coordination_cas_sha256(status)
+        normalized = f["current_request"]
+        binding = {**f["current_binding"], "explicit": False}
+        authority = {"revision": 1, "spec_sha256": pin["expected_task_spec_sha256"]}
+        proof = {"task_authority": authority, "task_state": "ready"}
+
+        def resume():
+            return pickup.resume_interactive_orphan(
+                normalized, run_id=rid, expected_coordination_sha256=digest,
+            )
+
+        def preview(_request, _binding, _candidate, _revision, guard, _observe):
+            self.assertEqual(status["run"], guard())
+            raise RuntimeError("verified preview reached")
+
+        with (
+            mock.patch.object(pickup, "_prepare_request", return_value=(normalized, binding)),
+            mock.patch.object(pickup.operator, "_require_operator_mutation"),
+            mock.patch.object(pickup, "_own_pr_convergence_pending_guard"),
+            mock.patch.object(pickup, "_coordination_status", return_value=status),
+            mock.patch.object(pickup, "_persisted_resource_lease", return_value=None),
+            mock.patch.object(pickup, "_registry_successor_proof", return_value={}),
+            mock.patch.object(pickup, "_current_registry_revision_proof") as read,
+            mock.patch.object(pickup, "_ensure_registry_binding_recovery_receipt") as receipt,
+            mock.patch.object(pickup, "_resume_same_scope", side_effect=preview) as effect,
+            mock.patch.object(pickup.resources, "acquire_resources") as acquire,
+            mock.patch.object(pickup.bureau, "_invoke_bureau") as invoke,
+        ):
+            for changed in (
+                {"task_authority": {**authority, "revision": 2}},
+                {"task_authority": {**authority, "spec_sha256": "c" * 64}},
+                {"task_state": "blocked"}, {"file_successor": {"revision": 2}},
+            ):
+                read.return_value = {**proof, **changed}
+                with self.assertRaisesRegex(pickup.BureauPickupError, "pinned-orphan-task-revision-drift"):
+                    resume()
+            receipt.assert_not_called()
+            effect.assert_not_called()
+            read.side_effect = [proof, {**proof, "task_state": "blocked"}, proof, proof]
+            with self.assertRaisesRegex(pickup.BureauPickupError, "orphan-recovery-task-drift"):
+                resume()
+            with self.assertRaisesRegex(RuntimeError, "verified preview reached"):
+                resume()
+            acquire.assert_not_called()
+            invoke.assert_not_called()
+
     def test_pinned_predecessor_requires_readback_across_attempts(self):
         _, request = self._pinned_intent()
         f = self.orphan_recovery_fixture()

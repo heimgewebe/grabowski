@@ -6576,7 +6576,7 @@ def _recover_selected_orphan(
             current_binding, intent, coordination_root=request["coordination_root"], **options,
         )
         if (
-            ("file_successor" in revision or "file_successor" in current_revision)
+            (pin is not None or "file_successor" in revision or "file_successor" in current_revision)
             and current_revision != revision
         ):
             raise BureauPickupError("orphan-recovery-task-drift")
