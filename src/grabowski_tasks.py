@@ -124,6 +124,7 @@ TASK_TERMINALIZATION_RECOVERY_CURSOR_VERSION = 1
 GRABOWSKI_RUNTIME_PYTHON = Path(sys.executable)
 GRABOWSKI_REPOSITORY_SLUG = "heimgewebe/grabowski"
 MANAGED_BUILD_RESOLVER = (
+    None if Path("/run/current-system").is_symlink() else
     operator.HOME / ".local/lib/heim-pc/managed-build/scripts/managed_build.py"
 )
 MANAGED_CARGO_CACHE_ROOT = operator.HOME / ".cache/heim-pc/managed-builds/cargo"
@@ -3714,6 +3715,59 @@ def _managed_cargo_request_root(
     return root
 
 
+def _nixos_cargo_pair() -> tuple[Path, Path] | None:
+    """Bind the operator interpreter and the complete active managed-build package."""
+    if not Path("/run/current-system").is_symlink():
+        return None
+    unsafe = "Managed-build resolver runtime is unsafe"
+    system = Path("/run/current-system").resolve(strict=True)
+    profile = Path("/nix/var/nix/profiles/grabowski-operator")
+    serving = profile.resolve(strict=True)
+    store = Path("/nix/store")
+    if system.parent != store or serving.parent != store:
+        raise RuntimeError(unsafe)
+    python = (serving / "bin/python3").resolve(strict=True)
+    if python != Path("/proc/self/exe").resolve(strict=True):
+        raise RuntimeError(unsafe)
+    # The Nix wrapper sets argv[0] to the service name via exec -a.
+    # This spelling is only an identity check. Never execute it.
+    runtime = GRABOWSKI_RUNTIME_PYTHON
+    if runtime in (profile / "bin/python3", profile / "bin/grabowski-operator"):
+        # A stable profile name is valid only for the exact generation above.
+        if profile.resolve(strict=True) != serving:
+            raise RuntimeError(unsafe)
+        runtime = serving / "bin" / runtime.name
+    if runtime not in (python, serving / "bin/python3") and not (
+        runtime == serving / "bin/grabowski-operator"
+        and GRABOWSKI_RUNTIME_PYTHON == Path(sys.executable)
+    ):
+        raise RuntimeError(unsafe)
+    # This unit exposes the installed full bundle, including the policy.
+    # Never execute the unit or accept arguments supplied by the caller.
+    unit = system / "etc/systemd/system/heim-pc-browser-refresh.service"
+    lines = [line for line in unit.read_text(encoding="utf-8").splitlines()
+             if line.startswith("ExecStart=")]
+    if len(lines) != 1 or not re.fullmatch(
+        r"ExecStart=/nix/store/[0-9abcdfghijklmnpqrsvwxyz]{32}-heim-pc-browser-managed-build"
+        r"/bin/heim-pc-browser-realize", lines[0],
+    ):
+        raise RuntimeError(unsafe)
+    bundle = Path(lines[0].removeprefix("ExecStart=")).parents[1]
+    resolver = bundle / "scripts/managed_build.py"
+    for file in (python, resolver, resolver.with_name("storage_inventory.py"),
+                 bundle / "config/managed-build.v1.json"):
+        if (not file.is_relative_to(store) or file.resolve(strict=True) != file
+                or not file.is_file()):
+            raise RuntimeError(unsafe)
+        path = file
+        while path != store:
+            meta = path.stat()
+            if meta.st_uid != 0 or meta.st_mode & 0o222:
+                raise RuntimeError(unsafe)
+            path = path.parent
+    return python, resolver
+
+
 def _resolve_managed_cargo_target_dir(
     command: list[str],
     *,
@@ -3730,13 +3784,18 @@ def _resolve_managed_cargo_target_dir(
     if root is None:
         return None
     try:
-        resolver_info = MANAGED_BUILD_RESOLVER.lstat()
-        python_resolved = GRABOWSKI_RUNTIME_PYTHON.resolve(strict=True)
+        pair = _nixos_cargo_pair()
+        resolver = pair[1] if pair and MANAGED_BUILD_RESOLVER is None else MANAGED_BUILD_RESOLVER
+        if resolver is None:
+            raise RuntimeError("Managed-build resolver runtime is unavailable")
+        resolver_info = resolver.lstat()
+        python_resolved = pair[0] if pair else GRABOWSKI_RUNTIME_PYTHON.resolve(strict=True)
         python_info = python_resolved.stat()
     except OSError as exc:
         raise RuntimeError("Managed-build resolver runtime is unavailable") from exc
     if (
-        stat.S_ISLNK(resolver_info.st_mode)
+        (pair is not None and resolver != pair[1])
+        or stat.S_ISLNK(resolver_info.st_mode)
         or not stat.S_ISREG(resolver_info.st_mode)
         or not stat.S_ISREG(python_info.st_mode)
         or not os.access(python_resolved, os.X_OK)
@@ -3746,7 +3805,9 @@ def _resolve_managed_cargo_target_dir(
     result = operator._run(
         [
             str(python_resolved),
-            str(MANAGED_BUILD_RESOLVER),
+            # Isolate environment and site packages, keeping the trusted sibling import.
+            *(["-E", "-s", "-S", "-B"] if pair else []),
+            str(resolver),
             "prepare-environment",
             "--repo",
             str(root),
