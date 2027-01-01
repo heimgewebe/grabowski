@@ -897,7 +897,7 @@ def _grok_json(raw: str) -> Any:
             raise CandidateError("non-finite Grok JSON number")
         # Do not let rounding or underflow turn different inputs into one value.
         exact = Decimal(token)
-        if Decimal(str(value)) != exact or (value.is_integer() and int(value) != exact):
+        if (int(value) if value.is_integer() else Decimal(str(value))) != exact:
             raise CandidateError("lossy Grok JSON number")
         return value
 
@@ -929,7 +929,7 @@ def parse_grok_json(stdout: str) -> tuple[dict[str, Any], dict[str, Any]]:
         or ("subtype" in envelope and envelope["subtype"] != "success")
         or (envelope.get("stopReason") == "end_turn"
             and not {"type", "subtype", "is_error"} <= envelope.keys())
-        or type(envelope.get("num_turns")) is not int
+        or isinstance(envelope.get("num_turns"), bool)
         or envelope.get("num_turns") != 1
     ):
         raise CandidateError("Grok result envelope is not one completed turn")

@@ -1342,6 +1342,9 @@ class ExternalProgrammingCandidateTests(unittest.TestCase):
                         structuredOutput={"x": [1]}, text='{"x": [1.0]}')
         valid = json.dumps(envelope)
         self.assertEqual(candidate_tool.parse_grok_json(valid)[1], {"x": [1]})
+        legacy = dict(envelope, num_turns=1.0, structuredOutput={"x": 2**60},
+                      text='{"x": 1152921504606846976.0}')
+        self.assertEqual(candidate_tool.parse_grok_json(json.dumps(legacy))[1], {"x": 2**60})
         for bad in (
             valid.replace("0.01", "-1e-999"),
             valid.replace("0.01", "9" * 400),
