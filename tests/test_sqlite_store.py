@@ -529,6 +529,44 @@ class SQLiteStoreTests(unittest.TestCase):
             finally:
                 writer.close()
 
+    def test_coherent_empty_wal_opt_in_and_later_frame(self) -> None:
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "opt-in.sqlite3"
+            writer = sqlite3.connect(path)
+            try:
+                writer.execute("PRAGMA journal_mode=WAL")
+                writer.execute("CREATE TABLE sample(value INTEGER)")
+                writer.execute("INSERT INTO sample VALUES(1)")
+                writer.commit()
+                writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                admissions = []
+
+                def observe(opt_in=True):
+                    return sqlite_store.inventory_coherent_readonly_sqlite(
+                        path, temporary_prefix="unused-", error_type=InventoryChanged,
+                        allow_checkpointed_empty_wal=opt_in,
+                        wal_mutation_admission=lambda: admissions.append(1),
+                    )
+
+                with observe() as reader:
+                    self.assertEqual(reader.execute("SELECT value FROM sample").fetchone()[0], 1)
+                self.assertEqual(admissions, [])
+                with observe(False):
+                    pass
+                self.assertEqual(admissions, [1])
+
+                with self.assertRaises(InventoryChanged):
+                    with observe() as reader:
+                        reader.execute("SELECT value FROM sample").fetchall()
+                        writer.execute("INSERT INTO sample VALUES(2)")
+                        writer.commit()
+                self.assertEqual(admissions, [1])
+                with observe() as reader:
+                    self.assertEqual(reader.execute("SELECT sum(value) FROM sample").fetchone()[0], 3)
+                self.assertEqual(admissions, [1, 1])
+            finally:
+                writer.close()
+
     def test_coherent_reader_pins_wal_snapshot_during_concurrent_commit(self) -> None:
         with TemporaryDirectory() as directory:
             path = Path(directory) / "live.sqlite3"

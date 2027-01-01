@@ -396,8 +396,13 @@ def inventory_coherent_readonly_sqlite(
     for attempt in range(2):
         with ExitStack() as stack:
             try:
+                # With explicit opt-in, first try the strict immutable reader.
+                # A nonempty WAL is rejected before entry and reselected below
+                # with full SHM admission. Never retry after exposing any rows.
                 native_selected = (
-                    (wal.exists() or wal.is_symlink())
+                    (attempt > 0 or not allow_checkpointed_empty_wal
+                     or wal_mutation_admission is None)
+                    and (wal.exists() or wal.is_symlink())
                     and (shm.exists() or shm.is_symlink())
                 )
                 if native_selected:
