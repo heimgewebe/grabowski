@@ -529,6 +529,60 @@ class SQLiteStoreTests(unittest.TestCase):
             finally:
                 writer.close()
 
+    def test_empty_wal_preserves_private_origin(self) -> None:
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "origin.sqlite3"
+            writer = sqlite3.connect(path)
+            try:
+                writer.execute("PRAGMA journal_mode=WAL")
+                writer.execute("CREATE TABLE sample(value INTEGER)")
+                writer.commit()
+                writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+
+                def observe():
+                    return sqlite_store.inventory_coherent_readonly_sqlite(
+                        path, temporary_prefix="unused-", error_type=InventoryChanged,
+                        allow_checkpointed_empty_wal=True,
+                        wal_mutation_admission=lambda: self.fail("unexpected SHM admission"),
+                    )
+
+                with self.subTest(case="trusted_schema"), observe() as reader:
+                    self.assertEqual(reader.execute("PRAGMA trusted_schema").fetchone()[0], 0)
+                connect = sqlite3.connect
+
+                def commit_during_open(*args, **kwargs):
+                    writer.execute("INSERT INTO sample VALUES(42)")
+                    writer.commit()
+                    return connect(*args, **kwargs)
+
+                exposed = []
+                with self.subTest(case="changed_before_yield"), patch.object(
+                    sqlite3, "connect", side_effect=commit_during_open
+                ), self.assertRaises(InventoryChanged):
+                    with observe():
+                        exposed.append(True)
+                self.assertEqual(exposed, [])
+                writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                for target in (path.parent, path, Path(str(path) + "-wal"), Path(str(path) + "-shm")):
+                    mode = stat.S_IMODE(target.stat().st_mode)
+                    try:
+                        with self.subTest(mode=target.name), self.assertRaises(InventoryChanged):
+                            target.chmod(mode | stat.S_IWGRP)
+                            with observe():
+                                self.fail("writable origin exposed")
+                    finally:
+                        target.chmod(mode)
+                with self.subTest(case="late_mode"), self.assertRaises(InventoryChanged):
+                    with observe():
+                        path.parent.chmod(0o770)
+                path.parent.chmod(0o700)
+                os.link(path, path.parent / "other")
+                with self.subTest(case="link"), self.assertRaises(InventoryChanged):
+                    with observe():
+                        self.fail("multiply linked database exposed")
+            finally:
+                writer.close()
+
     def test_coherent_empty_wal_opt_in_and_later_frame(self) -> None:
         with TemporaryDirectory() as directory:
             path = Path(directory) / "opt-in.sqlite3"

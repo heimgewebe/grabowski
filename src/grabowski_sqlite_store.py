@@ -209,18 +209,16 @@ def inventory_readonly_sqlite(
         except OSError as exc:
             raise _changed(error_type, message, cause=exc)
     if not wal_present or empty_wal_identity is not None:
-        before_identity = file_identity(path)
-        connection = sqlite3.connect(
-            path.absolute().as_uri() + "?mode=ro&immutable=1",
-            uri=True,
-            timeout=1,
+        # A checkpoint removes the need to update SHM, not the origin checks.
+        assert_origin = (
+            _wal_origin_guard(path, error_type=error_type, message=message)
+            if shm_identity is not None else None
         )
-        connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA query_only=ON")
-        try:
-            yield connection
-        finally:
-            connection.close()
+        before_identity = file_identity(path)
+
+        def assert_snapshot() -> None:
+            if assert_origin is not None:
+                assert_origin()
             assert_identity(
                 path,
                 before_identity,
@@ -241,6 +239,22 @@ def inventory_readonly_sqlite(
                 )
             elif not allow_wal_copy and (shm_path.exists() or shm_path.is_symlink()):
                 raise _changed(error_type, message)
+
+        connection = sqlite3.connect(
+            path.absolute().as_uri() + "?mode=ro&immutable=1",
+            uri=True,
+            timeout=1,
+        )
+        connection.row_factory = sqlite3.Row
+        try:
+            connection.execute("PRAGMA query_only=ON")
+            if assert_origin is not None:
+                connection.execute("PRAGMA trusted_schema=OFF")
+            assert_snapshot()
+            yield connection
+        finally:
+            connection.close()
+            assert_snapshot()
         return
 
     with tempfile.TemporaryDirectory(prefix=temporary_prefix) as temporary_directory:
@@ -287,21 +301,10 @@ def inventory_readonly_sqlite(
             )
 
 
-@contextmanager
-def inventory_native_wal_readonly_sqlite(
-    path: Path,
-    *,
-    error_type: type[ChangedError],
-    message: str = INVENTORY_CHANGED_MESSAGE,
-) -> Iterator[sqlite3.Connection]:
-    """Read one SQLite WAL transaction, never copy moving WAL bytes.
-
-    Only internal checkout admission uses this mode. A pinned SQLite read
-    transaction gives a consistent table image while legitimate WAL writers
-    continue. All source filenames must already exist as ordinary, singly
-    linked files inside a private directory; SQLite must not create -shm.
-    This is not a same-UID hostile-path-swap or privileged issuer boundary.
-    """
+def _wal_origin_guard(
+    path: Path, *, error_type: type[ChangedError], message: str,
+) -> Callable[[], None]:
+    """Bind the same private directory and file identities for either reader."""
     path = path.absolute()
     directory = path.parent
     wal = Path(str(path) + "-wal")
@@ -342,6 +345,26 @@ def inventory_native_wal_readonly_sqlite(
             ) != expected:
                 raise _changed(error_type, message)
 
+    return assert_origin
+
+
+@contextmanager
+def inventory_native_wal_readonly_sqlite(
+    path: Path,
+    *,
+    error_type: type[ChangedError],
+    message: str = INVENTORY_CHANGED_MESSAGE,
+) -> Iterator[sqlite3.Connection]:
+    """Read one SQLite WAL transaction, never copy moving WAL bytes.
+
+    Only internal checkout admission uses this mode. A pinned SQLite read
+    transaction gives a consistent table image while legitimate WAL writers
+    continue. All source filenames must already exist as ordinary, singly
+    linked files inside a private directory; SQLite must not create -shm.
+    This is not a same-UID hostile-path-swap or privileged issuer boundary.
+    """
+    path = path.absolute()
+    assert_origin = _wal_origin_guard(path, error_type=error_type, message=message)
     connection: sqlite3.Connection | None = None
     try:
         connection = sqlite3.connect(
