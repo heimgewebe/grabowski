@@ -1337,6 +1337,21 @@ class ExternalProgrammingCandidateTests(unittest.TestCase):
             with self.subTest(case=index), self.assertRaises(candidate_tool.CandidateError):
                 candidate_tool.parse_grok_json(reply)
 
+    def test_grok_exact_numeric_agreement_and_cost(self) -> None:
+        envelope = dict(stopReason="EndTurn", num_turns=1, total_cost_usd=0.01,
+                        structuredOutput={"x": [1]}, text='{"x": [1.0]}')
+        valid = json.dumps(envelope)
+        self.assertEqual(candidate_tool.parse_grok_json(valid)[1], {"x": [1]})
+        for bad in (
+            valid.replace("0.01", "-1e-999"),
+            valid.replace("0.01", "9" * 400),
+            valid.replace("[1]", "[9007199254740992.0]").replace("[1.0]", "[9007199254740993.0]"),
+            valid.replace("[1.0]", "[true]"),
+            valid.replace("[1.0]", "[1.00000000000000001]"),
+        ):
+            with self.assertRaises(candidate_tool.CandidateError):
+                candidate_tool.parse_grok_json(bad)
+
     def test_parse_agent_jsonl_extracts_final_text_object(self) -> None:
         candidate = {key: [] for key in (
             "assumptions", "design_invariants", "tradeoffs", "risks",

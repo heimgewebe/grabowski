@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from decimal import Decimal, InvalidOperation
 import hashlib
 import json
 import math
@@ -894,13 +895,28 @@ def _grok_json(raw: str) -> Any:
         value = float(token)
         if not math.isfinite(value):
             raise CandidateError("non-finite Grok JSON number")
+        # Do not let rounding or underflow turn different inputs into one value.
+        exact = Decimal(token)
+        if Decimal(str(value)) != exact or (value.is_integer() and int(value) != exact):
+            raise CandidateError("lossy Grok JSON number")
         return value
 
     try:
         return json.loads(raw, object_pairs_hook=unique_object,
                           parse_constant=finite_number, parse_float=finite_number)
-    except (ValueError, RecursionError) as exc:
+    except (ValueError, InvalidOperation, RecursionError) as exc:
         raise CandidateError("invalid Grok JSON") from exc
+
+
+def _grok_comparable(value: Any) -> Any:
+    """Compare JSON numbers by value, keeping bool distinct from 0 and 1."""
+    if isinstance(value, dict):
+        return {key: _grok_comparable(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_grok_comparable(item) for item in value]
+    if isinstance(value, bool):
+        return (bool, value)  # JSON itself cannot contain tuples.
+    return value
 
 
 def parse_grok_json(stdout: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -924,13 +940,17 @@ def parse_grok_json(stdout: str) -> tuple[dict[str, Any], dict[str, Any]]:
     if not isinstance(text, str):
         raise CandidateError("Grok result has no structured text")
     text_candidate = _grok_json(text)
-    if canonical_json(text_candidate) != canonical_json(candidate):
+    try:
+        matches = _grok_comparable(text_candidate) == _grok_comparable(candidate)
+    except RecursionError as exc:
+        raise CandidateError("Grok JSON nested too deeply") from exc
+    if not matches:
         raise CandidateError("Grok structured text disagrees with structuredOutput")
     total_cost = envelope.get("total_cost_usd")
     if (
         isinstance(total_cost, bool)
         or not isinstance(total_cost, (int, float))
-        or total_cost < 0
+        or not 0 <= total_cost <= sys.float_info.max
     ):
         raise CandidateError("Grok result cost metadata is invalid")
     return envelope, candidate
