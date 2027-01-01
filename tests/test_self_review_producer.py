@@ -19,6 +19,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import grabowski_self_review_execution as execute
 import grabowski_self_review_producer as producer
+import grabowski_agent_workspace as workspace
 
 
 class ServerReviewProducerTests(unittest.TestCase):
@@ -726,6 +727,144 @@ class ServerReviewProducerTests(unittest.TestCase):
         path.write_bytes(b"unrecorded error")
         with self.assertRaisesRegex(execute.ReviewExecutionRejected, "output did not pass"):
             self.seal()
+
+
+class WriterReleaseTests(unittest.TestCase):
+    def setUp(self):
+        self.argv = ["/new/python3", "-m", "grabowski_agent_writer",
+                     "--repository", "/work", "--", "writer", "original"]
+        self.old = ["/old/python3", *self.argv[1:]]
+        self.digest = workspace._task_argv_sha256(self.old)
+        self.task = "a" * 24
+        self.manifest = {"writer_worktree": "/work"}
+        self.recorded = self.enterContext(mock.patch.object(
+            producer, "_candidate_recorded_task_argv", return_value=self.old,
+        ))
+        self.evidence = self.enterContext(mock.patch.object(
+            producer, "_candidate_task_evidence",
+        ))
+
+    def verify(self, **kwargs):
+        return workspace._observed_writer_argv_sha256(
+            self.manifest, self.task, self.argv,
+            expected_digest=self.digest, **kwargs,
+        )
+
+    def legacy(self):
+        manifest = {
+            "writer_worktree": "/work", "tasks": {"writer": self.task},
+            "commands": {"writer": ["writer", "original"]},
+            "expected_base_head": "a" * 40, "writer_branch": "topic",
+            "scope": {"allowed_paths": ["one.py"]},
+        }
+        self.enterContext(mock.patch.object(
+            workspace, "_role_receipt_path", return_value=Path("/receipt"),
+        ))
+        self.old = workspace._writer_task_argv(manifest, python_executable="/old/python3")
+        self.recorded.return_value = self.old
+        self.digest = workspace._task_argv_sha256(self.old)
+        manifest["collection"] = {"writer_task": {
+            "task_id": self.task, "argv_sha256": self.digest,
+        }}
+        return manifest
+
+    def test_legacy_history_with_verified_outcome(self):
+        manifest = self.legacy()
+        self.assertEqual(workspace._writer_attempts(manifest)[0]["task_argv_sha256"], self.digest)
+        self.assertEqual(workspace._effective_writer_attempt(manifest)["task_argv_sha256"], self.digest)
+
+    def test_legacy_unavailable_history_is_visible_but_not_usable(self):
+        manifest = self.legacy()
+        for source in (self.recorded, self.evidence):
+            with self.subTest(source=source):
+                source.side_effect = ValueError("unavailable")
+                attempt = workspace._writer_attempts(manifest)[0]
+                self.assertEqual(attempt["task_id"], self.task)
+                self.assertIsNone(attempt["task_argv_sha256"])
+                with self.assertRaises(workspace.AgentWorkspaceError):
+                    workspace._effective_writer_attempt(manifest)
+                source.side_effect = None
+
+    def test_reuse_keeps_all_runtime_mismatches(self):
+        manifest = self.legacy()
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        plan = {"workspace_id": "test", "resources": {"owner_id": "owner", "lease_keys": []},
+                "session_name": "session"}
+        fingerprint = workspace._sha256_json(plan)
+        manifest.update(plan, schema_version=workspace.SCHEMA_VERSION,
+                        plan_sha256=fingerprint, pane_ids={})
+        task = {"task_id": self.task, "state": "completed", "cwd": "/work",
+                "host": workspace.AGENT_WORKSPACE_TASK_HOST, "argv_sha256": self.digest}
+        for name, result in (
+            ("_optional_state", None), ("_plan_from_manifest", plan),
+            ("_create_completion_errors", []), ("_lane_backed", False),
+            ("_lane_binding_status", {"valid": True}), ("_tmux_has_session", True),
+            ("_tmux_pane_ids", set()), ("_task_public", task),
+            ("_writer_create_identity", {"writer_branch_matches": True,
+                                         "writer_head": manifest["expected_base_head"]}),
+        ):
+            stub = self.enterContext(mock.patch.object(workspace, name, return_value=result))
+            if name == "_optional_state":
+                stub.side_effect = lambda path: manifest if path.name == "manifest.json" else None
+        self.enterContext(mock.patch.object(workspace.resources, "list_resources", return_value=[]))
+
+        def errors():
+            result = workspace._existing_workspace_response(
+                directory=directory, plan=plan, plan_sha256=fingerprint,
+            )
+            self.assertFalse(result["idempotent"])
+            return set(result["runtime_errors"])
+
+        task["argv_sha256"] = "0" * 64
+        self.assertEqual(errors(), {"writer_task_argv_mismatch"})
+        task["argv_sha256"] = self.digest
+        self.evidence.side_effect = ValueError("untrusted")
+        self.assertEqual(errors(), {"writer_task_argv_mismatch"})
+        task.update(host="other", cwd="/different")
+        self.assertEqual(errors(), {"writer_task_argv_mismatch", "writer_task_host_mismatch",
+                                    "writer_task_cwd_mismatch"})
+
+    def test_completed_original(self):
+        before = self.argv.copy()
+        self.assertEqual(self.verify(), self.digest)
+        self.assertEqual(self.argv, before)
+        self.recorded.assert_called_once_with(self.task, module="grabowski_agent_writer")
+        self.evidence.assert_called_once_with(self.task, self.digest, Path("/work"))
+
+    def test_different_command_or_scope(self):
+        for index in (2, 4, 7):
+            with self.subTest(index=index), mock.patch.object(
+                self, "argv", self.argv[:index] + ["changed"] + self.argv[index + 1:],
+            ):
+                with self.assertRaises(workspace.AgentWorkspaceError):
+                    self.verify()
+        self.evidence.assert_not_called()
+
+    def test_wrong_digest(self):
+        self.digest = "0" * 64
+        with self.assertRaises(workspace.AgentWorkspaceError):
+            self.verify()
+        self.evidence.assert_not_called()
+
+    def test_missing_or_untrusted_outcome(self):
+        self.evidence.side_effect = ValueError("unverified")
+        with self.assertRaises(workspace.AgentWorkspaceError):
+            self.verify()
+
+    def test_missing_server_record(self):
+        self.recorded.side_effect = OSError("no record")
+        with self.assertRaises(workspace.AgentWorkspaceError):
+            self.verify()
+        self.evidence.assert_not_called()
+
+    def test_independent_explicit_interpreter_never_overridden(self):
+        self.assertEqual(self.verify(pinned=self.argv[0]), workspace._task_argv_sha256(self.argv))
+        self.recorded.assert_not_called()
+
+    def test_no_read_for_same_release(self):
+        self.digest = workspace._task_argv_sha256(self.argv)
+        self.assertEqual(self.verify(), self.digest)
+        self.recorded.assert_not_called()
 
 
 if __name__ == "__main__":
