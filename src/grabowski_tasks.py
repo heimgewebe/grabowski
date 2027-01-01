@@ -11556,6 +11556,23 @@ def _direct_route_scope(cwd: str, host: str, head: str) -> dict[str, Any]:
     return scope if observed == head else {"excluded": "checkout_revision_mismatch"}
 
 
+def _verified_collected_exit(binding: dict[str, Any], observation: dict[str, Any]) -> bool:
+    """A missing unit can only prove success through its bound journal result."""
+    proof = observation.get("exit_evidence")
+    return (
+        isinstance(proof, dict) and observation.get("state") == "completed"
+        and proof.get("source") == "systemd-journal-terminal-v1"
+        and proof.get("unit") == binding["authoritative_unit"]
+        and proof.get("argv_sha256") == binding["argv_sha256"]
+        and isinstance(proof.get("invocation_id"), str)
+        and re.fullmatch(r"[0-9a-f]{32}", proof["invocation_id"]) is not None
+        and all(isinstance(proof.get(key), str) for key in ("service_result", "exit_code", "exit_status"))
+        and _classify_terminal_result(
+            proof.get("service_result"), proof.get("exit_code"), proof.get("exit_status")
+        ) == "completed"
+    )
+
+
 def _verified_direct_exit(row: dict[str, Any]) -> bool:
     observation = json.loads(row["last_observation_json"])
     unit = row["authoritative_unit"]
@@ -11564,14 +11581,8 @@ def _verified_direct_exit(row: dict[str, Any]) -> bool:
     properties = observation.get("properties") or {}
     if "exit_evidence" in observation:
         # Never fall back from an invalid journal proof to manager properties.
-        proof = observation["exit_evidence"]
-        return (
-            isinstance(proof, dict) and properties.get("LoadState") == "not-found"
-            and proof.get("source") == "systemd-journal-terminal-v1"
-            and proof.get("unit") == unit and proof.get("argv_sha256") == row["argv_sha256"]
-            and _classify_terminal_result(
-                proof.get("service_result"), proof.get("exit_code"), proof.get("exit_status")
-            ) == "completed"
+        return properties.get("LoadState") == "not-found" and _verified_collected_exit(
+            row, observation
         )
     probe = observation.get("probe") or {}
     return (
