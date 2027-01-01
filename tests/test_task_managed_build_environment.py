@@ -218,6 +218,34 @@ class ManagedCargoTaskEnvironmentTests(unittest.TestCase):
         with patch.object(sys, "executable", str(python)):
             self._assert_unsafe_pair(launcher, resolver)
 
+    def test_nixos_profile_launchers_only_identify_the_bound_generation(self) -> None:
+        python, resolver = self._nix_pair()
+        profile = Path("/nix/var/nix/profiles/grabowski-operator")
+        for entry in ("python3", "grabowski-operator"):
+            launcher = profile / "bin" / entry
+            with (
+                self.subTest(entry=entry),
+                patch.object(sys, "executable", str(launcher)),
+                patch.object(tasks, "GRABOWSKI_RUNTIME_PYTHON", launcher),
+            ):
+                _, calls = self._bind(["cargo", "test"], native_pair=True)
+                self.assertEqual(calls[0][:6], [str(python), "-E", "-s", "-S", "-B", str(resolver)])
+        with patch.object(sys, "executable", str(python)):
+            self._assert_unsafe_pair(profile / "bin/grabowski-operator", resolver)
+        real_resolve = Path.resolve
+        observed = []
+
+        def switch(path, *args, **kwargs):
+            if path == profile:
+                observed.append(path)
+                if len(observed) > 1:
+                    return Path("/nix/store/different-generation")
+            return real_resolve(path, *args, **kwargs)
+
+        with patch.object(Path, "resolve", switch):
+            self._assert_unsafe_pair(profile / "bin/python3", resolver)
+        self.assertEqual(observed, [profile, profile])
+
     def test_nixos_rejects_replaceable_runtime_paths(self) -> None:
         python, resolver = self._nix_pair()
         for role, original in (("python", python), ("resolver", resolver)):

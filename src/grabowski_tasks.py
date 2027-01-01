@@ -3721,7 +3721,8 @@ def _nixos_cargo_pair() -> tuple[Path, Path] | None:
         return None
     unsafe = "Managed-build resolver runtime is unsafe"
     system = Path("/run/current-system").resolve(strict=True)
-    serving = Path("/nix/var/nix/profiles/grabowski-operator").resolve(strict=True)
+    profile = Path("/nix/var/nix/profiles/grabowski-operator")
+    serving = profile.resolve(strict=True)
     store = Path("/nix/store")
     if system.parent != store or serving.parent != store:
         raise RuntimeError(unsafe)
@@ -3730,8 +3731,15 @@ def _nixos_cargo_pair() -> tuple[Path, Path] | None:
         raise RuntimeError(unsafe)
     # The Nix wrapper sets argv[0] to the service name via exec -a.
     # This spelling is only an identity check. Never execute it.
-    if GRABOWSKI_RUNTIME_PYTHON not in (python, serving / "bin/python3") and not (
-        GRABOWSKI_RUNTIME_PYTHON == Path(sys.executable) == serving / "bin/grabowski-operator"
+    runtime = GRABOWSKI_RUNTIME_PYTHON
+    if runtime in (profile / "bin/python3", profile / "bin/grabowski-operator"):
+        # A stable profile name is valid only for the exact generation above.
+        if profile.resolve(strict=True) != serving:
+            raise RuntimeError(unsafe)
+        runtime = serving / "bin" / runtime.name
+    if runtime not in (python, serving / "bin/python3") and not (
+        runtime == serving / "bin/grabowski-operator"
+        and GRABOWSKI_RUNTIME_PYTHON == Path(sys.executable)
     ):
         raise RuntimeError(unsafe)
     # This unit exposes the installed full bundle, including the policy.
