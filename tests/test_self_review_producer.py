@@ -11,7 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 import time
 import unittest
 from unittest import mock
@@ -731,16 +731,18 @@ class ServerReviewProducerTests(unittest.TestCase):
 
 class WriterReleaseTests(unittest.TestCase):
     def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
         self.argv = ["/new/python3", "-m", "grabowski_agent_writer",
                      "--repository", "/work", "--", "writer", "original"]
         self.old = ["/old/python3", *self.argv[1:]]
         self.digest = workspace._task_argv_sha256(self.old)
         self.task = "a" * 24
         self.manifest = {"writer_worktree": "/work"}
-        self.recorded = self.enterContext(mock.patch.object(
+        self.recorded = self.stack.enter_context(mock.patch.object(
             producer, "_candidate_recorded_task_argv", return_value=self.old,
         ))
-        self.evidence = self.enterContext(mock.patch.object(
+        self.evidence = self.stack.enter_context(mock.patch.object(
             producer, "_candidate_task_evidence",
         ))
 
@@ -757,7 +759,7 @@ class WriterReleaseTests(unittest.TestCase):
             "expected_base_head": "a" * 40, "writer_branch": "topic",
             "scope": {"allowed_paths": ["one.py"]},
         }
-        self.enterContext(mock.patch.object(
+        self.stack.enter_context(mock.patch.object(
             workspace, "_role_receipt_path", return_value=Path("/receipt"),
         ))
         self.old = workspace._writer_task_argv(manifest, python_executable="/old/python3")
@@ -787,7 +789,7 @@ class WriterReleaseTests(unittest.TestCase):
 
     def test_reuse_keeps_all_runtime_mismatches(self):
         manifest = self.legacy()
-        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        directory = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         plan = {"workspace_id": "test", "resources": {"owner_id": "owner", "lease_keys": []},
                 "session_name": "session"}
         fingerprint = workspace._sha256_json(plan)
@@ -803,10 +805,10 @@ class WriterReleaseTests(unittest.TestCase):
             ("_writer_create_identity", {"writer_branch_matches": True,
                                          "writer_head": manifest["expected_base_head"]}),
         ):
-            stub = self.enterContext(mock.patch.object(workspace, name, return_value=result))
+            stub = self.stack.enter_context(mock.patch.object(workspace, name, return_value=result))
             if name == "_optional_state":
                 stub.side_effect = lambda path: manifest if path.name == "manifest.json" else None
-        self.enterContext(mock.patch.object(workspace.resources, "list_resources", return_value=[]))
+        self.stack.enter_context(mock.patch.object(workspace.resources, "list_resources", return_value=[]))
 
         def errors():
             result = workspace._existing_workspace_response(
