@@ -739,12 +739,23 @@ def _prior_diagnostic_check(knowledge: dict[str, Any] | None, *, task_id: str = 
     return ""
 
 
+def _host_readiness_hint(intent: str) -> str:
+    """Describe the existing handoff. Never run a probe while preparing advice."""
+    return (
+        f"Resolve {intent} via grabowski_host_capability_resolve. For a resolved doctor "
+        "use the authorized host grabowski_terminal_run with resolved_locator.repository "
+        "as cwd and entryArgvPrefix + [readinessOperation]. Reuse current host evidence. "
+        "If unavailable, return the resolved check to the operator. A sandbox result "
+        "cannot establish host readiness. "
+    )
+
+
 def _diagnostic_practice(
     repo: str, subject_component: str, *, knowledge: dict[str, Any] | None = None, task_id: str = "",
 ) -> dict[str, Any]:
     """Offer one scoped next observation. Never probe a host from bootstrap."""
-    # Match component tokens, not substrings or free-form user instructions.
-    tokens = set(subject_component.casefold().replace("_", "-").replace(".", "-").split("-"))
+    # Match complete words in short component labels. Keep the original history selector.
+    tokens = set(re.findall(r"[^\W_]+", subject_component.casefold()))
     focus = repo.casefold().removeprefix("heimgewebe/")
     if tokens & {"bureau", "lease", "queue"}:
         focus = "bureau"
@@ -794,8 +805,8 @@ def _diagnostic_practice(
         )
     elif tokens & {"asr", "transcribe", "transcription", "transkription", "transkribiere", "transkribieren", "sprachnachricht"} or {"speech", "to", "text"} <= tokens:
         next_step = (
-            "For audio.transcribe use grabowski_host_capability_resolve, then the returned "
-            "entryArgvPrefix with doctor. With ready local policy and authorized audio use "
+            _host_readiness_hint("audio.transcribe")
+            + "With ready local policy and authorized audio use "
             "the declared transcribe operation. No new environment, download or cloud fallback."
         )
     elif tokens & {"audio", "pipewire", "xrun"}:
@@ -829,10 +840,12 @@ def _diagnostic_practice(
             "thread stacks before the job limit. For closure growth use nvd diff then nix why-depends."
         )
     elif tokens & {"display", "bildschirm", "monitor"}:
-        next_step = "Resolve display.outputs and check its doctor and active session before any authorized change."
-    elif tokens & {"dateitransfer", "transfer", "taildrop"}:
+        next_step = _host_readiness_hint("display.outputs") + "Verify the active session before any authorized change."
+    elif tokens & {"netdata", "systemdiagnostik"} or {"host", "diagnostics"} <= tokens:
+        next_step = _host_readiness_hint("host.diagnostics") + "Inspect partial snapshot errors before concluding health."
+    elif tokens & {"dateitransfer", "transfer", "taildrop"} or {"datei", "übertragen"} <= tokens:
         next_step = "Check endpoints and transferPolicy for mobile handoff. Verify delivery before any resend."
-    elif tokens & {"modellwahl", "assist"}:
+    elif tokens & {"modellwahl", "modellroute", "assist"}:
         next_step = "Check provider.assist for advice or grabowski_coding_agent_route for coding. Verify quota before use."
     elif focus == "bureau":
         next_step = (
@@ -847,7 +860,7 @@ def _diagnostic_practice(
         )
     elif focus == "digitalisierer":
         next_step = (
-            ("For OCR resolve document.ocr and check its doctor. " if "ocr" in tokens else "")
+            (_host_readiness_hint("document.ocr") if "ocr" in tokens else "")
             + "Compare input metadata, stage timing and output quality on the same sample. "
             "Use nvidia-smi before profiling a suspected GPU stage."
         )

@@ -101,6 +101,32 @@ class AgentBootstrapTests(unittest.TestCase):
             self.assertIn(needle, module._diagnostic_practice("heim-pc", key)["next_observation"])
         self.assertIn("Transkribiere=audio.transcribe", module.REUSE_BEFORE_BUILD["selection_hint"])
 
+    def test_multiword_host_labels_use_the_actual_execution_context(self) -> None:
+        module = self.load_module()
+        for label, expected in (
+            ("Transkribiere diese deutsche Aufnahme", "audio.transcribe"),
+            ("Sprachnachricht, bitte transkribieren!", "audio.transcribe"),
+            ("Bitte OCR prüfen.", "document.ocr"),
+            ("Status der Systemdiagnostik", "host.diagnostics"),
+            ("Netdata auf dem Heim-PC", "host.diagnostics"),
+            ("Zweiten Bildschirm prüfen", "display.outputs"),
+            ("Datei übertragen", "transferPolicy"),
+            ("Modellroute prüfen", "grabowski_coding_agent_route"),
+            ("Transkription: Antwort verloren", "operation_identity"),
+            ("ASR – response lost", "operation_identity"),
+            ("OCR: Timeout", "worker exit"),
+            ("keinOCRwort", "actual worker context"),
+        ):
+            with self.subTest(label=label):
+                step = module._diagnostic_practice("heim-pc", label)["next_observation"]
+                self.assertIn(expected, step)
+                if expected in {"audio.transcribe", "document.ocr", "host.diagnostics", "display.outputs"}:
+                    for part in ("grabowski_host_capability_resolve", "grabowski_terminal_run",
+                                 "readinessOperation", "entryArgvPrefix", "sandbox"):
+                        self.assertIn(part, step)
+                if expected in {"operation_identity", "worker exit"}:
+                    self.assertNotIn("grabowski_terminal_run", step)
+
     def test_lost_reply_precedes_host_operations(self) -> None:
         module = self.load_module()
         for component in (
