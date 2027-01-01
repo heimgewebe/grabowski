@@ -6463,7 +6463,9 @@ def _needs_scope_preview(intent, acquisition):
     if (row["owner_id"] != intent["lease_owner_id"]
             or row["purpose"] != original["purpose"]):
         raise BureauPickupError("orphan-recovery-lease-history-drift")
-    return row["metadata_sha256"] != original["metadata_sha256"]
+    # Even with identical metadata, expiry requires a new generation.
+    return (row["expires_at_unix"] <= resources._now()
+            or row["metadata_sha256"] != original["metadata_sha256"])
 
 
 def resume_interactive_orphan(

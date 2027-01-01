@@ -3048,13 +3048,24 @@ class BureauPickupTests(unittest.TestCase):
     def test_expired_same_scope_native_transport_and_lost_reply(self):
         self._exercise_scope_transport(["host:test", "path:/tmp/orphan-scope"], mixed=False)
 
+    def test_expired_implicit_guard_with_original_metadata_uses_preview(self):
+        self._exercise_scope_transport(
+            [f"repo:{self.root / 'repository'}"], mixed=True, retained=True,
+        )
+
     def test_orphan_scope_keeps_existing_singleton_history(self):
         key = f"repo:{self.root / 'repository'}"
         fixture = self.orphan_recovery_fixture(keys=[key])
         row = fixture["acquisition"]["leases"][0]
         with mock.patch.object(pickup, "_persisted_resource_lease", return_value=row):
             self.assertTrue(pickup._scope_recovery_keys_supported(fixture["intent"]))
-            self.assertFalse(pickup._needs_scope_preview(fixture["intent"], fixture["acquisition"]))
+            with mock.patch.object(pickup.resources, "_now", return_value=row["expires_at_unix"] - 1):
+                self.assertFalse(pickup._needs_scope_preview(fixture["intent"], fixture["acquisition"]))
+            with mock.patch.object(pickup.resources, "_now", return_value=row["expires_at_unix"]):
+                self.assertTrue(pickup._needs_scope_preview(fixture["intent"], fixture["acquisition"]))
+            with mock.patch.dict(row, owner_id="foreign", expires_at_unix=1):
+                with self.assertRaisesRegex(pickup.BureauPickupError, "lease-history-drift"):
+                    pickup._needs_scope_preview(fixture["intent"], fixture["acquisition"])
         # Acquisition committed, process lost before its generation journal.
         successor = {**row, "metadata_sha256": "e" * 64, "expires_at_unix": 50}
         with mock.patch.object(pickup, "_persisted_resource_lease", return_value=successor):
@@ -3278,7 +3289,7 @@ class BureauPickupTests(unittest.TestCase):
         keys = [f"path:{self.root}/repository/{name}" for name in ("a.py", "z.py")]
         self._exercise_scope_transport(keys, mixed=False, additive=True)
 
-    def _exercise_scope_transport(self, keys, *, mixed, additive=False):
+    def _exercise_scope_transport(self, keys, *, mixed, additive=False, retained=False):
         f = self.orphan_recovery_fixture(keys=keys, file_scope=additive)
         prior, status = f["intent"], f["orphaned"]
         status["lease"] = {"status": "terminal-released-or-expired"}
@@ -3443,9 +3454,14 @@ class BureauPickupTests(unittest.TestCase):
                               side_effect=lambda *a, **k: active if len(calls) == 3 else status),
             mock.patch.object(pickup.bureau, "_invoke_bureau", side_effect=invoke),
             mock.patch.object(pickup.resources, "inspect_resources", return_value=live),
-            mock.patch.object(pickup, "_persisted_resource_lease", side_effect=live.get),
+            mock.patch.object(
+                pickup, "_persisted_resource_lease",
+                side_effect=lambda key: live.get(key, {
+                    **f["acquisition"]["leases"][0], "expires_at_unix": 50,
+                }) if retained else live.get(key),
+            ),
             mock.patch.object(pickup.resources, "inspect_resource",
-                              side_effect=lambda key: leases[keys.index(key)]),
+                              side_effect=lambda key: live.get(key) if retained else leases[keys.index(key)]),
             mock.patch.object(pickup.resources, "acquire_resources", side_effect=acquire) as effect,
             mock.patch.object(pickup.resources, "rebind_same_owner_resources") as rebind,
         ):

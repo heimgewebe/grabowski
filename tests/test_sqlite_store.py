@@ -529,6 +529,143 @@ class SQLiteStoreTests(unittest.TestCase):
             finally:
                 writer.close()
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux service launcher")
+    def test_empty_wal_header_ignores_service_argv0(self) -> None:
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "service.sqlite3"
+            writer = sqlite3.connect(path)
+            try:
+                writer.execute("PRAGMA journal_mode=WAL")
+                writer.execute("CREATE TABLE sample(value INTEGER)")
+                writer.execute("INSERT INTO sample VALUES(42)")
+                writer.commit()
+                writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                # exec -a changes sys.executable to a service wrapper, not Python.
+                launcher = str(Path(directory) / "not-a-python-launcher")
+                with patch.object(sys, "executable", launcher):
+                    with sqlite_store.inventory_coherent_readonly_sqlite(
+                        path, temporary_prefix="unused-", error_type=InventoryChanged,
+                        allow_checkpointed_empty_wal=True,
+                        wal_mutation_admission=lambda: self.fail("unexpected SHM admission"),
+                    ) as reader:
+                        self.assertEqual(reader.execute("SELECT value FROM sample").fetchone()[0], 42)
+            finally:
+                writer.close()
+
+    def test_empty_sidecars_do_not_prove_wal_mode(self) -> None:
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "other.sqlite3"
+            writer = sqlite3.connect(path)
+            try:
+                self.assertEqual(writer.execute("PRAGMA journal_mode=DELETE").fetchone()[0], "delete")
+                writer.execute("CREATE TABLE sample(value INTEGER)")
+                writer.commit()
+            finally:
+                writer.close()
+            for suffix in ("-wal", "-shm"):
+                Path(str(path) + suffix).touch(mode=0o600)
+            exposed = []
+            with self.assertRaises(InventoryChanged):
+                with sqlite_store.inventory_coherent_readonly_sqlite(
+                    path, temporary_prefix="unused-", error_type=InventoryChanged,
+                    allow_checkpointed_empty_wal=True,
+                    wal_mutation_admission=lambda: self.fail("unexpected SHM admission"),
+                ):
+                    exposed.append(True)
+            self.assertEqual(exposed, [])
+
+    def test_empty_wal_preserves_private_origin(self) -> None:
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "origin.sqlite3"
+            writer = sqlite3.connect(path)
+            try:
+                writer.execute("PRAGMA journal_mode=WAL")
+                writer.execute("CREATE TABLE sample(value INTEGER)")
+                writer.commit()
+                writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+
+                def observe():
+                    return sqlite_store.inventory_coherent_readonly_sqlite(
+                        path, temporary_prefix="unused-", error_type=InventoryChanged,
+                        allow_checkpointed_empty_wal=True,
+                        wal_mutation_admission=lambda: self.fail("unexpected SHM admission"),
+                    )
+
+                with self.subTest(case="trusted_schema"), observe() as reader:
+                    self.assertEqual(reader.execute("PRAGMA trusted_schema").fetchone()[0], 0)
+                connect = sqlite3.connect
+
+                def commit_during_open(*args, **kwargs):
+                    writer.execute("INSERT INTO sample VALUES(42)")
+                    writer.commit()
+                    return connect(*args, **kwargs)
+
+                exposed = []
+                with self.subTest(case="changed_before_yield"), patch.object(
+                    sqlite3, "connect", side_effect=commit_during_open
+                ), self.assertRaises(InventoryChanged):
+                    with observe():
+                        exposed.append(True)
+                self.assertEqual(exposed, [])
+                writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                for target in (path.parent, path, Path(str(path) + "-wal"), Path(str(path) + "-shm")):
+                    mode = stat.S_IMODE(target.stat().st_mode)
+                    try:
+                        with self.subTest(mode=target.name), self.assertRaises(InventoryChanged):
+                            target.chmod(mode | stat.S_IWGRP)
+                            with observe():
+                                self.fail("writable origin exposed")
+                    finally:
+                        target.chmod(mode)
+                with self.subTest(case="late_mode"), self.assertRaises(InventoryChanged):
+                    with observe():
+                        path.parent.chmod(0o770)
+                path.parent.chmod(0o700)
+                os.link(path, path.parent / "other")
+                with self.subTest(case="link"), self.assertRaises(InventoryChanged):
+                    with observe():
+                        self.fail("multiply linked database exposed")
+            finally:
+                writer.close()
+
+    def test_coherent_empty_wal_opt_in_and_later_frame(self) -> None:
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "opt-in.sqlite3"
+            writer = sqlite3.connect(path)
+            try:
+                writer.execute("PRAGMA journal_mode=WAL")
+                writer.execute("CREATE TABLE sample(value INTEGER)")
+                writer.execute("INSERT INTO sample VALUES(1)")
+                writer.commit()
+                writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                admissions = []
+
+                def observe(opt_in=True):
+                    return sqlite_store.inventory_coherent_readonly_sqlite(
+                        path, temporary_prefix="unused-", error_type=InventoryChanged,
+                        allow_checkpointed_empty_wal=opt_in,
+                        wal_mutation_admission=lambda: admissions.append(1),
+                    )
+
+                with observe() as reader:
+                    self.assertEqual(reader.execute("SELECT value FROM sample").fetchone()[0], 1)
+                self.assertEqual(admissions, [])
+                with observe(False):
+                    pass
+                self.assertEqual(admissions, [1])
+
+                with self.assertRaises(InventoryChanged):
+                    with observe() as reader:
+                        reader.execute("SELECT value FROM sample").fetchall()
+                        writer.execute("INSERT INTO sample VALUES(2)")
+                        writer.commit()
+                self.assertEqual(admissions, [1])
+                with observe() as reader:
+                    self.assertEqual(reader.execute("SELECT sum(value) FROM sample").fetchone()[0], 3)
+                self.assertEqual(admissions, [1, 1])
+            finally:
+                writer.close()
+
     def test_coherent_reader_pins_wal_snapshot_during_concurrent_commit(self) -> None:
         with TemporaryDirectory() as directory:
             path = Path(directory) / "live.sqlite3"
