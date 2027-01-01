@@ -742,11 +742,13 @@ def _prior_diagnostic_check(knowledge: dict[str, Any] | None, *, task_id: str = 
 def _host_readiness_hint(intent: str) -> str:
     """Describe the existing handoff. Never run a probe while preparing advice."""
     return (
-        f"Resolve {intent} via grabowski_host_capability_resolve. For a resolved doctor "
-        "use the authorized host grabowski_terminal_run with resolved_locator.repository "
-        "as cwd and entryArgvPrefix + [readinessOperation]. Reuse current host evidence. "
-        "If unavailable, return the resolved check to the operator. A sandbox result "
-        "cannot establish host readiness. "
+        f"Resolve {intent} via grabowski_host_capability_resolve on the target. "
+        "Only for a resolved, authorized read use host grabowski_terminal_run. "
+        "When declared, use resolved_locator.readinessArgv unchanged, without requiring "
+        "repository or readinessOperation. Otherwise for a declared doctor use "
+        "entryArgvPrefix + [readinessOperation] with the declared repository as cwd. "
+        "Reuse current host evidence. If access or fields are missing, hand back the "
+        "resolved check to the operator. A sandbox result cannot establish host readiness. "
     )
 
 

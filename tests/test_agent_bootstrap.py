@@ -127,6 +127,18 @@ class AgentBootstrapTests(unittest.TestCase):
                 if expected in {"operation_identity", "worker exit"}:
                     self.assertNotIn("grabowski_terminal_run", step)
 
+    def test_commonserver_diagnostics_keep_the_complete_readiness_command(self) -> None:
+        import json
+
+        contract = json.loads((ROOT / "config/commonserver-operator-entry.v1.json").read_text())
+        locator = contract["capabilityLocators"]["nativeDiagnostics"]
+        self.assertTrue(locator["readinessArgv"])
+        self.assertNotIn("readinessOperation", locator)
+        step = self.load_module()._diagnostic_practice("commonserver", "host.diagnostics")["next_observation"]
+        self.assertIn("readinessArgv unchanged", step)
+        self.assertLess(step.index("readinessArgv"), step.index("entryArgvPrefix"))
+        self.assertNotIn(locator["readinessArgv"][0], step)
+
     def test_lost_reply_precedes_host_operations(self) -> None:
         module = self.load_module()
         for component in (
