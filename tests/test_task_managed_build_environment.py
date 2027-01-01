@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
+from contextlib import nullcontext
 import subprocess
 import sys
 import tempfile
@@ -89,6 +91,8 @@ class ManagedCargoTaskEnvironmentTests(unittest.TestCase):
         backend: str = "systemd-user",
         cargo_lock: bool = True,
         payload: dict | None = None,
+        forbid_run: bool = False,
+        native_pair: bool = False,
     ) -> tuple[list[str], list[list[str]]]:
         lock = self.root / "Cargo.lock"
         if cargo_lock:
@@ -99,13 +103,18 @@ class ManagedCargoTaskEnvironmentTests(unittest.TestCase):
         invocations: list[list[str]] = []
 
         def fake_run(argv, **kwargs):
+            if forbid_run:
+                self.fail("unsafe runtime reached the resolver execution boundary")
             invocations.append(list(argv))
             profile = argv[argv.index("--profile") + 1]
             resolved = self._payload(profile=profile) if payload is None else payload
             return {"returncode": 0, "stdout": json.dumps(resolved), "stderr": ""}
 
         with (
-            patch.object(tasks, "MANAGED_BUILD_RESOLVER", self.resolver),
+            (nullcontext() if native_pair else
+             patch.object(tasks, "_nixos_cargo_pair", return_value=None, create=True)),
+            (nullcontext() if native_pair else
+             patch.object(tasks, "MANAGED_BUILD_RESOLVER", self.resolver)),
             patch.object(tasks, "MANAGED_CARGO_CACHE_ROOT", self.cache_root),
             patch.object(tasks, "MANAGED_CARGO_LOCK_ROOT", self.lock_root),
             patch.object(tasks, "_local_git_root", return_value=self.root),
@@ -141,6 +150,118 @@ class ManagedCargoTaskEnvironmentTests(unittest.TestCase):
         with patch.object(tasks, "GRABOWSKI_RUNTIME_PYTHON", Path(sys.executable)):
             _, invocations = self._bind(["cargo", "test"])
         self.assertEqual(invocations[0][0], str(resolved))
+
+    def _assert_store_file(self, path: Path) -> None:
+        store = Path("/nix/store")
+        self.assertEqual(path, path.resolve(strict=True))
+        self.assertTrue(path.is_file())
+        parts = path.relative_to(store).parts
+        self.assertGreaterEqual(len(parts), 2)
+        self.assertRegex(parts[0], r"^[0-9abcdfghijklmnpqrsvwxyz]{32}-.+$")
+        while path != store:
+            metadata = path.stat()
+            self.assertEqual(metadata.st_uid, 0, str(path))
+            self.assertEqual(metadata.st_mode & 0o222, 0, str(path))
+            path = path.parent
+
+    def _nix_pair(self) -> tuple[Path, Path]:
+        if not Path("/run/current-system").is_symlink():
+            self.skipTest("NixOS generation required")
+        profile = Path("/nix/var/nix/profiles/grabowski-operator").resolve(strict=True)
+        python = (profile / "bin/python3").resolve(strict=True)
+        self.assertEqual(python, Path("/proc/self/exe").resolve(strict=True))
+        system = Path("/run/current-system").resolve(strict=True)
+        closure = subprocess.check_output(
+            [str(system / "sw/bin/nix-store"), "-qR", str(system)],
+            env={"PATH": str(system / "sw/bin")}, timeout=30, text=True,
+        ).splitlines()
+        bundles = [Path(p) for p in closure if p.endswith("-heim-pc-browser-managed-build")]
+        self.assertEqual(len(bundles), 1)
+        resolver = bundles[0] / "scripts/managed_build.py"
+        self._assert_store_file(python)
+        self._assert_store_file(resolver)
+        self._assert_store_file(bundles[0] / "config/managed-build.v1.json")
+        self._assert_store_file(resolver.with_name("storage_inventory.py"))
+        return python, resolver
+
+    def test_nixos_serving_pair_binds_managed_cargo(self) -> None:
+        python, resolver = self._nix_pair()
+        result, calls = self._bind(["cargo", "test"], native_pair=True)
+        self.assertEqual(calls, [[
+            str(python), "-E", "-s", "-S", "-B", str(resolver), "prepare-environment",
+            "--repo", str(self.root), "--tool", "cargo", "--profile", "test", "--executable", "cargo",
+        ]])
+        self.assertEqual(result, [
+            tasks.FLOCK_EXECUTABLE, "--shared", str(self.lock_path),
+            "/usr/bin/env", f"CARGO_TARGET_DIR={self.target_dir}", "cargo", "test",
+        ])
+
+    def _assert_unsafe_pair(self, python: Path, resolver: Path) -> None:
+        with (
+            patch.object(tasks, "GRABOWSKI_RUNTIME_PYTHON", python),
+            patch.object(tasks, "MANAGED_BUILD_RESOLVER", resolver),
+            self.assertRaisesRegex(RuntimeError, "resolver runtime is unsafe"),
+        ):
+            self._bind(["cargo", "test"], forbid_run=True, native_pair=True)
+
+    def test_nixos_service_launcher_binds_process_image(self) -> None:
+        python, resolver = self._nix_pair()
+        profile = Path("/nix/var/nix/profiles/grabowski-operator").resolve(strict=True)
+        launcher = profile / "bin/grabowski-operator"
+        self.assertTrue(launcher.is_file())
+        with (
+            patch.object(sys, "executable", str(launcher)),
+            patch.object(tasks, "GRABOWSKI_RUNTIME_PYTHON", launcher),
+        ):
+            _, calls = self._bind(["cargo", "test"], native_pair=True)
+            self.assertEqual(calls[0][:6], [str(python), "-E", "-s", "-S", "-B", str(resolver)])
+        with patch.object(sys, "executable", str(python)):
+            self._assert_unsafe_pair(launcher, resolver)
+
+    def test_nixos_rejects_replaceable_runtime_paths(self) -> None:
+        python, resolver = self._nix_pair()
+        for role, original in (("python", python), ("resolver", resolver)):
+            directory = Path(self.temporary.name) / role
+            directory.mkdir()
+            link = directory / original.name
+            link.symlink_to(original)
+            alias = directory / "alias"
+            alias.symlink_to(original.parent, target_is_directory=True)
+            copy = directory / "copy" / original.name
+            copy.parent.mkdir()
+            shutil.copyfile(original, copy)
+            readonly = directory / "readonly" / original.name
+            readonly.parent.mkdir()
+            shutil.copyfile(original, readonly)
+            self.assertFalse(readonly.samefile(copy))
+            original_mode = original.stat().st_mode & 0o777
+            for kind, candidate, mode in (
+                ("leaf symlink", link, None),
+                ("parent symlink", alias / original.name, None),
+                ("writable copy", copy, original_mode | 0o200),
+                ("read-only copy", readonly, original_mode),
+            ):
+                with self.subTest(role=role, kind=kind):
+                    if mode is not None:
+                        candidate.chmod(mode)
+                    if role == "python":
+                        self._assert_unsafe_pair(candidate, resolver)
+                    else:
+                        self._assert_unsafe_pair(tasks.GRABOWSKI_RUNTIME_PYTHON, candidate)
+
+    def test_nixos_rejects_foreign_generation(self) -> None:
+        python, resolver = self._nix_pair()
+        system = Path("/run/current-system").resolve(strict=True)
+        foreign = (system / "sw/bin/python3").resolve(strict=True)
+        self.assertNotEqual(python, foreign)
+        self._assert_store_file(foreign)
+        self._assert_unsafe_pair(foreign, resolver)
+        # Another immutable script, even when byte-identical, is not this bundle.
+        day2 = (system / "sw/bin/heim-pc-nixos-day2-prepare").resolve(strict=True)
+        other = day2.parents[1] / "libexec/heim-pc-nixos-day2/scripts/managed_build.py"
+        self._assert_store_file(other)
+        self.assertNotEqual(resolver, other)
+        self._assert_unsafe_pair(python, other)
 
     def test_direct_non_build_native_cargo_is_unchanged(self) -> None:
         # Exercise the trusted system path branch on hosts without system Cargo.
@@ -403,6 +524,7 @@ class ManagedCargoTaskEnvironmentTests(unittest.TestCase):
     def test_detected_cargo_task_fails_closed_when_resolver_is_missing(self) -> None:
         missing = Path(self.temporary.name) / "missing.py"
         with (
+            patch.object(tasks, "_nixos_cargo_pair", return_value=None, create=True),
             patch.object(tasks, "MANAGED_BUILD_RESOLVER", missing),
             patch.object(tasks, "MANAGED_CARGO_CACHE_ROOT", self.cache_root),
             patch.object(tasks, "MANAGED_CARGO_LOCK_ROOT", self.lock_root),
