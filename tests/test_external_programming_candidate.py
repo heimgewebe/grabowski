@@ -1351,6 +1351,8 @@ class ExternalProgrammingCandidateTests(unittest.TestCase):
         canonical = candidate_tool.canonical_json(parsed)
         self.assertIn('"x":1152921504606846976', canonical)
         self.assertEqual(candidate_tool.parse_grok_json(canonical)[0], parsed)
+        exponent = raw.replace("1152921504606846976.0", "1e23").replace("1152921504606846976", str(10**23))
+        self.assertEqual(candidate_tool.parse_grok_json(exponent)[1], {"x": 10**23})
         for bad in (
             valid.replace("0.01", "-1e-999"),
             valid.replace("0.01", "9" * 400),

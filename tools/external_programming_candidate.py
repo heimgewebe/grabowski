@@ -897,11 +897,9 @@ def _grok_json(raw: str) -> Any:
             raise CandidateError("non-finite Grok JSON number")
         # Do not let rounding or underflow turn different inputs into one value.
         exact = Decimal(token)
-        if value.is_integer():
-            # A float's shortest JSON spelling can denote a different integer.
-            if int(value) != exact:
-                raise CandidateError("lossy Grok JSON number")
-            return int(value)
+        # Float finiteness above bounds the integer expansion even for exponents.
+        if exact == exact.to_integral_value():
+            return int(exact)
         if Decimal(str(value)) != exact:
             raise CandidateError("lossy Grok JSON number")
         return value
