@@ -1286,6 +1286,55 @@ class ExternalProgrammingCandidateTests(unittest.TestCase):
             bounded.assert_not_called()
 
 
+    def test_grok_end_turn_reaches_advisory_receipt_without_paid_authority(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            repo = root / "repo"
+            repo.mkdir(mode=0o700)
+            directory = root / "candidate"
+            directory.mkdir(mode=0o700)
+            runner, frozen, _ = self._prepare_frozen_runner(directory)
+            path = self._packet(directory, repo, runner_bytes=frozen, provider="grok",
+                                schema_version=3, max_budget_usd=0)
+            packet = json.loads(path.read_text())
+            packet.update(mode="contrast", primary_summary="Review the proposed fix independently.",
+                          competition_id=packet["competition_id"].replace("-competitor-", "-contrast-"))
+            del packet["packet_sha256"]
+            packet["packet_sha256"] = candidate_tool.sha256_json(packet)
+            path.write_text(json.dumps(packet))
+            candidate = dict(self._candidate(), changed_paths=[])
+            response = json.dumps(dict(type="result", subtype="success", is_error=False,
+                                       stopReason="end_turn", num_turns=1, total_cost_usd=0.01,
+                                       structuredOutput=candidate, text=json.dumps(candidate))).encode()
+            output = directory / "receipt.json"
+            with (
+                mock.patch.object(candidate_tool, "__file__", str(runner)),
+                mock.patch.object(candidate_tool, "repo_snapshot", return_value={"head": "a" * 40}),
+                mock.patch.object(candidate_tool, "resolve_provider_executable", return_value="/mock/grok"),
+                mock.patch.object(candidate_tool, "run_bounded_process", side_effect=[
+                    (0, b"grok test", b"", 0.01), (0, response, b"", 0.1),
+                ]) as process,
+                mock.patch.dict(os.environ, {"HOME": str(root), "PATH": "/usr/bin",
+                                            candidate_tool.EXTERNAL_PROVIDER_BUDGET_CAP_ENV: "0"}, clear=True),
+            ):
+                result = candidate_tool.main([
+                    "--packet", str(path), "--output", str(output),
+                    "--raw-output", str(directory / "raw-output.json"),
+                    "--stderr-output", str(directory / "stderr.txt"),
+                    "--timeout-seconds", "60", "--max-budget-usd", "0",
+                ])
+            self.assertEqual(result, 0)
+            self.assertEqual(process.call_count, 2)  # version and one response
+            receipt = json.loads(output.read_text())
+            self.assertEqual(receipt["request_id"], packet["request_id"])
+            self.assertEqual(receipt["total_cost_usd"], 0.01)
+            self.assertFalse(receipt["budget_contract"]["paid_execution_authorized"])
+            self.assertEqual(receipt["budget_contract"]["requested_max_usd"], 0)
+            self.assertEqual(receipt["authority"], "advisory_only")
+            self.assertFalse(receipt["automatic_apply"])
+            self.assertEqual(receipt["candidate"]["contrast_observations"], candidate["contrast_observations"])
+            self.assertEqual(receipt.pop("receipt_sha256"), candidate_tool.sha256_json(receipt))
+
     def test_parse_grok_json_requires_one_matching_structured_turn(self) -> None:
         candidate = self._candidate()
         envelope = {
