@@ -3048,6 +3048,17 @@ class BureauPickupTests(unittest.TestCase):
     def test_expired_same_scope_native_transport_and_lost_reply(self):
         self._exercise_scope_transport(["host:test", "path:/tmp/orphan-scope"], mixed=False)
 
+    def test_orphan_scope_keeps_existing_singleton_history(self):
+        key = f"repo:{self.root / 'repository'}"
+        fixture = self.orphan_recovery_fixture(keys=[key])
+        row = fixture["acquisition"]["leases"][0]
+        with mock.patch.object(pickup, "_persisted_resource_lease", return_value=row):
+            self.assertTrue(pickup._scope_recovery_keys_supported(fixture["intent"]))
+            self.assertFalse(pickup._needs_scope_preview(fixture["intent"], fixture["run_dir"]))
+
+    def test_orphan_scope_preserves_single_implicit_guard(self):
+        self._exercise_scope_transport([f"repo:{self.root / 'repository'}"], mixed=True)
+
     def test_orphan_scope_keeps_exact_repo_guard_and_paths(self):
         repo = self.root / "repository"
         keys = [f"path:{repo}/a", f"path:{repo}/b", f"repo:{repo}"]
@@ -3143,12 +3154,18 @@ class BureauPickupTests(unittest.TestCase):
             release.assert_not_called()
 
     def test_orphan_scope_native_guard_after_claim_change(self):
+        self._native_orphan_guard(with_path=True)
+
+    def test_orphan_scope_single_native_guard_after_claim_change(self):
+        self._native_orphan_guard(with_path=False)
+
+    def _native_orphan_guard(self, *, with_path):
         import subprocess
 
         root = self.root / "repository"
         root.mkdir()
         key = f"repo:{root}"
-        keys = [f"path:{root}/file", key]
+        keys = [f"path:{root}/file", key] if with_path else [key]
         fixture = self.orphan_recovery_fixture(keys=keys)
         prior, status = fixture["intent"], fixture["orphaned"]
         run = status["run"]
@@ -3318,7 +3335,7 @@ class BureauPickupTests(unittest.TestCase):
         digest = amendment["amendment_sha256"] = pickup._sha256(amendment)
         preview = {"status": "scope-amendment-preview", "intent": successor,
                    "amendment": amendment, "approval_decision": {"allowed": True}}
-        for field, drift in (("lease_owner_id", "foreign"), ("required_resource_keys", keys[:1])):
+        for field, drift in (("lease_owner_id", "foreign"), ("required_resource_keys", keys[:-1])):
             altered = {**preview, "intent": {**successor, field: drift}}
             with self.assertRaisesRegex(pickup.BureauPickupError, "orphan-scope-preview-drift"):
                 pickup._checked_scope_preview(altered, prior, run, spec, head, "d" * 64, addition)
@@ -3403,6 +3420,8 @@ class BureauPickupTests(unittest.TestCase):
         def acquire(bound_owner, bound_keys, **kw):
             self.assertEqual(owner, bound_owner)
             self.assertIn(bound_keys, [keys[-1:], keys[:-1]] if mixed else [keys])
+            if bound_keys[0].startswith("repo:"):
+                self.assertTrue(callable(kw["admission_assessor"]))
             self.assertEqual(claim, kw["metadata"]["claim_intent_sha256"])
             kw["_commit_precondition"]()
             subset = [row for row in leases if row["resource_key"] in bound_keys]
@@ -3417,6 +3436,7 @@ class BureauPickupTests(unittest.TestCase):
                               side_effect=lambda *a, **k: active if len(calls) == 3 else status),
             mock.patch.object(pickup.bureau, "_invoke_bureau", side_effect=invoke),
             mock.patch.object(pickup.resources, "inspect_resources", return_value=live),
+            mock.patch.object(pickup, "_persisted_resource_lease", side_effect=live.get),
             mock.patch.object(pickup.resources, "inspect_resource",
                               side_effect=lambda key: leases[keys.index(key)]),
             mock.patch.object(pickup.resources, "acquire_resources", side_effect=acquire) as effect,
@@ -3435,7 +3455,7 @@ class BureauPickupTests(unittest.TestCase):
                 self.assertEqual((run["run_id"], claim),
                                  (result["run_id"], result["claim_intent_sha256"]))
             self.assertEqual(3, len(calls))
-            self.assertEqual(2 if mixed else 1, effect.call_count)
+            self.assertEqual(2 if mixed and len(keys) > 1 else 1, effect.call_count)
             rebind.assert_not_called()
             active.update(blocking=True, lease={"status": "active-binding-drift"})
             with mock.patch.object(pickup, "_reacquire_orphaned_assignment_leases",

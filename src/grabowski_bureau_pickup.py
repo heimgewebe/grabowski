@@ -5926,6 +5926,16 @@ def _scope_recovery_keys_supported(intent):
     if not isinstance(repo, str) or not Path(repo).is_absolute() or repo == "/":
         return False
     guard = f"repo:{repo}"
+    if keys == [guard]:
+        # Only a coordinated interactive checkout can request this preview.
+        # Bureau still proves the original guard, clean baseline and expiry.
+        rid = intent.get("run_id")
+        return bool(intent.get("kind") == "interactive-agent"
+                    and isinstance(rid, str)
+                    and re.fullmatch(r"BUR-RUN-[0-9]{8}T[0-9]{6}Z-[a-f0-9]{10}", rid)
+                    and intent.get("lease_owner_id") == "bureau-run:" + rid
+                    and intent["workspace"].get("workspace_path")
+                    and intent["workspace"].get("workspace_branch"))
     paths = [k for k in keys if k != guard]
     return bool(
         keys == sorted(set(keys)) and guard in keys and paths
@@ -6080,7 +6090,8 @@ def _resume_same_scope(request, binding, candidate, revision, guard, observe):
     )
     keys = successor["required_resource_keys"]
     groups = _preflight_acquisition_groups(successor, request)
-    expected = {"other": [k for k in keys if not k.startswith("repo:")]}
+    other = [k for k in keys if not k.startswith("repo:")]
+    expected = {"other": other} if other else {}
     expected.update({k: [k] for k in keys if k.startswith("repo:")})
     if (
         not _scope_recovery_keys_supported(successor) or len(groups) != len(expected)
@@ -6116,7 +6127,8 @@ def _resume_same_scope(request, binding, candidate, revision, guard, observe):
     else:
         acquisition = _acquire_scope_generation(
             successor, groups, guard, run, directory, digest, live,
-            _scope_guard_admission(candidate, successor, run) if len(groups) > 1 else None,
+            _scope_guard_admission(candidate, successor, run)
+            if any(k.startswith("repo:") for k in keys) else None,
         )
         generation = [_lease_snapshot(row) for row in acquisition["leases"]]
         try:
@@ -6427,6 +6439,21 @@ def _recover_orphaned_journal_before_claim(
         )
 
 
+def _needs_scope_preview(intent, directory):
+    keys = intent["required_resource_keys"]
+    if not _scope_recovery_keys_supported(intent):
+        return False
+    if len(keys) != 1 or not keys[0].startswith("repo:"):
+        return True
+    # Keep ordinary recovery for a persisted singleton. Only an absent row
+    # or a pending preview generation needs the full same-scope protocol.
+    row = _persisted_resource_lease(keys[0])
+    if row is None:
+        return True
+    generation = _sha256([_lease_snapshot(row)])
+    return os.path.lexists(directory / f"orphan-scope-{generation}.json")
+
+
 def _recover_selected_orphan(
     request: dict[str, Any],
     current_binding: RegistryBinding,
@@ -6452,7 +6479,7 @@ def _recover_selected_orphan(
         and request["approval_level"] == "operator" and request["create_workspace"]
         and initial.get("lease", {}).get("status") == "terminal-released-or-expired"
         and journal_identity["workspace_path"] and intent["required_resource_keys"]
-        and _scope_recovery_keys_supported(intent)
+        and _needs_scope_preview(intent, candidate["run_dir"])
     )
     options = {}
     if (
