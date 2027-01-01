@@ -212,6 +212,37 @@ class ServerReviewProducerTests(unittest.TestCase):
         self.connection.close()
         self.db.chmod(0o600)
 
+    def test_historical_reader_leaves_checkpointed_wal_without_sidecars(self):
+        task = next(iter(self.tasks.values()))
+        db = sqlite3.connect(self.db)
+        try:
+            self.assertEqual(db.execute("PRAGMA journal_mode=WAL").fetchone()[0], "wal")
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            db.close()
+        sidecars = [Path(str(self.db) + ext) for ext in ("-wal", "-shm")]
+        self.assertFalse(any(path.exists() for path in sidecars))
+        before = self.db.stat()
+        self.assertEqual(producer._task_row(self.db, task)["task_id"], task)
+        self.assertFalse(any(path.exists() for path in sidecars))
+        self.assertEqual(self.db.stat().st_mtime_ns, before.st_mtime_ns)
+
+    def test_historical_reader_refuses_active_wal_without_changing_shared_memory(self):
+        task = next(iter(self.tasks.values()))
+        db = sqlite3.connect(self.db)
+        try:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("UPDATE tasks SET state='failed' WHERE task_id=?", (task,))
+            db.commit()
+            sidecars = [Path(str(self.db) + ext) for ext in ("-wal", "-shm")]
+            before = [path.read_bytes() for path in sidecars]
+            self.assertTrue(before[0])
+            with self.assertRaises(execute.ReviewExecutionRejected):
+                producer._task_row(self.db, task)
+            self.assertEqual([path.read_bytes() for path in sidecars], before)
+        finally:
+            db.close()
+
     def seal(self, phase_reports=None):
         return producer._seal_review(
             self.plan, self.tasks, phase_reports,
