@@ -577,10 +577,25 @@ def _finding(value: Any) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise ExecutionPlanError("revision finding must be an object")
     finding = dict(value)
-    code = _identifier(finding.get("code"), "revision finding code")
+    if "code" in finding:
+        _identifier(finding["code"], "revision finding code")
+    else:
+        # A structured reviewer returns the original six fields. Injecting a
+        # code into that evidence would invalidate the verification digest.
+        text_fields = {"path", "evidence", "impact", "minimal_fix"}
+        if (
+            set(finding) != text_fields | {"severity", "line"}
+            or finding["severity"] not in ("P1", "P2", "P3")
+            or type(finding["line"]) is not int
+            or finding["line"] < 1
+            or any(
+                not isinstance(finding[key], str) or not finding[key].strip()
+                for key in text_fields
+            )
+        ):
+            raise ExecutionPlanError("invalid structured revision finding without code")
     if len(canonical_json_bytes(finding)) > MAX_FINDING_BYTES:
         raise ExecutionPlanError("revision finding exceeds the bounded contract size")
-    finding["code"] = code
     return finding
 
 
@@ -622,7 +637,7 @@ def build_revision_request(
         raise ExecutionPlanError("RevisionRequest.v1 requires explicit write scope")
     changes = [
         {
-            "code": finding["code"],
+            "code": finding.get("code", "review_finding"),
             "finding_sha256": sha256_json(finding),
             "finding": finding,
         }
@@ -685,7 +700,7 @@ def validate_revision_request(value: Any) -> dict[str, Any]:
             raise ExecutionPlanError("RevisionRequest.v1 change shape is invalid")
         finding = _finding(change.get("finding"))
         code = _identifier(change.get("code"), "requested_change.code")
-        if code != finding["code"]:
+        if code != finding.get("code", "review_finding"):
             raise ExecutionPlanError("RevisionRequest.v1 change code drifted")
         if _sha256(
             change.get("finding_sha256"), "requested_change.finding_sha256"

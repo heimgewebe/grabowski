@@ -551,6 +551,49 @@ class ExecutionPlanTests(unittest.TestCase):
         with self.assertRaises(execution_plan.ExecutionPlanError):
             execution_plan.validate_revision_request(tampered)
 
+    def test_revision_keeps_original_review_evidence_and_verifier_codes(self) -> None:
+        review = {
+            "severity": "P2", "path": "src/app.py", "line": 8,
+            "evidence": "Two requests can overlap.", "impact": "Lost update",
+            "minimal_fix": "Lock before reading.",
+        }
+        verifier = {"code": "verifier_needs_change", "verifier_kind": "tests"}
+        findings = [review, verifier]
+        original = copy.deepcopy(findings)
+        ordered = sorted(findings, key=execution_plan.canonical_json_bytes)
+        digest = execution_plan.sha256_json(ordered)
+        args = dict(
+            candidate_id=SHA_A, verification_summary_sha256=SHA_B,
+            collection_result_sha256=SHA_C, round_number=1, next_round=2,
+            write_scope=["src/app.py"], findings_sha256=digest, findings=findings,
+        )
+        request = execution_plan.build_revision_request(**args)
+        self.assertEqual(findings, original)
+        self.assertEqual(request["findings_sha256"], digest)
+        self.assertEqual(execution_plan.validate_revision_request(request), request)
+        changes = request["requested_changes"]
+        self.assertEqual([c["finding"] for c in changes], ordered)
+        self.assertEqual(changes[0]["code"], verifier["code"])
+        self.assertEqual(changes[1]["code"], "review_finding")
+        self.assertEqual(changes[1]["finding_sha256"], execution_plan.sha256_json(review))
+        for key, value in (("code", "other"), ("finding_sha256", SHA_A)):
+            altered = copy.deepcopy(request)
+            altered["requested_changes"][1][key] = value
+            with self.assertRaises(execution_plan.ExecutionPlanError):
+                execution_plan.validate_revision_request(altered)
+        with self.assertRaisesRegex(execution_plan.ExecutionPlanError, "findings digest"):
+            execution_plan.build_revision_request(**{**args, "findings": [review]})
+        for item in (
+            {}, {"message": "no code"}, {**review, "code": None}, {**review, "extra": 1},
+            {**review, "line": True}, {**review, "line": 0}, {**review, "severity": "P4"},
+            {**review, "path": " "}, {**review, "minimal_fix": None},
+            {**review, "evidence": "a" * execution_plan.MAX_FINDING_BYTES},
+        ):
+            with self.subTest(fields=list(item)), self.assertRaises(execution_plan.ExecutionPlanError):
+                execution_plan.build_revision_request(**{
+                    **args, "findings": [item], "findings_sha256": execution_plan.sha256_json([item]),
+                })
+
     def test_revision_request_rejects_findings_digest_drift(self) -> None:
         with self.assertRaisesRegex(execution_plan.ExecutionPlanError, "findings digest"):
             execution_plan.build_revision_request(
