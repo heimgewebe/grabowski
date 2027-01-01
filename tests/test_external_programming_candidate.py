@@ -1300,6 +1300,14 @@ class ExternalProgrammingCandidateTests(unittest.TestCase):
         )
         self.assertEqual(observed_envelope, envelope)
         self.assertEqual(observed_candidate, candidate)
+        current = dict(envelope, stopReason="end_turn", type="result", subtype="success", is_error=False)
+        self.assertEqual(candidate_tool.parse_grok_json(json.dumps(current)), (current, candidate))
+        for bad in (dict(current, is_error=True), dict(current, subtype="error"),
+                    dict(current, type="progress"), dict(current, num_turns=True),
+                    dict(current, stopReason="timeout"), dict(envelope, stopReason="end_turn"),
+                    dict(envelope, is_error=True), dict(current, text="{}")):
+            with self.subTest(keys=sorted(bad)), self.assertRaises(candidate_tool.CandidateError):
+                candidate_tool.parse_grok_json(json.dumps(bad))
         mismatched = dict(envelope)
         mismatched["structuredOutput"] = {**candidate, "confidence": "high"}
         with self.assertRaisesRegex(candidate_tool.CandidateError, "disagrees"):

@@ -890,7 +890,13 @@ def parse_grok_json(stdout: str) -> tuple[dict[str, Any], dict[str, Any]]:
         raise CandidateError(f"Grok output is invalid JSON: {exc}") from exc
     if (
         not isinstance(envelope, dict)
-        or envelope.get("stopReason") != "EndTurn"
+        or envelope.get("stopReason") not in ("EndTurn", "end_turn")
+        or envelope.get("is_error", False) is not False
+        or ("type" in envelope and envelope["type"] != "result")
+        or ("subtype" in envelope and envelope["subtype"] != "success")
+        or (envelope.get("stopReason") == "end_turn"
+            and not {"type", "subtype", "is_error"} <= envelope.keys())
+        or type(envelope.get("num_turns")) is not int
         or envelope.get("num_turns") != 1
     ):
         raise CandidateError("Grok result envelope is not one completed turn")
