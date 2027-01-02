@@ -810,6 +810,17 @@ _DOT_SCHEMA = {
 }
 
 
+def _dot_storage_ready():
+    # The legacy example unit can have an entirely read-only home. Do not
+    # advertise subscriptions or even contact a callback in that namespace.
+    try:
+        parent = _validate_private_parent(_DOT_FILE, create=False)
+        return (not os.statvfs(parent).f_flag & os.ST_RDONLY
+                and os.access(parent, os.W_OK | os.X_OK))
+    except (OSError, IngressConfigurationError):
+        return False
+
+
 def _dot_url(url):
     if (not isinstance(url, str) or not 1 <= len(url) <= 4096 or not url.isascii()
             or re.search(r"[\x00-\x20\x7f\\#]", url)):
@@ -937,6 +948,8 @@ def _dot_locked(operation, *args):
 def _dot_change(current, method, params):
     delivery = params.get("delivery") or {}
     url = delivery.get("url")
+    if not _dot_storage_ready():
+        raise ValueError
     if method == "events/unsubscribe":
         sid = params.get("id") or params.get("subscriptionId")
         if current and (url or sid) and (not sid or sid == current["id"]) and (
@@ -1030,7 +1043,7 @@ async def _dot_rpc(rpc):
                 or not isinstance(rpc.get("params", {}), dict)):
             raise ValueError
         if rpc["method"] == "events/list":
-            response["result"] = {"events": [_DOT_SCHEMA]}
+            response["result"] = {"events": [_DOT_SCHEMA] if _dot_storage_ready() else []}
         else:
             response["result"] = await asyncio.to_thread(
                 _dot_locked, _dot_change, rpc["method"], rpc["params"]
@@ -1054,6 +1067,8 @@ def _with_events(raw, request_id):
     result = message.get("result")
     if (message.get("id") != request_id or not isinstance(result, dict)
             or not isinstance(result.get("capabilities"), dict)):
+        return raw
+    if not _dot_storage_ready():
         return raw
     result["capabilities"]["events"] = {}
     return _canonical_json_bytes(message)

@@ -82,6 +82,17 @@ class Dot(unittest.TestCase):
             self.change()
         self.assertEqual(original, self.file.read_bytes())
 
+    def test_read_only_unit_no_advertisement_or_callback(self):
+        data = b'{"jsonrpc":"2.0","id":9,"result":{"capabilities":{"tools":{}}}}'
+        with patch.object(ing.os, "statvfs", return_value=Mock(f_flag=os.ST_RDONLY)):
+            self.assertEqual(ing._with_events(data, 9), data)
+            with self.assertRaises(ValueError):
+                self.change()
+        with patch.object(ing.os, "access", return_value=False):
+            self.assertFalse(ing._dot_storage_ready())
+        self.post.assert_not_called()
+        self.assertFalse(self.file.exists())
+
     def test_expired_unavailable(self):
         self.change()
         with patch.object(ing.time, "time", return_value=ing._dot_load()["expires"]):
