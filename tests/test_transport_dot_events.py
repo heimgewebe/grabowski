@@ -31,6 +31,21 @@ class Dot(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.file = Path(tmp.name).resolve() / "subscription"
+        def directory(run_id, *, create):
+            self.assertFalse(create)
+            folder = self.file.parent / run_id
+            folder.mkdir(exist_ok=True)
+            return folder, os.open(folder, os.O_DIRECTORY)
+
+        def publish(path, value):
+            with path.open("x") as stream:
+                json.dump(value, stream)
+
+        from types import SimpleNamespace
+        pickup = SimpleNamespace(_open_run_directory=directory, _write_bound_json=publish)
+        module = patch.dict(sys.modules, {"grabowski_bureau_pickup": pickup})
+        module.start()
+        self.addCleanup(module.stop)
         setting = patch.object(ing, "_DOT_FILE", self.file)
         setting.start()
         self.addCleanup(setting.stop)
@@ -117,12 +132,13 @@ class Dot(unittest.TestCase):
         expected = hmac.new(b"X"*32, b"test.777.body", hashlib.sha256).digest()
         self.assertEqual(headers["webhook-signature"], "v1," + base64.b64encode(expected).decode())
 
+    @HTTP
     def test_dns_blocked(self):
         original = self.post.side_effect
         self.assertIsNotNone(original)
         with patch("socket.getaddrinfo", return_value=[(0, 0, 0, "", ("127.0.0.1", 443))]), \
                 patch("socket.create_connection") as connect, self.assertRaises(ValueError):
-            REAL_POST({"url": URL}, "test", {})
+            REAL_POST({"url": URL, "expires": ing.time.time()+10}, "test", {})
         connect.assert_not_called()
 
     def test_unsafe_storage(self):
@@ -233,5 +249,101 @@ class Dot(unittest.TestCase):
             self.assertEqual(ing._dot_wake(RUN, 1, "b"*64), "reconcile")
         self.assertEqual(self.post.call_count, 2)
 
+
+    def test_interleaved_timeout_and_unsubscribe(self):
+        self.change()
+        second = RUN[:-1] + "c"
+
+        def status(rid):
+            value = self.binding()
+            value["run_id"] = value["coordination"]["run"]["run_id"] = rid
+            value["coordination"]["run"]["envelope_sha256"] = ("c" if rid == second else "b") * 64
+            value["coordination"]["stored_lease_binding"]["owner_id"] = "bureau-run:" + rid
+            return value
+
+        with patch.object(ing, "_dot_status", side_effect=status):
+            self.post.side_effect = TimeoutError
+            with self.assertRaises(TimeoutError):
+                ing._dot_wake(RUN, 1, "b"*64)
+            self.post.side_effect = self.reply
+            self.assertEqual(ing._dot_wake(second, 1, "c"*64), "delivered")
+            self.assertEqual(ing._dot_wake(RUN, 1, "b"*64), "reconcile")
+            self.change("events/unsubscribe", {"delivery": {"url": URL}})
+            self.change()
+            self.assertEqual(ing._dot_wake(RUN, 1, "b"*64), "reconcile")
+            self.assertEqual(self.post.call_count, 4)
+
+    @HTTP
+    def test_total_deadline_releases_lock(self):
+        async def drip(*args):
+            while True:
+                await asyncio.sleep(.005)
+
+        with patch.object(ing, "_dot_post", REAL_POST), \
+                patch.object(ing, "_dot_exchange", side_effect=drip), \
+                patch.object(ing, "_DOT_DEADLINE", .04):
+            with self.assertRaises(asyncio.TimeoutError):
+                self.change()
+        self.assertFalse(self.file.exists())
+        self.assertIn("id", self.change())
+
+    @HTTP
+    def test_bounded_pinned_https(self):
+        import httpcore
+        from contextlib import asynccontextmanager
+
+        @asynccontextmanager
+        async def stream(pool, method, url, **kw):
+            self.assertEqual(url, "https://1.1.1.1/hook?test=1")
+            self.assertEqual(kw["extensions"]["sni_hostname"], "example.chatgpt.com")
+            self.assertEqual(kw["headers"]["Host"], "example.chatgpt.com")
+            yield httpcore.Response(200, content=body())
+
+        async def body():
+            yield b"{}"
+
+        with patch("socket.getaddrinfo", return_value=[(0, 0, 0, "", ("1.1.1.1", 443))]), \
+                patch.object(httpcore.AsyncConnectionPool, "stream", stream):
+            payload = {"type": "verification"}
+            result = REAL_POST(dict(self.params["delivery"], expires=ing.time.time()+10,
+                                    id="sub"), "test", payload)
+            self.assertEqual(result, b"{}")
+
+    @HTTP
+    def test_proxy_json_initialize_length(self):
+        import httpx
+
+        class Upstream:
+            status_code = 200
+            headers = {"Content-Type": "application/json", "Content-Length": "3"}
+
+            async def aiter_raw(self):
+                yield b'{"jsonrpc":"2.0","id":9,"result":{"capabilities":{}}}'
+
+            async def aclose(self):
+                pass
+
+        async def stream():
+            yield b'{"jsonrpc":"2.0","id":9,"method":"initialize","params":{}}'
+
+        async def send(*args, **kwargs):
+            result = Upstream()
+            result.headers = httpx.Headers(result.headers)
+            return result
+
+        async def check():
+            obj = ing.TransportIngress(token="private", upstream=ing.DEFAULT_UPSTREAM,
+                                       runtime_binding_sha256="b" * 64)
+            obj._primary_events = True
+            req = Mock(headers={ing.INGRESS_AUTH_HEADER: "private"}, method="POST",
+                       stream=stream, url=Mock(query=""))
+            response = await obj.proxy(req)
+            content = b"".join([part async for part in response.body_iterator])
+            await response.background()
+            self.assertNotIn("content-length", response.headers)
+            self.assertEqual(json.loads(content)["result"]["capabilities"], {"events": {}})
+
+        with patch.object(httpx.AsyncClient, "send", send):
+            asyncio.run(check())
 
 REAL_POST = ing._dot_post

@@ -857,33 +857,61 @@ def _dot_headers(sub, mid, body):
             "webhook-signature": "v1," + base64.b64encode(mac).decode()}
 
 
-def _dot_post(sub, mid, payload):
-    import http.client
+_DOT_DEADLINE = 10.0
+
+
+@cache
+def _dot_resolver():
+    from concurrent.futures import ThreadPoolExecutor
+
+    return ThreadPoolExecutor(max_workers=1, thread_name_prefix="dot-dns")
+
+
+async def _dot_exchange(sub, mid, payload):
+    import httpcore
     import ipaddress
     import socket
-    import ssl
 
     host, path = _dot_url(sub["url"])
-    # Resolve once. Use a numeric public IPv4 address for the connection and
-    # retain the original DNS name for TLS verification, SNI and Host.
-    addresses = socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)
+    # The DNS pool is bounded independently of the short-lived callback loop.
+    # A slow resolution cannot continue with a POST after cancellation.
+    addresses = await asyncio.get_running_loop().run_in_executor(
+        _dot_resolver(), socket.getaddrinfo, host, 443, socket.AF_INET, socket.SOCK_STREAM
+    )
     if not addresses or any(not ipaddress.ip_address(a[4][0]).is_global
                             or ipaddress.ip_address(a[4][0]).is_multicast for a in addresses):
         raise ValueError
     body = _canonical_json_bytes(payload)
-    conn = http.client.HTTPSConnection(host, timeout=5, context=ssl.create_default_context())
-    conn._create_connection = lambda *a, **kw: socket.create_connection(addresses[0][4], 5)
-    try:
-        conn.connect()
+    headers = {"Host": host, **_dot_headers(sub, mid, body)}
+    # Numeric TCP destination only. Retain the DNS name for TLS and Host.
+    url = "https://" + addresses[0][4][0] + path
+    async with httpcore.AsyncConnectionPool(retries=0) as pool:
         if sub["expires"] <= time.time():
             raise ValueError
-        conn.request("POST", path, body, _dot_headers(sub, mid, body))
-        reply = conn.getresponse()
-        if not 200 <= reply.status < 300:
-            raise ValueError
-        return reply.read(2049) if payload.get("type") == "verification" else b""
+        async with pool.stream("POST", url, headers=headers, content=body,
+                               extensions={"sni_hostname": host}) as reply:
+            if not 200 <= reply.status < 300:
+                raise ValueError
+            result = bytearray()
+            if payload.get("type") == "verification":
+                async for part in reply.aiter_stream():
+                    if len(result) + len(part) > 2048:
+                        raise ValueError
+                    result.extend(part)
+            return bytes(result)
+
+
+def _dot_post(sub, mid, payload):
+    # Synchronous worker only. One monotonic deadline covers resolution, TLS,
+    # response headers and a slow-drip verification body.
+    budget = min(_DOT_DEADLINE, sub["expires"] - time.time())
+    if budget <= 0:
+        raise ValueError
+    loop = asyncio.new_event_loop()
+    try:
+        return loop.run_until_complete(asyncio.wait_for(_dot_exchange(sub, mid, payload), budget))
     finally:
-        conn.close()
+        loop.close()
 
 
 def _dot_time(seconds):
@@ -975,8 +1003,6 @@ def _dot_change(current, method, params):
     if (len(reply) > 2048 or not hmac.compare_digest(json.loads(reply)["challenge"], challenge)
             or sub["expires"] <= time.time()):
         raise ValueError
-    if current and "last" in current:
-        sub["last"] = current["last"]
     _dot_save(sub)
     return {"id": sub["id"], "refreshBefore": _dot_time(sub["expires"]),
             "cursor": None, "truncated": False}
@@ -1014,6 +1040,27 @@ def _dot_status(run_id):
     return grabowski_bureau_pickup_status(run_id)
 
 
+def _dot_reserve(data, mid):
+    """One durable send intent in the existing Run journal. Never a result."""
+    from grabowski_bureau_pickup import _open_run_directory, _write_bound_json
+
+    directory, fd = _open_run_directory(data["run_id"], create=False)
+    name = "penny-dot-notify-intent.json"
+    try:
+        try:
+            os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except FileNotFoundError:
+            # Distinct contenders cannot both match the create-only preimage.
+            _write_bound_json(directory / name, {
+                "kind": "penny-dot-notify-intent-v1", "event_id": mid,
+                "assignment": data, "nonce": secrets.token_hex(16),
+            })
+            return True
+        return False
+    finally:
+        os.close(fd)
+
+
 def _dot_notify(current, run_id, attempt, envelope_sha256):
     """Transport only. The local caller must verify Bureau ownership before use."""
     if not current or current["expires"] <= time.time():
@@ -1024,11 +1071,10 @@ def _dot_notify(current, run_id, attempt, envelope_sha256):
         raise ValueError
     data = {"run_id": run_id, "attempt": attempt, "envelope_sha256": envelope_sha256}
     mid = "penny-" + _sha256_json(data)
-    if current.get("last") == mid:
+    _dot_assignment(_dot_status(run_id), run_id, attempt, envelope_sha256)
+    if not _dot_reserve(data, mid):
         return "reconcile"
     _dot_assignment(_dot_status(run_id), run_id, attempt, envelope_sha256)
-    # Pin before entering the network. A transport ACK is never a worker receipt.
-    _dot_save(dict(current, last=mid))
     _dot_post(current, mid, {"eventId": mid, "name": _DOT, "timestamp": _dot_time(time.time()),
                              "data": data, "cursor": None})
     return "delivered"
