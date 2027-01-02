@@ -650,6 +650,7 @@ class AgentBootstrapTests(unittest.TestCase):
         self.assertIn("blocking_authority", advice["does_not_establish"])
         self.assertIn("considered or rejected", advice["instructions"])
         self.assertIn("adler-checkpoint.json", advice["sources"])
+        self.assertIn("adler.json", advice["sources"])
         self.assertEqual(advice["authority"], "advisory_only")
         self.assertEqual(advice["sandbox_directory"], "/tmp/grabowski-advice")
         self.assertIn("agent_read_or_applied", advice["does_not_establish"])

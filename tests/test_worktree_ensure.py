@@ -63,6 +63,7 @@ class WorktreeEnsureTests(unittest.TestCase):
         self.receipt_root = self.root / "receipts"
         self.checkout_state = self.root / "checkout-state"
         self.checkout_patches = [
+            patch.dict(os.environ, {"GROSSER_ADLER_STATE_ROOT": str(self.root / "adler-default")}),
             patch.object(
                 checkouts,
                 "MAX_ACTIVE_CHECKOUTS_PER_REPO",
@@ -2131,9 +2132,28 @@ class WorktreeEnsureTests(unittest.TestCase):
         with patch.dict(os.environ, {"GROSSER_ADLER_STATE_ROOT": str(state_root)}):
             result = worktree_ensure._configure_adler_sidecar_pointer(inputs)
 
-        expected = state_root.resolve() / "worktree-inboxes" / f"{lane_id}.json"
+        expected = state_root.resolve() / "worktree-inboxes" / f"{lane_id}.advice" / "adler.json"
         self.assertEqual(result["state"], "configured")
         self.assertEqual(os.readlink(worktree / ".adler" / "inbox.json"), str(expected))
+
+    def test_legacy_same_lane_pointer_is_not_retargeted(self) -> None:
+        lane_id = "6" * 32
+        worktree = self.worktree_root / "legacy-existing"
+        worktree.mkdir()
+        state = self.root / "legacy-state"
+        pointer = worktree / ".adler" / "inbox.json"
+        pointer.parent.mkdir(mode=0o700)
+        (pointer.parent / ".gitignore").write_bytes(b"*\n")
+        (pointer.parent / ".gitignore").chmod(0o600)
+        legacy = state / "worktree-inboxes" / f"{lane_id}.json"
+        pointer.symlink_to(legacy)
+        inputs = {"lease_owner_id": f"lane:{lane_id}", "source_kind": "work_lane",
+                  "source_id": lane_id, "target_path": str(worktree)}
+        with patch.dict(os.environ, {"GROSSER_ADLER_STATE_ROOT": str(state)}):
+            result = worktree_ensure._configure_adler_sidecar_pointer(inputs)
+        self.assertEqual(result["state"], "configured")
+        self.assertEqual(os.readlink(pointer), str(legacy))
+        self.assertFalse((legacy.parent / f"{lane_id}.advice").exists())
 
     def test_work_lane_checkout_gets_minimal_adler_pointer_without_inbox_write(self) -> None:
         lane_id = "a" * 32
@@ -2157,7 +2177,7 @@ class WorktreeEnsureTests(unittest.TestCase):
             created = self._ensure(parameters, inspect_lease=lane_lease)
         self.assertEqual(created["result_state"], "CREATED")
         sidecar = Path(str(parameters["target_path"])) / ".adler"
-        expected = state_root / "worktree-inboxes" / f"{lane_id}.json"
+        expected = state_root / "worktree-inboxes" / f"{lane_id}.advice" / "adler.json"
         self.assertEqual(created["adler_sidecar"]["state"], "configured")
         self.assertEqual(os.readlink(sidecar / "inbox.json"), str(expected))
         self.assertEqual((sidecar / ".gitignore").read_bytes(), b"*\n")
@@ -3533,7 +3553,7 @@ class WorktreeEnsureTests(unittest.TestCase):
             self.assertEqual(prior["receipt_sha256"], result["checkout_handoff"]["predecessor_receipt_sha256"])
             self.assertNotEqual(old_target, os.readlink(pointer))
             self.assertEqual("configured", result["worktree_receipt"]["adler_sidecar"]["state"])
-            self.assertTrue(os.readlink(pointer).endswith(f"{lane_id}.json"))
+            self.assertTrue(os.readlink(pointer).endswith(f"{lane_id}.advice/adler.json"))
             self.assertFalse(lifecycle["automatic_cleanup_authorized"])
             self.assertEqual(before, prior_receipt.read_bytes())
             self.assertEqual(successor["base_head"], self._git(target, "rev-parse", "HEAD").stdout.strip())
@@ -3550,7 +3570,7 @@ class WorktreeEnsureTests(unittest.TestCase):
             third = invoke({**successor, "source_id": lane_id, "idempotency_key": "native-third"})
             self.assertEqual("ready", third["state"], third)
             self.assertEqual(closed["receipt_sha256"], third["checkout_handoff"]["predecessor_receipt_sha256"])
-            self.assertTrue(os.readlink(pointer).endswith(f"{third['lane_id']}.json"))
+            self.assertTrue(os.readlink(pointer).endswith(f"{third['lane_id']}.advice/adler.json"))
             historical = invoke(successor)
             self.assertEqual("terminal", historical["state"])
             self.assertIsNone(historical["authority"])
@@ -3723,7 +3743,7 @@ class WorktreeEnsureTests(unittest.TestCase):
                 with patch.object(worktree_ensure, "_write_receipt", side_effect=interrupt_before_complete):
                     with self.assertRaisesRegex(SystemExit, "after sidecar effect"):
                         invoke(successor)
-                self.assertTrue(os.readlink(pointer).endswith(f"{lane_id}.json"))
+                self.assertTrue(os.readlink(pointer).endswith(f"{lane_id}.advice/adler.json"))
                 result = invoke(successor)
             self.assertEqual("ready", result["state"], result)
             self.assertEqual("ALREADY_CORRECT", result["worktree_receipt"]["result_state"])
@@ -4030,7 +4050,7 @@ class WorktreeEnsureTests(unittest.TestCase):
             pending = acquire._read_state(pending_path)
             expiry = max(row["expires_at_unix"] for row in pending["lease_receipt"]["leases"])
             pointer = Path(params["target_path"]) / ".adler/inbox.json"
-            self.assertTrue(os.readlink(pointer).endswith(f"{lane_id}.json"))
+            self.assertTrue(os.readlink(pointer).endswith(f"{lane_id}.advice/adler.json"))
             lost = []
             def lost_reply(*args, **kwargs):
                 lost.append(acquire.resources.acquire_resources(*args, **kwargs))
@@ -4046,7 +4066,7 @@ class WorktreeEnsureTests(unittest.TestCase):
             self.assertEqual([row["metadata_sha256"] for row in lost[0]["leases"]],
                              [row["metadata_sha256"] for row in result["lease_receipt"]["leases"]])
             self.assertTrue(result["interrupted_ensure_recovery"]["fresh_lease_authority"])
-            self.assertTrue(os.readlink(pointer).endswith(f"{lane_id}.json"))
+            self.assertTrue(os.readlink(pointer).endswith(f"{lane_id}.advice/adler.json"))
 
     def test_native_handoff_expired_recovery_rejects_foreign_lease(self) -> None:
         with self.native_same_checkout_fixture() as (acquire, params, prior, successor, invoke, ensure_fn, publication):
@@ -4229,7 +4249,7 @@ class WorktreeEnsureTests(unittest.TestCase):
         with patch.dict(os.environ, {"GROSSER_ADLER_STATE_ROOT": str(next_state_root)}):
             replayed = self._ensure(parameters, inspect_lease=lane_lease)
 
-        expected = next_state_root.resolve() / "worktree-inboxes" / f"{lane_id}.json"
+        expected = next_state_root.resolve() / "worktree-inboxes" / f"{lane_id}.advice" / "adler.json"
         self.assertTrue(replayed["replayed"])
         self.assertEqual(replayed["adler_sidecar"]["state"], "configured")
         self.assertNotEqual(first_target, str(expected))
@@ -4243,7 +4263,7 @@ class WorktreeEnsureTests(unittest.TestCase):
             replayed_again = self._ensure(parameters, inspect_lease=lane_lease)
 
         third_expected = (
-            third_state_root.resolve() / "worktree-inboxes" / f"{lane_id}.json"
+            third_state_root.resolve() / "worktree-inboxes" / f"{lane_id}.advice" / "adler.json"
         )
         self.assertTrue(replayed_again["replayed"])
         self.assertEqual(replayed_again["adler_sidecar"]["state"], "configured")
@@ -4301,7 +4321,7 @@ class WorktreeEnsureTests(unittest.TestCase):
 
         sidecar = Path(str(parameters["target_path"])) / ".adler"
         pointer = sidecar / "inbox.json"
-        first_target = first_state_root.resolve() / "worktree-inboxes" / f"{lane_id}.json"
+        first_target = first_state_root.resolve() / "worktree-inboxes" / f"{lane_id}.advice" / "adler.json"
         self.assertEqual(os.readlink(pointer), str(first_target))
         receipt_files = list(self.receipt_root.glob("*.json"))
         self.assertEqual(len(receipt_files), 1)
@@ -4313,7 +4333,7 @@ class WorktreeEnsureTests(unittest.TestCase):
         with patch.dict(os.environ, {"GROSSER_ADLER_STATE_ROOT": str(next_state_root)}):
             recovered = self._ensure(parameters, inspect_lease=live_lease)
 
-        expected = next_state_root.resolve() / "worktree-inboxes" / f"{lane_id}.json"
+        expected = next_state_root.resolve() / "worktree-inboxes" / f"{lane_id}.advice" / "adler.json"
         self.assertEqual(recovered["result_state"], "CREATED")
         self.assertTrue(recovered["recovered_after_interruption"])
         self.assertEqual(recovered["adler_sidecar"]["state"], "configured")
@@ -4423,7 +4443,7 @@ class WorktreeEnsureTests(unittest.TestCase):
                 )
 
         pointer = Path(str(parameters["target_path"])) / ".adler" / "inbox.json"
-        first_target = first_state_root.resolve() / "worktree-inboxes" / f"{lane_id}.json"
+        first_target = first_state_root.resolve() / "worktree-inboxes" / f"{lane_id}.advice" / "adler.json"
         self.assertEqual(os.readlink(pointer), str(first_target))
         journaled_intent = json.loads(receipt_files[0].read_text(encoding="utf-8"))
         self.assertEqual(journaled_intent["state"], "intent")
@@ -4435,7 +4455,7 @@ class WorktreeEnsureTests(unittest.TestCase):
         with patch.dict(os.environ, {"GROSSER_ADLER_STATE_ROOT": str(next_state_root)}):
             recovered = self._ensure(parameters, inspect_lease=live_lease)
 
-        expected = next_state_root.resolve() / "worktree-inboxes" / f"{lane_id}.json"
+        expected = next_state_root.resolve() / "worktree-inboxes" / f"{lane_id}.advice" / "adler.json"
         self.assertEqual(recovered["result_state"], "CREATED")
         self.assertTrue(recovered["recovered_after_interruption"])
         self.assertEqual(recovered["adler_sidecar"]["state"], "configured")
@@ -4567,8 +4587,8 @@ class WorktreeEnsureTests(unittest.TestCase):
             "source_id": lane_id,
             "target_path": str(worktree),
         }
-        configured = Path("relative-adler-state")
-        expected = configured.resolve() / "worktree-inboxes" / f"{lane_id}.json"
+        configured = Path(os.path.relpath(self.root / "relative-adler-state"))
+        expected = configured.resolve() / "worktree-inboxes" / f"{lane_id}.advice" / "adler.json"
         with patch.dict(os.environ, {"GROSSER_ADLER_STATE_ROOT": str(configured)}):
             result = worktree_ensure._configure_adler_sidecar_pointer(inputs)
         pointer = worktree / ".adler" / "inbox.json"
