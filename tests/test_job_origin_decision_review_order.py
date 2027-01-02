@@ -160,6 +160,54 @@ class DecisionReviewLogicalClockTests(unittest.TestCase):
                 job_origin.build_origin(scope=invalid, **args)
         guard.__enter__.assert_not_called()
 
+    def test_personal_repository_uses_exact_canonical_registry_and_lease(self):
+        import grabowski_resources as resources
+        import grabowski_bureau_pickup as pickup
+        import grabowski_bureau_intake as intake
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            # Deliberately use an alias different from the remote repository name.
+            local = root / "repos" / "personal-alias"
+            local.mkdir(parents=True)
+            key = "repo:" + str(local)
+            slug = "alexdermohr/future-project"
+            resource = dict(id="repo.personal-alias", type="git-repository",
+                            path=str(local), grabowski_key=key, github_slug=slug)
+            binding = {"identity": {"registry_root": str(root / "canonical")}}
+            with mock.patch.object(pickup, "_canonical_registry_binding", return_value=binding), \
+                    mock.patch.object(pickup, "_registry_json", return_value=resource) as read, \
+                    mock.patch.object(pickup, "_assert_registry_binding") as verify, \
+                    mock.patch.object(intake, "_git_identity_lines", side_effect=lambda path, *args:
+                        ["git@github.com:" + slug + ".git"] if args[0] == "remote" else [str(local)]) as git:
+                self.assertEqual(resources._personal_bureau_review_key(
+                    slug, {"resource_key": key}, root / "repos"), key)
+                read.assert_called_once_with(root / "canonical/registry/resources/personal-alias.json",
+                                             label="personal-review-resource")
+                verify.assert_called_once_with(binding)
+                run = "BUR-RUN-20261229T172952Z-123456789a"
+                work = root / "repos" / ".bureau-worktrees" / run
+                work.mkdir(parents=True)
+                expected = dict(resource_key=key, owner_id="bureau-run:" + run,
+                    acquired_at_unix=100, updated_at_unix=110, expires_at_unix=1200,
+                    metadata_sha256="a"*64)
+                with mock.patch.object(Path, "home", return_value=root):
+                    self.assertEqual(resources._bureau_assignment_snapshot(expected,
+                        repo=slug, workspace=work, runtime_seconds=500), expected)
+                    with self.assertRaises(ValueError):
+                        resources._bureau_assignment_snapshot(expected,
+                            repo="other/future-project", workspace=work, runtime_seconds=500)
+                for field, value in (("path", "/foreign/project"), ("github_slug", "other/future-project"),
+                                     ("id", "repo.other"), ("grabowski_key", "repo:/foreign/project")):
+                    with mock.patch.dict(resource, {field: value}), self.assertRaises(ValueError):
+                        resources._personal_bureau_review_key(slug, {"resource_key": key}, root / "repos")
+                git.side_effect = lambda path, *args: ["git@github.com:other/future-project.git"]
+                with self.assertRaises(ValueError):
+                    resources._personal_bureau_review_key(slug, {"resource_key": key}, root / "repos")
+                with self.assertRaises(ValueError):
+                    resources._personal_bureau_review_key(slug, {"resource_key": "repo:/foreign/project"},
+                                                          root / "repos")
+
     def test_assignment_generation_must_survive_until_first_order_publication(self):
         import sqlite3
         from contextlib import closing
