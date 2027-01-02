@@ -643,15 +643,13 @@ class AgentBootstrapTests(unittest.TestCase):
             "summary_sha256": "b" * 64,
         }
         capsule = module.agent_bootstrap()
-        contract = capsule["adler_sidecar"]
-        self.assertEqual(contract["path"], ".adler/inbox.json")
-        self.assertEqual(contract["on_lane_entry"], "read_if_present")
-        self.assertEqual(contract["before_commit"], "reread_if_present")
-        self.assertEqual(contract["absence_semantics"], "unknown_not_no_findings")
-        self.assertEqual(contract["failure_semantics"], "local_reversible_work_may_continue")
-        self.assertIn("read_adler_inbox_if_present", module.ENTRY_SEQUENCE)
-        self.assertIn("blocking_authority", contract["does_not_establish"])
+        self.assertNotIn("adler_sidecar", capsule)
+        self.assertNotIn("read_adler_inbox_if_present", module.ENTRY_SEQUENCE)
         advice = capsule["native_lane_advice"]
+        self.assertEqual(advice["absence_semantics"], "unknown_not_no_findings")
+        self.assertIn("blocking_authority", advice["does_not_establish"])
+        self.assertIn("considered or rejected", advice["instructions"])
+        self.assertIn("adler-checkpoint.json", advice["sources"])
         self.assertEqual(advice["authority"], "advisory_only")
         self.assertEqual(advice["sandbox_directory"], "/tmp/grabowski-advice")
         self.assertIn("agent_read_or_applied", advice["does_not_establish"])

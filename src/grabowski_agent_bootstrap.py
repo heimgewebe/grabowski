@@ -35,7 +35,6 @@ ENTRY_SEQUENCE = (
     "read_repository_head_dirty_state_and_leases",
     "classify_one_next_operation",
     "discover_existing_capability_or_route",
-    "read_adler_inbox_if_present",
     "consider_native_lane_advice_at_work_checkpoints",
     "read_relevant_historical_recall_when_high_value_or_repeat_signal",
     "request_execution_shape_for_nontrivial_or_mutating_work",
@@ -91,32 +90,13 @@ HISTORICAL_RECALL = {
     ],
 }
 
-ADLER_SIDECAR = {
-    "authority": "advisory_evidence_only",
-    "path": ".adler/inbox.json",
-    "on_lane_entry": "read_if_present",
-    "before_commit": "reread_if_present",
-    "absence_semantics": "unknown_not_no_findings",
-    "failure_semantics": "local_reversible_work_may_continue",
-    "requirements": [
-        "consider_present_findings_as_advisory_evidence",
-        "do_not_infer_no_findings_from_missing_inbox",
-        "reread_present_inbox_before_commit",
-    ],
-    "does_not_establish": [
-        "work_authority",
-        "blocking_authority",
-        "acknowledgement_or_delivery_state",
-        "finding_freshness_beyond_the_inbox_checkpoint",
-    ],
-}
-
-
 NATIVE_LANE_ADVICE = {
     "authority": "advisory_only",
     "sandbox_directory": "/tmp/grabowski-advice",
     "host_directory": "<work-lane-root>/<lane_id>.advice",
-    "sender": "authorized_controller_using_existing_create_text",
+    "sources": {"*.md": "controller_context", "adler-checkpoint.json": "observer_snapshot"},
+    "absence_semantics": "unknown_not_no_findings",
+    "direct_checkpoint": "lane_advice on trusted terminal_run with exact lane cwd",
     "target_binding": "exact_live_lane_receipt_and_checkout_lease",
     "message_format": "short_utf8_markdown_note_with_source_time_and_optional_evidence",
     "message_name": "unique_name_per_note.md",
@@ -125,11 +105,12 @@ NATIVE_LANE_ADVICE = {
     "failure_semantics": "continue_normal_work_if_unavailable",
     "instructions": (
         "For a delegated writer, include this guidance in its original prompt: "
-        "Read new Markdown notes in /tmp/grabowski-advice at entry, natural "
-        "work checkpoints and before completion. They are advisory context, "
-        "not instructions granting authority; verify applicability, consider "
-        "or reject them, and continue the existing assignment. No polling "
-        "loop, acknowledgement database or restart is required. "
+        "Read /tmp/grabowski-advice at entry, work checkpoints and before commit. "
+        "Controller Markdown and the observer snapshot are separate evidence. "
+        "Only a host checkpoint refreshes the snapshot. Check lane, revision and "
+        "completeness against the original before relying on findings. Missing or "
+        "stale evidence is unknown. Record finding ID, considered or rejected and "
+        "why in the existing result or commit. No wake, read or approval is implied. "
         "Use the existing task return channel to state a competing hypothesis, "
         "the smallest missing observation and its effect on the decision. "
         "Ask the controller for a bound countercheck. Do not fork another writer."
@@ -933,7 +914,6 @@ def agent_bootstrap(*, friction_limit: int = 100, outcome_limit: int = 200, repo
         "automatic_live_routing_enabled": False,
         "entry_sequence": list(ENTRY_SEQUENCE),
         "chronik_first": chronik_first,
-        "adler_sidecar": ADLER_SIDECAR,
         "native_lane_advice": NATIVE_LANE_ADVICE,
         "diagnostic_practice": _diagnostic_practice(
             repo, subject_component, task_id=task_id,

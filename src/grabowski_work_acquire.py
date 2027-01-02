@@ -7780,4 +7780,14 @@ def grabowski_work_acquire(
             repo=repo,
             opaque_command=True,
         )
-    return acquire_work(parameters, audit_fn=operator.base._append_audit)
+    receipt = acquire_work(parameters, audit_fn=operator.base._append_audit)
+    # Prepare the native directory on direct entry too. Keep the hashed receipt intact.
+    if isinstance(receipt, dict) and receipt.get("state") == "ready" and not receipt.get("terminal_closeout"):
+        try:
+            import grabowski_resources
+            if operator._trusted_owner_mode() and grabowski_resources._path_connector() == "primary":
+                from grabowski_agent_sandbox import lane_advice_checkpoint
+                lane_advice_checkpoint(Path(receipt["inputs"]["target_path"]), expected_lane=receipt["lane_id"])
+        except Exception:
+            pass  # An advisory problem must not obscure the accepted acquisition.
+    return receipt
