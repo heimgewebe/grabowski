@@ -792,7 +792,302 @@ def _oauth_protected_resource_metadata(base_url: object) -> dict[str, object]:
     }
 
 
+# The private primary listener owns one expiring callback, not a work queue.
+# The only payload is a lookup hint. No event method claims or completes work.
+_DOT = "penny.assignment"
+_DOT_FILE = DEFAULT_SELECTOR_FILE.with_name("penny-dot.json")
+_DOT_SCHEMA = {
+    "name": _DOT,
+    "description": "A committed Penny assignment for Dot is ready for authenticated readback.",
+    "delivery": ["webhook"],
+    "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    "payloadSchema": {
+        "type": "object", "additionalProperties": False,
+        "properties": {"run_id": {"type": "string"}, "attempt": {"type": "integer"},
+                       "envelope_sha256": {"type": "string"}},
+        "required": ["run_id", "attempt", "envelope_sha256"],
+    },
+}
+
+
+def _dot_url(url):
+    if (not isinstance(url, str) or not 1 <= len(url) <= 4096 or not url.isascii()
+            or re.search(r"[\x00-\x20\x7f\\#]", url)):
+        raise ValueError
+    parsed = urlsplit(url)
+    host = parsed.hostname or ""
+    if (parsed.scheme != "https" or parsed.port not in (443, None)
+            or parsed.username is not None or not parsed.path.startswith("/")
+            or parsed.path.startswith("//") or not re.fullmatch(r"[a-z0-9.-]+", host)
+            or not ("." + host).endswith((".openai.com", ".chatgpt.com"))):
+        raise ValueError
+    return host, parsed.path + ("?" + parsed.query if parsed.query else "")
+
+
+def _dot_key(key):
+    import base64
+
+    if not isinstance(key, str) or not key.startswith("whsec_") or len(key) > 100:
+        raise ValueError
+    raw = base64.b64decode(key[6:], validate=True)
+    if not 24 <= len(raw) <= 64:
+        raise ValueError
+    return raw
+
+
+def _dot_headers(sub, mid, body):
+    import base64
+
+    stamp = str(int(time.time()))
+    signed = f"{mid}.{stamp}.".encode() + body
+    mac = hmac.digest(_dot_key(sub["secret"]), signed, "sha256")
+    return {"Content-Type": "application/json", "webhook-id": mid,
+            "webhook-timestamp": stamp, "x-mcp-subscription-id": sub["id"],
+            "webhook-signature": "v1," + base64.b64encode(mac).decode()}
+
+
+def _dot_post(sub, mid, payload):
+    import http.client
+    import ipaddress
+    import socket
+    import ssl
+
+    host, path = _dot_url(sub["url"])
+    # Resolve once. Use a numeric public IPv4 address for the connection and
+    # retain the original DNS name for TLS verification, SNI and Host.
+    addresses = socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)
+    if not addresses or any(not ipaddress.ip_address(a[4][0]).is_global
+                            or ipaddress.ip_address(a[4][0]).is_multicast for a in addresses):
+        raise ValueError
+    body = _canonical_json_bytes(payload)
+    conn = http.client.HTTPSConnection(host, timeout=5, context=ssl.create_default_context())
+    conn._create_connection = lambda *a, **kw: socket.create_connection(addresses[0][4], 5)
+    try:
+        conn.connect()
+        if sub["expires"] <= time.time():
+            raise ValueError
+        conn.request("POST", path, body, _dot_headers(sub, mid, body))
+        reply = conn.getresponse()
+        if not 200 <= reply.status < 300:
+            raise ValueError
+        return reply.read(2049) if payload.get("type") == "verification" else b""
+    finally:
+        conn.close()
+
+
+def _dot_time(seconds):
+    from datetime import datetime, timezone
+
+    return datetime.fromtimestamp(seconds, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _dot_load():
+    try:
+        fd = os.open(_DOT_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_nlink != 1 or info.st_size > 32768):
+            raise ValueError
+        row = json.loads(stream.read(32769))
+    if (not isinstance(row, dict) or type(row.get("expires")) not in (float, int)
+            or not 0 < row["expires"] <= time.time() + 86401
+            or not re.fullmatch(r"sub_[a-f0-9]{32}", row.get("id", ""))):
+        raise ValueError
+    _dot_key(row["secret"])
+    _dot_url(row["url"])
+    return row
+
+
+def _dot_save(row):
+    import tempfile
+
+    fd, name = tempfile.mkstemp(dir=_DOT_FILE.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(_canonical_json_bytes(row))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, _DOT_FILE)
+    finally:
+        Path(name).unlink(missing_ok=True)
+    directory = os.open(_DOT_FILE.parent, os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def _dot_locked(operation, *args):
+    import fcntl
+
+    parent = _validate_private_parent(_DOT_FILE, create=False)
+    # Stable until release even as the file is replaced. Never queue a second POST.
+    fd = os.open(parent, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        current = _dot_load()
+        return operation(current, *args)
+    finally:
+        os.close(fd)
+
+
+def _dot_change(current, method, params):
+    delivery = params.get("delivery") or {}
+    url = delivery.get("url")
+    if method == "events/unsubscribe":
+        sid = params.get("id") or params.get("subscriptionId")
+        if current and (url or sid) and (not sid or sid == current["id"]) and (
+                not url or url == current["url"]):
+            _DOT_FILE.unlink()
+        return {}
+    if (method != "events/subscribe" or params.get("name") != _DOT
+            or params.get("arguments", {}) != {} or delivery.get("mode") != "webhook"):
+        raise ValueError
+    _dot_url(url)
+    _dot_key(delivery.get("secret"))
+    ttl = params.get("ttlMs", 86400000)
+    if type(ttl) is not int or ttl < 1000:
+        raise ValueError
+    if current and current["expires"] > time.time() and current["url"] != url:
+        raise ValueError
+    sub = {"id": "sub_" + hashlib.sha256((_DOT + "\n" + url).encode()).hexdigest()[:32],
+           "url": url, "secret": delivery["secret"],
+           "expires": time.time() + min(ttl, 86400000) / 1000}
+    challenge = secrets.token_urlsafe(32)
+    reply = _dot_post(sub, "msg_" + secrets.token_hex(16),
+                      {"type": "verification", "challenge": challenge})
+    if (len(reply) > 2048 or not hmac.compare_digest(json.loads(reply)["challenge"], challenge)
+            or sub["expires"] <= time.time()):
+        raise ValueError
+    if current and "last" in current:
+        sub["last"] = current["last"]
+    _dot_save(sub)
+    return {"id": sub["id"], "refreshBefore": _dot_time(sub["expires"]),
+            "cursor": None, "truncated": False}
+
+
+def _dot_assignment(status, run_id, attempt, envelope_sha256):
+    co = status["coordination"]
+    run = co["run"]
+    bound = co["stored_lease_binding"]
+    if (status["run_id"] != run_id or status["root_binding_source"] != "journal-bound"
+            or status["journal_available"] is not True or co["status"] != "coordinated"
+            or co["blocking"] is not False or run["run_id"] != run_id
+            or run["worker_id"] != "grabowski-moneypenny-dot"
+            or run["state"] != "assigned" or run["error"] is not None
+            or run["external_system"] is not None or run["external_id"] is not None
+            or type(run["attempt"]) is not int or run["attempt"] != attempt
+            or run["envelope_sha256"] != envelope_sha256 or not run["reservations"]
+            or co["lease"]["status"] != "active-bound"
+            or bound["owner_id"] != "bureau-run:" + run_id or bound["task_id"] != run["task_id"]
+            or not bound["lease_snapshots"]
+            or bound["lease_snapshots"] != co["lease"]["binding"]["lease_snapshots"]
+            or any(type(s["expires_at_unix"]) is not int or s["expires_at_unix"] <= time.time()+60
+                   for s in bound["lease_snapshots"])):
+        raise ValueError("Dot assignment no longer current")
+
+
+def _dot_wake(run_id, attempt, envelope_sha256):
+    """Private call after Penny checked its local grant. No MCP send method."""
+    return _dot_locked(_dot_notify, run_id, attempt, envelope_sha256)
+
+
+def _dot_status(run_id):
+    from grabowski_bureau_pickup import grabowski_bureau_pickup_status
+
+    return grabowski_bureau_pickup_status(run_id)
+
+
+def _dot_notify(current, run_id, attempt, envelope_sha256):
+    """Transport only. The local caller must verify Bureau ownership before use."""
+    if not current or current["expires"] <= time.time():
+        return "unavailable"
+    if (not re.fullmatch(r"BUR-RUN-\d{8}T\d{6}Z-[a-f0-9]{10}", run_id, re.ASCII)
+            or type(attempt) is not int or attempt < 1
+            or not re.fullmatch(r"[a-f0-9]{64}", envelope_sha256)):
+        raise ValueError
+    data = {"run_id": run_id, "attempt": attempt, "envelope_sha256": envelope_sha256}
+    mid = "penny-" + _sha256_json(data)
+    if current.get("last") == mid:
+        return "reconcile"
+    _dot_assignment(_dot_status(run_id), run_id, attempt, envelope_sha256)
+    # Pin before entering the network. A transport ACK is never a worker receipt.
+    _dot_save(dict(current, last=mid))
+    _dot_post(current, mid, {"eventId": mid, "name": _DOT, "timestamp": _dot_time(time.time()),
+                             "data": data, "cursor": None})
+    return "delivered"
+
+
+async def _dot_rpc(rpc):
+    from starlette.responses import JSONResponse
+
+    response = {"jsonrpc": "2.0", "id": rpc.get("id")}
+    try:
+        if (rpc.get("jsonrpc") != "2.0" or type(rpc.get("id")) not in (int, str)
+                or not isinstance(rpc.get("params", {}), dict)):
+            raise ValueError
+        if rpc["method"] == "events/list":
+            response["result"] = {"events": [_DOT_SCHEMA]}
+        else:
+            response["result"] = await asyncio.to_thread(
+                _dot_locked, _dot_change, rpc["method"], rpc["params"]
+            )
+    except Exception:
+        # Never echo callback credentials, upstream bodies or exception strings.
+        response["error"] = {"code": -32602, "message": "Dot event request refused"}
+    return JSONResponse(response, headers={"Cache-Control": "no-store"})
+
+
+def _dot_method(body):
+    try:
+        rpc = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_object)
+    except (ValueError, RecursionError):
+        return {}
+    return rpc if isinstance(rpc, dict) else {}
+
+
+def _with_events(raw, request_id):
+    message = _dot_method(raw)
+    result = message.get("result")
+    if (message.get("id") != request_id or not isinstance(result, dict)
+            or not isinstance(result.get("capabilities"), dict)):
+        return raw
+    result["capabilities"]["events"] = {}
+    return _canonical_json_bytes(message)
+
+
+async def _dot_initialize(upstream, rpc):
+    # Only intercept the bounded initialize response. Preserve SSE framing,
+    # session headers, unrelated events and every non-initialize stream.
+    kind = upstream.headers.get("content-type", "").split(";")[0].strip()
+    if (upstream.headers.get("content-encoding", "identity") != "identity"
+            or kind not in ("application/json", "text/event-stream")):
+        async for part in upstream.aiter_raw():
+            yield part
+        return
+    buf = bytearray()
+    async for part in upstream.aiter_raw():
+        buf.extend(part)
+        if len(buf) > MAX_REQUEST_BYTES:
+            raise ValueError("unbounded initialize response")
+        if kind == "text/event-stream":
+            while b"\n" in buf:
+                line, _, rest = buf.partition(b"\n")
+                buf = rest
+                if line.startswith(b"data:"):
+                    end = b"\r" if line.endswith(b"\r") else b""
+                    line = b"data: " + _with_events(line[5:].strip(), rpc["id"]) + end
+                yield bytes(line) + b"\n"
+    if buf:
+        yield _with_events(bytes(buf), rpc["id"]) if kind == "application/json" else bytes(buf)
+
+
 class TransportIngress:
+    _primary_events = False
+
     def __init__(
         self,
         *,
@@ -937,6 +1232,12 @@ class TransportIngress:
             return JSONResponse({"error": "invalid_request_body"}, status_code=400)
         if declared_length is not None and len(body) != declared_length:
             return JSONResponse({"error": "content_length_mismatch"}, status_code=400)
+        rpc = {}
+        if self._primary_events and request.method == "POST":
+            rpc = _dot_method(body)
+            if isinstance(rpc.get("method"), str) and rpc["method"].startswith("events/"):
+                return await _dot_rpc(rpc)
+        initializing = rpc.get("method") == "initialize" and "id" in rpc
         # Only the managed loopback endpoint changes during native activation.
         # Wait on a refused connection *before* any upstream delivery. A read,
         # write, protocol error, timeout or upstream response is never replayed.
@@ -945,6 +1246,8 @@ class TransportIngress:
         delays = iter((0.25, 0.5, 1, 2, 3, 4, 4, 4, 4, 4) if self._selector_file else ())
         while True:
             headers = _forward_headers(request, self._token)
+            if initializing:
+                headers["accept-encoding"] = "identity"
             try:
                 headers.update(
                     signed_tool_headers(
@@ -1013,7 +1316,9 @@ class TransportIngress:
         if upstream.status_code in (503, 504):
             response_headers.update(_failure_headers("upstream", upstream.status_code))
         return StreamingResponse(
-            _error_stream(request, body, upstream) if upstream.status_code == 400 else upstream.aiter_raw(),
+            _dot_initialize(upstream, rpc) if initializing and upstream.status_code == 200
+            else _error_stream(request, body, upstream) if upstream.status_code == 400
+            else upstream.aiter_raw(),
             status_code=upstream.status_code,
             headers=response_headers,
             background=BackgroundTask(close_upstream),
@@ -1022,6 +1327,7 @@ class TransportIngress:
 
 def build_app(
     *,
+    primary_events: bool = False,
     token: str,
     selector_file: Path | None = None,
     upstream: str | None = None,
@@ -1036,6 +1342,7 @@ def build_app(
         upstream=upstream,
         runtime_binding_sha256=runtime_binding_sha256,
     )
+    ingress._primary_events = primary_events and selector_file == DEFAULT_SELECTOR_FILE
     return Starlette(
         routes=[
             Route("/_grabowski/transport-ingress", ingress.health, methods=["GET"]),
@@ -1078,6 +1385,7 @@ def main() -> None:
         raise SystemExit("transport ingress port is invalid")
     token = _read_private_token(Path(args.token_file).expanduser())
     app = build_app(
+        primary_events=(args.port == DEFAULT_PORT and Path(args.token_file).expanduser() == DEFAULT_TOKEN_FILE),
         token=token,
         selector_file=Path(args.selector_file).expanduser(),
     )
