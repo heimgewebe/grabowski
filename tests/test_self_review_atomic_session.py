@@ -153,8 +153,25 @@ class AtomicSessionTests(unittest.TestCase):
         with mock.patch.object(review, "_publish_private_record", side_effect=lost_response):
             with self.assertRaisesRegex(OSError, "injected"):
                 f._submit(started, report)
-        with self.assertRaisesRegex(review.ReviewExecutionRejected, "duplicated"):
-            f._submit(started, report, reason="Confirm an already published axis cannot be replaced.")
+        path = f.state / "sessions" / started["review_session_id"] / "axes" / (report["axis"] + ".json")
+        before = path.read_bytes()
+        inode = path.stat().st_ino
+        record = review._read_signed_record(
+            path, signers=f.signers, root_owned_signers=False,
+            max_bytes=review.FIRST_PARTY_MAX_AXIS_BYTES,
+        )
+        self.assertEqual(record["report"], report)
+        with mock.patch.object(review, "_write_signed_record", side_effect=AssertionError):
+            result = f._submit(started, report, reason="Recover the exact decision after response loss.")
+            self.assertTrue(result["readback_only"])
+            self.assertEqual("axis_accepted", result["status"])
+            self.assertEqual(review._digest(record), result["axis_receipt_sha256"])
+            self.assertEqual(1, result["accepted_axis_count"])
+            changed = {**report, "summary": report["summary"] + " Changed after publication."}
+            with self.assertRaisesRegex(review.ReviewExecutionRejected, "duplicated"):
+                f._submit(started, changed, reason="Confirm an already published axis cannot be replaced.")
+        self.assertEqual(path.read_bytes(), before)
+        self.assertEqual(path.stat().st_ino, inode)
         for number, axis in enumerate(review.REQUIRED_AXES[1:], 2):
             f._submit_axis(started, axis, number)
         f._seal_direct(plan)
