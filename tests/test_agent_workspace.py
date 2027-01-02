@@ -4467,6 +4467,27 @@ class AgentWorkspaceTests(unittest.TestCase):
                 self.assertEqual(directory.stat().st_ino, initial)
                 self.assertEqual([x["name"] for x in answer["controller_notes"]], ["adler.md"])
                 self.assertTrue(answer["notes_incomplete"])
+            import fcntl
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertEqual(sandbox._native_advice_sandbox_binding(worktree), ((directory, dest),))
+                current = checkpoint(worktree)
+                self.assertEqual(current["adler"], {"status": "unknown"})
+                self.assertEqual(current["controller_notes"], answer["controller_notes"])
+                with mock.patch.object(sandbox, "_lane_advice_directory",
+                                       side_effect=[(lane_id, directory), None]):
+                    self.assertEqual(sandbox._native_advice_sandbox_binding(worktree), ())
+            finally:
+                os.close(fd)
+            for n in range(6):
+                new = directory / f"{n}.md"
+                new.write_text(str(n))
+                new.chmod(0o600)
+                os.utime(new, (100 + n, 100 + n))
+            recent = checkpoint(worktree)
+            self.assertTrue(recent["notes_truncated"])
+            self.assertIn("5.md", [entry["name"] for entry in recent["controller_notes"]])
             os.link(target, inbox / "alias")
             self.assertEqual(checkpoint(worktree)["adler"], {"status": "unknown"})
             for field, invalid in (("target_lane_id", "3" * 32), ("checkpoint", "2" * 40)):
@@ -4481,7 +4502,7 @@ class AgentWorkspaceTests(unittest.TestCase):
             target.chmod(0o600)
             view.unlink()
             view.symlink_to(note)
-            self.assertIsNone(checkpoint(worktree))
+            self.assertTrue(checkpoint(worktree)["refresh_failed"])
             self.assertEqual(note.read_text(), "observer impersonation")
             view.unlink()
             self.assertIsNone(checkpoint(worktree, expected_lane="4" * 32))

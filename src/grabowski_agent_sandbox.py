@@ -1680,7 +1680,9 @@ def _native_advice_sandbox_binding(worktree: Path) -> tuple[tuple[Path, Path], .
         try:
             _checkpoint_view(worktree, *lane)
         except OSError:
-            return ()
+            # Observer contention must not disable later controller delivery.
+            if _lane_advice_directory(worktree) != lane:
+                return ()
         return ((lane[1], Path("/tmp/grabowski-advice")),)
     return ()
 
@@ -1696,24 +1698,31 @@ def lane_advice_checkpoint(worktree: Path, *, expected_lane: str | None = None) 
         lane_id, directory = lane
         result: dict[str, object] = {
             "lane_id": lane_id, "authority": "advisory_only",
-            "adler": _checkpoint_view(worktree, lane_id, directory),
+            "adler": {"status": "unknown"},
             "delivery": "observed_not_acknowledged",
         }
+        try:
+            result["adler"] = _checkpoint_view(worktree, lane_id, directory)
+        except OSError:
+            result["refresh_failed"] = True
         notes = []
         with os.scandir(directory) as entries:
             for index, entry in enumerate(entries):
-                if index >= 64 or len(notes) >= 5:
+                if index >= 64:
                     result["notes_truncated"] = True
                     break
                 if not entry.name.endswith(".md"):
                     continue
                 try:
+                    modified = entry.stat(follow_symlinks=False).st_mtime_ns
                     raw = _advice_bytes(directory, entry.name, 16384)
-                    notes.append({"name": entry.name, "sha256": hashlib.sha256(raw).hexdigest(),
+                    notes.append({"mtime_ns": modified, "name": entry.name, "sha256": hashlib.sha256(raw).hexdigest(),
                                   "text": raw.decode("utf-8")[:400], "truncated": len(raw) > 400})
                 except (OSError, UnicodeError):
                     result["notes_incomplete"] = True
-        result["controller_notes"] = notes
+        if len(notes) > 5:
+            result["notes_truncated"] = True
+        result["controller_notes"] = sorted(notes, key=lambda x: (x["mtime_ns"], x["name"]), reverse=True)[:5]
         if _authenticated_work_lane_target(worktree, lane_id, direct=True):
             return result
     except Exception:
