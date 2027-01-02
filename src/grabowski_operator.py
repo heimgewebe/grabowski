@@ -8331,6 +8331,16 @@ def grabowski_terminal_run(
     result["synchronous_contract"] = _synchronous_public_contract(
         surface="grabowski_terminal_run"
     )
+    # Use only the resolved cwd. Never infer a lane from argv, git -C or peer execution.
+    try:
+        if ((working_directory / ".git").is_file() and _trusted_owner_mode()
+                and grabowski_resources._path_connector() == "primary"):
+            from grabowski_agent_sandbox import lane_advice_checkpoint
+            advice = lane_advice_checkpoint(working_directory)
+            if advice:
+                result["lane_advice"] = advice
+    except Exception:
+        pass  # Do not turn a completed command into an ambiguous failure.
     return result
 
 

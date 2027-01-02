@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import errno
@@ -1493,44 +1493,12 @@ def _live_work_lane_checkout_binding(
     )
 
 
-def _authenticated_work_lane_target(worktree: Path, lane_id: str) -> bool:
+def _authenticated_work_lane_target(worktree: Path, lane_id: str, *, direct: bool = False) -> bool:
     """Authenticate one untrusted lane id through Grabowski-owned state."""
-    receipt_path = _grabowski_work_lane_root() / f"{lane_id}.json"
     try:
-        root = _grabowski_work_lane_root()
-        root_info = root.lstat()
-        if (
-            not stat.S_ISDIR(root_info.st_mode)
-            or stat.S_ISLNK(root_info.st_mode)
-            or root_info.st_uid != os.getuid()
-            or stat.S_IMODE(root_info.st_mode) & 0o077
-        ):
-            return False
-        flags = os.O_RDONLY | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(receipt_path, flags)
-        try:
-            info = os.fstat(fd)
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != os.getuid()
-                or info.st_nlink != 1
-                or stat.S_IMODE(info.st_mode) & 0o077
-                or info.st_size > 1_048_576
-            ):
-                return False
-            chunks: list[bytes] = []
-            remaining = info.st_size
-            while remaining:
-                chunk = os.read(fd, min(remaining, 64 * 1024))
-                if not chunk:
-                    return False
-                chunks.append(chunk)
-                remaining -= len(chunk)
-            raw = b"".join(chunks)
-        finally:
-            os.close(fd)
+        raw = _advice_bytes(_grabowski_work_lane_root(), lane_id + ".json", 1_048_576)
         receipt = json.loads(raw.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         return False
     if not isinstance(receipt, dict):
         return False
@@ -1560,6 +1528,8 @@ def _authenticated_work_lane_target(worktree: Path, lane_id: str) -> bool:
         or inputs.get("lease_owner_id") != f"lane:{lane_id}"
     ):
         return False
+    if direct and inputs.get("controller") != {"actor": "chatgpt", "role": "controller"}:
+        return False
     target_path = inputs.get("target_path")
     if not isinstance(target_path, str):
         return False
@@ -1572,23 +1542,19 @@ def _authenticated_work_lane_target(worktree: Path, lane_id: str) -> bool:
     return _live_work_lane_checkout_binding(inputs, lane_id, target_path)
 
 
-def _native_advice_sandbox_binding(worktree: Path) -> tuple[tuple[Path, Path], ...]:
-    """Bind only the authenticated lane's stable advisory directory.
-
-    Directory identity remains stable while individual notes are created or
-    atomically replaced. Unlike a file bind, later notes become visible to an
-    already-running sandbox. No Adler service or pointer is required.
-    """
+def _lane_advice_directory(worktree: Path, *, direct: bool = False, expected_lane: str | None = None) -> tuple[str, Path] | None:
     key = f"path:{worktree}"
     lease = _inspect_live_resources([key]).get(key)
     owner = lease.get("owner_id") if isinstance(lease, dict) else None
     if not isinstance(owner, str) or not owner.startswith("lane:"):
-        return ()
+        return None
     lane_id = owner.removeprefix("lane:")
     if len(lane_id) != 32 or any(ch not in "0123456789abcdef" for ch in lane_id):
-        return ()
-    if not _authenticated_work_lane_target(worktree, lane_id):
-        return ()
+        return None
+    if expected_lane is not None and lane_id != expected_lane:
+        return None
+    if not _authenticated_work_lane_target(worktree, lane_id, direct=direct):
+        return None
     root = _grabowski_work_lane_root()
     name = f"{lane_id}.advice"
     try:
@@ -1596,7 +1562,7 @@ def _native_advice_sandbox_binding(worktree: Path) -> tuple[tuple[Path, Path], .
         try:
             root_info = os.fstat(root_fd)
             if root_info.st_uid != os.getuid() or stat.S_IMODE(root_info.st_mode) & 0o077:
-                return ()
+                return None
             try:
                 os.mkdir(name, mode=0o700, dir_fd=root_fd)
             except FileExistsError:
@@ -1605,15 +1571,165 @@ def _native_advice_sandbox_binding(worktree: Path) -> tuple[tuple[Path, Path], .
             try:
                 info = os.fstat(fd)
                 if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
-                    return ()
+                    return None
             finally:
                 os.close(fd)
         finally:
             os.close(root_fd)
         source = _safe_existing_path(root / name, "native lane advice", directory=True)
     except (OSError, RuntimeError, AgentSandboxError):
-        return ()
-    return ((source, Path("/tmp/grabowski-advice")),)
+        return None
+    return lane_id, source
+
+
+def _advice_bytes(directory: Path, name: str, limit: int) -> bytes:
+    """One bounded private regular file, never a link, device or blocking pipe."""
+    if Path(name).name != name or name in {"", ".", ".."}:
+        raise PermissionError
+    with ExitStack() as stack:
+        parent = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+        stack.callback(os.close, parent)
+        info = os.fstat(parent)
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise PermissionError
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        stack.callback(os.close, fd)
+        before = os.fstat(fd)
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
+                or before.st_nlink != 1 or before.st_mode & 0o077 or before.st_size > limit):
+            raise PermissionError
+        data = os.read(fd, limit + 1)
+        after = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if (not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns
+                or len(data) != before.st_size):
+            raise OSError
+        return data
+
+
+def _adler_view(worktree: Path, lane_id: str) -> dict[str, object]:
+    """Only the observer's private canonical record can supply this field."""
+    unknown = {"status": "unknown"}
+    try:
+        root = _grosser_adler_inbox_root().resolve(strict=True)
+        name = lane_id + ".json"
+        pointer = worktree / ".adler" / "inbox.json"
+        info = pointer.lstat()
+        if (info.st_uid != os.getuid() or info.st_nlink != 1
+                or os.readlink(pointer) != str(root / name)):
+            return unknown
+        data = _advice_bytes(root, name, 262144)
+        inbox = json.loads(data)
+        checkpoint = inbox["checkpoint"]
+        findings = inbox["findings"]
+        if (inbox["lane_id"] != lane_id or inbox["worktree"] != str(worktree)
+                or inbox["contract"] != "adler-worktree-inbox-v1"
+                or inbox["writer_identity"] != "grosser-adler-observer-v1"
+                or not isinstance(checkpoint, str) or not 0 < len(checkpoint) <= 128
+                or not isinstance(findings, list)
+                or any(item["target_lane_id"] != lane_id or item["checkpoint"] != checkpoint
+                       or not isinstance(item["finding_id"], str)
+                       or not isinstance(item["summary"], str) for item in findings)):
+            return unknown
+        return {
+            "source": inbox["writer_identity"], "checkpoint": checkpoint,
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "source_complete": inbox.get("source_complete") is True,
+            "findings": [
+                {"id": item["finding_id"][:128], "summary": item["summary"][:400]}
+                for item in findings[:5]
+            ],
+            "truncated": (len(findings) > 5 or inbox.get("projection_complete") is not True
+                          or any(len(item["summary"]) > 400 for item in findings)),
+        }
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, IndexError):
+        return unknown
+
+
+def _checkpoint_view(worktree: Path, lane_id: str, directory: Path) -> dict[str, object]:
+    """Replace only the disposable observer view. Never ingest it as evidence."""
+    with ExitStack() as stack:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        stack.callback(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        view = _adler_view(worktree, lane_id)
+        data = json.dumps({"lane_id": lane_id, "adler": view}, sort_keys=True).encode()
+        name = "adler-checkpoint.json"
+        try:
+            if _advice_bytes(directory, name, 65536) == data:
+                return view
+        except FileNotFoundError:
+            if view.get("status") == "unknown":
+                return view
+        if not _authenticated_work_lane_target(worktree, lane_id):
+            raise PermissionError
+        temp = ".checkpoint-" + os.urandom(16).hex()
+        out = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+        try:
+            with os.fdopen(out, "wb") as stream:
+                stream.write(data)
+            os.replace(temp, name, src_dir_fd=fd, dst_dir_fd=fd)
+        except BaseException:
+            os.unlink(temp, dir_fd=fd)
+            raise
+        return view
+
+
+def _native_advice_sandbox_binding(worktree: Path) -> tuple[tuple[Path, Path], ...]:
+    lane = _lane_advice_directory(worktree)
+    if lane:
+        try:
+            _checkpoint_view(worktree, *lane)
+        except OSError:
+            # Observer contention must not disable later controller delivery.
+            if _lane_advice_directory(worktree) != lane:
+                return ()
+        return ((lane[1], Path("/tmp/grabowski-advice")),)
+    return ()
+
+
+def lane_advice_checkpoint(worktree: Path, *, expected_lane: str | None = None) -> dict[str, object] | None:
+    """Optional controller observation. No acknowledgement or new authority."""
+    try:
+        if not (worktree / ".git").is_file():
+            return None
+        lane = _lane_advice_directory(worktree, direct=True, expected_lane=expected_lane)
+        if not lane:
+            return None
+        lane_id, directory = lane
+        result: dict[str, object] = {
+            "lane_id": lane_id, "authority": "advisory_only",
+            "adler": {"status": "unknown"},
+            "delivery": "observed_not_acknowledged",
+        }
+        try:
+            result["adler"] = _checkpoint_view(worktree, lane_id, directory)
+        except OSError:
+            result["refresh_failed"] = True
+        notes = []
+        with os.scandir(directory) as entries:
+            for index, entry in enumerate(entries):
+                if index >= 64:
+                    result["notes_truncated"] = True
+                    break
+                if not entry.name.endswith(".md"):
+                    continue
+                try:
+                    modified = entry.stat(follow_symlinks=False).st_mtime_ns
+                    raw = _advice_bytes(directory, entry.name, 16384)
+                    notes.append({"mtime_ns": modified, "name": entry.name, "sha256": hashlib.sha256(raw).hexdigest(),
+                                  "text": raw.decode("utf-8")[:400], "truncated": len(raw) > 400})
+                except (OSError, UnicodeError):
+                    result["notes_incomplete"] = True
+        if len(notes) > 5:
+            result["notes_truncated"] = True
+        result["controller_notes"] = sorted(notes, key=lambda x: (x["mtime_ns"], x["name"]), reverse=True)[:5]
+        if _authenticated_work_lane_target(worktree, lane_id, direct=True):
+            return result
+    except Exception:
+        # Never turn an accepted operation into an ambiguous failure over advice.
+        pass
+    return None
+
 
 
 def _adler_inbox_sandbox_binding(worktree: Path) -> tuple[tuple[tuple[Path, Path], ...], tuple[Path, ...]]:
@@ -1734,7 +1850,8 @@ def minimal_sandbox_argv(
         or (common is not None and common.is_relative_to(nix_store.parent))
     ):
         raise AgentSandboxError("workspace and git metadata may not shadow the read-only Nix store")
-    adler_read_only, adler_directories = _adler_inbox_sandbox_binding(worktree)
+    # Legacy readers retain their observer-only scope. Never expose controller notes to them.
+    adler_read_only, adler_directories = ((), ()) if workspace_writable else _adler_inbox_sandbox_binding(worktree)
     native_advice = _native_advice_sandbox_binding(worktree) if workspace_writable else ()
     if workspace_writable and not writable:
         raise AgentSandboxError("writer sandbox requires at least one bounded writable path")

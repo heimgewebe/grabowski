@@ -4371,6 +4371,7 @@ class AgentWorkspaceTests(unittest.TestCase):
             f"repo:{repo}:branch:{branch}",
         ]
         inputs = {
+            "controller": {"actor": "chatgpt", "role": "controller"},
             "lane_id": lane_id,
             "lease_owner_id": owner,
             "repo": repo,
@@ -4412,6 +4413,112 @@ class AgentWorkspaceTests(unittest.TestCase):
             (target / "note.md").write_text("new context", encoding="utf-8")
             self.assertEqual(sandbox._native_advice_sandbox_binding(self.git.repo.resolve()), bindings)
             self.assertFalse((self.git.repo / ".adler").exists())
+
+    def test_native_checkpoint_follows_replacement_and_keeps_origins_separate(self) -> None:
+        lane_id = "2" * 32
+        worktree = self.root / "linked"
+        worktree.mkdir()
+        (worktree / ".git").write_text("gitdir: test")
+        lanes = self.root / "lanes"
+        live = self._write_adler_lane_receipt(lanes, lane_id, worktree)
+        state = self.root / "observer"
+        inbox = state / "worktree-inboxes"
+        inbox.mkdir(parents=True, mode=0o700)
+        target = inbox / (lane_id + ".json")
+        pointer = worktree / ".adler" / "inbox.json"
+        pointer.parent.mkdir(mode=0o700)
+        pointer.symlink_to(target)
+        item = {"finding_id": "ga-test", "target_lane_id": lane_id,
+                "checkpoint": "1" * 40, "summary": "first"}
+        record = {"worktree": str(worktree), "lane_id": lane_id,
+                  "contract": "adler-worktree-inbox-v1", "checkpoint": item["checkpoint"],
+                  "writer_identity": "grosser-adler-observer-v1", "findings": [item]}
+
+        def publish():
+            tmp = inbox / "next"
+            tmp.write_text(json.dumps(record))
+            tmp.chmod(0o600)
+            tmp.replace(target)
+
+        with (
+            mock.patch.object(sandbox, "_inspect_live_resources", return_value=live),
+            mock.patch.dict(os.environ, {"GRABOWSKI_WORK_LANE_ROOT": str(lanes),
+                                         "GROSSER_ADLER_STATE_ROOT": str(state)}),
+        ):
+            checkpoint = sandbox.lane_advice_checkpoint
+            self.assertEqual(checkpoint(worktree)["adler"], {"status": "unknown"})
+            publish()
+            directory, dest = sandbox._native_advice_sandbox_binding(worktree)[0]
+            self.assertEqual(str(dest), "/tmp/grabowski-advice")
+            view = directory / "adler-checkpoint.json"
+            initial = directory.stat().st_ino
+            note = directory / "adler.md"
+            note.write_text("observer impersonation")
+            note.chmod(0o600)
+            (directory / "foreign.md").symlink_to(target)
+            os.mkfifo(directory / "pipe.md", mode=0o600)
+            with view.open() as pinned:
+                item["summary"] = "second"
+                publish()
+                answer = checkpoint(worktree)
+                self.assertEqual(json.load(pinned)["adler"]["findings"][0]["summary"], "first")
+                self.assertEqual(json.loads(view.read_text())["adler"], answer["adler"])
+                self.assertEqual(answer["adler"]["findings"][0]["summary"], "second")
+                self.assertEqual(directory.stat().st_ino, initial)
+                self.assertEqual([x["name"] for x in answer["controller_notes"]], ["adler.md"])
+                self.assertTrue(answer["notes_incomplete"])
+            import fcntl
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                self.assertEqual(sandbox._native_advice_sandbox_binding(worktree), ((directory, dest),))
+                current = checkpoint(worktree)
+                self.assertEqual(current["adler"], {"status": "unknown"})
+                self.assertEqual(current["controller_notes"], answer["controller_notes"])
+                with mock.patch.object(sandbox, "_lane_advice_directory",
+                                       side_effect=[(lane_id, directory), None]):
+                    self.assertEqual(sandbox._native_advice_sandbox_binding(worktree), ())
+            finally:
+                os.close(fd)
+            for n in range(6):
+                new = directory / f"{n}.md"
+                new.write_text(str(n))
+                new.chmod(0o600)
+                os.utime(new, (100 + n, 100 + n))
+            recent = checkpoint(worktree)
+            self.assertTrue(recent["notes_truncated"])
+            self.assertIn("5.md", [entry["name"] for entry in recent["controller_notes"]])
+            os.link(target, inbox / "alias")
+            self.assertEqual(checkpoint(worktree)["adler"], {"status": "unknown"})
+            for field, invalid in (("target_lane_id", "3" * 32), ("checkpoint", "2" * 40)):
+                original = item[field]
+                item[field] = invalid
+                publish()
+                self.assertEqual(checkpoint(worktree)["adler"], {"status": "unknown"})
+                item[field] = original
+            publish()
+            target.chmod(0o644)
+            self.assertEqual(checkpoint(worktree)["adler"], {"status": "unknown"})
+            target.chmod(0o600)
+            view.unlink()
+            view.symlink_to(note)
+            self.assertTrue(checkpoint(worktree)["refresh_failed"])
+            self.assertEqual(note.read_text(), "observer impersonation")
+            view.unlink()
+            self.assertIsNone(checkpoint(worktree, expected_lane="4" * 32))
+            live[f"path:{worktree}"]["owner_id"] = "lane:" + "5" * 32
+            self.assertIsNone(checkpoint(worktree))
+            self.assertFalse(view.exists())
+            live[f"path:{worktree}"]["owner_id"] = "lane:" + lane_id
+            path = lanes / (lane_id + ".json")
+            receipt = json.loads(path.read_text())
+            receipt["inputs"]["controller"]["actor"] = "other"
+            receipt["inputs_sha256"] = sandbox._json_sha256(receipt["inputs"])
+            del receipt["receipt_sha256"]
+            receipt["receipt_sha256"] = sandbox._json_sha256(receipt)
+            path.write_text(json.dumps(receipt))
+            self.assertIsNone(checkpoint(worktree))
+            self.assertFalse(view.exists())
 
     def test_native_advice_rejects_foreign_or_unsafe_lane(self) -> None:
         lane_id = "c" * 32

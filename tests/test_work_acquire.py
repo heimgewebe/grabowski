@@ -59,6 +59,46 @@ class WorkAcquireTests(unittest.TestCase):
         self.addCleanup(self.effective_toplevel_patcher.stop)
         self.addCleanup(self._restore_env)
 
+    def test_primary_advice_at_both_public_entrypoints_survives_observer_failure(self) -> None:
+        import grabowski_agent_sandbox as sandbox
+        import grabowski_resources as resources
+
+        op = sys.modules[work_acquire.operator.grabowski_terminal_run.__module__]
+        self.target.mkdir()
+        (self.target / ".git").touch()
+        receipt = {"state": "ready", "lane_id": "a" * 32,
+                   "inputs": {"target_path": str(self.target)}}
+        with (
+            patch.object(op, "_require_operator_mutation"),
+            patch.object(op, "_require_operator_capability"),
+            patch.object(op, "_resolve_cwd", return_value=self.target),
+            patch.object(op, "_validate_argv", return_value=["true"]),
+            patch.object(op, "_terminal_environment", return_value={}),
+            patch.object(op, "_run", side_effect=lambda *a, **kw: {"stdout": "done"}),
+            patch.object(resources, "peer_command_prefix", return_value=[]),
+            patch.object(resources, "_path_connector") as connector,
+            patch.object(op, "_trusted_owner_mode") as trusted,
+            patch.object(work_acquire, "acquire_work", return_value=receipt),
+            patch.object(sandbox, "lane_advice_checkpoint") as checkpoint,
+        ):
+            for trusted.return_value, connector.return_value in (
+                (False, "primary"), (True, "claude-code"), (True, None)
+            ):
+                self.assertNotIn("lane_advice", op.grabowski_terminal_run(["true"]))
+                self.assertIs(work_acquire.grabowski_work_acquire(target_path=str(self.target)), receipt)
+            checkpoint.assert_not_called()
+            connector.return_value = "primary"
+            checkpoint.return_value = {"authority": "advisory_only"}
+            result = op.grabowski_terminal_run(["true"])
+            checkpoint.assert_called_once_with(self.target)
+            self.assertEqual(result.pop("lane_advice"), checkpoint.return_value)
+            checkpoint.side_effect = RuntimeError("observation failed after acceptance")
+            self.assertEqual(op.grabowski_terminal_run(["true"]), result)
+            checkpoint.reset_mock()
+            self.assertIs(work_acquire.grabowski_work_acquire(target_path=str(self.target)), receipt)
+            checkpoint.assert_called_once_with(self.target, expected_lane="a" * 32)
+            self.assertNotIn("lane_advice", receipt)
+
     def test_terminal_audit_lookup_streams_verified_rotated_chain(self) -> None:
         base = work_acquire.operator.base
         audit_root = self.root / "audit-state"
