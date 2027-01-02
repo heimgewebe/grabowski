@@ -65,6 +65,51 @@ class FirstPartyResumeTests(unittest.TestCase):
         with self.assertRaisesRegex(review.ReviewExecutionRejected, "already complete"):
             self._resume(plan)
 
+    def test_resume_rejects_unsigned_progress_before_issuing_credential(self):
+        plan, started = self._start()
+        session = self._session(started)
+        (session / "axes" / (review.REQUIRED_AXES[0] + ".json")).write_text("{}")
+        with self.assertRaises((review.ReviewExecutionRejected, OSError)):
+            self._resume(plan)
+        self.assertFalse((session / "resume-credentials").exists())
+
+    def test_lost_reply_recovers_verified_acceptance_or_rejection_without_resigning(self):
+        f = self.f
+        plan, started = self._start()
+        session = self._session(started)
+        for number, axis in enumerate(review.REQUIRED_AXES[:2], 1):
+            original = f._submit_axis(started, axis, number, reject=number == 2)
+            receipt = session / "axes" / (axis + ".json")
+            record = json.loads(receipt.read_bytes())["record"]
+            report = record["report"]
+            resumed = self._resume(plan)
+            self.assertEqual(resumed["axis_receipts"][axis], original["axis_receipt_sha256"])
+            before = {p: p.read_bytes() for p in session.rglob("*") if p.is_file()}
+
+            def recover(payload, issuer=None):
+                args = {"review_session_id": resumed["review_session_id"],
+                        "session_nonce": resumed["session_nonce"], "report": payload,
+                        "reason": "Recover the exact bound receipt after response loss."}
+                return review.submit_first_party_axis_review(
+                    resumed["review_session_id"], resumed["session_nonce"], payload,
+                    issuer or f._issuer(review.FIRST_PARTY_TOOL_SUBMIT, args),
+                    root=f.state, key=f.key, signers=f.signers,
+                    root_owned_signers=False, now_unix=f.now,
+                )
+
+            with mock.patch.object(review, "_write_signed_record", side_effect=AssertionError):
+                recovered = recover(report)
+                self.assertTrue(recovered.pop("readback_only"))
+                self.assertEqual(original, recovered)
+                with self.assertRaisesRegex(review.ReviewExecutionRejected, "replayed"):
+                    recover(report, record["issuer"])
+                with self.assertRaisesRegex(review.ReviewExecutionRejected, "duplicated"):
+                    recover({**report, "summary": report["summary"] + " changed"})
+                with mock.patch.object(fixture, "SCOPE_SHA256", hashlib.sha256(b"foreign").hexdigest()):
+                    with self.assertRaisesRegex(review.ReviewExecutionRejected, "crossed controller"):
+                        recover(report)
+            self.assertEqual(before, {p: p.read_bytes() for p in session.rglob("*") if p.is_file()})
+
     def test_cross_principal_resume_is_rejected(self):
         f = self.f
         plan, started = self._start()

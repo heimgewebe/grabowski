@@ -1764,17 +1764,10 @@ def _resume_first_party_pr_session(
         or now_unix < session["created_at_unix"]
     ):
         raise ReviewExecutionRejected("first-party resume crossed review source")
-    _assert_first_party_source_current(
-        session, session_root=session_root, signers=signers,
-        root_owned_signers=root_owned_signers,
+    _, completed = _verified_session_progress(
+        session, session_root, signers=signers, root_owned_signers=root_owned_signers,
     )
-    fd = _private_dir(session_root / "axes")
-    try:
-        with os.scandir(fd) as entries:
-            completed = {entry.name for entry in entries if entry.name.endswith(".json")}
-    finally:
-        os.close(fd)
-    pending = [axis for axis in REQUIRED_AXES if axis + ".json" not in completed]
+    pending = [axis for axis in REQUIRED_AXES if axis not in completed]
     if not pending:
         raise ReviewExecutionRejected("first-party review session already complete")
     nonce_hash = hashlib.sha256(nonce.encode("ascii")).hexdigest()
@@ -1797,6 +1790,7 @@ def _resume_first_party_pr_session(
         "head_sha": session["binding"]["head_sha"],
         "canonical_diff_sha256": session["canonical_diff_sha256"],
         "required_axes": list(REQUIRED_AXES), "pending_axes": pending,
+        "axis_receipts": {axis: _digest(row) for axis, row in completed.items()},
         "expires_at_unix": session["expires_at_unix"],
         "does_not_establish": ["source_inspection", "semantic_review", "review_pass"],
     }
@@ -2806,6 +2800,25 @@ def _assert_no_first_party_reject_for_legacy_review(
         root_owned_signers=root_owned_signers,
     )
 
+def _verified_session_progress(
+    session: dict[str, Any], session_root: Path, *, signers: Path, root_owned_signers: bool,
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Resume and submission share the same signed evidence under the publication lock."""
+    worktree = _assert_first_party_source_current(
+        session, session_root=session_root, signers=signers,
+        root_owned_signers=root_owned_signers,
+    )
+    reads = _load_first_party_reads(
+        session, session_root, signers=signers,
+        root_owned_signers=root_owned_signers, repository=worktree,
+    )
+    existing = _load_first_party_axes(
+        session, session_root, reads=reads, signers=signers,
+        root_owned_signers=root_owned_signers,
+    )
+    return reads, existing
+
+
 def submit_first_party_axis_review(
     session_id: str, nonce: str, report: dict[str, Any],
     issuer: dict[str, Any], *,
@@ -2843,23 +2856,30 @@ def submit_first_party_axis_review(
         )
     lock = _first_party_lock(root)
     try:
-        worktree = _assert_first_party_source_current(
-            session, session_root=session_root, signers=signers,
-            root_owned_signers=root_owned_signers,
-        )
-        reads = _load_first_party_reads(
-            session, session_root, signers=signers,
-            root_owned_signers=root_owned_signers, repository=worktree,
-        )
-        existing = _load_first_party_axes(
-            session, session_root, reads=reads, signers=signers,
-            root_owned_signers=root_owned_signers,
+        reads, existing = _verified_session_progress(
+            session, session_root, signers=signers, root_owned_signers=root_owned_signers,
         )
         axis = report.get("axis") if isinstance(report, dict) else None
         if axis not in REQUIRED_AXES:
             raise ReviewExecutionRejected("first-party submitted axis invalid")
+        used = {session["start_issuer"]["request_id"]}
+        used.update(row["issuer"]["request_id"] for row in reads)
+        used.update(row["issuer"]["request_id"] for row in existing.values())
+        if authenticated["request_id"] in used:
+            raise ReviewExecutionRejected("first-party axis invocation replayed")
         if axis in existing:
-            raise ReviewExecutionRejected("first-party axis review duplicated")
+            prior = existing[axis]
+            if (session["binding"]["review_purpose"] != "pull_request"
+                    or _digest(report) != prior["report_sha256"]):
+                raise ReviewExecutionRejected("first-party axis review duplicated")
+            # A fresh call may recover a verified decision but cannot replace it.
+            checked_at = int(time.time()) if now_unix is None else now_unix
+            if not session["created_at_unix"] <= checked_at <= session["expires_at_unix"]:
+                raise ReviewExecutionRejected("first-party session expired before readback")
+            return {
+                **_axis_result(session_id, axis, prior["report"], _digest(prior), len(existing), reuse_preflight),
+                "readback_only": True,
+            }
         prior_observations = {
             observation
             for item in existing.values()
@@ -2895,7 +2915,13 @@ def submit_first_party_axis_review(
         )
     finally:
         _release_first_party_lock(lock)
-    completed = len(existing) + 1
+    return _axis_result(session_id, axis, normalized, receipt_sha256, len(existing) + 1, reuse_preflight)
+
+
+def _axis_result(
+    session_id: str, axis: str, normalized: dict[str, Any], receipt_sha256: str,
+    completed: int, reuse_preflight: dict[str, Any] | None,
+) -> dict[str, Any]:
     return {
         "status": "axis_rejected" if normalized["verdict"] == "REJECT" else "axis_accepted",
         "review_session_id": session_id, "axis": axis,
