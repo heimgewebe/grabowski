@@ -93,8 +93,10 @@ HISTORICAL_RECALL = {
 NATIVE_LANE_ADVICE = {
     "authority": "advisory_only",
     "sandbox_directory": "/tmp/grabowski-advice",
-    "host_directory": "<work-lane-root>/<lane_id>.advice",
-    "sources": {"*.md": "controller_context", "adler-checkpoint.json": "observer_snapshot"},
+    "host_directory": "<adler-state>/worktree-inboxes/<lane_id>.advice",
+    "legacy_host_directory": "<work-lane-root>/<lane_id>.advice",
+    "sources": {"*.md": "controller_context", "adler.json": "observer_current_projection",
+                "adler-checkpoint.json": "legacy_observer_snapshot"},
     "absence_semantics": "unknown_not_no_findings",
     "direct_checkpoint": "lane_advice on trusted terminal_run with exact lane cwd",
     "target_binding": "exact_live_lane_receipt_and_checkout_lease",
@@ -104,10 +106,10 @@ NATIVE_LANE_ADVICE = {
     "delivery": "stable_read_only_directory_visible_after_agent_start",
     "failure_semantics": "continue_normal_work_if_unavailable",
     "instructions": (
-        "For a delegated writer, include this guidance in its original prompt: "
+        "For each lane-bound agent, include this guidance in its original prompt: "
         "Read /tmp/grabowski-advice at entry, work checkpoints and before commit. "
-        "Controller Markdown and the observer snapshot are separate evidence. "
-        "Only a host checkpoint refreshes the snapshot. Check lane, revision and "
+        "Controller Markdown and Adler JSON have different provenance and the same read-only entrance. "
+        "The modern adler.json is live; only legacy snapshots require a host checkpoint. Check lane, revision and "
         "completeness against the original before relying on findings. Missing or "
         "stale evidence is unknown. Record finding ID, considered or rejected and "
         "why in the existing result or commit. No wake, read or approval is implied. "

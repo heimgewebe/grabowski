@@ -1206,6 +1206,48 @@ def _grosser_adler_inbox_root() -> Path:
     return state_root / "worktree-inboxes"
 
 
+def _adler_inbox_target(inputs: dict[str, Any], lane_id: str) -> Path:
+    """Keep live legacy lanes; new lanes have one shared, Adler-writable directory."""
+    root = _grosser_adler_inbox_root()
+    legacy = root / f"{lane_id}.json"
+    pointer = Path(str(inputs["target_path"])) / ".adler" / "inbox.json"
+    try:
+        # The existing same-lane legacy pointer is not retargeted mid-admission.
+        if os.readlink(pointer) == str(legacy):
+            return legacy
+    except OSError:
+        pass
+    return root / f"{lane_id}.advice" / "adler.json"
+
+
+def _prepare_shared_advice_target(target: Path) -> None:
+    if target.name != "adler.json":
+        return
+    root = target.parent.parent
+    root.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    root.mkdir(mode=0o700, exist_ok=True)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+    root_fd = os.open(root, flags)
+    try:
+        info = os.fstat(root_fd)
+        if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
+            raise WorktreeEnsureAction("shared advice root must be owner-private")
+        try:
+            os.mkdir(target.parent.name, mode=0o700, dir_fd=root_fd)
+        except FileExistsError:
+            pass
+        fd = os.open(target.parent.name, flags, dir_fd=root_fd)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) & 0o077:
+                raise WorktreeEnsureAction("shared advice directory must be owner-private")
+        finally:
+            os.close(fd)
+        os.fsync(root_fd)
+    finally:
+        os.close(root_fd)
+
+
 def _adler_lane_id(inputs: dict[str, Any]) -> str | None:
     owner = str(inputs.get("lease_owner_id") or "")
     match = LANE_OWNER_RE.fullmatch(owner)
@@ -1227,7 +1269,7 @@ def _adler_sidecar_plan(inputs: dict[str, Any]) -> dict[str, Any] | None:
     if lane_id is None:
         return None
     try:
-        target = _grosser_adler_inbox_root() / f"{lane_id}.json"
+        target = _adler_inbox_target(inputs, lane_id)
     except Exception:
         # Planning remains advisory. The configuration path reports the concrete
         # failure later without turning Adler delivery into a worktree blocker.
@@ -1545,7 +1587,7 @@ def _configure_adler_sidecar_pointer(
     replaced_pointer_target: str | None = None
     temporary_pointer: Path | None = None
     try:
-        expected_target = _grosser_adler_inbox_root() / f"{lane_id}.json"
+        expected_target = _adler_inbox_target(inputs, lane_id)
         try:
             sidecar.mkdir(mode=0o700)
             created_dir = True
@@ -1577,6 +1619,7 @@ def _configure_adler_sidecar_pointer(
                 os.close(fd)
             created_gitignore = True
         _validate_adler_sidecar_static(sidecar)
+        _prepare_shared_advice_target(expected_target)
         if observed_target is None:
             pointer.symlink_to(expected_target)
             created_pointer = True

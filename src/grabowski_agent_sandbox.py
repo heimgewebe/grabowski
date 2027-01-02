@@ -1434,7 +1434,7 @@ def _grosser_adler_inbox_root() -> Path:
             os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))
         ).expanduser()
         state_root = state_home / "grosser-adler"
-    return state_root / "worktree-inboxes"
+    return state_root.resolve(strict=False) / "worktree-inboxes"
 
 
 def _grabowski_work_lane_root() -> Path:
@@ -1542,7 +1542,25 @@ def _authenticated_work_lane_target(worktree: Path, lane_id: str, *, direct: boo
     return _live_work_lane_checkout_binding(inputs, lane_id, target_path)
 
 
-def _lane_advice_directory(worktree: Path, *, direct: bool = False, expected_lane: str | None = None) -> tuple[str, Path] | None:
+def _shared_adler_pointer(worktree: Path, lane_id: str) -> Path | None:
+    """One exact per-lane directory; the pointer itself is not authority."""
+    pointer = worktree / ".adler" / "inbox.json"
+    try:
+        parent = pointer.parent.lstat()
+        info = pointer.lstat()
+        target = _grosser_adler_inbox_root() / f"{lane_id}.advice" / "adler.json"
+        if (stat.S_ISDIR(parent.st_mode) and parent.st_uid == os.getuid()
+                and not stat.S_IMODE(parent.st_mode) & 0o077
+                and stat.S_ISLNK(info.st_mode) and info.st_uid == os.getuid()
+                and info.st_nlink == 1 and os.readlink(pointer) == str(target)):
+            return target
+    except (OSError, RuntimeError):
+        pass
+    return None
+
+
+def _lane_advice_directory(worktree: Path, *, direct: bool = False, expected_lane: str | None = None,
+                           shared_only: bool = False) -> tuple[str, Path] | None:
     key = f"path:{worktree}"
     lease = _inspect_live_resources([key]).get(key)
     owner = lease.get("owner_id") if isinstance(lease, dict) else None
@@ -1555,7 +1573,38 @@ def _lane_advice_directory(worktree: Path, *, direct: bool = False, expected_lan
         return None
     if not _authenticated_work_lane_target(worktree, lane_id, direct=direct):
         return None
-    root = _grabowski_work_lane_root()
+    shared = _shared_adler_pointer(worktree, lane_id)
+    if shared is None:
+        if shared_only:
+            return None
+        # A present pointer must be the exact legacy path. A malformed shared
+        # pointer must not silently open a second inbox in the lane registry.
+        pointer = worktree / ".adler" / "inbox.json"
+        try:
+            parent = pointer.parent.lstat()
+        except FileNotFoundError:
+            parent = None
+        except OSError:
+            return None
+        if parent is not None:
+            if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.getuid()
+                    or stat.S_IMODE(parent.st_mode) & 0o077):
+                return None
+            try:
+                info = pointer.lstat()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                return None
+            else:
+                legacy = _grosser_adler_inbox_root() / f"{lane_id}.json"
+                try:
+                    if (not stat.S_ISLNK(info.st_mode) or info.st_uid != os.getuid()
+                            or info.st_nlink != 1 or os.readlink(pointer) != str(legacy)):
+                        return None
+                except OSError:
+                    return None
+    root = shared.parent.parent if shared else _grabowski_work_lane_root()
     name = f"{lane_id}.advice"
     try:
         root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
@@ -1563,10 +1612,11 @@ def _lane_advice_directory(worktree: Path, *, direct: bool = False, expected_lan
             root_info = os.fstat(root_fd)
             if root_info.st_uid != os.getuid() or stat.S_IMODE(root_info.st_mode) & 0o077:
                 return None
-            try:
-                os.mkdir(name, mode=0o700, dir_fd=root_fd)
-            except FileExistsError:
-                pass
+            if shared is None:
+                try:
+                    os.mkdir(name, mode=0o700, dir_fd=root_fd)
+                except FileExistsError:
+                    pass
             fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=root_fd)
             try:
                 info = os.fstat(fd)
@@ -1610,13 +1660,17 @@ def _adler_view(worktree: Path, lane_id: str) -> dict[str, object]:
     """Only the observer's private canonical record can supply this field."""
     unknown = {"status": "unknown"}
     try:
-        root = _grosser_adler_inbox_root().resolve(strict=True)
-        name = lane_id + ".json"
-        pointer = worktree / ".adler" / "inbox.json"
-        info = pointer.lstat()
-        if (info.st_uid != os.getuid() or info.st_nlink != 1
-                or os.readlink(pointer) != str(root / name)):
-            return unknown
+        shared = _shared_adler_pointer(worktree, lane_id)
+        if shared is not None:
+            root, name = shared.parent, shared.name
+        else:
+            root = _grosser_adler_inbox_root().resolve(strict=True)
+            name = lane_id + ".json"
+            pointer = worktree / ".adler" / "inbox.json"
+            info = pointer.lstat()
+            if (info.st_uid != os.getuid() or info.st_nlink != 1
+                    or os.readlink(pointer) != str(root / name)):
+                return unknown
         data = _advice_bytes(root, name, 262144)
         inbox = json.loads(data)
         checkpoint = inbox["checkpoint"]
@@ -1646,7 +1700,10 @@ def _adler_view(worktree: Path, lane_id: str) -> dict[str, object]:
 
 
 def _checkpoint_view(worktree: Path, lane_id: str, directory: Path) -> dict[str, object]:
-    """Replace only the disposable observer view. Never ingest it as evidence."""
+    """For modern lanes read canonical advice; refresh snapshots only for legacy lanes."""
+    shared = _shared_adler_pointer(worktree, lane_id)
+    if shared is not None and shared.parent == directory:
+        return _adler_view(worktree, lane_id)
     with ExitStack() as stack:
         fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         stack.callback(os.close, fd)
@@ -1674,9 +1731,15 @@ def _checkpoint_view(worktree: Path, lane_id: str, directory: Path) -> dict[str,
         return view
 
 
-def _native_advice_sandbox_binding(worktree: Path) -> tuple[tuple[Path, Path], ...]:
-    lane = _lane_advice_directory(worktree)
+def _native_advice_sandbox_binding(worktree: Path, *, writer: bool = True) -> tuple[tuple[Path, Path], ...]:
+    lane = _lane_advice_directory(worktree, shared_only=not writer)
     if lane:
+        shared = _shared_adler_pointer(worktree, lane[0])
+        if shared is not None and shared.parent == lane[1]:
+            # Two aliases of ONE stable directory: the old pointer and common /tmp entrance.
+            return ((lane[1], Path("/tmp/grabowski-advice")), (lane[1], lane[1]))
+        if not writer:
+            return ()
         try:
             _checkpoint_view(worktree, *lane)
         except OSError:
@@ -1850,9 +1913,12 @@ def minimal_sandbox_argv(
         or (common is not None and common.is_relative_to(nix_store.parent))
     ):
         raise AgentSandboxError("workspace and git metadata may not shadow the read-only Nix store")
-    # Legacy readers retain their observer-only scope. Never expose controller notes to them.
-    adler_read_only, adler_directories = ((), ()) if workspace_writable else _adler_inbox_sandbox_binding(worktree)
-    native_advice = _native_advice_sandbox_binding(worktree) if workspace_writable else ()
+    # New lanes have the same read-only directory in both roles; old lanes drain unchanged.
+    native_advice = _native_advice_sandbox_binding(worktree, writer=workspace_writable)
+    adler_read_only, adler_directories = ((), ()) if workspace_writable or native_advice else _adler_inbox_sandbox_binding(worktree)
+    if len(native_advice) == 2:
+        reserved = {Path("/"), Path("/tmp"), Path("/usr"), Path("/etc"), Path("/proc"), Path("/dev")}
+        adler_directories = tuple(parent for parent in reversed(native_advice[1][1].parents) if parent not in reserved)
     if workspace_writable and not writable:
         raise AgentSandboxError("writer sandbox requires at least one bounded writable path")
     if not workspace_writable and writable:

@@ -4541,6 +4541,81 @@ class AgentWorkspaceTests(unittest.TestCase):
             self.assertEqual(sandbox._native_advice_sandbox_binding(self.git.repo.resolve()), ())
         self.assertFalse(target.exists())
 
+    def test_shared_advice_same_read_only_directory_for_both_roles(self) -> None:
+        lane_id = "e" * 32
+        lanes = self.root / "shared-lanes"
+        worktree = self.git.repo.resolve()
+        live = self._write_adler_lane_receipt(lanes, lane_id, worktree)
+        state = self.root / "shared-adler"
+        state.mkdir(mode=0o700)
+        root = state / "worktree-inboxes"
+        root.mkdir(mode=0o700)
+        directory = root / f"{lane_id}.advice"
+        directory.mkdir(mode=0o700)
+        target = directory / "adler.json"
+        pointer = worktree / ".adler" / "inbox.json"
+        pointer.parent.mkdir(mode=0o700)
+        pointer.symlink_to(target)
+        writable = worktree / "write-scope.txt"
+        writable.write_text("scope")
+        note = directory / "controller.md"
+        note.write_text("context")
+        note.chmod(0o600)
+        with (
+            mock.patch.object(sandbox, "_inspect_live_resources", return_value=live),
+            mock.patch.dict(os.environ, {"GRABOWSKI_WORK_LANE_ROOT": str(lanes),
+                                         "GROSSER_ADLER_STATE_ROOT": str(state)}),
+        ):
+            binding = ((directory, Path("/tmp/grabowski-advice")), (directory, directory))
+            self.assertEqual(sandbox._native_advice_sandbox_binding(worktree), binding)
+            self.assertEqual(sandbox._native_advice_sandbox_binding(worktree, writer=False), binding)
+            for writer in (True, False):
+                argv = sandbox.minimal_sandbox_argv(workspace=worktree, command=["/usr/bin/true"],
+                    workspace_writable=writer, writable_paths=[writable] if writer else [])
+                reads = [(argv[i+1], argv[i+2]) for i,v in enumerate(argv) if v == "--ro-bind"]
+                writes = [(argv[i+1], argv[i+2]) for i,v in enumerate(argv) if v == "--bind"]
+                self.assertIn((str(directory), "/tmp/grabowski-advice"), reads)
+                self.assertIn((str(directory), str(directory)), reads)
+                self.assertNotIn((str(directory), str(directory)), writes)
+            # Atomic publication changes the file, never the mounted directory.
+            inode = directory.stat().st_ino
+            for value in ("first", "second"):
+                record = {"worktree": str(worktree), "lane_id": lane_id,
+                          "contract": "adler-worktree-inbox-v1", "checkpoint": "1"*40,
+                          "writer_identity": "grosser-adler-observer-v1",
+                          "findings": [{"target_lane_id": lane_id, "checkpoint": "1"*40,
+                                        "finding_id": "ga-test", "summary": value}]}
+                temp = directory / "next"
+                temp.write_text(json.dumps(record))
+                temp.chmod(0o600)
+                temp.replace(target)
+                self.assertEqual(sandbox._native_advice_sandbox_binding(worktree, writer=False), binding)
+                self.assertEqual(sandbox._checkpoint_view(worktree, lane_id, directory)["findings"][0]["summary"], value)
+                self.assertEqual(directory.stat().st_ino, inode)
+            self.assertFalse((directory / "adler-checkpoint.json").exists())
+            self.assertFalse((lanes / f"{lane_id}.advice").exists())
+            self.assertEqual(note.read_text(), "context")
+            directory.chmod(0o755)
+            try:
+                self.assertEqual(sandbox._native_advice_sandbox_binding(worktree), ())
+                self.assertEqual(sandbox._native_advice_sandbox_binding(worktree, writer=False), ())
+            finally:
+                directory.chmod(0o700)
+            for unsafe_target in (root / f"{'f' * 32}.advice" / "adler.json", directory / "controller.md"):
+                pointer.unlink()
+                pointer.symlink_to(unsafe_target)
+                self.assertEqual(sandbox._native_advice_sandbox_binding(worktree), ())
+                self.assertEqual(sandbox._native_advice_sandbox_binding(worktree, writer=False), ())
+                self.assertFalse((lanes / f"{lane_id}.advice").exists())
+            pointer.unlink()
+            pointer.symlink_to(target)
+            pointer.parent.chmod(0o755)
+            try:
+                self.assertEqual(sandbox._native_advice_sandbox_binding(worktree), ())
+                self.assertFalse((lanes / f"{lane_id}.advice").exists())
+            finally:
+                pointer.parent.chmod(0o700)
+
     def test_native_advice_is_bound_only_for_scoped_writer(self) -> None:
         lane_id = "d" * 32
         lane_root = self.root / "native-advice-writer-work-lanes"
