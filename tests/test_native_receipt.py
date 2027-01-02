@@ -2003,9 +2003,12 @@ class NativePostBootObservationTests(unittest.TestCase):
         from datetime import datetime, timezone
         self.op._trusted_owner_mode.return_value = True
         live = dict(self.live, approved=self.current) if approved else self.live
+        # A readback observes the original immutable lease, even when the
+        # clock crosses a second boundary between acquire and inspect.
+        expires_at = int(datetime.now(timezone.utc).timestamp()) + 600
         def acquire(owner, keys, **_):
             return {"leases": [{"resource_key": key, "owner_id": owner,
-                                "expires_at_unix": int(datetime.now(timezone.utc).timestamp()) + 600}
+                                "expires_at_unix": expires_at}
                                for key in keys]}
         with ExitStack() as stack:
             stack.enter_context(patch.object(native, "_live_boot_identity", return_value=live))
@@ -2287,6 +2290,24 @@ class NativePostBootObservationTests(unittest.TestCase):
         result = self.run_canonical_promotion(approved=True)
         self.assertEqual("already_approved", result["status"])
         self.assertFalse(result["effect_started"])
+
+    def test_canonical_operation_preserves_lease_snapshot_across_clock_tick(self):
+        import datetime
+        real = datetime.datetime
+        start = real.now(datetime.timezone.utc)
+        class Crossing(real):
+            calls = 0
+
+            @classmethod
+            def now(cls, tz=None):
+                cls.calls += 1
+                return start + datetime.timedelta(seconds=cls.calls)
+
+        with patch.object(datetime, "datetime", Crossing):
+            result = self.run_canonical_promotion(approved=True)
+        self.assertEqual("already_approved", result["status"])
+        self.assertFalse(result["effect_started"])
+        self.assertTrue(result["lease_release_verified"])
 
     def test_canonical_operation_observes_recovered_effect_separately(self):
         result = self.run_canonical_promotion(reconcile=True, recovered=True)
