@@ -1235,6 +1235,43 @@ def _connect_existing_resource_database() -> sqlite3.Connection:
     return connection
 
 
+def _personal_bureau_review_key(repo: str, expected: dict[str, Any], root: Path) -> str:
+    """Resolve the actual lease's resource in the canonical Bureau registry.
+
+    A personal GitHub namespace is not itself a grant. The existing run
+    still needs exactly the same repository lease and transactional checks.
+    """
+    from grabowski_bureau_pickup import _canonical_registry_binding, _assert_registry_binding, _registry_json
+    from grabowski_bureau_intake import _git_identity_lines
+
+    key = expected.get("resource_key")
+    if not isinstance(key, str) or not key.startswith("repo:"):
+        raise ValueError("invalid personal repository lease")
+    local = Path(key.removeprefix("repo:"))
+    alias = local.name
+    if (str(local) != key.removeprefix("repo:") or local.parent != root
+            or not re.fullmatch(r"[a-z0-9][a-z0-9_.-]*", alias)
+            or local.resolve(strict=True) != local or not local.is_dir()):
+        raise ValueError("invalid personal repository path")
+    binding = _canonical_registry_binding()
+    resource = _registry_json(
+        Path(binding["identity"]["registry_root"]) / "registry" / "resources" / (alias + ".json"),
+        label="personal-review-resource",
+    )
+    if (resource.get("id") != "repo." + alias or resource.get("type") != "git-repository"
+            or resource.get("path") != str(local) or resource.get("grabowski_key") != key
+            or resource.get("github_slug") != repo):
+        raise ValueError("personal repository registration differs from lease")
+    origins = {prefix + repo + suffix for prefix in ("git@github.com:", "https://github.com/")
+               for suffix in ("", ".git")}
+    observed = _git_identity_lines(local, "remote", "get-url", "--all", "origin")
+    if (observed is None or len(observed) != 1 or observed[0] not in origins
+            or _git_identity_lines(local, "rev-parse", "--show-toplevel") != [str(local)]):
+        raise ValueError("personal repository origin differs from registration")
+    _assert_registry_binding(binding)
+    return key
+
+
 def _bureau_assignment_snapshot(
     expected: dict[str, Any], *, repo: str, workspace: Path, runtime_seconds: int,
 ) -> dict[str, Any]:
@@ -1243,10 +1280,12 @@ def _bureau_assignment_snapshot(
     root = Path.home() / "repos"
     if (not match or workspace != root / ".bureau-worktrees" / match[1]
             or workspace.resolve(strict=True) != workspace
-            or not re.fullmatch(r"heimgewebe/[A-Za-z0-9][A-Za-z0-9_.-]*", repo)
+            or not isinstance(repo, str)
+            or not re.fullmatch(r"(?:heimgewebe|alexdermohr)/[A-Za-z0-9][A-Za-z0-9_.-]*", repo)
             or type(runtime_seconds) is not int or runtime_seconds <= 0):
         raise ValueError("invalid Bureau review assignment")
-    key = "repo:" + str(root / repo.split("/")[1])
+    key = (_personal_bureau_review_key(repo, expected, root) if repo.startswith("alexdermohr/")
+           else "repo:" + str(root / repo.split("/")[1]))
     snapshot, = _normalize_mutation_lease_snapshots(
         [expected], expected_owner_id=owner, resource_keys=[key],
     )
